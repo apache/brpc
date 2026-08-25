@@ -24,6 +24,9 @@
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"
 #include "butil/memory/scope_guard.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_block_pool.h"
+#endif
 #include "butil/logging.h"                   // CHECK, LOG
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
 #include "bthread/bthread.h"
@@ -56,10 +59,11 @@ DEFINE_bool(rdma_trace_verbose, false, "Print log message verbosely");
 BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
 DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
 
-RdmaEndpoint::RdmaEndpoint(Socket* s)
+RdmaEndpoint::RdmaEndpoint(Socket* s, bool use_gdr)
     : _socket(s)
     , _state(UNINIT)
     , _handshake_version(0)
+    , _use_gdr(use_gdr)
     , _local_info(DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ)) {
     _read_butex = bthread::butex_create_checked<butil::atomic<int> >();
     _input_processor.Init(s, InputMessengerProcessor::STREAM_RDMA_QP);
@@ -912,6 +916,24 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
         os << connector;
         _connection->Debug(os, connector);
     }
+}
+
+int RdmaEndpoint::GlobalGdrInitialize() {
+#if BRPC_WITH_GDR
+    // GetGdrBlockSize() returns 0 on an invalid FLAGS_gdr_block_size_kb;
+    // subtracting the header from it would underflow to a huge value.
+    const size_t gdr_block_size = butil::gdr::GetGdrBlockSize();
+    if (gdr_block_size <= IOBUF_BLOCK_HEADER_LEN) {
+        LOG(ERROR) << "Invalid gdr block size " << gdr_block_size
+                   << ": must be larger than the "
+                   << IOBUF_BLOCK_HEADER_LEN << "-byte iobuf block header";
+        errno = EINVAL;
+        return -1;
+    }
+    g_gdr_recv_block_size = gdr_block_size - IOBUF_BLOCK_HEADER_LEN;
+    LOG(INFO) << "g_gdr_recv_block_size: " << g_gdr_recv_block_size;
+#endif // BRPC_WITH_GDR
+    return 0;
 }
 
 int RdmaEndpoint::GlobalInitialize() {

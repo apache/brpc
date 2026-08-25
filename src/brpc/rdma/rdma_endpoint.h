@@ -32,7 +32,6 @@
 #include "brpc/rdma/rdma_handshake_server.h"
 #include "brpc/rdma/rdma_connection.h"
 
-
 namespace brpc {
 class Socket;
 namespace rdma {
@@ -85,16 +84,22 @@ friend void v3_wire::FillLocalRdmaHello(const RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::ReadAndParseV3Hello(RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::WriteV3Hello(RdmaEndpoint*, const RdmaHello&);
 public:
-    explicit RdmaEndpoint(Socket* s);
+    explicit RdmaEndpoint(Socket* s, bool use_gdr = false);
     DISALLOW_COPY_AND_ASSIGN(RdmaEndpoint);
 
     ~RdmaEndpoint();
 
-    // Global initialization
+    // Global Rdma initialization
     // Return 0 if success, -1 if failed and errno set
     static int GlobalInitialize();
 
+    // Global Gdr initialization
+    // Return 0 if success, -1 if failed and errno set
+    static int GlobalGdrInitialize();
+
     static void GlobalRelease();
+
+    bool use_gdr() const { return _use_gdr; }
 
     // Reset the endpoint for next use. The caller must have exclusive access
     // to this Socket generation, after in-flight Socket references drain.
@@ -183,6 +188,16 @@ private:
     void SelectQueueMode(RdmaQueueMode mode);
     void GetLocalInfo(RdmaLocalInfo* info) const;
 
+    // Post a WR pointing to the gpu block to the local Recv Queue
+    // Arguments:
+    //     block: the gpu addr to receive data (ibv_sge.addr)
+    //     block_size: the maximum length can be received (ibv_sge.length)
+    //     lkey: the lkey of block
+    // Return:
+    //     0:   success
+    //     -1:  failed, errno set
+    int DoPostRecvGDR(void* block, size_t block_size, uint32_t lkey);
+
     // Read at most len bytes from fd in _socket to data
     // wait for _read_butex if encounter EAGAIN
     // return -1 if encounter other errno (including EOF)
@@ -241,6 +256,9 @@ private:
     //   Server: the minimum of the local and peer active MTUs
     //           (filled in BringUpQp).
     butil::optional<uint32_t> _outgoing_mtu{};
+
+    // whether open gpu direct rdma
+    bool _use_gdr;
 
     // Selected backend. Completion tasks may retain it after Reset detaches it.
     std::shared_ptr<RdmaConnection> _connection;
