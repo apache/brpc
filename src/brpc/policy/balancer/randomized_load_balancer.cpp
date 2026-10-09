@@ -26,65 +26,17 @@
 namespace brpc {
 namespace policy {
 
-bool RandomizedLoadBalancer::Add(Servers& bg, const ServerId& id) {
-    if (bg.server_list.capacity() < 128) {
-        bg.server_list.reserve(128);
-    }
-    std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
-    if (it != bg.server_map.end()) {
-        return false;
-    }
-    bg.server_map[id] = bg.server_list.size();
-    bg.server_list.push_back(id);
-    return true;
-}
-
-bool RandomizedLoadBalancer::Remove(Servers& bg, const ServerId& id) {
-    std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
-    if (it != bg.server_map.end()) {
-        size_t index = it->second;
-        bg.server_list[index] = bg.server_list.back();
-        bg.server_map[bg.server_list[index]] = index;
-        bg.server_list.pop_back();
-        bg.server_map.erase(it);
-        return true;
-    }
-    return false;
-}
-
-size_t RandomizedLoadBalancer::BatchAdd(
-    Servers& bg, const std::vector<ServerId>& servers) {
-    size_t count = 0;
-    for (size_t i = 0; i < servers.size(); ++i) {
-        if (Add(bg, servers[i])) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-size_t RandomizedLoadBalancer::BatchRemove(
-    Servers& bg, const std::vector<ServerId>& servers) {
-    size_t count = 0;
-    for (size_t i = 0; i < servers.size(); ++i) {
-        if (Remove(bg, servers[i])) {
-            ++count;
-        }
-    }
-    return count;
-}
-
 bool RandomizedLoadBalancer::AddServer(const ServerId& id) {
-    return _db_servers.Modify(Add, id);
+    return _db_servers.Modify(IndexedServerList::Add, id);
 }
 
 bool RandomizedLoadBalancer::RemoveServer(const ServerId& id) {
-    return _db_servers.Modify(Remove, id);
+    return _db_servers.Modify(IndexedServerList::Remove, id);
 }
 
 size_t RandomizedLoadBalancer::AddServersInBatch(
     const std::vector<ServerId>& servers) {
-    const size_t n = _db_servers.Modify(BatchAdd, servers);
+    const size_t n = _db_servers.Modify(IndexedServerList::BatchAdd, servers);
     LOG_IF(ERROR, n != servers.size())
         << "Fail to AddServersInBatch, expected " << servers.size()
         << " actually " << n;
@@ -93,7 +45,7 @@ size_t RandomizedLoadBalancer::AddServersInBatch(
 
 size_t RandomizedLoadBalancer::RemoveServersInBatch(
     const std::vector<ServerId>& servers) {
-    const size_t n = _db_servers.Modify(BatchRemove, servers);
+    const size_t n = _db_servers.Modify(IndexedServerList::BatchRemove, servers);
     return n;
 }
 

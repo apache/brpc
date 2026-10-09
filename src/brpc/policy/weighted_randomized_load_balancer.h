@@ -18,6 +18,8 @@
 #ifndef BRPC_POLICY_COMPAT_WEIGHTED_RANDOMIZED_LOAD_BALANCER_H
 #define BRPC_POLICY_COMPAT_WEIGHTED_RANDOMIZED_LOAD_BALANCER_H
 
+// Compatibility include. The class is defined in
+// brpc/policy/balancer/weighted_randomized_load_balancer.h.
 #include "brpc/policy/balancer/weighted_randomized_load_balancer.h"
 
 #endif  // BRPC_POLICY_COMPAT_WEIGHTED_RANDOMIZED_LOAD_BALANCER_H

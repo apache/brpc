@@ -21,7 +21,7 @@
 #include "butil/fast_rand.h"
 #include "brpc/socket.h"
 #include "brpc/policy/balancer/weighted_round_robin_load_balancer.h"
-#include "butil/strings/string_number_conversions.h"
+#include "brpc/policy/balancer/weight_tag.h"
 
 namespace {
 
@@ -78,15 +78,8 @@ bool WeightedRoundRobinLoadBalancer::Add(Servers& bg, const ServerId& id) {
         bg.server_list.reserve(128);
     }
     uint32_t weight = 0;
-    if (!butil::StringToUint(id.tag, &weight) || weight <= 0) {
-        if (FLAGS_default_weight_of_wlb > 0) {
-            LOG(WARNING) << "Invalid weight is set: " << id.tag
-                         << ". Now, 'weight' has been set to 'FLAGS_default_weight_of_wlb' by default.";
-            weight = FLAGS_default_weight_of_wlb;
-        } else {
-            LOG(ERROR) << "Invalid weight is set: " << id.tag;
-            return false;
-        }
+    if (!ParseWeightFromTag(id.tag, &weight)) {
+        return false;
     }
     bool insert_server =
              bg.server_map.emplace(id.id, bg.server_list.size()).second;

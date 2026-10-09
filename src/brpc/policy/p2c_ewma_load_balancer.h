@@ -18,6 +18,8 @@
 #ifndef BRPC_POLICY_COMPAT_P2C_EWMA_LOAD_BALANCER_H
 #define BRPC_POLICY_COMPAT_P2C_EWMA_LOAD_BALANCER_H
 
+// Compatibility include. The class is defined in
+// brpc/policy/balancer/p2c_ewma_load_balancer.h.
 #include "brpc/policy/balancer/p2c_ewma_load_balancer.h"
 
 #endif  // BRPC_POLICY_COMPAT_P2C_EWMA_LOAD_BALANCER_H

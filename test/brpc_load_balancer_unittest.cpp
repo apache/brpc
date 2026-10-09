@@ -21,6 +21,7 @@
 
 #include <sys/types.h>
 #include <map>
+#include <type_traits>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include "bthread/bthread.h"
@@ -33,16 +34,29 @@
 #include "brpc/global.h"
 #include "brpc/details/load_balancer_with_naming.h"
 #include "butil/strings/string_number_conversions.h"
-#include "brpc/policy/balancer/weighted_round_robin_load_balancer.h"
-#include "brpc/policy/balancer/round_robin_load_balancer.h"
-#include "brpc/policy/balancer/weighted_randomized_load_balancer.h"
-#include "brpc/policy/balancer/randomized_load_balancer.h"
-#include "brpc/policy/balancer/locality_aware_load_balancer.h"
-#include "brpc/policy/balancer/consistent_hashing_load_balancer.h"
+// Historical include paths. These headers only forward to policy/balancer/.
+// This file includes them alone so a broken compatibility header fails to compile.
+#include "brpc/policy/weighted_round_robin_load_balancer.h"
+#include "brpc/policy/round_robin_load_balancer.h"
+#include "brpc/policy/weighted_randomized_load_balancer.h"
+#include "brpc/policy/randomized_load_balancer.h"
+#include "brpc/policy/locality_aware_load_balancer.h"
+#include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/p2c_ewma_load_balancer.h"
+#include "brpc/policy/dynpart_load_balancer.h"
+#include "brpc/policy/balancer/indexed_server_list.h"
+#include "brpc/policy/balancer/weight_tag.h"
 #include "brpc/policy/hasher.h"
 #include "echo.pb.h"
 #include "brpc/channel.h"
 #include "brpc/server.h"
+
+static_assert(std::is_base_of<brpc::LoadBalancer,
+                              brpc::policy::P2CEwmaLoadBalancer>::value,
+              "p2c compatibility header must declare P2CEwmaLoadBalancer");
+static_assert(std::is_base_of<brpc::LoadBalancer,
+                              brpc::policy::DynPartLoadBalancer>::value,
+              "dynpart compatibility header must declare DynPartLoadBalancer");
 
 namespace brpc {
 DECLARE_int32(health_check_interval);
@@ -1509,6 +1523,55 @@ TEST_F(LoadBalancerTest, la_selection_too_long) {
     brpc::SocketUniquePtr ptr;
     brpc::LoadBalancer::SelectOut out(&ptr);
     ASSERT_EQ(EHOSTDOWN, lb.SelectServer(in, &out));
+}
+
+TEST(IndexedServerListTest, add_remove_keeps_index) {
+    brpc::policy::IndexedServerList list;
+    const brpc::ServerId a(1, "a");
+    const brpc::ServerId b(2, "b");
+    const brpc::ServerId c(3, "c");
+    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, a));
+    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, b));
+    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, c));
+    ASSERT_FALSE(brpc::policy::IndexedServerList::Add(list, a));
+    ASSERT_GE(list.server_list.capacity(), 128u);
+    ASSERT_TRUE(brpc::policy::IndexedServerList::Remove(list, b));
+    ASSERT_FALSE(brpc::policy::IndexedServerList::Remove(list, b));
+    ASSERT_EQ(2u, list.server_list.size());
+    ASSERT_EQ(a, list.server_list[0]);
+    ASSERT_EQ(c, list.server_list[1]);
+    ASSERT_EQ(1u, list.server_map[c]);
+    ASSERT_TRUE(list.server_map.find(b) == list.server_map.end());
+
+    std::vector<brpc::ServerId> batch;
+    batch.push_back(brpc::ServerId(4));
+    batch.push_back(a);
+    ASSERT_EQ(1u, brpc::policy::IndexedServerList::BatchAdd(list, batch));
+    batch.pop_back();
+    ASSERT_EQ(1u, brpc::policy::IndexedServerList::BatchRemove(list, batch));
+    ASSERT_EQ(2u, list.server_list.size());
+
+    butil::DoublyBufferedData<brpc::policy::IndexedServerList> db;
+    ASSERT_TRUE(db.Modify(brpc::policy::IndexedServerList::Add, a));
+    ASSERT_FALSE(db.Modify(brpc::policy::IndexedServerList::Add, a));
+    ASSERT_EQ(1u, db.Modify(brpc::policy::IndexedServerList::BatchAdd, batch));
+}
+
+TEST(WeightTagTest, parse_positive_tag_and_default_flag) {
+    uint32_t weight = 0;
+    ASSERT_TRUE(brpc::policy::ParseWeightFromTag("10", &weight));
+    ASSERT_EQ(10u, weight);
+
+    const int32_t saved = brpc::FLAGS_default_weight_of_wlb;
+    brpc::FLAGS_default_weight_of_wlb = 0;
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("0", &weight));
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("abc", &weight));
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("", &weight));
+
+    brpc::FLAGS_default_weight_of_wlb = 7;
+    ASSERT_TRUE(brpc::policy::ParseWeightFromTag("bad", &weight));
+    ASSERT_EQ(7u, weight);
+    brpc::FLAGS_default_weight_of_wlb = saved;
 }
 
 } //namespace

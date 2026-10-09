@@ -19,11 +19,10 @@
 #ifndef BRPC_POLICY_ROUND_ROBIN_LOAD_BALANCER_H
 #define BRPC_POLICY_ROUND_ROBIN_LOAD_BALANCER_H
 
-#include <vector>                                      // std::vector
-#include <map>                                         // std::map
 #include "butil/containers/doubly_buffered_data.h"
 #include "brpc/load_balancer.h"
 #include "brpc/cluster_recover_policy.h"
+#include "brpc/policy/balancer/indexed_server_list.h"
 
 namespace brpc {
 namespace policy {
@@ -42,20 +41,13 @@ public:
     void Describe(std::ostream&, const DescribeOptions& options) override;
 
 private:
-    struct Servers {
-        std::vector<ServerId> server_list;
-        std::map<ServerId, size_t> server_map;
-    };
+    typedef IndexedServerList Servers;
     struct TLS {
         TLS() : stride(0), offset(0) { }
         uint32_t stride;
         uint32_t offset;
     };
     bool SetParameters(const butil::StringPiece& params);
-    static bool Add(Servers& bg, const ServerId& id);
-    static bool Remove(Servers& bg, const ServerId& id);
-    static size_t BatchAdd(Servers& bg, const std::vector<ServerId>& servers);
-    static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
 
     butil::DoublyBufferedData<Servers, TLS> _db_servers;
     std::shared_ptr<ClusterRecoverPolicy> _cluster_recover_policy;

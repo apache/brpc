@@ -18,6 +18,8 @@
 #ifndef BRPC_POLICY_COMPAT_DYNPART_LOAD_BALANCER_H
 #define BRPC_POLICY_COMPAT_DYNPART_LOAD_BALANCER_H
 
+// Compatibility include. The class is defined in
+// brpc/policy/balancer/dynpart_load_balancer.h.
 #include "brpc/policy/balancer/dynpart_load_balancer.h"
 
 #endif  // BRPC_POLICY_COMPAT_DYNPART_LOAD_BALANCER_H
