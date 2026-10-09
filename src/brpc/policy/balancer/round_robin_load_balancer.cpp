@@ -18,20 +18,15 @@
 
 #include "butil/macros.h"
 #include "butil/fast_rand.h"
+#include "bthread/prime_offset.h"
 #include "brpc/socket.h"
-#include "brpc/policy/dynpart_load_balancer.h"
+#include "brpc/policy/balancer/round_robin_load_balancer.h"
 
 
 namespace brpc {
-
-namespace schan {
-// defined in brpc/selective_channel.cpp
-int GetSubChannelWeight(SocketUser* u);
-}
-
 namespace policy {
 
-bool DynPartLoadBalancer::Add(Servers& bg, const ServerId& id) {
+bool RoundRobinLoadBalancer::Add(Servers& bg, const ServerId& id) {
     if (bg.server_list.capacity() < 128) {
         bg.server_list.reserve(128);
     }
@@ -44,10 +39,10 @@ bool DynPartLoadBalancer::Add(Servers& bg, const ServerId& id) {
     return true;
 }
 
-bool DynPartLoadBalancer::Remove(Servers& bg, const ServerId& id) {
+bool RoundRobinLoadBalancer::Remove(Servers& bg, const ServerId& id) {
     std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
     if (it != bg.server_map.end()) {
-        size_t index = it->second;
+        const size_t index = it->second;
         bg.server_list[index] = bg.server_list.back();
         bg.server_map[bg.server_list[index]] = index;
         bg.server_list.pop_back();
@@ -57,33 +52,37 @@ bool DynPartLoadBalancer::Remove(Servers& bg, const ServerId& id) {
     return false;
 }
 
-size_t DynPartLoadBalancer::BatchAdd(
+size_t RoundRobinLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
+        if (Add(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
 
-size_t DynPartLoadBalancer::BatchRemove(
+size_t RoundRobinLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
 
-bool DynPartLoadBalancer::AddServer(const ServerId& id) {
+bool RoundRobinLoadBalancer::AddServer(const ServerId& id) {
     return _db_servers.Modify(Add, id);
 }
 
-bool DynPartLoadBalancer::RemoveServer(const ServerId& id) {
+bool RoundRobinLoadBalancer::RemoveServer(const ServerId& id) {
     return _db_servers.Modify(Remove, id);
 }
 
-size_t DynPartLoadBalancer::AddServersInBatch(
+size_t RoundRobinLoadBalancer::AddServersInBatch(
     const std::vector<ServerId>& servers) {
     const size_t n = _db_servers.Modify(BatchAdd, servers);
     LOG_IF(ERROR, n != servers.size())
@@ -92,14 +91,14 @@ size_t DynPartLoadBalancer::AddServersInBatch(
     return n;
 }
 
-size_t DynPartLoadBalancer::RemoveServersInBatch(
+size_t RoundRobinLoadBalancer::RemoveServersInBatch(
     const std::vector<ServerId>& servers) {
     const size_t n = _db_servers.Modify(BatchRemove, servers);
     return n;
 }
 
-int DynPartLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
-    butil::DoublyBufferedData<Servers>::ScopedPtr s;
+int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+    butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         return ENOMEM;
     }
@@ -107,74 +106,58 @@ int DynPartLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
     if (n == 0) {
         return ENODATA;
     }
-    if (n == 1) {
-        if (Socket::Address(s->server_list[0].id, out->ptr) == 0) {
-            return 0;
+    if (_cluster_recover_policy && _cluster_recover_policy->StopRecoverIfNecessary()) {
+        if (_cluster_recover_policy->DoReject(s->server_list)) {
+            return EREJECT;
         }
-        return EHOSTDOWN;
     }
-    int64_t total_weight = 0;
-    std::pair<SocketUniquePtr, int64_t> stack_ptrs[8];
-    std::vector<std::pair<SocketUniquePtr, int64_t>> heap_ptrs;
-    std::pair<SocketUniquePtr, int64_t>* ptrs = stack_ptrs;
-    if (n > ARRAY_SIZE(stack_ptrs)) {
-        heap_ptrs.resize(n);
-        ptrs = heap_ptrs.data();
+    TLS tls = s.tls();
+    if (tls.stride == 0) {
+        tls.stride = bthread::prime_offset();
+        // use random at first time, for the case of
+        // use rr lb every time in new thread
+        tls.offset = butil::fast_rand_less_than(n);
     }
-    int nptr = 0;
-    bool exclusion = true;
-    do {
-        for (size_t i = 0; i < n; ++i) {
-            const SocketId id = s->server_list[i].id;
-            if ((!exclusion || !ExcludedServers::IsExcluded(in.excluded, id))
-                && Socket::Address(id, &ptrs[nptr].first) == 0) {
-                int w = schan::GetSubChannelWeight(ptrs[nptr].first->user());
-                total_weight += w;
-                ptrs[nptr].second = total_weight;
-                ++nptr;
-            }
-        }
-        if (nptr != 0) {
-            break;
-        }
-        if (!exclusion) {
-            return EHOSTDOWN;
-        }
-        exclusion = false;
-        CHECK_EQ(0, total_weight);
-        total_weight = 0;
-    } while (1);
-    
-    if (nptr == 1) {
-        out->ptr->reset(ptrs[0].first.release());
-        return 0;
-    }
-    uint32_t r = butil::fast_rand_less_than(total_weight);
-    for (int i = 0; i < nptr; ++i) {
-        if (ptrs[i].second > r) {
-            out->ptr->reset(ptrs[i].first.release());
+
+    for (size_t i = 0; i < n; ++i) {
+        tls.offset = (tls.offset + tls.stride) % n;
+        const SocketId id = s->server_list[tls.offset].id;
+        if (((i + 1) == n  // always take last chance
+             || !ExcludedServers::IsExcluded(in.excluded, id))
+            && IsServerAvailable(id, out->ptr)) {
+            s.tls() = tls;
             return 0;
         }
     }
+    if (_cluster_recover_policy) {
+        _cluster_recover_policy->StartRecover();
+    }
+    s.tls() = tls;
     return EHOSTDOWN;
 }
 
-DynPartLoadBalancer* DynPartLoadBalancer::New(const butil::StringPiece&) const {
-    return new DynPartLoadBalancer;
+RoundRobinLoadBalancer* RoundRobinLoadBalancer::New(
+    const butil::StringPiece& params) const {
+    RoundRobinLoadBalancer* lb = new RoundRobinLoadBalancer;
+    if (!lb->SetParameters(params)) {
+        delete lb;
+        lb = nullptr;
+    }
+    return lb;
 }
 
-void DynPartLoadBalancer::Destroy() {
+void RoundRobinLoadBalancer::Destroy() {
     delete this;
 }
 
-void DynPartLoadBalancer::Describe(
+void RoundRobinLoadBalancer::Describe(
     std::ostream &os, const DescribeOptions& options) {
     if (!options.verbose) {
-        os << "dynpart";
+        os << "rr";
         return;
     }
-    os << "DynPart{";
-    butil::DoublyBufferedData<Servers>::ScopedPtr s;
+    os << "RoundRobin{";
+    butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         os << "fail to read _db_servers";
     } else {
@@ -184,6 +167,10 @@ void DynPartLoadBalancer::Describe(
         }
     }
     os << '}';
+}
+
+bool RoundRobinLoadBalancer::SetParameters(const butil::StringPiece& params) {
+    return GetRecoverPolicyByParams(params, &_cluster_recover_policy);
 }
 
 }  // namespace policy

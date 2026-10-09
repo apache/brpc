@@ -26,7 +26,7 @@
 #include "butil/macros.h"
 #include "brpc/socket.h"
 #include "brpc/excluded_servers.h"
-#include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/balancer/consistent_hashing_load_balancer.h"
 #include "brpc/policy/hasher.h"
 
 namespace {

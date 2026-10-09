@@ -21,7 +21,7 @@
 #include "butil/fast_rand.h"
 #include "bthread/prime_offset.h"
 #include "brpc/socket.h"
-#include "brpc/policy/weighted_randomized_load_balancer.h"
+#include "brpc/policy/balancer/weighted_randomized_load_balancer.h"
 #include "butil/strings/string_number_conversions.h"
 
 namespace brpc {
@@ -85,7 +85,9 @@ size_t WeightedRandomizedLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
+        if (Add(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
@@ -94,7 +96,9 @@ size_t WeightedRandomizedLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }

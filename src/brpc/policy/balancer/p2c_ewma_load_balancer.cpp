@@ -24,7 +24,7 @@
 #include "butil/strings/string_number_conversions.h"   // StringToUint
 #include "brpc/socket.h"
 #include "brpc/controller.h"
-#include "brpc/policy/p2c_ewma_load_balancer.h"
+#include "brpc/policy/balancer/p2c_ewma_load_balancer.h"
 
 namespace brpc {
 namespace policy {
@@ -107,7 +107,9 @@ size_t P2CEwmaLoadBalancer::BatchAdd(
     Servers& bg, const Servers& fg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, fg, servers[i]);
+        if (Add(bg, fg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
@@ -116,7 +118,9 @@ size_t P2CEwmaLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }

@@ -20,13 +20,13 @@
 #include "butil/fast_rand.h"
 #include "bthread/prime_offset.h"
 #include "brpc/socket.h"
-#include "brpc/policy/round_robin_load_balancer.h"
-
+#include "brpc/policy/balancer/randomized_load_balancer.h"
+#include "butil/strings/string_number_conversions.h"
 
 namespace brpc {
 namespace policy {
 
-bool RoundRobinLoadBalancer::Add(Servers& bg, const ServerId& id) {
+bool RandomizedLoadBalancer::Add(Servers& bg, const ServerId& id) {
     if (bg.server_list.capacity() < 128) {
         bg.server_list.reserve(128);
     }
@@ -39,10 +39,10 @@ bool RoundRobinLoadBalancer::Add(Servers& bg, const ServerId& id) {
     return true;
 }
 
-bool RoundRobinLoadBalancer::Remove(Servers& bg, const ServerId& id) {
+bool RandomizedLoadBalancer::Remove(Servers& bg, const ServerId& id) {
     std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
     if (it != bg.server_map.end()) {
-        const size_t index = it->second;
+        size_t index = it->second;
         bg.server_list[index] = bg.server_list.back();
         bg.server_map[bg.server_list[index]] = index;
         bg.server_list.pop_back();
@@ -52,33 +52,37 @@ bool RoundRobinLoadBalancer::Remove(Servers& bg, const ServerId& id) {
     return false;
 }
 
-size_t RoundRobinLoadBalancer::BatchAdd(
+size_t RandomizedLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
+        if (Add(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
 
-size_t RoundRobinLoadBalancer::BatchRemove(
+size_t RandomizedLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
 
-bool RoundRobinLoadBalancer::AddServer(const ServerId& id) {
+bool RandomizedLoadBalancer::AddServer(const ServerId& id) {
     return _db_servers.Modify(Add, id);
 }
 
-bool RoundRobinLoadBalancer::RemoveServer(const ServerId& id) {
+bool RandomizedLoadBalancer::RemoveServer(const ServerId& id) {
     return _db_servers.Modify(Remove, id);
 }
 
-size_t RoundRobinLoadBalancer::AddServersInBatch(
+size_t RandomizedLoadBalancer::AddServersInBatch(
     const std::vector<ServerId>& servers) {
     const size_t n = _db_servers.Modify(BatchAdd, servers);
     LOG_IF(ERROR, n != servers.size())
@@ -87,18 +91,18 @@ size_t RoundRobinLoadBalancer::AddServersInBatch(
     return n;
 }
 
-size_t RoundRobinLoadBalancer::RemoveServersInBatch(
+size_t RandomizedLoadBalancer::RemoveServersInBatch(
     const std::vector<ServerId>& servers) {
     const size_t n = _db_servers.Modify(BatchRemove, servers);
     return n;
 }
 
-int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
-    butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
+int RandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+    butil::DoublyBufferedData<Servers>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         return ENOMEM;
     }
-    const size_t n = s->server_list.size();
+    size_t n = s->server_list.size();
     if (n == 0) {
         return ENODATA;
     }
@@ -107,34 +111,34 @@ int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
             return EREJECT;
         }
     }
-    TLS tls = s.tls();
-    if (tls.stride == 0) {
-        tls.stride = bthread::prime_offset();
-        // use random at first time, for the case of
-        // use rr lb every time in new thread
-        tls.offset = butil::fast_rand_less_than(n);
-    }
-
+    uint32_t stride = 0;
+    size_t offset = butil::fast_rand_less_than(n);
     for (size_t i = 0; i < n; ++i) {
-        tls.offset = (tls.offset + tls.stride) % n;
-        const SocketId id = s->server_list[tls.offset].id;
+        const SocketId id = s->server_list[offset].id;
         if (((i + 1) == n  // always take last chance
              || !ExcludedServers::IsExcluded(in.excluded, id))
             && IsServerAvailable(id, out->ptr)) {
-            s.tls() = tls;
+            // We found an available server
             return 0;
         }
+        if (stride == 0) {
+            stride = bthread::prime_offset();
+        }
+        // If `Address' failed, use `offset+stride' to retry so that
+        // this failed server won't be visited again inside for
+        offset = (offset + stride) % n;
     }
     if (_cluster_recover_policy) {
         _cluster_recover_policy->StartRecover();
     }
-    s.tls() = tls;
+    // After we traversed the whole server list, there is still no
+    // available server
     return EHOSTDOWN;
 }
 
-RoundRobinLoadBalancer* RoundRobinLoadBalancer::New(
+RandomizedLoadBalancer* RandomizedLoadBalancer::New(
     const butil::StringPiece& params) const {
-    RoundRobinLoadBalancer* lb = new RoundRobinLoadBalancer;
+    RandomizedLoadBalancer* lb = new RandomizedLoadBalancer;
     if (!lb->SetParameters(params)) {
         delete lb;
         lb = nullptr;
@@ -142,18 +146,18 @@ RoundRobinLoadBalancer* RoundRobinLoadBalancer::New(
     return lb;
 }
 
-void RoundRobinLoadBalancer::Destroy() {
+void RandomizedLoadBalancer::Destroy() {
     delete this;
 }
 
-void RoundRobinLoadBalancer::Describe(
+void RandomizedLoadBalancer::Describe(
     std::ostream &os, const DescribeOptions& options) {
     if (!options.verbose) {
-        os << "rr";
+        os << "random";
         return;
     }
-    os << "RoundRobin{";
-    butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
+    os << "Randomized{";
+    butil::DoublyBufferedData<Servers>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         os << "fail to read _db_servers";
     } else {
@@ -165,7 +169,7 @@ void RoundRobinLoadBalancer::Describe(
     os << '}';
 }
 
-bool RoundRobinLoadBalancer::SetParameters(const butil::StringPiece& params) {
+bool RandomizedLoadBalancer::SetParameters(const butil::StringPiece& params) {
     return GetRecoverPolicyByParams(params, &_cluster_recover_policy);
 }
 

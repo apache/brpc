@@ -20,7 +20,7 @@
 
 #include "butil/fast_rand.h"
 #include "brpc/socket.h"
-#include "brpc/policy/weighted_round_robin_load_balancer.h"
+#include "brpc/policy/balancer/weighted_round_robin_load_balancer.h"
 #include "butil/strings/string_number_conversions.h"
 
 namespace {
@@ -116,7 +116,9 @@ size_t WeightedRoundRobinLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
+        if (Add(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
@@ -125,7 +127,9 @@ size_t WeightedRoundRobinLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }

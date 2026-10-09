@@ -23,7 +23,7 @@
 #include "brpc/log.h"
 #include "brpc/socket.h"
 #include "brpc/reloadable_flags.h"
-#include "brpc/policy/locality_aware_load_balancer.h"
+#include "brpc/policy/balancer/locality_aware_load_balancer.h"
 
 namespace brpc {
 namespace policy {
@@ -207,7 +207,9 @@ size_t LocalityAwareLoadBalancer::BatchAdd(
     LocalityAwareLoadBalancer* lb) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, fg, servers[i], lb);
+        if (Add(bg, fg, servers[i], lb)) {
+            ++count;
+        }
     }
     return count;
 }
@@ -218,7 +220,9 @@ size_t LocalityAwareLoadBalancer::BatchRemove(
     LocalityAwareLoadBalancer* lb) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i], lb);
+        if (Remove(bg, servers[i], lb)) {
+            ++count;
+        }
     }
     return count;
 }
