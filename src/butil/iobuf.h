@@ -80,7 +80,7 @@ public:
     // can't directly use `struct iovec' here because we also need to access the
     // reference counter(nshared) in Block*
     struct BlockRef {
-        // NOTICE: first bit of `offset' is shared with BigView::start
+        // The first SmallView offset shares all 32 bits with BigView::magic.
         uint32_t offset;
         uint32_t length;
         Block* block;
@@ -428,7 +428,11 @@ protected:
     // If i is out-of-range, nullptr is returned.
     const BlockRef* _pref_at(size_t i) const;
 
-private:    
+private:
+    // Block capacities are strictly below UINT32_MAX, so a valid SmallView
+    // offset can never have the all-ones bit pattern of this tag.
+    static constexpr int32_t BIG_VIEW_MAGIC = -1;
+
     union {
         BigView _bv;
         SmallView _sv;
@@ -534,6 +538,15 @@ public:
     // Returns pointer to the character, nullptr on empty
     const void* fetch1();
 
+    // Peek n bytes without consuming them. Return a pointer into the backing
+    // block when contiguous, otherwise copy into aux_buffer (at least n bytes).
+    // A pointer into the block borrows its storage. It is valid only until
+    // the IOBuf is modified (including append) or the cutter advances or
+    // is destroyed.
+    // Return nullptr on insufficient data, leaving aux_buffer unchanged.
+    // For n == 0, return aux_buffer without accessing the buffer.
+    const void* fetch(void* aux_buffer, size_t n) const;
+
     // Pop n bytes from front side
     // Returns bytes popped.
     size_t pop_front(size_t n);
@@ -541,8 +554,15 @@ public:
     // Uncut bytes
     size_t remaining_bytes() const;
 
+    // Peek n contiguous bytes without copying or advancing the cursor.
+    // Return a borrowed pointer with the same lifetime as fetch()'s block
+    // pointer, or nullptr if the bytes span blocks or there are too few.
+    // For n == 0, return a non-null pointer to an empty range.
+    const void* fetch_contiguous_bytes(size_t n) const;
+
 private:
     size_t slower_copy_to(void* data, size_t n);
+    bool ensure_readable_ref();
     bool load_next_ref();
 
 private:
