@@ -215,7 +215,8 @@ inline void IOBuf::_move_back_ref(const BlockRef& r) {
 ////////////////  IOBufCutter ////////////////
 inline size_t IOBufCutter::remaining_bytes() const {
     if (_block) {
-        return (char*)_data_end - (char*)_data + _buf->size() - _buf->_front_ref().length;
+        const char* begin = _buf->backing_block(0).data();
+        return _buf->size() - (static_cast<const char*>(_data) - begin);
     } else {
         return _buf->size();
     }
@@ -241,6 +242,54 @@ inline const void* IOBufCutter::fetch1() {
     return _data;
 }
 
+inline bool IOBufCutter::has_contiguous_bytes(size_t n) {
+    const char* data = static_cast<const char*>(_data);
+    const char* end = static_cast<const char*>(_data_end);
+    if (n == 0 || (data && n <= static_cast<size_t>(end - data))) {
+        return true;
+    }
+    if (!load_next_ref()) {
+        return false;
+    }
+    data = static_cast<const char*>(_data);
+    end = static_cast<const char*>(_data_end);
+    return n <= static_cast<size_t>(end - data);
+}
+
+inline const void* IOBufCutter::fetch(void* aux_buffer, size_t n) const {
+    if (n == 0) {
+        return aux_buffer;
+    }
+    if (_block == nullptr && (_buf->empty() || _buf->_front_ref().length != 0)) {
+        return _buf->fetch(aux_buffer, n);
+    }
+    size_t size = _block ? (const char*)_data_end - (const char*)_data : 0;
+    if (n > size && _block) {
+        _data_end = const_cast<char*>(_buf->backing_block(0).end());
+        size = (char*)_data_end - (char*)_data;
+    }
+    if (n <= size) {
+        return _data;
+    }
+    if (n > remaining_bytes()) {
+        return nullptr;
+    }
+    // The exhausted front block has not been removed yet. Peeking into the
+    // next block must also remain zero-copy when all n bytes fit there.
+    if (size == 0) {
+        StringPiece next = _buf->backing_block(1);
+        for (size_t i = 2; next.empty() && i < _buf->_ref_num(); ++i) {
+            next = _buf->backing_block(i);
+        }
+        if (n <= next.size()) {
+            return next.data();
+        }
+    }
+    const size_t offset = _buf->_front_ref().length - size;
+    _buf->copy_to(aux_buffer, n, offset);
+    return aux_buffer;
+}
+
 inline size_t IOBufCutter::copy_to(void* out, size_t n) {
     size_t size = (char*)_data_end - (char*)_data;
     if (n <= size) {
@@ -259,6 +308,7 @@ inline size_t IOBufCutter::pop_front(size_t n) {
             return saved_n;
         }
         n -= size;
+        _data = _data_end;
         if (!load_next_ref()) {
             return saved_n - n;
         }
