@@ -114,6 +114,51 @@ extern bool ShouldPostInline(bool in_pool, size_t len,
 } // namespace rdma
 } // namespace brpc
 
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_block_pool.h"
+namespace butil {
+namespace gdr {
+DECLARE_int32(gdr_block_size_kb);
+}  // namespace gdr
+}  // namespace butil
+namespace brpc {
+namespace rdma {
+extern uint32_t g_gdr_recv_block_size;
+} // namespace rdma
+} // namespace brpc
+#endif  // BRPC_WITH_GDR
+
+static std::string g_ip = "127.0.0.1";
+static butil::EndPoint g_ep;
+
+// Number of Echo requests the server has actually served. The churn tests below
+// cut the connection while requests are in flight, and from the client side
+// "the server never saw this request" is indistinguishable from "the server
+// answered it and the reply died with the connection" -- both just look like a
+// failed RPC. Only this counter tells the two apart, and it is the server having
+// real work in flight that makes the race those tests hunt reachable at all.
+static butil::atomic<int> g_echo_served(0);
+
+// The server side runs in its own threads, so the only thing a test can rely on
+// is that an expected transition happens *eventually*. Polling with a generous
+// upper bound keeps the common case as fast as the machine allows and does not
+// turn into a flake when CI is loaded, which a fixed sleep does.
+static const int64_t WAIT_TIMEOUT_US = 5000000;
+static const int64_t WAIT_INTERVAL_US = 1000;
+
+// Returns true if `pred` turned true before the timeout expired.
+static bool WaitUntil(const std::function<bool()>& pred,
+                      int64_t timeout_us = WAIT_TIMEOUT_US) {
+    const int64_t deadline = butil::gettimeofday_us() + timeout_us;
+    while (!pred()) {
+        if (butil::gettimeofday_us() >= deadline) {
+            return false;
+        }
+        usleep((useconds_t)WAIT_INTERVAL_US);
+    }
+    return true;
+}
+
 // write(2) may transfer less than asked for, so a test that cares about the
 // whole buffer reaching the peer has to loop.
 static bool WriteAll(int fd, const void* buf, size_t len) {
@@ -4799,6 +4844,43 @@ TEST_F(RdmaPollingTest, release_without_initialization_is_final) {
 
 INSTANTIATE_TEST_SUITE_P(FailureAtEachPoller, RdmaPollingTest,
                          ::testing::Values(0, 1, 2));
+#if BRPC_WITH_GDR
+// The handshake advertises the receive SGE length (gdr block size minus the
+// 32-byte iobuf block header) and both the V2/V3 hello validators reject
+// block_size < MIN_BLOCK_SIZE (1024), so a --gdr_block_size_kb=1 config would
+// pass GetGdrBlockSize() yet make every GDR handshake fail. GlobalGdrInitialize()
+// must reject it at startup, against the advertised length.
+TEST(RdmaGdrTest, gdr_block_size_boundaries) {
+    const int32_t saved_kb = butil::gdr::FLAGS_gdr_block_size_kb;
+    const uint32_t saved_recv_size = butil::gdr::GetGdrBlockSize() > 32
+        ? butil::gdr::GetGdrBlockSize() - 32 : 0;
+
+    // 1 KB block: 1024 - 32 = 992 < MIN_BLOCK_SIZE -> rejected.
+    butil::gdr::FLAGS_gdr_block_size_kb = 1;
+    EXPECT_GT(butil::gdr::GetGdrBlockSize(), 0u)  // block itself is valid...
+        << "1KB should still pass GetGdrBlockSize()";
+    EXPECT_EQ(-1, brpc::rdma::RdmaEndpoint::GlobalGdrInitialize())
+        << "1KB must be rejected: advertised length would be 992 < 1024";
+    EXPECT_EQ(EINVAL, errno);
+
+    // 2 KB block: 2048 - 32 = 2016 >= MIN_BLOCK_SIZE -> accepted.
+    butil::gdr::FLAGS_gdr_block_size_kb = 2;
+    EXPECT_EQ(0, brpc::rdma::RdmaEndpoint::GlobalGdrInitialize());
+    EXPECT_EQ(2016u, brpc::rdma::g_gdr_recv_block_size);
+
+    // Non-positive values are rejected by GetGdrBlockSize() itself.
+    butil::gdr::FLAGS_gdr_block_size_kb = 0;
+    EXPECT_EQ(0u, butil::gdr::GetGdrBlockSize());
+
+    butil::gdr::FLAGS_gdr_block_size_kb = saved_kb;
+    if (saved_recv_size > 0) {
+        // Restore the real (valid) configuration so later tests are not
+        // affected.
+        EXPECT_EQ(0, brpc::rdma::RdmaEndpoint::GlobalGdrInitialize());
+        EXPECT_EQ(saved_recv_size, brpc::rdma::g_gdr_recv_block_size);
+    }
+}
+#endif  // BRPC_WITH_GDR
 
 #endif  // if BRPC_WITH_RDMA
 
