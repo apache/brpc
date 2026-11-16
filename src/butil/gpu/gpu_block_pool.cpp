@@ -73,7 +73,7 @@ void* get_cpu_mem(int gpu_id, int64_t cpu_mem_size) {
 
     LOG(INFO) << "try to alloc " << cpu_mem_size << " bytes from gpu " << gpu_id << "on host";
 
-    void* mem = NULL;
+    void* mem = nullptr;
 
     CHECK_CUDA(cudaMallocHost(&mem, cpu_mem_size));
 
@@ -205,9 +205,9 @@ BlockPoolAllocator::~BlockPoolAllocator() {
 Region* BlockPoolAllocator::GetRegion(const void* buf) {
     if (!buf) {
         errno = EINVAL;
-        return NULL;
+        return nullptr;
     }
-    Region* r = NULL;
+    Region* r = nullptr;
     uintptr_t addr = (uintptr_t)buf;
     for (int i = 0; i < FLAGS_max_gdr_regions; ++i) {
         if (_regions[i].aligned_start == 0) {

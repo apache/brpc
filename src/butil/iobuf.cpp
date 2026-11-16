@@ -774,19 +774,19 @@ size_t IOBuf::cutn(IOBuf* out, size_t n) {
 #if BRPC_WITH_GDR
 size_t IOBuf::cutn_from_gpu(IOBuf* out, size_t n) {
     if (n == 0) {
-      return 0;
+        return 0;
     }
 
     butil::gdr::BlockPoolAllocator* host_allocator = butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();
     bool alloc_from_host_alloc = (n <= host_allocator->get_block_size());
-    void* mem = NULL;
+    void* mem = nullptr;
     if (alloc_from_host_alloc) {
-      mem = host_allocator->AllocateRaw(n);
+        mem = host_allocator->AllocateRaw(n);
     } else {
-      mem = malloc(n);
+        mem = malloc(n);
     }
 
-    if (mem == NULL) {
+    if (mem == nullptr) {
         return 0;
     }
     size_t saved_n = copy_from_gpu(mem, n, 0, false);
@@ -1258,7 +1258,7 @@ int IOBuf::append_user_gpu_data_with_meta(void* data,
         return 0;
     }
     char* mem = (char*)malloc(sizeof(IOBuf::Block) + sizeof(UserDataExtension));
-    if (mem == NULL) {
+    if (mem == nullptr) {
         return -1;
     }
     IOBuf::Block* b = new (mem) IOBuf::Block((char*)data, size, std::move(deleter));

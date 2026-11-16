@@ -87,7 +87,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
     uint32_t meta_size;
     ParseError pe = PARSE_OK;
 
-    void* prefetch_d2h_data = NULL;
+    void* prefetch_d2h_data = nullptr;
     bool is_gpu_memory = source->is_gpu_memory();
     if (!is_gpu_memory) {
         // A non-GPU buffer here means the message arrived through a non-GDR
@@ -98,7 +98,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
     butil::gdr::BlockPoolAllocator* host_allocator = butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();
     const int prefetch_d2h_size = GetPrefetchD2HSize(host_allocator);
     prefetch_d2h_data = host_allocator->AllocateRaw(prefetch_d2h_size);
-    if (prefetch_d2h_data == NULL) {
+    if (prefetch_d2h_data == nullptr) {
         // Pool exhausted or single-block limit hit. This is a resource
         // failure on an already-arrived frame, NOT an incomplete frame:
         // PARSE_ERROR_NOT_ENOUGH_DATA would exit the parsing loop and only
