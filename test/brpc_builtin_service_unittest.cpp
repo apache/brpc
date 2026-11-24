@@ -171,6 +171,34 @@ void CheckTraceId(const brpc::Controller& cntl,
     ASSERT_TRUE(pos != std::string::npos) << expect_str;
 }
 
+std::string LocalDate(int64_t now_us) {
+    const time_t now_s = now_us / 1000000L;
+    struct tm now_tm;
+    memset(&now_tm, 0, sizeof(now_tm));
+    localtime_r(&now_s, &now_tm);
+    char buf[16];
+    strftime(buf, sizeof(buf), "%Y/%m/%d", &now_tm);
+    return std::string(buf);
+}
+
+void CheckCreatedTimeNearNow(const brpc::Controller& cntl,
+                             const std::string& begin_date,
+                             const std::string& end_date) {
+    const std::string& content = cntl.response_attachment().to_string();
+    const std::size_t header = content.find("CreatedTime");
+    ASSERT_NE(std::string::npos, header) << content;
+    const std::size_t header_end = content.find('\n', header);
+    ASSERT_NE(std::string::npos, header_end) << content;
+    const std::size_t col_end = content.find('|', header_end);
+    ASSERT_NE(std::string::npos, col_end) << content;
+    const std::string created =
+        content.substr(header_end + 1, col_end - header_end - 1);
+
+    ASSERT_TRUE(created.compare(0, begin_date.size(), begin_date) == 0 ||
+                created.compare(0, end_date.size(), end_date) == 0)
+        << "CreatedTime=" << created;
+}
+
 class BuiltinServiceTest : public ::testing::Test{
 protected:
     BuiltinServiceTest(){};
@@ -247,6 +275,7 @@ protected:
         brpc::Controller cntl;
         ClosureChecker done;
         SetUpController(&cntl, use_html);
+        const std::string begin_date = LocalDate(butil::gettimeofday_us());
         ASSERT_EQ(0, _server.Start("127.0.0.1:0", nullptr));
         const butil::EndPoint ep = _server.listen_address();
         int self_port = -1;
@@ -275,6 +304,9 @@ protected:
             CheckContent(cntl, buf);
         }
         CheckFieldInContent(cntl, "channel_connection_count: ", 0);
+        if (!use_html) {
+            CheckCreatedTimeNearNow(cntl, begin_date, LocalDate(butil::gettimeofday_us()));
+        }
 
         close(cfd);
         StopAndJoin();
