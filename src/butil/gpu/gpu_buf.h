@@ -63,27 +63,10 @@ public:
     GpuBuf(const GpuBuf& rhs);
     GpuBuf& operator=(const GpuBuf& rhs);
 
-    // Append a slice whose allocation is already owned by a shared_ptr
-    // (e.g. a pool block held by the RDMA endpoint while posted). The slice
-    // stays alive as long as any GpuBuf references it. Takes over the
-    // caller's reference when it is the last one.
-    void append_owned_slice(std::shared_ptr<void> owner, char* data,
-                            size_t length);
-
-    // Append a slice of a pool allocation. `pool_alloc' must be a block
-    // returned by gdr::BlockPoolAllocator::AllocateRaw and is returned to the
-    // pool when the last GpuBuf referencing it is destroyed. `data' may point
-    // into the middle of `pool_alloc'. Slices of the same allocation share
-    // one reference. `lkey' is the local key of the pool block's memory
-    // region (from BlockPoolAllocator::get_lkey).
-    void append_pool_slice(void* pool_alloc, size_t alloc_size,
-                           char* data, size_t length, uint32_t lkey);
-
-    // Append a caller-registered device range (the GpuBuf counterpart of the
-    // removed IOBuf::append_user_gpu_data_with_meta). `data' must point to
-    // memory whose MR is registered with the NIC. `meta' is the local key of
-    // that MR (queried by the caller at registration time); it is carried on
-    // the block so the RDMA send path can build sge entries directly.
+    // Append a caller-registered device range. `data' must point to memory
+    // whose MR is registered with the NIC. `meta' is the local key of that MR
+    // (queried by the caller at registration time); it is carried on the
+    // block so the RDMA send path can build sge entries directly.
     // `deleter' is invoked (on the last GpuBuf holding this range) when brpc
     // is done reading the memory, i.e. after the send completion for the WQE
     // that read it. A null deleter means the caller keeps full ownership and

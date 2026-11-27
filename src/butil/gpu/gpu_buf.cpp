@@ -50,36 +50,6 @@ GpuBuf& GpuBuf::operator=(const GpuBuf& rhs) {
     return *this;
 }
 
-void GpuBuf::append_owned_slice(std::shared_ptr<void> owner, char* data,
-                                size_t length) {
-    if (length == 0 || owner == nullptr) {
-        return;
-    }
-    Block b;
-    b.alloc = std::move(owner);
-    b.data = data;
-    b.length = length;
-    b.lkey = 0;
-    _blocks.push_back(std::move(b));
-    _size += length;
-}
-
-void GpuBuf::append_pool_slice(void* pool_alloc, size_t /*alloc_size*/,
-                               char* data, size_t length, uint32_t lkey) {
-    if (length == 0) {
-        return;
-    }
-    Block b;
-    b.alloc = std::shared_ptr<void>(pool_alloc, PoolBlockReleaser{
-            gdr::BlockPoolAllocators::GetInstance()->get_gpu_allocator(),
-            pool_alloc});
-    b.data = data;
-    b.length = length;
-    b.lkey = lkey;
-    _blocks.push_back(std::move(b));
-    _size += length;
-}
-
 int GpuBuf::append_user_gpu_data_with_meta(void* data, size_t size,
                                            uint64_t meta,
                                            std::function<void(void*)> deleter) {
@@ -147,9 +117,15 @@ int GpuBuf::append(const void* data, size_t n) {
         std::vector<int64_t> lens;
         lens.push_back(static_cast<int64_t>(take));
         pool->fast_d2d(srcs, lens, block);
-        const uint32_t lkey = allocator->get_lkey(block);
-        append_pool_slice(block, block_size, static_cast<char*>(block),
-                          take, lkey);
+        // Attach the fresh pool block; the deleter returns it to the pool
+        // when the last GpuBuf referencing it goes away.
+        Block b;
+        b.alloc = std::shared_ptr<void>(block, PoolBlockReleaser{allocator, block});
+        b.data = static_cast<char*>(block);
+        b.length = take;
+        b.lkey = allocator->get_lkey(block);
+        _blocks.push_back(std::move(b));
+        _size += take;
         src += take;
         remaining -= take;
     }
