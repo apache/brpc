@@ -344,10 +344,13 @@ public:
     // Device-memory attachment of the request (GDR only). On the client side
     // the caller appends caller-registered device ranges before CallMethod;
     // brpc holds a reference to each range until the NIC finishes reading it.
-    // On the server side this is a borrowed view over brpc's GDR pool blocks
-    // and is valid only until Done() is called. The device bytes bypass
-    // parsing, compression and CRC32C; checksum_with_attachment only covers
-    // the host attachment above.
+    // On the server side (GDR receive path) this holds ALL attachment bytes
+    // (the host attachment first — its length is the wire's attachment_size —
+    // followed by the device attachment), as a borrowed view over brpc's GDR
+    // pool blocks, valid only until Done() is called; the service copies the
+    // host part back itself when needed (GpuBuf::copy_from_gpu over the
+    // first attachment_size bytes). The attachment bytes bypass parsing,
+    // compression and CRC32C.
     butil::GpuBuf& request_device_attachment() { return _request_device_attachment; }
     const butil::GpuBuf& request_device_attachment() const { return _request_device_attachment; }
 #endif  // BRPC_WITH_GDR

@@ -45,6 +45,14 @@ message RpcMeta {
     // the peer negotiated the device-attachment capability during the RDMA
     // handshake; a peer that did not negotiate it must treat receiving this
     // field as a fatal parse error.
+    //
+    // NOTE(GDR receive side): when the receiver runs GDR, ALL attachment
+    // bytes (the `attachment_size' host bytes first, then the
+    // `device_attachment_size' device bytes) land in its device attachment
+    // (GpuBuf, device memory; the posted receive buffers are GPU pool
+    // blocks). The receiver does NOT D2H-separate the host attachment; a
+    // receiver that needs the host part on CPU copies it back itself (the
+    // host part is the first `attachment_size' bytes of the GpuBuf).
     optional int32 device_attachment_size = 14;
 }
 

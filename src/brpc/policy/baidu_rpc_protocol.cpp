@@ -372,6 +372,13 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     if (device_attached_size) {
         meta.set_device_attachment_size(device_attached_size);
     }
+    if (attached_size) {
+        meta.set_attachment_size(attached_size);
+    }
+#else
+    if (attached_size) {
+        meta.set_attachment_size(attached_size);
+    }
 #endif  // BRPC_WITH_GDR
     if (!cntl->ErrorText().empty()) {
         // Only set error_text when it's not empty since protobuf Message
@@ -1346,17 +1353,22 @@ void PackRpcRequest(butil::IOBuf* req_buf,
 
     // Don't use res->ByteSize() since it may be compressed
     const size_t req_size = request_body.length();
-    const size_t attached_size = cntl->request_attachment().length();
-    if (attached_size) {
-        meta.set_attachment_size(attached_size);
-    }
+    size_t attached_size = cntl->request_attachment().length();
 #if BRPC_WITH_GDR
     // The device attachment is sent after the host attachment, so it is part
     // of the same body_size accounting (device_attachment_size counts bytes
     // inside body_size, after attachment_size host bytes).
-    const size_t device_attached_size = cntl->request_device_attachment().size();
+    const size_t device_attached_size =
+            cntl->request_device_attachment().size();
     if (device_attached_size) {
         meta.set_device_attachment_size(device_attached_size);
+    }
+    if (attached_size) {
+        meta.set_attachment_size(attached_size);
+    }
+#else
+    if (attached_size) {
+        meta.set_attachment_size(attached_size);
     }
 #endif  // BRPC_WITH_GDR
 

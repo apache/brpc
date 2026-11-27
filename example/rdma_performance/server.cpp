@@ -37,9 +37,11 @@ DEFINE_bool(use_rdma, true, "Use RDMA or not");
 DEFINE_bool(use_gdr, false, "Use GDR or not");
 #ifdef BRPC_WITH_GDR
 DEFINE_bool(consume_on_gpu, false,
-            "Demonstrate how the app consumes the received attachment in GPU "
-            "memory when GDR is enabled: copy it into an app-owned GPU buffer "
-            "for CUDA kernels (only meaningful with --use_gdr)");
+            "Demonstrate how the app consumes the received device attachment"
+            " when GDR is enabled: copy ALL received bytes (host attachment"
+            " first, then the device attachment) into ONE contiguous"
+            " app-owned GPU buffer (D2D) and use them on the GPU (only"
+            " meaningful with --use_gdr)");
 #endif
 
 butil::atomic<uint64_t> g_last_time(0);
@@ -73,9 +75,15 @@ public:
             if (!cntl->request_device_attachment().empty()) {
                 // GDR path: the received device attachment is a borrowed
                 // view over brpc's GDR pool blocks (valid until done_guard
-                // runs). Consume it on the GPU (e.g. D2D copy into an
-                // app-owned buffer and feed a CUDA kernel). --consume_on_gpu
-                // demonstrates an explicit copy into app-owned GPU memory.
+                // runs). With GDR enabled on the server, ALL attachment
+                // bytes land here: the host attachment first (if any), then
+                // the device attachment. --consume_on_gpu demonstrates how
+                // the app consumes them: copy the WHOLE device attachment
+                // into ONE contiguous app-owned GPU buffer (D2D gather of
+                // the non-contiguous blocks) and use them on the GPU (e.g.
+                // feed a CUDA kernel); a receiver that needs the host part
+                // on CPU copies the needed prefix back itself
+                // (GpuBuf::copy_from_gpu with to_gpu=false).
                 if (FLAGS_consume_on_gpu) {
                     const butil::GpuBuf& att =
                             cntl->request_device_attachment();
@@ -86,17 +94,16 @@ public:
                             LOG(ERROR) << "Fail to alloc gpu memory for attachment";
                             return;
                         }
-                        // Copy the non-contiguous device blocks into one
-                        // contiguous app-owned GPU buffer (D2D).
                         if (att.copy_from_gpu(gpu_addr, size, 0,
                                               /*to_gpu=*/true) != size) {
                             LOG(ERROR) << "Fail to copy attachment to gpu memory";
                             cudaFree(gpu_addr);
                             return;
                         }
-                        // gpu_addr now holds the attachment in GPU memory;
-                        // the app consumes it directly (e.g. feeds a CUDA
-                        // kernel) and releases it when done.
+                        // gpu_addr now holds ALL attachment bytes in one
+                        // contiguous app-owned GPU buffer; the app consumes
+                        // it directly (e.g. feeds a CUDA kernel) and
+                        // releases it when done.
                         cudaFree(gpu_addr);
                     }
                 }

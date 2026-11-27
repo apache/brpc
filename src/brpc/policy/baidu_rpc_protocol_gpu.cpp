@@ -441,11 +441,11 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
 }
 
 // Splits the remaining bytes of `msg' (after the protobuf body was consumed)
-// into the host attachment (D2H into `host_attachment') and the device
-// attachment (moved unchanged into `device_attachment'). `host_size' is
-// meta.attachment_size() (may be 0/absent), `device_size' is
-// meta.device_attachment_size(). Returns 0 on success, -1 on a mismatch
-// (frame boundary violation), in which case the caller must fail the RPC.
+// into attachments. `host_size' is meta.attachment_size() (may be 0/absent),
+// `device_size' is meta.device_attachment_size(). Returns 0 on success, -1
+// on a mismatch (frame boundary violation), in which case the caller must
+// fail the RPC. See the declaration in baidu_rpc_protocol.h for the
+// all-bytes-to-device semantics.
 int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
                         size_t device_size, butil::IOBuf* host_attachment,
                         butil::GpuBuf* device_attachment) {
@@ -456,38 +456,16 @@ int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
                    << " device_attachment_size=" << device_size;
         return -1;
     }
-    if (host_size > 0) {
-        // The host attachment must be readable on host: D2H it into an IOBuf.
-        bool host_from_pool = true;
-        void* host = D2HFromGpuBuf(&src, host_size, &host_from_pool);
-        if (host == nullptr || host_attachment->append_user_data(
-                host, host_size,
-                [host, host_from_pool](void*) {
-            if (host_from_pool) {
-                butil::gdr::BlockPoolAllocators::GetInstance()
-                        ->get_cpu_allocator()->DeallocateRaw(host);
-            } else {
-                free(host);
-            } }) != 0) {
-            if (host != nullptr) {
-                if (host_from_pool) {
-                    butil::gdr::BlockPoolAllocators::GetInstance()
-                            ->get_cpu_allocator()->DeallocateRaw(host);
-                } else {
-                    free(host);
-                }
-            }
-            LOG(ERROR) << "Fail to D2H host attachment of " << host_size;
-            return -1;
-        }
-        src.pop_front(host_size);
-    }
-    if (device_size > 0) {
-        // The device attachment bypasses parsing/compression/CRC32C and is
-        // delivered unchanged: move the device ranges (borrowed view over
-        // the GDR pool blocks) into the device attachment GpuBuf. The
-        // ranges stay valid until the message is destroyed (Done()).
-        src.cutn(device_attachment, device_size);
+    // On the GDR receive path the receive buffers are GPU pool blocks, so
+    // ALL attachment bytes are already in device memory: move the whole
+    // region (host part first, then the device part) into the device
+    // attachment without any D2H. `host_attachment' stays empty; a receiver
+    // that needs the host part on CPU copies the first `host_size' bytes
+    // back itself (GpuBuf::copy_from_gpu).
+    (void)host_attachment;
+    const size_t total = host_size + device_size;
+    if (total > 0) {
+        src.cutn(device_attachment, total);
     }
     return 0;
 }
