@@ -412,6 +412,29 @@ int BlockPoolAllocator::extendRegion() {
     return 0;
 }
 
+// cudaSetDevice is per-host-thread state, but brpc's bthreads migrate
+// between pthreads, so the calling thread's current device is unpredictable
+// here (e.g. a worker bthread that never touched CUDA defaults to device 0).
+// Switch to this pool's device when needed, and restore the caller's device
+// on exit so the (possibly user-owned) thread state is untouched.
+class ScopedCudaDevice {
+public:
+    explicit ScopedCudaDevice(int gpu_id) : _saved(-1) {
+        int current = -1;
+        if (cudaGetDevice(&current) != cudaSuccess || current != gpu_id) {
+            _saved = current;
+            cudaSetDevice(gpu_id);
+        }
+    }
+    ~ScopedCudaDevice() {
+        if (_saved >= 0) {
+            cudaSetDevice(_saved);
+        }
+    }
+private:
+    int _saved;
+};
+
 GPUStreamPool::GPUStreamPool(int gpu_id) :
                     _gpu_id(gpu_id) {
     CHECK_CUDA(cudaSetDevice(gpu_id));
@@ -441,6 +464,7 @@ void GPUStreamPool::fast_d2d(std::vector<void*>& src_list,
     if (segs != length_list.size()) {
         LOG(FATAL) << "src list size is not equal with length list size!!!";
     }
+    ScopedCudaDevice device_guard(_gpu_id);
 
     int stream_idx = 0;
     {
@@ -470,6 +494,7 @@ void GPUStreamPool::fast_d2h(std::vector<void*>& src_list,
     if (segs != length_list.size()) {
         LOG(FATAL) << "src list size is not equal with length list size!!!";
     }
+    ScopedCudaDevice device_guard(_gpu_id);
 
     int stream_idx = 0;
     {
