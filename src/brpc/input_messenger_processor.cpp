@@ -171,6 +171,9 @@ size_t InputMessengerProcessor::OnceReadSize() const {
 
 void InputMessengerProcessor::Reset() {
     _read_buf.clear();
+#if BRPC_WITH_GDR
+    _gpu_read_buf.clear();
+#endif  // BRPC_WITH_GDR
     _last_msg_size = 0;
     _avg_msg_size = 0;
 }

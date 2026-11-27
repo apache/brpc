@@ -31,6 +31,9 @@
 #include "bthread/errno.h"                     // Redefine errno
 #include "butil/endpoint.h"                    // butil::EndPoint
 #include "butil/iobuf.h"                       // butil::IOBuf
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                 // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "bthread/types.h"                     // bthread_id_t
 #include "brpc/options.pb.h"                   // CompressType
 #include "brpc/errno.pb.h"                     // error code
@@ -337,6 +340,18 @@ public:
     // directly instead of being serialized into protobuf messages.
     butil::IOBuf& request_attachment() { return _request_attachment; }
 
+#if BRPC_WITH_GDR
+    // Device-memory attachment of the request (GDR only). On the client side
+    // the caller appends caller-registered device ranges before CallMethod;
+    // brpc holds a reference to each range until the NIC finishes reading it.
+    // On the server side this is a borrowed view over brpc's GDR pool blocks
+    // and is valid only until Done() is called. The device bytes bypass
+    // parsing, compression and CRC32C; checksum_with_attachment only covers
+    // the host attachment above.
+    butil::GpuBuf& request_device_attachment() { return _request_device_attachment; }
+    const butil::GpuBuf& request_device_attachment() const { return _request_device_attachment; }
+#endif  // BRPC_WITH_GDR
+
     ConnectionType connection_type() const { return _connection_type; }
     // Get the called method. May-be nullptr for non-pb services.
     const google::protobuf::MethodDescriptor* method() const { return _method; }
@@ -500,6 +515,18 @@ public:
     // User attached data or body of http response, which is wired to network
     // directly instead of being serialized into protobuf messages.
     butil::IOBuf& response_attachment() { return _response_attachment; }
+
+#if BRPC_WITH_GDR
+    // Device-memory attachment of the response (GDR only). On the server side
+    // the caller appends caller-registered device ranges before Done();
+    // brpc holds a reference to each range until the NIC finishes reading it.
+    // On the client side this is a borrowed view over brpc's GDR pool blocks
+    // and is valid only until Done() is called. The device bytes bypass
+    // parsing, compression and CRC32C; checksum_with_attachment only covers
+    // the host attachment above.
+    butil::GpuBuf& response_device_attachment() { return _response_device_attachment; }
+    const butil::GpuBuf& response_device_attachment() const { return _response_device_attachment; }
+#endif  // BRPC_WITH_GDR
 
     // Response Body of a failed HTTP call is set to be ErrorText() by default,
     // even if response_attachment() is non-empty.
@@ -991,6 +1018,11 @@ private:
     // Fields with large size but low access frequency 
     butil::IOBuf _request_attachment;
     butil::IOBuf _response_attachment;
+
+#if BRPC_WITH_GDR
+    butil::GpuBuf _request_device_attachment;
+    butil::GpuBuf _response_device_attachment;
+#endif  // BRPC_WITH_GDR
 
     // Only SerializedRequest supports `_request_content_type'.
     ContentType _request_content_type;

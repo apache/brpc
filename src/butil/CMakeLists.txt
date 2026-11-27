@@ -157,6 +157,7 @@ set(BUTIL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/hash.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/iobuf.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gpu_block_pool.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gpu_buf.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/iobuf_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lazy_instance.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/location.cc

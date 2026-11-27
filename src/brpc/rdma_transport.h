@@ -42,6 +42,16 @@ public:
     std::shared_ptr<AppConnect> Connect() override;
     int CutFromIOBuf(butil::IOBuf* buf) override;
     ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) override;
+#if BRPC_WITH_GDR
+    // GDR send path: `gpu' is parallel to `buf' and carries the device bytes
+    // (the device attachment) of each message; null entries mean no device
+    // bytes for that message. Delegates to the endpoint's shared
+    // CutFromIOBufList (which appends the device blocks after the host bytes
+    // of the same message). Fails with ENOSYS unless the connection is a
+    // negotiated GDR connection.
+    ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata,
+                             butil::GpuBuf** gpu) override;
+#endif  // BRPC_WITH_GDR
     int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, const timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
     void QueueMessage(InputMessageClosure& inputMsg, int* num_bthread_created, bool last_msg) override;

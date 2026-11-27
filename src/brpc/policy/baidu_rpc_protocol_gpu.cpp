@@ -25,6 +25,7 @@
 
 #include "butil/gpu/gpu_block_pool.h"
 #include "butil/iobuf.h"                         // butil::IOBuf
+#include "brpc/rdma/rdma_endpoint.h"            // rdma::RdmaEndpoint (GDR)
 #include "butil/logging.h"                       // LOG()
 #include "butil/memory/scope_guard.h"
 #include "butil/raw_pack.h"                      // RawPacker RawUnpacker
@@ -41,6 +42,7 @@
 #include "brpc/stream_impl.h"
 #include "brpc/rpc_dump.h"                      // SampledRequest
 #include "brpc/rpc_pb_message_factory.h"
+#include "brpc/rdma/rdma_endpoint.h"            // rdma::RdmaEndpoint
 #include "brpc/policy/baidu_rpc_meta.pb.h"      // RpcRequestMeta
 #include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/policy/most_common_message.h"
@@ -78,7 +80,7 @@ static int GetPrefetchD2HSize(butil::gdr::BlockPoolAllocator* host_allocator) {
                           : kDefaultPrefetchD2HSize;
 }
 
-ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
+ParseResult ParseRpcMessageGpu(butil::IOBuf* /*source*/, Socket* socket,
                             bool /*read_eof*/, const void*) {
 
     char header_buf[12];
@@ -87,14 +89,20 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
     uint32_t meta_size;
     ParseError pe = PARSE_OK;
 
-    void* prefetch_d2h_data = nullptr;
-    bool is_gpu_memory = source->is_gpu_memory();
-    if (!is_gpu_memory) {
-        // A non-GPU buffer here means the message arrived through a non-GDR
-        // path; reject it instead of aborting the whole process.
-        LOG(ERROR) << "RpcMessage is not in gpu!!!";
+    rdma::RdmaEndpoint* gdr_ep = socket->rdma_gdr_endpoint();
+    if (gdr_ep == nullptr) {
+        // Should not happen: the caller only dispatches here for GDR
+        // endpoints with pending device bytes.
+        LOG(ERROR) << "ParseRpcMessageGpu: socket has no GDR endpoint";
         return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
     }
+    butil::GpuBuf& gbuf = gdr_ep->gpu_read_buf();
+    if (gbuf.empty()) {
+        LOG(ERROR) << "ParseRpcMessageGpu: GDR receive GpuBuf is empty";
+        return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+    }
+
+    void* prefetch_d2h_data = nullptr;
     butil::gdr::BlockPoolAllocator* host_allocator = butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();
     const int prefetch_d2h_size = GetPrefetchD2HSize(host_allocator);
     prefetch_d2h_data = host_allocator->AllocateRaw(prefetch_d2h_size);
@@ -112,8 +120,8 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
         return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
     }
 
-    // n is the bytes we real frefetch, n maybe less than prefetch_d2h_size;
-    n = source->copy_from_gpu(prefetch_d2h_data, prefetch_d2h_size);
+    // n is the bytes we real prefetch, n maybe less than prefetch_d2h_size;
+    n = gbuf.copy_from_gpu(prefetch_d2h_data, prefetch_d2h_size);
     size_t copy_size = n > 12 ? 12 : n;
     memcpy(header_buf, prefetch_d2h_data, copy_size);
 
@@ -147,7 +155,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
                        << socket->remote_side() << " is too large";
             pe = PARSE_ERROR_TOO_BIG_DATA;
             break;
-        } else if (source->length() < sizeof(header_buf) + body_size) {
+        } else if (gbuf.size() < sizeof(header_buf) + body_size) {
             pe = PARSE_ERROR_NOT_ENOUGH_DATA;
             break;
         }
@@ -155,7 +163,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
             LOG(ERROR) << "meta_size=" << meta_size << " is bigger than body_size="
                        << body_size;
             // Pop the message
-            source->pop_front(sizeof(header_buf) + body_size);
+            gbuf.pop_front(sizeof(header_buf) + body_size);
             pe = PARSE_ERROR_ABSOLUTELY_WRONG;
             break;
         }
@@ -166,7 +174,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
         return MakeParseError(pe);
     }
 
-    source->pop_front(sizeof(header_buf));
+    gbuf.pop_front(sizeof(header_buf));
     MostCommonMessage* msg = MostCommonMessage::Get();
 
     if (header_size + meta_size <= n) {
@@ -181,7 +189,7 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
                 (char*)prefetch_d2h_data + header_size, meta_size, deleter, n) != 0) {
             // append failed (internal malloc): the prefetch buffer is NOT
             // owned by anyone; release it back to the pool instead of leaking.
-            // The 12-byte header has already been popped from `source', so
+            // The 12-byte header has already been popped from `gbuf', so
             // the stream can no longer be re-parsed from the frame header.
             // Returning NOT_ENOUGH_DATA would make the caller wait for more
             // input and re-parse starting at the meta bytes, permanently
@@ -192,35 +200,113 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket* socket,
             msg->Destroy();
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
-        source->pop_front(meta_size);
+        gbuf.pop_front(meta_size);
     } else {
         host_allocator->DeallocateRaw(prefetch_d2h_data);
-        if (source->cutn_from_gpu(&msg->meta, meta_size) != meta_size) {
-            // Host pool exhausted or the GPU copy failed: meta is NOT cut out
-            // of `source'. The 12-byte header has already been popped, so the
-            // frame boundary is lost and re-parsing would start at the meta
-            // bytes; fail absolutely (close the connection) like the small
-            // meta branch above, and return `msg' to its pool instead of
-            // leaking it.
-            LOG(ERROR) << "Fail to cut meta_size=" << meta_size << " from gpu";
+        // meta not covered by the prefetch: one more D2H copy into a host
+        // buffer. Pool block when it fits, heap otherwise (pool blocks are
+        // small and fixed-size). The buffer is released with the meta IOBuf.
+        bool meta_from_pool = meta_size <= (size_t)host_allocator->get_block_size();
+        void* meta_host = meta_from_pool
+                ? host_allocator->AllocateRaw(meta_size) : malloc(meta_size);
+        if (meta_host == nullptr
+                || gbuf.copy_from_gpu(meta_host, meta_size) != meta_size) {
+            if (meta_host != nullptr) {
+                if (meta_from_pool) {
+                    host_allocator->DeallocateRaw(meta_host);
+                } else {
+                    free(meta_host);
+                }
+            }
+            // Host buffer unavailable or the GPU copy failed: meta is NOT cut
+            // out of `gbuf'. The 12-byte header has already been popped, so
+            // the frame boundary is lost and re-parsing would start at the
+            // meta bytes; fail absolutely (close the connection) like the
+            // small meta branch above, and return `msg' to its pool instead
+            // of leaking it.
+            LOG(ERROR) << "Fail to copy meta_size=" << meta_size << " from gpu";
             msg->Destroy();
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
+        auto meta_deleter = [host_allocator, meta_host, meta_from_pool](void* data) {
+            if (meta_from_pool) {
+                host_allocator->DeallocateRaw(meta_host);
+            } else {
+                free(meta_host);
+            }
+        };
+        if (msg->meta.append_user_data_with_meta(
+                meta_host, meta_size, meta_deleter, 0) != 0) {
+            if (meta_from_pool) {
+                host_allocator->DeallocateRaw(meta_host);
+            } else {
+                free(meta_host);
+            }
+            msg->Destroy();
+            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        }
+        gbuf.pop_front(meta_size);
     }
-    source->cutn(&msg->payload, body_size - meta_size);
+    // The payload region (protobuf body + attachments) stays in device
+    // memory: cut it out of the endpoint's GpuBuf into msg->device_payload
+    // (zero copy, block references moved). FillReqBufGpu/FillResBufGpu D2H
+    // only the pure protobuf body at Process time, when the
+    // attachment_size/device_attachment_size split is known; the device
+    // attachment bytes are handed to the Controller unchanged.
+    gbuf.cutn(&msg->device_payload, body_size - meta_size);
     return MakeMessage(msg);
 }
 
 
-// Returns true on success. Returns false (nothing cut out of msg->payload)
-// when the GPU -> host copy fails; the caller should fail the request.
+// D2H helper: copies the first `n' bytes of `buf' (GpuBuf) into a host
+// buffer. Small sizes use the CPU allocator pool (registered memory, fixed
+// small blocks); larger sizes fall back to malloc since the pool blocks
+// cannot satisfy them. Returns null on failure. `from_pool' reports which
+// allocator the caller must release the returned buffer with (false: free()).
+static void* D2HFromGpuBuf(butil::GpuBuf* buf, size_t n, bool* from_pool) {
+    if (n == 0) {
+        return nullptr;
+    }
+    butil::gdr::BlockPoolAllocator* host_allocator =
+            butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();
+    void* host = nullptr;
+    if (n <= host_allocator->get_block_size()) {
+        host = host_allocator->AllocateRaw(n);
+        if (host != nullptr && from_pool != nullptr) {
+            *from_pool = true;
+        }
+    } else {
+        // The CPU pool blocks are small (fixed BLOCK_SIZE); a larger D2H
+        // destination must come from the heap. Do NOT pass heap pointers to
+        // DeallocateRaw: it would corrupt the pool's free list.
+        host = malloc(n);
+        if (host != nullptr && from_pool != nullptr) {
+            *from_pool = false;
+        }
+    }
+    if (host == nullptr) {
+        return nullptr;
+    }
+    if (buf->copy_from_gpu(host, n) != n) {
+        if (from_pool != nullptr && *from_pool) {
+            host_allocator->DeallocateRaw(host);
+        } else {
+            free(host);
+        }
+        return nullptr;
+    }
+    return host;
+}
+// Returns true on success. Returns false when the D2H copy of the request
+// body fails; the caller should fail the request.
+//
+// Data source is msg->device_payload (GpuBuf). Layout of the payload region:
+// [protobuf body][host attachment (attachment_size bytes)][device attachment
+// (device_attachment_size bytes)]. The protobuf body is D2H-copied into
+// `req_buf' (reusing the prefetched host buffer when it covers it); the
+// attachments are split afterwards by SplitAttachmentsGpu.
 bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_without_attachment_size) {
     int meta_size = msg->meta.size();
-    if (!msg->payload.is_gpu_memory()) {
-        // Should not happen on a GDR connection; do not crash the server.
-        LOG(ERROR) << "message is not on gpu!!!";
-        return false;
-    }
     int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
     if (header_size + meta_size + body_without_attachment_size <= real_prefetch_d2h_size) {
         void* data = msg->meta.get_first_data_ptr();
@@ -236,37 +322,65 @@ bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_witho
             LOG(ERROR) << "Fail to append prefetched request body";
             return false;
         }
-        msg->payload.pop_front(body_without_attachment_size);
+        msg->device_payload.pop_front(body_without_attachment_size);
     } else {
-        if (msg->payload.cutn_from_gpu(req_buf, body_without_attachment_size)
-                != (size_t)body_without_attachment_size) {
-            LOG(ERROR) << "Fail to cut " << body_without_attachment_size
-                       << " bytes from gpu";
+        bool host_from_pool = true;
+            void* host = D2HFromGpuBuf(&msg->device_payload, body_without_attachment_size, &host_from_pool);
+        if (host == nullptr || req_buf->append_user_data(
+                host, body_without_attachment_size,
+                [host, host_from_pool](void*) {
+            if (host_from_pool) {
+                butil::gdr::BlockPoolAllocators::GetInstance()
+                        ->get_cpu_allocator()->DeallocateRaw(host);
+            } else {
+                free(host);
+            } }) != 0) {
+            if (host != nullptr) {
+                if (host_from_pool) {
+                    butil::gdr::BlockPoolAllocators::GetInstance()
+                            ->get_cpu_allocator()->DeallocateRaw(host);
+                } else {
+                    free(host);
+                }
+            }
+            LOG(ERROR) << "Fail to D2H " << body_without_attachment_size
+                       << " bytes of request body";
             return false;
         }
+        msg->device_payload.pop_front(body_without_attachment_size);
     }
     return true;
 }
 
 // Returns true on success; on failure cntl is SetFailed and the caller must
 // stop processing this response (res_buf_ptr is left untouched).
+//
+// Data source is msg->device_payload (GpuBuf); see FillReqBufGpu for the
+// payload layout. On success the host attachment is in
+// cntl->response_attachment() (IOBuf, D2H-copied by SplitAttachmentsGpu) and
+// the device attachment is in cntl->response_device_attachment() (device
+// memory, unchanged).
 bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta& meta,
                    butil::IOBuf** res_buf_ptr, Controller* cntl) {
-    const int res_size = msg->payload.length();
+    const int res_size = msg->device_payload.size();
     int meta_size = msg->meta.size();
-    if (!msg->payload.is_gpu_memory()) {
-        // Should not happen on a GDR connection; fail this response instead
-        // of crashing the whole server.
-        cntl->SetFailed(ERESPONSE, "response payload is not on gpu memory");
+    // The payload region is [body][host attachment][device attachment]; the
+    // body ends before BOTH attachments.
+    const int device_attachment_size = meta.has_device_attachment_size()
+            ? meta.device_attachment_size() : 0;
+    if (device_attachment_size < 0 ||
+        device_attachment_size > res_size - meta.attachment_size()) {
+        cntl->SetFailed(
+                ERESPONSE, "Invalid device_attachment_size=%d (response_size=%d)",
+                device_attachment_size, res_size);
         return false;
     }
+    const int body_without_attachment_size = res_size - meta.attachment_size()
+            - device_attachment_size;
+    int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
     if (meta.has_attachment_size()) {
         // Mirror the CPU response path: attachment_size() < 0 must be
-        // rejected. Without this check a negative attachment_size makes
-        // body_without_attachment_size = res_size + 1, and the fast path
-        // would copy one byte beyond this frame (e.g. the 'P' of the next
-        // frame's PRPC header when the prefetch covers it) into the body
-        // and hand the corrupted response to the caller as a success.
+        // rejected.
         if (meta.attachment_size() < 0 ||
             meta.attachment_size() > res_size) {
             cntl->SetFailed(
@@ -274,9 +388,8 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
                     meta.attachment_size(), res_size);
             return false;
         }
-        int body_without_attachment_size = res_size - meta.attachment_size();
-
-        int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
+    }
+    if (body_without_attachment_size > 0) {
         if (header_size + meta_size + body_without_attachment_size <= real_prefetch_d2h_size) {
             void* data = msg->meta.get_first_data_ptr();
             if (data == nullptr) {
@@ -292,50 +405,91 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
                         ERESPONSE, "Fail to append prefetched response body");
                 return false;
             }
-            msg->payload.pop_front(body_without_attachment_size);
+            msg->device_payload.pop_front(body_without_attachment_size);
         } else {
-            if (msg->payload.cutn_from_gpu(res_buf, body_without_attachment_size)
-                    != (size_t)body_without_attachment_size) {
+            bool host_from_pool = true;
+            void* host = D2HFromGpuBuf(&msg->device_payload, body_without_attachment_size, &host_from_pool);
+            if (host == nullptr || res_buf->append_user_data(
+                    host, body_without_attachment_size,
+                    [host, host_from_pool](void*) {
+            if (host_from_pool) {
+                butil::gdr::BlockPoolAllocators::GetInstance()
+                        ->get_cpu_allocator()->DeallocateRaw(host);
+            } else {
+                free(host);
+            } }) != 0) {
+                if (host != nullptr) {
+                    if (host_from_pool) {
+                        butil::gdr::BlockPoolAllocators::GetInstance()
+                                ->get_cpu_allocator()->DeallocateRaw(host);
+                    } else {
+                        free(host);
+                    }
+                }
                 cntl->SetFailed(ERESPONSE,
-                                "Fail to cut %d bytes from gpu",
+                                "Fail to D2H %d bytes of response body",
                                 body_without_attachment_size);
                 return false;
             }
-        }
-        *res_buf_ptr = res_buf;
-        // NOTE: even when checksum_with_attachment is on, the attachment is
-        // kept in GPU memory; the CRC is computed over a temporary host copy
-        // inside ExtendCrc32c (see crc32c_checksum.cpp), so the GPU -> GPU
-        // data path is preserved for GPU-aware callers.
-        cntl->response_attachment().swap(msg->payload);
-    } else {
-        int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
-        if (header_size + meta_size + res_size <= real_prefetch_d2h_size) {
-            void* data = msg->meta.get_first_data_ptr();
-            if (data == nullptr) {
-                cntl->SetFailed(ERESPONSE, "illegal prefetched data in response");
-                return false;
-            }
-            // Consume the payload only after the append succeeds: `res_buf'
-            // is the only host copy of the body, so a failed append must not
-            // pop the source bytes out of the prefetch buffer.
-            if (res_buf->append((char*)data + meta_size, res_size) != 0) {
-                cntl->SetFailed(
-                        ERESPONSE, "Fail to append prefetched response body");
-                return false;
-            }
-            msg->payload.pop_front(res_size);
-        } else {
-            if (msg->payload.cutn_from_gpu(res_buf, res_size)
-                    != (size_t)res_size) {
-                cntl->SetFailed(ERESPONSE,
-                                "Fail to cut %d bytes from gpu", res_size);
-                return false;
-            }
+            msg->device_payload.pop_front(body_without_attachment_size);
         }
         *res_buf_ptr = res_buf;
     }
+    // body_without_attachment_size == 0: the payload consists of attachments
+    // only; SplitAttachmentsGpu (called by the caller) consumes all of it.
     return true;
+}
+
+// Splits the remaining bytes of `msg' (after the protobuf body was consumed)
+// into the host attachment (D2H into `host_attachment') and the device
+// attachment (moved unchanged into `device_attachment'). `host_size' is
+// meta.attachment_size() (may be 0/absent), `device_size' is
+// meta.device_attachment_size(). Returns 0 on success, -1 on a mismatch
+// (frame boundary violation), in which case the caller must fail the RPC.
+int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
+                        size_t device_size, butil::IOBuf* host_attachment,
+                        butil::GpuBuf* device_attachment) {
+    butil::GpuBuf& src = msg->device_payload;
+    if (src.size() != host_size + device_size) {
+        LOG(ERROR) << "Attachment size mismatch: payload left=" << src.size()
+                   << " host_attachment_size=" << host_size
+                   << " device_attachment_size=" << device_size;
+        return -1;
+    }
+    if (host_size > 0) {
+        // The host attachment must be readable on host: D2H it into an IOBuf.
+        bool host_from_pool = true;
+        void* host = D2HFromGpuBuf(&src, host_size, &host_from_pool);
+        if (host == nullptr || host_attachment->append_user_data(
+                host, host_size,
+                [host, host_from_pool](void*) {
+            if (host_from_pool) {
+                butil::gdr::BlockPoolAllocators::GetInstance()
+                        ->get_cpu_allocator()->DeallocateRaw(host);
+            } else {
+                free(host);
+            } }) != 0) {
+            if (host != nullptr) {
+                if (host_from_pool) {
+                    butil::gdr::BlockPoolAllocators::GetInstance()
+                            ->get_cpu_allocator()->DeallocateRaw(host);
+                } else {
+                    free(host);
+                }
+            }
+            LOG(ERROR) << "Fail to D2H host attachment of " << host_size;
+            return -1;
+        }
+        src.pop_front(host_size);
+    }
+    if (device_size > 0) {
+        // The device attachment bypasses parsing/compression/CRC32C and is
+        // delivered unchanged: move the device ranges (borrowed view over
+        // the GDR pool blocks) into the device attachment GpuBuf. The
+        // ranges stay valid until the message is destroyed (Done()).
+        src.cutn(device_attachment, device_size);
+    }
+    return 0;
 }
 
 }  // namespace policy

@@ -1528,8 +1528,25 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         }
         rc = _current_call.sending_sock->Write(user_packet_guard, &wopt);
     } else {
+#if BRPC_WITH_GDR
+        // The device attachment (if any) travels outside `packet' so IOBuf
+        // keeps its host-memory contract. The socket/transport fails the
+        // request with ENOSYS when the connection cannot send device bytes
+        // (non-GDR endpoint, TCP fallback); on such a failure `packet' (and
+        // the device attachment) are left untouched and the request is
+        // failed below via HandleSendFailed/FailedInline.
+        if (!_request_device_attachment.empty()) {
+            packet_size = packet.size() + _request_device_attachment.size();
+            rc = _current_call.sending_sock->Write(
+                    &packet, &_request_device_attachment, &wopt);
+        } else {
+            packet_size = packet.size();
+            rc = _current_call.sending_sock->Write(&packet, &wopt);
+        }
+#else
         packet_size = packet.size();
         rc = _current_call.sending_sock->Write(&packet, &wopt);
+#endif  // BRPC_WITH_GDR
     }
     if (_span) {
         if (_current_call.nretry == 0) {

@@ -19,6 +19,9 @@
 #define BRPC_TRANSPORT_H
 #include "brpc/input_messenger.h"
 #include "brpc/socket.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "server.h"
 
 namespace brpc {
@@ -46,6 +49,20 @@ public:
     virtual std::shared_ptr<AppConnect> Connect() = 0;
     virtual int CutFromIOBuf(butil::IOBuf* buf) = 0;
     virtual ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) = 0;
+#if BRPC_WITH_GDR
+    // GDR send overload: `gpu' is parallel to `buf' and carries the device
+    // bytes (the device attachment) of each message; null entries mean no
+    // device bytes for that message. Only the GDR RDMA transport implements
+    // this; the base implementation fails with ENOSYS so that device bytes
+    // never silently fall back to a path that cannot dereference device
+    // memory.
+    virtual ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata,
+                                     butil::GpuBuf** gpu) {
+        (void)buf; (void)ndata; (void)gpu;
+        errno = ENOSYS;
+        return -1;
+    }
+#endif  // BRPC_WITH_GDR
     virtual int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, timespec duetime) = 0;
     virtual void ProcessEvent(bthread_attr_t attr) = 0;
     virtual void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created, bool last_msg) = 0;

@@ -137,6 +137,22 @@ ssize_t RdmaTransport::CutFromIOBufList(butil::IOBuf **buf, size_t ndata) {
     return _tcp_transport->CutFromIOBufList(buf, ndata);
 }
 
+#if BRPC_WITH_GDR
+ssize_t RdmaTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata,
+                                        butil::GpuBuf** gpu) {
+    // Device bytes require a negotiated GDR connection. Anything else (TCP
+    // fallback, plain RDMA, handshake in progress) cannot dereference device
+    // memory: fail instead of silently falling back, so the caller can fail
+    // the request explicitly instead of the NIC (or CPU) hitting device
+    // addresses on a host path. (The endpoint re-checks _use_gdr as well.)
+    if (_rdma_ep && _rdma_state == RDMA_ON) {
+        return _rdma_ep->CutFromIOBufList(buf, ndata, gpu);
+    }
+    errno = ENOSYS;
+    return -1;
+}
+#endif  // BRPC_WITH_GDR
+
 int RdmaTransport::WaitEpollOut(butil::atomic<int> *_epollout_butex,
                                     bool pollin, const timespec duetime) {
     if (_rdma_state == RDMA_ON) {

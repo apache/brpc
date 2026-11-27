@@ -81,6 +81,10 @@ void RdmaEndpoint::Reset() {
     _handshake_version = 0;
     _outgoing_ece.reset();
     _outgoing_mtu.reset();
+#if BRPC_WITH_GDR
+    _gdr_sbuf.clear();
+    _gdr_rbuf.clear();
+#endif  // BRPC_WITH_GDR
     _input_processor.Reset();
 }
 
@@ -823,7 +827,16 @@ int RdmaEndpoint::AllocateResources() {
     }
     _connection = CreateRdmaConnection(
         _socket, _queue_mode, _socket->_io_event.bthread_tag());
-    return _connection ? 0 : -1;
+    if (!_connection) {
+        return -1;
+    }
+#if BRPC_WITH_GDR
+    // The GDR data path lives on the endpoint, so its per-WQE buffers are
+    // sized here. The connection owns the host-side buffers.
+    _gdr_sbuf.resize(_local_info.sq_size);
+    _gdr_rbuf.resize(_local_info.rq_size);
+#endif  // BRPC_WITH_GDR
+    return 0;
 }
 
 void RdmaEndpoint::DeallocateResources() {

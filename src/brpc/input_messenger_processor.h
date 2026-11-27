@@ -23,6 +23,9 @@
 #include "butil/logging.h"                   // DCHECK
 #include "butil/macros.h"                   // DISALLOW_COPY_AND_ASSIGN
 #include "brpc/parse_result.h"        // ParseResult
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"              // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 
 namespace brpc {
 
@@ -68,6 +71,16 @@ public:
     butil::IOPortal& read_buf() { return _read_buf; }
     const butil::IOPortal& read_buf() const { return _read_buf; }
 
+#if BRPC_WITH_GDR
+    // Device-memory counterpart of read_buf() for the GDR receive path: the
+    // device bytes read from the stream (moved from the endpoint's posted
+    // GDR receive blocks) but not cut off yet. Only the bthread draining
+    // this particular stream may touch it. Empty on non-GDR streams; the
+    // host counterpart always lives in read_buf().
+    butil::GpuBuf& gpu_read_buf() { return _gpu_read_buf; }
+    const butil::GpuBuf& gpu_read_buf() const { return _gpu_read_buf; }
+#endif  // BRPC_WITH_GDR
+
     // How many bytes to ask for on the next read, derived from the sizes of
     // the messages seen recently.
     size_t OnceReadSize() const;
@@ -112,6 +125,11 @@ private:
     StreamType _stream_type;
 
     butil::IOPortal _read_buf;
+#if BRPC_WITH_GDR
+    // Device bytes read from the stream but not cut off yet (GDR path).
+    // See gpu_read_buf().
+    butil::GpuBuf _gpu_read_buf;
+#endif  // BRPC_WITH_GDR
 
     // Size of current incomplete message, set to 0 on complete.
     uint32_t _last_msg_size;

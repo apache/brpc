@@ -106,7 +106,10 @@ public:
                         << ", addr:" << _addr;
                 }
                 auto deleter = [](void* data) {};
-                _attachment.append_user_gpu_data_with_meta(_addr, attachment_size, deleter, mr->lkey);
+                // The device range (with its MR lkey as the meta) travels in
+                // the request's device attachment, outside any IOBuf.
+                _device_attachment.append_user_gpu_data_with_meta(
+                        _addr, attachment_size, mr->lkey, deleter);
             }
             else
 #endif
@@ -189,16 +192,35 @@ public:
         request.set_echo_attachment(_echo_attachment);
         request.set_checksum(FLAGS_checksum);
         if (FLAGS_checksum) {
-            // Ask the server to checksum the request (incl. attachment) and
-            // let the client verify the response (incl. echoed attachment).
-            // The attachment can stay in GPU memory: the CRC is computed over
-            // a temporary host copy inside ExtendCrc32c.
+            // Ask the server to checksum the request (incl. the host
+            // attachment) and let the client verify the response. Note the
+            // device attachment is NOT covered by checksum_with_attachment
+            // (the CRC is computed on the CPU, which cannot read device
+            // memory).
             closure->cntl->set_request_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
             closure->cntl->set_request_checksum_attachment(true);
             closure->cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
             closure->cntl->set_response_checksum_attachment(true);
         }
         closure->cntl->request_attachment().append(_attachment);
+#ifdef BRPC_WITH_GDR
+        // GDR path: send the caller-registered device range as the device
+        // attachment (host attachment stays empty). The blocks are shared
+        // (shallow copy) with `_device_attachment' so each request keeps the
+        // range alive until its send completion.
+        if (FLAGS_use_gdr && !_device_attachment.empty()) {
+            closure->cntl->request_device_attachment() = _device_attachment;
+        }
+#endif
+        // Count the request bytes actually sent. The device attachment is
+        // moved out of the controller on a successful Write (its GpuBuf is
+        // transferred to the endpoint), so it cannot be measured in
+        // HandleResponse; count here before the call instead.
+        size_t sent_bytes = closure->cntl->request_attachment().size();
+#if BRPC_WITH_GDR
+        sent_bytes += closure->cntl->request_device_attachment().size();
+#endif
+        g_total_bytes.fetch_add(sent_bytes, butil::memory_order_relaxed);
         closure->test = this;
         google::protobuf::Closure* done = brpc::NewCallback(&HandleResponse, closure);
         test::PerfTestService_Stub stub(_channel);
@@ -218,7 +240,6 @@ public:
         if (closure->resp->cpu_usage().size() > 0) {
             g_server_cpu_recorder << atof(closure->resp->cpu_usage().c_str()) * 100;
         }
-        g_total_bytes.fetch_add(closure->cntl->request_attachment().size(), butil::memory_order_relaxed);
         g_total_cnt.fetch_add(1, butil::memory_order_relaxed);
 
         cntl_guard.reset(nullptr);
@@ -266,6 +287,11 @@ private:
     uint32_t _iterations;
     volatile bool _stop;
     butil::IOBuf _attachment;
+#ifdef BRPC_WITH_GDR
+    // Device bytes of the GDR path: caller-registered GPU range with its
+    // MR lkey, sent as the request's device attachment (outside IOBuf).
+    butil::GpuBuf _device_attachment;
+#endif
     bool _echo_attachment;
 };
 

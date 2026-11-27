@@ -98,6 +98,7 @@ BUTIL_SOURCES = \
     src/butil/file_util.cc \
     src/butil/file_util_posix.cc \
     src/butil/gpu/gpu_block_pool.cpp \
+    src/butil/gpu/gpu_buf.cpp \
     src/butil/guid.cc \
     src/butil/guid_posix.cc \
     src/butil/hash.cc \

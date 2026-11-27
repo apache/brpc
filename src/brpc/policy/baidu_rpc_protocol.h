@@ -56,6 +56,8 @@ void PackRpcRequest(butil::IOBuf* buf,
 const char* ContentTypeToCStr(ContentType content_type);
 
 #if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                 // butil::GpuBuf
+
 // Parse binary format of baidu_std
 ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket *socket, bool read_eof,
                             const void *arg);
@@ -68,6 +70,14 @@ bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_witho
 // stop processing this response.
 bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta& meta,
                    butil::IOBuf** res_buf_ptr, Controller* cntl);
+
+// Splits the remaining bytes of `msg' (after the protobuf body was consumed)
+// into the host attachment (D2H into `host_attachment') and the device
+// attachment (moved unchanged into `device_attachment'). Returns 0 on
+// success, -1 on a frame boundary mismatch.
+int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
+                        size_t device_size, butil::IOBuf* host_attachment,
+                        butil::GpuBuf* device_attachment);
 
 #endif
 }  // namespace policy
