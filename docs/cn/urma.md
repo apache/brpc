@@ -108,17 +108,22 @@ server.Start(port, &sopt);
 UrmaTransport 沿用与 `RdmaTransport` / `UBShmTransport` 一致的两层设计：
 
 ```
-UrmaTransport : public Transport         (urma_transport.{h,cpp})
-  +-- std::shared_ptr<TcpTransport>      (回退路径)
-  +-- urma::UrmaEndpoint*                (URMA 数据路径)
+UrmaTransport : public Transport          (urma_transport.{h,cpp})
+  +-- std::shared_ptr<TcpTransport>       (回退路径)
+  +-- urma::UrmaEndpoint*                 (URMA 握手与协议集成)
   +-- UrmaState { URMA_ON, URMA_OFF, URMA_UNKNOWN }
 
-urma::UrmaEndpoint : public SocketUser   (urma/urma_endpoint.{h,cpp})
-  +-- UrmaResource { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
-  +-- 握手状态机（C/S 对称，在 TCP fd 上驱动）
-  +-- 发送路径：urma_post_jetty_send_wr(URMA_OPC_SEND)
-  +-- 接收路径：urma_poll_jfc -> HandleCompletion -> InputMessenger
-  +-- 双窗口信用流控（_remote_rq_window_size / _sq_window_size）
+urma::UrmaEndpoint                        (urma/urma_endpoint.{h,cpp})
+  +-- 握手状态机（C/S 对称，在 TCP fd 上驱动）与 TCP fallback
+  +-- InputMessengerProcessor（URMA 输入缓存与协议解析）
+  +-- UrmaConnectionHandle（绑定底层连接资源）
+
+urma::UrmaConnection / Provider           (urma/urma_connection.{h,cpp})
+  +-- urma::UrmaExclusiveConnection       (urma/urma_exclusive_connection.{h,cpp})
+        +-- UrmaExclusiveResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
+        +-- 发送路径：urma_post_jetty_send_wr(URMA_OPC_SEND)
+        +-- 接收路径：urma_poll_jfc -> HandleCompletion -> on_bytes / on_input_ready
+        +-- 双窗口信用流控（_remote_rq_window_size / _sq_window_size）与 per-tag poller
 ```
 
 ### 建链流程（双平面）
@@ -150,6 +155,7 @@ block 都由注册 segment 支撑，发送路径可直接从 IOBuf block refs �
 
 | Flag | 默认 | 用途 |
 |------|------|------|
+| `--urma_resource_mode` | `"exclusive"` | URMA 连接资源后端（仅启动时生效；当前支持 `exclusive`，后续 PR 将接入 `pooled`） |
 | `--urma_use_polling` | false | 轮询 JFC 而非事件模式 |
 | `--urma_poller_num` | 1 | 每 bthread tag 的轮询器数（轮询模式） |
 | `--urma_disable_bthread` | false | 内联处理消息（不起 bthread） |

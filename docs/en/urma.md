@@ -114,18 +114,23 @@ UrmaTransport follows the same two-layer design as `RdmaTransport` and
 `UBShmTransport`:
 
 ```
-UrmaTransport : public Transport         (urma_transport.{h,cpp})
-  +-- std::shared_ptr<TcpTransport>      (fallback path)
-  +-- urma::UrmaEndpoint*                (URMA data path)
+UrmaTransport : public Transport          (urma_transport.{h,cpp})
+  +-- std::shared_ptr<TcpTransport>       (fallback path)
+  +-- urma::UrmaEndpoint*                 (URMA handshake & stream integration)
   +-- UrmaState { URMA_ON, URMA_OFF, URMA_UNKNOWN }
 
-urma::UrmaEndpoint : public SocketUser   (urma/urma_endpoint.{h,cpp})
-  +-- UrmaResource { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
-  +-- handshake state machine (C/S symmetric, driven over the TCP fd)
-  +-- send path: urma_post_jetty_send_wr(URMA_OPC_SEND)
-  +-- recv path: urma_poll_jfc -> HandleCompletion -> InputMessenger
-  +-- two-window credit flow control
-      (_remote_rq_window_size / _sq_window_size)
+urma::UrmaEndpoint                        (urma/urma_endpoint.{h,cpp})
+  +-- handshake state machine (C/S symmetric, driven over the TCP fd) & TCP fallback
+  +-- InputMessengerProcessor (URMA input buffer & protocol parsing)
+  +-- UrmaConnectionHandle (binds to the underlying connection resource backend)
+
+urma::UrmaConnection / Provider           (urma/urma_connection.{h,cpp})
+  +-- urma::UrmaExclusiveConnection       (urma/urma_exclusive_connection.{h,cpp})
+        +-- UrmaExclusiveResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
+        +-- send path: urma_post_jetty_send_wr(URMA_OPC_SEND)
+        +-- recv path: urma_poll_jfc -> HandleCompletion -> on_bytes / on_input_ready
+        +-- two-window credit flow control (_remote_rq_window_size / _sq_window_size)
+            & per-tag pollers
 ```
 
 ### Connection establishment (dual-plane)
@@ -161,6 +166,7 @@ All flags use the `urma_` prefix (mirroring RDMA's `rdma_` prefix):
 
 | Flag | Default | Purpose |
 |------|---------|---------|
+| `--urma_resource_mode` | `"exclusive"` | URMA connection resource backend (startup only; currently `exclusive`, with `pooled` planned in follow-up PRs) |
 | `--urma_use_polling` | false | Busy-poll the JFC instead of event mode |
 | `--urma_poller_num` | 1 | Poller bthreads per bthread tag (polling mode) |
 | `--urma_disable_bthread` | false | Run message processing inline |
