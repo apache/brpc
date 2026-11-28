@@ -58,8 +58,12 @@ const char* ContentTypeToCStr(ContentType content_type);
 #if BRPC_WITH_GDR
 #include "butil/gpu/gpu_buf.h"                 // butil::GpuBuf
 
-// Parse binary format of baidu_std
-ParseResult ParseRpcMessageGpu(butil::IOBuf* source, Socket *socket, bool read_eof,
+// Parse binary format of baidu_std from the device bytes of one input stream.
+// `source' is the stream's GpuBuf (never an IOBuf): on a GDR connection the
+// received bytes live in device memory, so the owner of that buffer -- the
+// InputMessengerProcessor draining the stream -- passes it in directly instead
+// of going through the generic IOBuf-based protocol table.
+ParseResult ParseRpcMessageGpu(butil::GpuBuf* source, Socket *socket, bool read_eof,
                             const void *arg);
 
 // Returns true on success. Returns false (nothing cut out of msg->payload)

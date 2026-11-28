@@ -67,22 +67,19 @@ size_t BAIDU_WEAK get_sizes(const bthread_id_list_t* list, size_t* cnt, size_t n
 namespace brpc {
 
 #if BRPC_WITH_GDR
-// Returns the GDR RdmaEndpoint of this socket, or null when the socket does
-// not carry a GDR endpoint. Implemented here (not in the header) so that
-// socket.h does not need to include rdma_transport.h.
-rdma::RdmaEndpoint* Socket::rdma_gdr_endpoint() {
-    if (_transport == nullptr) {
-        return nullptr;
+// RdmaTransport::DoInit sets _socket_mode to SOCKET_MODE_TCP whenever the
+// endpoint is absent (non-RDMA mode, or RdmaEndpoint allocation failed and the
+// socket fell back to TCP), so _socket_mode alone decides whether casting the
+// transport to RdmaTransport is safe -- no RTTI needed. use_gdr() is still
+// checked because a socket may keep SOCKET_MODE_GDR while its endpoint did not
+// negotiate GDR.
+bool Socket::is_gdr() const {
+    if (_socket_mode != SOCKET_MODE_GDR || _transport == nullptr) {
+        return false;
     }
-    auto* rdma_transport = dynamic_cast<RdmaTransport*>(_transport.get());
-    if (rdma_transport == nullptr) {
-        return nullptr;
-    }
-    rdma::RdmaEndpoint* ep = rdma_transport->GetRdmaEp();
-    if (ep == nullptr || !ep->use_gdr()) {
-        return nullptr;
-    }
-    return ep;
+    rdma::RdmaEndpoint* ep =
+            static_cast<RdmaTransport*>(_transport.get())->RdmaEpOrNull();
+    return ep != nullptr && ep->use_gdr();
 }
 #endif  // BRPC_WITH_GDR
 
@@ -1778,7 +1775,7 @@ int Socket::Write(butil::IOBuf* data, butil::GpuBuf* gpu_data,
     }
     // Device bytes need a GDR-capable transport; check before allocating the
     // request so the failure path leaves `gpu_data' untouched.
-    if (!gpu_data->empty() && rdma_gdr_endpoint() == nullptr) {
+    if (!gpu_data->empty() && !is_gdr()) {
         return SetError(opt.id_wait, ENOSYS);
     }
 

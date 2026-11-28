@@ -32,7 +32,6 @@
 #include "json2pb/pb_to_json.h"
 #include "brpc/controller.h"                    // Controller
 #include "brpc/socket.h"                        // Socket
-#include "brpc/rdma/rdma_endpoint.h"            // rdma::RdmaEndpoint (GDR)
 #include "brpc/server.h"                        // Server
 #include "brpc/span.h"
 #include "brpc/compress.h"                      // ParseFromCompressedData
@@ -105,15 +104,6 @@ static void SerializeRpcHeaderAndMeta(
 
 ParseResult ParseRpcMessage(butil::IOBuf* source, Socket* socket,
                             bool /*read_eof*/, const void*) {
-#if BRPC_WITH_GDR
-    // On a GDR connection the received bytes live in the endpoint's GpuBuf
-    // (never in `source'); dispatch to the GDR parser which consumes them
-    // from there. `source' stays empty on this path.
-    rdma::RdmaEndpoint* gdr_ep = socket->rdma_gdr_endpoint();
-    if (gdr_ep != nullptr && !gdr_ep->gpu_read_buf().empty()) {
-        return ParseRpcMessageGpu(source, socket, false /* not use */, nullptr /* not use */);
-    }
-#endif  // BRPC_WITH_GDR
     char header_buf[12];
     const size_t n = source->copy_to(header_buf, sizeof(header_buf));
     if (n >= 4) {

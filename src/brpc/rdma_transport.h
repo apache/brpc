@@ -60,6 +60,13 @@ public:
         CHECK(_rdma_ep != nullptr);
         return _rdma_ep;
     }
+#if BRPC_WITH_GDR
+    // The RDMA endpoint of this socket, or null when it was never created
+    // (e.g. RdmaEndpoint allocation failed and the socket fell back to TCP).
+    // Unlike GetRdmaEp() this treats a missing endpoint as a normal state, so
+    // it is safe on the data path where the TCP fallback is expected.
+    rdma::RdmaEndpoint* RdmaEpOrNull() const { return _rdma_ep; }
+#endif  // BRPC_WITH_GDR
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 private:
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);

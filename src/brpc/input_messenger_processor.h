@@ -118,6 +118,19 @@ private:
     // from `_read_buf`, save the index of the scissor into `index`.
     ParseResult CutInputMessage(InputMessenger* messenger, size_t* index, bool read_eof);
 
+    // Size of the bytes buffered for the stream currently being parsed: the
+    // device bytes when the GDR parser is in charge, the host bytes otherwise.
+    // The message-size statistics must follow whichever buffer CutInputMessage
+    // actually cuts from, or they would stay at zero on a GDR stream.
+    size_t BufferedSize() const {
+#if BRPC_WITH_GDR
+        if (!_gpu_read_buf.empty()) {
+            return _gpu_read_buf.size();
+        }
+#endif  // BRPC_WITH_GDR
+        return _read_buf.length();
+    }
+
     // The Socket this stream belongs to. Not owned.
     Socket* _socket;
 

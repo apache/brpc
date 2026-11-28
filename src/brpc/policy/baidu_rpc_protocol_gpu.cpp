@@ -25,7 +25,6 @@
 
 #include "butil/gpu/gpu_block_pool.h"
 #include "butil/iobuf.h"                         // butil::IOBuf
-#include "brpc/rdma/rdma_endpoint.h"            // rdma::RdmaEndpoint (GDR)
 #include "butil/logging.h"                       // LOG()
 #include "butil/memory/scope_guard.h"
 #include "butil/raw_pack.h"                      // RawPacker RawUnpacker
@@ -42,7 +41,6 @@
 #include "brpc/stream_impl.h"
 #include "brpc/rpc_dump.h"                      // SampledRequest
 #include "brpc/rpc_pb_message_factory.h"
-#include "brpc/rdma/rdma_endpoint.h"            // rdma::RdmaEndpoint
 #include "brpc/policy/baidu_rpc_meta.pb.h"      // RpcRequestMeta
 #include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/policy/most_common_message.h"
@@ -80,7 +78,7 @@ static int GetPrefetchD2HSize(butil::gdr::BlockPoolAllocator* host_allocator) {
                           : kDefaultPrefetchD2HSize;
 }
 
-ParseResult ParseRpcMessageGpu(butil::IOBuf* /*source*/, Socket* socket,
+ParseResult ParseRpcMessageGpu(butil::GpuBuf* source, Socket* socket,
                             bool /*read_eof*/, const void*) {
 
     char header_buf[12];
@@ -89,18 +87,12 @@ ParseResult ParseRpcMessageGpu(butil::IOBuf* /*source*/, Socket* socket,
     uint32_t meta_size;
     ParseError pe = PARSE_OK;
 
-    rdma::RdmaEndpoint* gdr_ep = socket->rdma_gdr_endpoint();
-    if (gdr_ep == nullptr) {
-        // Should not happen: the caller only dispatches here for GDR
-        // endpoints with pending device bytes.
-        LOG(ERROR) << "ParseRpcMessageGpu: socket has no GDR endpoint";
+    if (source == nullptr || source->empty()) {
+        // The caller only dispatches here with pending device bytes.
+        LOG(ERROR) << "ParseRpcMessageGpu: GDR receive buffer is empty";
         return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
     }
-    butil::GpuBuf& gbuf = gdr_ep->gpu_read_buf();
-    if (gbuf.empty()) {
-        LOG(ERROR) << "ParseRpcMessageGpu: GDR receive GpuBuf is empty";
-        return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
-    }
+    butil::GpuBuf& gbuf = *source;
 
     void* prefetch_d2h_data = nullptr;
     butil::gdr::BlockPoolAllocator* host_allocator = butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();

@@ -22,6 +22,9 @@
 #include "brpc/transport.h"
 #include "brpc/input_messenger_processor.h"
 #include "brpc/input_messenger.h"
+#if BRPC_WITH_GDR
+#include "brpc/policy/baidu_rpc_protocol.h"  // ParseRpcMessageGpu
+#endif  // BRPC_WITH_GDR
 
 namespace brpc {
 
@@ -62,6 +65,17 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
                                                      size_t* index, bool read_eof) {
     ParsingStreamGuard parsing_stream_guard(_socket, _stream_type);
     InputMessageHandler* handlers = messenger->_handlers;
+#if BRPC_WITH_GDR
+    // This processor owns the device bytes of its stream, so it -- not the
+    // parser -- decides which buffer a frame is cut from. Handing the GpuBuf
+    // over here keeps the GDR knowledge out of the generic protocol layer and
+    // out of Socket: a parser only ever sees the buffer it must consume.
+    if (!_gpu_read_buf.empty()) {
+        *index = (size_t)PROTOCOL_BAIDU_STD;
+        return policy::ParseRpcMessageGpu(&_gpu_read_buf, _socket, read_eof,
+                                          handlers[PROTOCOL_BAIDU_STD].arg);
+    }
+#endif  // BRPC_WITH_GDR
     int preferred = _socket->preferred_index();
     int max_index = (int)messenger->_max_index.load(butil::memory_order_acquire);
     // Try preferred handler first. The preferred_index is set on last
@@ -189,7 +203,7 @@ int InputMessengerProcessor::ProcessNewMessage(ssize_t bytes, bool read_eof,
     // Avoid this socket to be closed due to idle_timeout_s
     _socket->_last_readtime_us.store(received_us, butil::memory_order_relaxed);
 
-    size_t last_size = _read_buf.length();
+    size_t last_size = BufferedSize();
     int num_bthread_created = 0;
     while (true) {
         size_t index = 8888;
@@ -199,7 +213,7 @@ int InputMessengerProcessor::ProcessNewMessage(ssize_t bytes, bool read_eof,
                 // incomplete message, re-read.
                 // However, some buffer may have been consumed
                 // under protocols like HTTP. Record this size
-                _last_msg_size += (last_size - _read_buf.length());
+                _last_msg_size += (last_size - BufferedSize());
                 break;
             } else if (pr.error() == PARSE_ERROR_TRY_OTHERS) {
                 LOG(WARNING) << "Close " << *_socket << " due to unknown message: "
@@ -217,7 +231,7 @@ int InputMessengerProcessor::ProcessNewMessage(ssize_t bytes, bool read_eof,
 
         _socket->AddInputMessages(1);
         // Calculate average size of messages
-        const size_t cur_size = _read_buf.length();
+        const size_t cur_size = BufferedSize();
         if (cur_size == 0) {
             // _read_buf is consumed, it's good timing to return blocks
             // cached internally back to TLS, otherwise the memory is not

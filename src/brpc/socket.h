@@ -477,12 +477,13 @@ public:
 #endif  // BRPC_WITH_GDR
 
 #if BRPC_WITH_GDR
-    // The GDR RdmaEndpoint of this socket, or null when the socket does not
-    // carry a GDR endpoint (non-RDMA transport, TCP fallback, or a non-GDR
-    // RDMA endpoint). The GDR parse path consumes received device bytes from
-    // the endpoint's GpuBuf, and the GDR send path checks this to reject
-    // device bytes on non-GDR connections.
-    rdma::RdmaEndpoint* rdma_gdr_endpoint();
+    // Whether this socket receives into GPU memory (GDR). False for TCP, plain
+    // RDMA and for sockets whose RDMA endpoint was never created (TCP
+    // fallback). Used by Write() to reject device bytes on non-GDR
+    // connections. The received device bytes themselves are owned by the
+    // InputMessengerProcessor draining the stream and are handed to the GDR
+    // parser there, so Socket does not expose them.
+    bool is_gdr() const;
 #endif  // BRPC_WITH_GDR
 
     // Write an user-defined message. `msg' is released when Write() is
