@@ -49,6 +49,14 @@ DEFINE_string(protocol, "baidu_std", "Protocol type.");
 DEFINE_string(servers, "0.0.0.0:8002+0.0.0.0:8002", "IP Address of servers");
 DEFINE_bool(use_rdma, true, "Use RDMA or not");
 DEFINE_bool(use_gdr, false, "Use GDR or not");
+#ifdef BRPC_WITH_GDR
+DEFINE_bool(consume_on_gpu, false,
+            "Demonstrate how the app consumes the received device attachment"
+            " when GDR is enabled: copy ALL response attachment bytes (host"
+            " attachment first, then the device attachment) into ONE contiguous"
+            " app-owned GPU buffer (D2D) and use them on the GPU (only"
+            " meaningful with --use_gdr and --echo_attachment)");
+#endif
 DEFINE_int32(rpc_timeout_ms, 2000, "RPC call timeout");
 DEFINE_int32(test_seconds, 20, "Test running time");
 DEFINE_int32(test_iterations, 0, "Test iterations");
@@ -83,12 +91,13 @@ static void* GenerateToken(void* arg) {
 
 class PerformanceTest {
 public:
-    PerformanceTest(int attachment_size, bool echo_attachment)
+    PerformanceTest(int attachment_size, bool echo_attachment, int thread_index)
         : _addr(nullptr)
         , _channel(nullptr)
         , _start_time(0)
         , _iterations(0)
         , _stop(false)
+        , _thread_index(thread_index)
     {
         if (attachment_size > 0) {
 #ifdef BRPC_WITH_GDR
@@ -152,6 +161,10 @@ public:
         options.connection_type = FLAGS_connection_type;
         options.timeout_ms = FLAGS_rpc_timeout_ms;
         options.max_retry = 0;
+        // Channels in the same connection_group share connections. Give every
+        // thread its own group so each thread talks over its own socket
+        // instead of silently multiplexing all threads onto one connection.
+        options.connection_group = "rdma_perf_test_" + std::to_string(_thread_index);
         std::string server = g_servers[(rr_index++) % g_servers.size()];
         _channel = new brpc::Channel();
         if (_channel->Init(server.c_str(), &options) != 0) {
@@ -242,6 +255,42 @@ public:
         }
         g_total_cnt.fetch_add(1, butil::memory_order_relaxed);
 
+#ifdef BRPC_WITH_GDR
+        // GDR path: with GDR enabled on this end, ALL response attachment bytes
+        // land in response_device_attachment() (the host attachment first, then
+        // the device attachment) as a borrowed view over brpc's GDR pool blocks,
+        // valid until the controller is destroyed. --consume_on_gpu demonstrates
+        // how the app consumes it: copy the WHOLE attachment into ONE contiguous
+        // app-owned GPU buffer (D2D gather of the non-contiguous blocks) and use
+        // it on the GPU (e.g. feed a CUDA kernel); an app that needs the host
+        // part on CPU copies the needed prefix back itself
+        // (GpuBuf::copy_from_gpu with to_gpu=false). This must run before
+        // cntl_guard.reset() below, which releases the borrowed blocks.
+        if (FLAGS_consume_on_gpu) {
+            const butil::GpuBuf& att = closure->cntl->response_device_attachment();
+            const size_t size = att.size();
+            if (size > 0) {
+                void* gpu_addr = nullptr;
+                if (cudaMalloc(&gpu_addr, size) != cudaSuccess) {
+                    LOG(ERROR) << "Fail to alloc gpu memory for attachment";
+                    closure->test->_stop = true;
+                    return;
+                }
+                if (att.copy_from_gpu(gpu_addr, size, 0,
+                                      /*to_gpu=*/true) != size) {
+                    cudaFree(gpu_addr);
+                    LOG(ERROR) << "Fail to copy attachment to gpu memory";
+                    closure->test->_stop = true;
+                    return;
+                }
+                // gpu_addr now holds ALL attachment bytes in one contiguous
+                // app-owned GPU buffer; the app consumes it directly (e.g.
+                // feeds a CUDA kernel) and releases it when done.
+                cudaFree(gpu_addr);
+            }
+        }
+#endif
+
         cntl_guard.reset(nullptr);
         response_guard.reset(nullptr);
 
@@ -293,6 +342,9 @@ private:
     butil::GpuBuf _device_attachment;
 #endif
     bool _echo_attachment;
+    // Index of the thread owning this instance; used to give every thread its
+    // own connection_group so that the channels do not share one socket.
+    int _thread_index;
 };
 
 static void* DeleteTest(void* arg) {
@@ -308,13 +360,16 @@ void Test(int thread_num, int attachment_size) {
         << ", RDMA: " << (FLAGS_use_rdma ? "yes" : "no")
         << ", GDR: " << (FLAGS_use_gdr ? "yes" : "no")
         << ", Checksum: " << (FLAGS_checksum ? "CRC32C" : "none")
+#ifdef BRPC_WITH_GDR
+        << ", ConsumeOnGPU: " << (FLAGS_consume_on_gpu ? "yes" : "no")
+#endif
         << ", Echo: " << (FLAGS_echo_attachment ? "yes]" : "no]")
         << std::endl;
     g_total_bytes.store(0, butil::memory_order_relaxed);
     g_total_cnt.store(0, butil::memory_order_relaxed);
     std::vector<PerformanceTest*> tests;
     for (int k = 0; k < thread_num; ++k) {
-        PerformanceTest* t = new PerformanceTest(attachment_size, FLAGS_echo_attachment);
+        PerformanceTest* t = new PerformanceTest(attachment_size, FLAGS_echo_attachment, k);
         if (t->Init() < 0) {
             exit(1);
         }
@@ -364,6 +419,21 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "--use_gdr requires --use_rdma to be enabled";
         return -1;
     }
+#ifdef BRPC_WITH_GDR
+    if (FLAGS_consume_on_gpu) {
+        // Consuming the response attachment on the GPU only makes sense when
+        // this end receives it into device memory (GDR) and the server echoes
+        // it back as a device attachment.
+        if (!FLAGS_use_gdr) {
+            LOG(ERROR) << "--consume_on_gpu requires --use_gdr to be enabled";
+            return -1;
+        }
+        if (!FLAGS_echo_attachment) {
+            LOG(ERROR) << "--consume_on_gpu requires --echo_attachment to be enabled";
+            return -1;
+        }
+    }
+#endif
     if (FLAGS_use_rdma) {
         brpc::rdma::GlobalRdmaInitializeOrDie();
     }
