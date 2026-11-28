@@ -21,6 +21,8 @@
 #endif
 #include <memory>
 #include <stdlib.h>
+#include <string.h>
+#include <string>
 #include <unistd.h>
 #include <vector>
 #include <gflags/gflags.h>
@@ -54,8 +56,11 @@ DEFINE_bool(consume_on_gpu, false,
             "Demonstrate how the app consumes the received device attachment"
             " when GDR is enabled: copy ALL response attachment bytes (host"
             " attachment first, then the device attachment) into ONE contiguous"
-            " app-owned GPU buffer (D2D) and use them on the GPU (only"
-            " meaningful with --use_gdr and --echo_attachment)");
+            " app-owned GPU buffer (D2D) and use them on the GPU. It also"
+            " refills the device attachment with a fresh replayable pattern on"
+            " every request and verifies the echoed bytes against it, since the"
+            " device attachment is outside the CRC32C coverage (only meaningful"
+            " with --use_gdr and --echo_attachment)");
 #endif
 DEFINE_int32(rpc_timeout_ms, 2000, "RPC call timeout");
 DEFINE_int32(test_seconds, 20, "Test running time");
@@ -68,6 +73,10 @@ bvar::LatencyRecorder g_client_cpu_recorder("client_cpu");
 butil::atomic<uint64_t> g_last_time(0);
 butil::atomic<uint64_t> g_total_bytes;
 butil::atomic<uint64_t> g_total_cnt;
+#ifdef BRPC_WITH_GDR
+// Responses whose device attachment was verified against the pattern sent.
+butil::atomic<uint64_t> g_verified_cnt;
+#endif
 std::vector<std::string> g_servers;
 int rr_index = 0;
 volatile bool g_stop = false;
@@ -119,6 +128,7 @@ public:
                 // the request's device attachment, outside any IOBuf.
                 _device_attachment.append_user_gpu_data_with_meta(
                         _addr, attachment_size, mr->lkey, deleter);
+                _device_attachment_size = attachment_size;
             }
             else
 #endif
@@ -191,6 +201,22 @@ public:
         PerformanceTest* test;
     };
 
+    // Fill `n' bytes at `buf' with a pseudo-random pattern derived only from
+    // `seed'. Every request gets its own seed so a response can never be
+    // matched against a stale pattern left over by an earlier request.
+    static void FillPattern(void* buf, size_t n, uint32_t seed) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        // xorshift32: cheap, and spreads a single changed seed over the whole
+        // buffer so any truncation, gap or stale-block reuse shows up.
+        uint32_t x = seed | 1u;
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            p[i] = static_cast<uint8_t>(x);
+        }
+    }
+
     void SendRequest() {
         if (FLAGS_expected_qps > 0) {
             while (g_token.load(butil::memory_order_relaxed) <= 0) {
@@ -222,6 +248,31 @@ public:
         // (shallow copy) with `_device_attachment' so each request keeps the
         // range alive until its send completion.
         if (FLAGS_use_gdr && !_device_attachment.empty()) {
+            // The device attachment is not covered by checksum_with_attachment
+            // (the CRC runs on the CPU, which cannot read device memory), so
+            // --consume_on_gpu refills it with a fresh pattern for every
+            // request and verifies the echoed bytes against the copy kept in
+            // `_host_pattern'. The range is registered with the NIC and must
+            // stay put, so the pattern is staged on the host and copied in.
+            //
+            // One registered range is shared by all in-flight requests, so a
+            // refill can only be matched to its own response when at most one
+            // request is outstanding; main() rejects --queue_depth > 1.
+            if (FLAGS_consume_on_gpu) {
+                _host_pattern.resize(_device_attachment_size);
+                FillPattern(&_host_pattern[0], _device_attachment_size,
+                            _next_seed++);
+                if (cudaMemcpy(_addr, &_host_pattern[0],
+                               _device_attachment_size,
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    LOG(ERROR) << "Fail to fill the device attachment";
+                    delete closure->cntl;
+                    delete closure->resp;
+                    delete closure;
+                    _stop = true;
+                    return;
+                }
+            }
             closure->cntl->request_device_attachment() = _device_attachment;
         }
 #endif
@@ -288,6 +339,11 @@ public:
                 // feeds a CUDA kernel) and releases it when done.
                 cudaFree(gpu_addr);
             }
+
+            // The device attachment is outside the CRC32C coverage, so verify
+            // it explicitly: the echoed bytes must match the pattern sent for
+            // this very request, byte for byte, and be of the expected size.
+            VerifyResponseAttachment(closure);
         }
 #endif
 
@@ -313,6 +369,65 @@ public:
         }
         closure->test->SendRequest();
     }
+
+#ifdef BRPC_WITH_GDR
+    // Compare the echoed device attachment with the pattern this request sent.
+    // Runs before the controller is released, while the borrowed blocks of
+    // response_device_attachment() are still valid.
+    static void VerifyResponseAttachment(RespClosure* closure) {
+        const butil::GpuBuf& att =
+                closure->cntl->response_device_attachment();
+        PerformanceTest* test = closure->test;
+        const size_t device_size = test->_device_attachment_size;
+        // On the GDR receive path the response device attachment holds ALL
+        // attachment bytes: the host attachment first, then the device part
+        // (SplitAttachmentsGpu moves the whole region without any D2H). The
+        // host part is empty in this test, but keep the offset explicit so the
+        // check stays right if a host attachment is ever added.
+        const size_t host_size = test->_echo_attachment
+                ? closure->cntl->response_attachment().size() : 0;
+        const size_t expected = host_size + device_size;
+        if (att.size() != expected) {
+            LOG(ERROR) << "Device attachment size mismatch: got " << att.size()
+                       << ", expected " << expected << " (host " << host_size
+                       << " + device " << device_size << ")";
+            test->_stop = true;
+            return;
+        }
+        if (device_size == 0) {
+            return;
+        }
+        // Gather the (possibly non-contiguous) device blocks back to the host
+        // so they can be compared with the bytes that were sent.
+        test->_recv_pattern.resize(device_size);
+        if (att.copy_from_gpu(&test->_recv_pattern[0], device_size, host_size,
+                              /*to_gpu=*/false) != device_size) {
+            LOG(ERROR) << "Fail to copy the response attachment to the host";
+            test->_stop = true;
+            return;
+        }
+        // Compare against the very bytes that were sent: `_host_pattern' still
+        // holds them because --queue_depth 1 keeps at most one request in
+        // flight, so the next refill cannot have overwritten it yet.
+        const char* expected_bytes = &test->_host_pattern[0];
+        const char* got = &test->_recv_pattern[0];
+        if (memcmp(got, expected_bytes, device_size) != 0) {
+            // Locate the first difference to make the failure actionable.
+            size_t i = 0;
+            while (i < device_size && got[i] == expected_bytes[i]) {
+                ++i;
+            }
+            LOG(ERROR) << "Device attachment corrupted at byte " << i
+                       << ": got " << static_cast<unsigned>(
+                               static_cast<uint8_t>(got[i]))
+                       << ", expected " << static_cast<unsigned>(
+                               static_cast<uint8_t>(expected_bytes[i]));
+            test->_stop = true;
+            return;
+        }
+        g_verified_cnt.fetch_add(1, butil::memory_order_relaxed);
+    }
+#endif
 
     static void* RunTest(void* arg) {
         PerformanceTest* test = (PerformanceTest*)arg;
@@ -340,6 +455,21 @@ private:
     // Device bytes of the GDR path: caller-registered GPU range with its
     // MR lkey, sent as the request's device attachment (outside IOBuf).
     butil::GpuBuf _device_attachment;
+    // Size of that range; kept separately because the GpuBuf above is moved
+    // out of the controller once a request is written.
+    size_t _device_attachment_size = 0;
+    // Host copy of the pattern currently in the device range: generated here,
+    // copied to the device for the request, and used as the reference when the
+    // echoed response is compared.
+    std::vector<char> _host_pattern;
+    // Host buffer the response is gathered into before comparison. Kept apart
+    // from `_host_pattern' so a comparison never reads the bytes that the
+    // reference is still pointing at.
+    std::vector<char> _recv_pattern;
+    // Seed source for the per-request pattern; only used when
+    // --consume_on_gpu is on. Safe without a lock because that mode requires
+    // --queue_depth 1, so at most one request of this test is in flight.
+    uint32_t _next_seed = 1;
 #endif
     bool _echo_attachment;
     // Index of the thread owning this instance; used to give every thread its
@@ -367,6 +497,9 @@ void Test(int thread_num, int attachment_size) {
         << std::endl;
     g_total_bytes.store(0, butil::memory_order_relaxed);
     g_total_cnt.store(0, butil::memory_order_relaxed);
+#ifdef BRPC_WITH_GDR
+    g_verified_cnt.store(0, butil::memory_order_relaxed);
+#endif
     std::vector<PerformanceTest*> tests;
     for (int k = 0; k < thread_num; ++k) {
         PerformanceTest* t = new PerformanceTest(attachment_size, FLAGS_echo_attachment, k);
@@ -401,6 +534,12 @@ void Test(int thread_num, int attachment_size) {
             << ", QPS: " << (g_total_cnt.load(butil::memory_order_relaxed) * 1000 / (end_time - start_time)) << "k"
             << ", Server CPU-utilization: " << g_server_cpu_recorder.latency(10) << "\%"
             << ", Client CPU-utilization: " << g_client_cpu_recorder.latency(10) << "\%"
+#ifdef BRPC_WITH_GDR
+            << (FLAGS_consume_on_gpu
+                    ? ", VerifiedAttachments: " +
+                      std::to_string(g_verified_cnt.load(butil::memory_order_relaxed))
+                    : "")
+#endif
             << std::endl;
     } else {
         std::cout << " Throughput: " << throughput << "MB/s" << std::endl;
@@ -430,6 +569,14 @@ int main(int argc, char* argv[]) {
         }
         if (!FLAGS_echo_attachment) {
             LOG(ERROR) << "--consume_on_gpu requires --echo_attachment to be enabled";
+            return -1;
+        }
+        // The verification refills the single registered device range before
+        // every request and compares the echoed bytes with it. With more than
+        // one request in flight the refills would overlap and a response could
+        // no longer be matched to the pattern that produced it.
+        if (FLAGS_queue_depth != 1) {
+            LOG(ERROR) << "--consume_on_gpu requires --queue_depth to be 1";
             return -1;
         }
     }
