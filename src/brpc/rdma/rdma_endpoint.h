@@ -103,14 +103,6 @@ public:
     static void GlobalRelease();
 
     bool use_gdr() const { return _use_gdr; }
-#if BRPC_WITH_GDR
-    // Device bytes received but not cut off yet (the GpuBuf counterpart of
-    // the input stream's read_buf()). The endpoint's InputMessengerProcessor
-    // hands this buffer to ParseRpcMessageGpu, which consumes header/meta/
-    // body from it via D2H copies and hands the remainder to the device
-    // attachment. Never populated on non-GDR endpoints.
-    butil::GpuBuf& gpu_read_buf() { return _input_processor.gpu_read_buf(); }
-#endif  // BRPC_WITH_GDR
 
     // Reset the endpoint for next use. The caller must have exclusive access
     // to this Socket generation, after in-flight Socket references drain.

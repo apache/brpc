@@ -71,6 +71,16 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
     // over here keeps the GDR knowledge out of the generic protocol layer and
     // out of Socket: a parser only ever sees the buffer it must consume.
     if (!_gpu_read_buf.empty()) {
+        // GDR only speaks baidu_std. The handler must be registered: the
+        // server rejects GDR on ports whose protocol whitelist lacks
+        // baidu_std, but a client could theoretically pair GDR with another
+        // protocol; guard against dereferencing a null parser in that case
+        // instead of crashing.
+        if (handlers[PROTOCOL_BAIDU_STD].parse == nullptr) {
+            LOG(ERROR) << "CutInputMessage: baidu_std handler is not "
+                          "registered; GDR only supports baidu_std";
+            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        }
         *index = (size_t)PROTOCOL_BAIDU_STD;
         return policy::ParseRpcMessageGpu(&_gpu_read_buf, _socket, read_eof,
                                           handlers[PROTOCOL_BAIDU_STD].arg);
