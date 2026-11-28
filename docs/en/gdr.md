@@ -107,6 +107,7 @@ GDR is a per-end feature that only affects what this end receives: with GDR on, 
 The device attachment is not covered by CRC32C (checksum_with_attachment only covers the host attachment).
 
 Sending a device attachment requires that THIS end's connection is a GDR connection (this end uses `SOCKET_MODE_GDR`); it is unrelated to whether the peer enabled GDR. Calling `Socket::Write` with device bytes on a non-GDR connection fails the request with ENOSYS.
+Note also that the first request carrying a device attachment on a freshly established connection (RDMA handshake not yet finished) also fails with ENOSYS: during the handshake the data must go over TCP, which cannot read device addresses. The handshake typically completes within milliseconds; enable retries (`ChannelOptions.max_retry`, default 3) so the request is automatically resent once the handshake is done.
 
 The whole body (attachments included) is still bounded by `--max_body_size`; a larger message makes the peer fail with `PARSE_ERROR_TOO_BIG_DATA` and disconnect. The GPU pool is bounded by `--max_gdr_regions`; once the regions are exhausted no new device blocks can be allocated.
 

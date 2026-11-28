@@ -121,6 +121,9 @@ GDR连接上的GPU请求会被直接跳过采样（打印WARNING日志），不�
 5. device attachment不参与CRC32C校验（checksum_with_attachment只覆盖host attachment）。
 6. 发送device attachment要求**本端连接**是GDR连接（本端`SOCKET_MODE_GDR`），与对端是否打开GDR无关；
    在非GDR连接上调用`Socket::Write`携带device字节时，该请求以ENOSYS失败。
+   另外注意：连接刚建立、RDMA握手尚未完成时，带device attachment的首个请求也会以ENOSYS失败
+   （握手期间数据只能走TCP，而TCP路径无法读取显存地址）。握手通常在毫秒级完成，建议开启重试
+   （`ChannelOptions.max_retry`，默认3次）让请求跨过握手窗口后自动重发成功。
 7. 整个body（含attachment）仍受`--max_body_size`限制，超过时对端以`PARSE_ERROR_TOO_BIG_DATA`断开；
    显存池总量受`--max_gdr_regions`限制，区域用尽时新连接/新请求无法再分配显存块。
 
