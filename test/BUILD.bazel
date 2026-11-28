@@ -50,6 +50,7 @@ TEST_BUTIL_SOURCES = [
     "file_unittest.cc",
     "scoped_temp_dir_unittest.cc",
     "guid_unittest.cc",
+    "gpu_buf_unittest.cc",
     "hash_unittest.cc",
     "lazy_instance_unittest.cc",
     "aligned_memory_unittest.cc",

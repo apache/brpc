@@ -70,6 +70,7 @@ TEST_BUTIL_SOURCES = \
     stack_trace_unittest.cc \
     environment_unittest.cc \
     file_util_unittest.cc \
+    gpu_buf_unittest.cc \
     dir_reader_posix_unittest.cc \
     file_path_unittest.cc \
     file_unittest.cc \

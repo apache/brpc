@@ -120,6 +120,7 @@ SET(TEST_BUTIL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/find_cstr_unittest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flat_map_unittest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/guid_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu_buf_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/hash_tables_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/hash_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/iobuf_unittest.cpp
