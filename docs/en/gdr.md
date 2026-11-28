@@ -4,6 +4,18 @@ GPU Direct RDMA. GDR is a special mode of RDMA that allows data to be received d
 Because GDR requires specific drivers and hardware support, it is currently only available for compilation and execution on Linux systems.
 At present, GDR only supports the Baidu STD protocol.
 
+Building GDR requires a CUDA development environment (`cuda_runtime.h`, `libcuda` and `libcudart`).
+CMake honors the `CUDA_HOME` environment variable first and falls back to common locations such as
+`/usr/local/cuda`, `/usr/include` and `/usr/lib64`; if nothing is found it fails with a message asking to set `CUDA_HOME`.
+
+To use CMake:
+
+cmake -B build -DWITH_GDR=ON   # WITH_GDR turns WITH_RDMA on automatically
+cmake --build build -j6
+
+Note that `libbrpc.a` bundles butil's GDR/CUDA code, so consumers linking the static library also need
+`-lcuda -lcudart` (handled automatically by CMake's `BRPC_PRIVATE_LIBS` and Bazel's `linkopts`).
+
 To use config_brpc:
 
 sh config_brpc.sh --with-rdma --with-gdr --headers="/usr/include" --libs="/usr/lib64 /usr/bin"
@@ -19,6 +31,52 @@ bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdm
 # Client
 bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdma_performance_client
 
+Enabling GDR:
+
+GDR is a PER-END feature: it only decides whether data received by THIS end is placed directly into this end's
+GPU memory. It neither requires the peer to enable it nor affects the peer's behavior. The server and the client
+can therefore be enabled independently, or together:
+
+| This end | Peer | Effect |
+| --- | --- | --- |
+| on | off | This end receives into GPU memory with zero copy and D2H's for parsing; the peer works as usual |
+| off | on | This end receives into ordinary host memory; the peer D2H's while parsing |
+| on | on | Zero copy in both directions, GPU-to-GPU (recommended) |
+
+A server enables it through `ServerOptions.socket_mode`:
+
+```cpp
+brpc::rdma::GlobalRdmaInitializeOrDie();  // RDMA must be initialized first
+brpc::rdma::GlobalGdrInitializeOrDie();   // then GDR
+
+brpc::ServerOptions options;
+options.socket_mode = brpc::SOCKET_MODE_GDR;
+server.Start(port, &options);
+```
+
+A client enables it through `ChannelOptions.socket_mode`; once enabled, responses received by this end also land
+directly in GPU memory:
+
+```cpp
+brpc::rdma::GlobalRdmaInitializeOrDie();
+brpc::rdma::GlobalGdrInitializeOrDie();
+
+brpc::ChannelOptions chopt;
+chopt.socket_mode = brpc::SOCKET_MODE_GDR;
+brpc::Channel channel;
+channel.Init(server_addr.c_str(), &chopt);
+```
+
+The initialization order matters: `GlobalGdrInitializeOrDie()` assumes RDMA is already initialized (GDR is a
+special mode of RDMA). If `--gdr_block_size_kb` is too small (below the 1024-byte minimum block size required
+by the handshake once the 32-byte iobuf block header is subtracted), GDR initialization fails immediately with a
+suggested value instead of silently falling back to TCP at runtime.
+
+Note that whether this end enables GDR is a different question from whether it can SEND a device attachment:
+sending one only requires that this end's connection is a GDR connection (`SOCKET_MODE_GDR`) and is unrelated to
+the peer's setting. When the peer has GDR off, the data is simply D2H'd back to host memory while the peer parses
+it, and remains correct.
+
 
 Basic Implementation:
 
@@ -28,11 +86,11 @@ GDR introduces a GPU memory pool, similar to the RDMA memory pool. Data in the G
 
 When GDR is enabled, the framework initiates WQEs on GPU memory through DoPostRecvGDR.
 
-GPU data never flows into IOBuf (IOBuf always carries host memory only). It is carried by the standalone GpuBuf (`src/butil/gpu/gpu_buf.h`): just as IOBuf aggregates non-contiguous host-memory blocks, GpuBuf aggregates non-contiguous GPU-memory blocks (GPU pool blocks or caller-registered device ranges). Each block records {owning allocation (held by shared_ptr), address, length, MR lkey}.
+On top of brpc's header, meta, body and attachment, GDR adds a device_attachment, which is dedicated to sending and receiving data on the GPU. GPU data never flows into IOBuf (IOBuf always carries host memory only). It is carried by the standalone GpuBuf (`src/butil/gpu/gpu_buf.h`): just as IOBuf aggregates non-contiguous host-memory blocks, GpuBuf aggregates non-contiguous GPU-memory blocks (GPU pool blocks or caller-registered device ranges). Each block records {owning allocation (held by shared_ptr), address, length, MR lkey}.
 
 Receive side: on a GDR connection received data lands directly in GPU pool blocks (zero copy); the header, meta and body (excluding attachments) are parsed from small D2H copies back to host memory. The attachment section (host attachment first, then device attachment) is kept ENTIRELY on the receiver's device attachment (`cntl->request_device_attachment()` / `cntl->response_device_attachment()`, a GpuBuf) with no D2H separation. A receiver that needs the host part copies the prefix back itself via `GpuBuf::copy_from_gpu(host_buf, n, 0, /*to_gpu=*/false)`.
 
-Send side: the caller pre-registers a device range with ibv_reg_mr and hands it to brpc via `cntl->request_device_attachment().append_user_gpu_data_with_meta(data, size, mr->lkey, deleter)` (a null deleter means the caller keeps ownership; brpc invokes the deleter after the NIC finishes reading the range). brpc builds the sge entries directly from the GpuBuf blocks (using the lkey carried on each block); the host part is still DMA'd from host memory. Within a frame the host part comes first, followed by the device part, so frame boundaries stay intact.
+Send side: it is RECOMMENDED that the caller pre-registers a device range with ibv_reg_mr and hands it to brpc via `cntl->request_device_attachment().append_user_gpu_data_with_meta(data, size, mr->lkey, deleter)` (a null deleter means the caller keeps ownership; brpc invokes the deleter after the NIC finishes reading the range). brpc builds the sge entries directly from the GpuBuf blocks (using the lkey carried on each block); the host part is still DMA'd from host memory. Within a frame the host part comes first, followed by the device part, so frame boundaries stay intact.
 
 On the wire, RpcMeta's `device_attachment_size` (field 14) describes the device-attachment byte count (counted in body_size, after the host attachment). The device attachment bypasses parsing, compression and CRC32C.
 
@@ -44,15 +102,29 @@ Using baidu master service (the proxy-forwarding mode) on a server with GDR enab
 
 GDR does not support rpc dump yet. rpc dump samples requests to disk, but the underlying writev cannot read GPU memory addresses; GPU-resident requests on GDR connections are skipped from sampling (a WARNING is logged) and are not recorded.
 
-GDR only needs to be enabled on the server (it is a receive-side behavior: all connections of that port receive into GPU pool blocks). A peer client works fine even without GDR (received data is D2H'd back for parsing). A client sending a device attachment requires the connection to be a GDR connection; otherwise the request fails with ENOSYS.
+GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver D2H's it back to host memory while parsing).
 
 The device attachment is not covered by CRC32C (checksum_with_attachment only covers the host attachment).
+
+Sending a device attachment requires that THIS end's connection is a GDR connection (this end uses `SOCKET_MODE_GDR`); it is unrelated to whether the peer enabled GDR. Calling `Socket::Write` with device bytes on a non-GDR connection fails the request with ENOSYS.
+
+The whole body (attachments included) is still bounded by `--max_body_size`; a larger message makes the peer fail with `PARSE_ERROR_TOO_BIG_DATA` and disconnect. The GPU pool is bounded by `--max_gdr_regions`; once the regions are exhausted no new device blocks can be allocated.
 
 Usage Example:
 
 Send side (client, with GPU data):
 
 ```cpp
+// 0. Enable GDR on the client: responses received by this end land directly
+//    in this end's GPU memory. Sending a device attachment also requires
+//    this end's connection to be a GDR connection.
+brpc::rdma::GlobalRdmaInitializeOrDie();
+brpc::rdma::GlobalGdrInitializeOrDie();
+brpc::ChannelOptions chopt;
+chopt.socket_mode = brpc::SOCKET_MODE_GDR;
+brpc::Channel channel;
+channel.Init(server_addr.c_str(), &chopt);
+
 // 1. Register the device range (once)
 void* d_data;
 cudaMalloc(&d_data, size);
@@ -63,6 +135,12 @@ cntl->request_device_attachment().append_user_gpu_data_with_meta(
         d_data, size, mr->lkey, /*deleter=*/nullptr);
 stub.Test(&cntl, &req, &resp, done);
 ```
+
+The range attached by `append_user_gpu_data_with_meta` must stay valid and unmodified while the request is in
+flight: brpc does not copy it, the NIC reads it directly. The deleter is invoked by brpc once the NIC is done
+reading the range; passing `nullptr` means the caller keeps ownership.
+The matching flags of `example/rdma_performance` are `--use_rdma --use_gdr --attachment_size`
+(and `--use_gdr` on the server).
 
 Receive side (server):
 
@@ -82,15 +160,19 @@ cntl->response_device_attachment() = cntl->request_device_attachment();
 
 Main GpuBuf APIs:
 
-* `append_user_gpu_data_with_meta(data, size, lkey, deleter)`: attach a caller-registered device range (send side);
-* `append(data, n)`: D2D copy from a contiguous device buffer into GPU pool blocks (the counterpart of IOBuf::append);
-* `copy_from_gpu(d, n, pos, to_gpu)`: copy GpuBuf bytes into a contiguous buffer (to_gpu=false for D2H, true for D2D);
-* `cutn(out, n)` / `pop_front(n)` / `size()` / `empty()` / `clear()`: common buffer operations.
+* `append_user_gpu_data_with_meta(data, size, lkey, deleter)`: attach a caller-registered device range (send side); `lkey` is the local key of that MR (queried by the caller at registration). Returns 0 on success;
+* `append(data, n)`: D2D copy from a contiguous device buffer into GPU pool blocks (the counterpart of IOBuf::append). Returns 0 on success, -1 on failure;
+* `copy_from_gpu(d, n, pos, to_gpu)`: copy the `[pos, pos + n)` bytes into the contiguous buffer `d` (to_gpu=false for D2H to host memory, true for D2D to device memory). Returns bytes actually copied;
+* `cutn(out, n)`: zero-copy move of the first n bytes to `out`. Returns bytes actually moved;
+* `pop_front(n)` / `size()` / `empty()` / `clear()` / `blocks()`: common buffer operations and block view.
+
+`GpuBuf` supports copy construction/assignment (shallow: the underlying blocks are shared and kept alive by
+`shared_ptr`), so a request attachment can be assigned to a response directly, as in the echo example above.
 
 Parameters
 
 Configurable parameters:
 
-gdr_block_size_kb: The block size (in KB) used when transferring data via GDR. Default is 512.
+gdr_block_size_kb: The block size (in KB) used when transferring data via GDR. Default is 512. After subtracting the 32-byte iobuf block header it must be no smaller than the 1024-byte minimum block size required by the handshake (i.e. at least 2 KB), otherwise initialization fails.
 
-max_gdr_regions: The maximum number of regions used by the GDR GPU memory pool. Each region is 1 GB.
+max_gdr_regions: The maximum number of regions used by the GDR GPU memory pool. Default is 32, and each region is 1 GB (so the pool is capped at 32 GB). A separate fixed 32 MB pinned host pool (with 512-byte blocks) is used for the small D2H copies of header/meta during parsing and is not affected by either parameter.

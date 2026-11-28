@@ -6,6 +6,18 @@ GDR: GPU Direct Rdma, gdr 是rdma的一种特殊模式，其通过rdma将数据�
 
 目前GDR只支持baidu std protocol。
 
+编译GDR需要CUDA开发环境（头文件`cuda_runtime.h`，库`libcuda`、`libcudart`）。
+CMake会优先使用环境变量`CUDA_HOME`指定的路径，未设置时回退到`/usr/local/cuda`、`/usr/include`与
+`/usr/lib64`等常见位置；找不到时直接报错并提示设置`CUDA_HOME`。
+
+使用CMake：
+```bash
+cmake -B build -DWITH_GDR=ON   # WITH_GDR 会自动打开 WITH_RDMA
+cmake --build build -j6
+```
+注意`libbrpc.a`中包含butil的GDR/CUDA代码，因此使用静态库时下游链接需要额外带上`-lcuda -lcudart`
+（CMake的`BRPC_PRIVATE_LIBS`与Bazel的`linkopts`已自动处理）。
+
 使用config_brpc：
 ```bash
 sh config_brpc.sh --with-rdma --with-gdr --headers="/usr/include" --libs="/usr/lib64 /usr/bin"
@@ -23,13 +35,57 @@ bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdm
 bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdma_performance_client
 ```
 
+# 开启方式
+
+GDR是一个**单端（per-end）**的功能：它只决定本端收到的数据是否直接落到本端GPU显存上，
+不要求对端也开启，也不影响对端的行为。因此服务端与客户端可以各自独立开启，也可以同时开启：
+
+| 本端 | 对端 | 效果 |
+| --- | --- | --- |
+| 开启 | 未开启 | 本端收包零拷贝进显存，解析时D2H回内存；对端照常收发 |
+| 未开启 | 开启 | 本端收包走普通内存，D2H由对端在解析时完成 |
+| 开启 | 开启 | 双向零拷贝，数据GPU到GPU直达（推荐） |
+
+服务端通过`ServerOptions.socket_mode`开启：
+
+```cpp
+brpc::rdma::GlobalRdmaInitializeOrDie();  // 必须先初始化RDMA
+brpc::rdma::GlobalGdrInitializeOrDie();   // 再初始化GDR
+
+brpc::ServerOptions options;
+options.socket_mode = brpc::SOCKET_MODE_GDR;
+server.Start(port, &options);
+```
+
+客户端通过`ChannelOptions.socket_mode`开启，开启后本端收到的响应数据同样直接落入显存：
+
+```cpp
+brpc::rdma::GlobalRdmaInitializeOrDie();
+brpc::rdma::GlobalGdrInitializeOrDie();
+
+brpc::ChannelOptions chopt;
+chopt.socket_mode = brpc::SOCKET_MODE_GDR;
+brpc::Channel channel;
+channel.Init(server_addr.c_str(), &chopt);
+```
+
+初始化顺序不能颠倒：`GlobalGdrInitializeOrDie()`依赖RDMA已经初始化完成（GDR是RDMA的特殊模式）。
+`--gdr_block_size_kb`设置过小（减去32字节的iobuf block header后小于握手要求的最小block size 1024）时，
+GDR初始化会直接失败并给出建议值，避免运行期握手失败后静默回退到TCP。
+
+需要说明的是，本端是否开启GDR与能否**发送**device attachment是两件事：发送device attachment只要求
+本端连接是GDR连接（`SOCKET_MODE_GDR`），与对端是否开启GDR无关；对端未开启时，收到的数据会在对端
+解析阶段D2H回内存，数据仍然正确。
+
 # 基本实现
 
 GDR是RDMA的一种特殊形式，在使用GDR之前，必须对RDMA和GDR都进行Global Init。
 GDR新增了一个显存池，类似于RDMA内存池，显存池的数据也是按照block进行组织的。
 当打开GDR功能后，框架通过DoPostRecvGDR来发起显存上的WQE。
 
-GPU数据不进入IOBuf（IOBuf始终只承载host内存），而是由独立的GpuBuf（`src/butil/gpu/gpu_buf.h`）承载：
+GDR在brpc的header、meta、body、attachment的基础上，新增了一个device_attachment，device_attachment专门
+用来发送和接收gpu上的数据。
+device_attachment上的GPU数据不进入IOBuf（IOBuf始终只承载host内存），而是由独立的GpuBuf（`src/butil/gpu/gpu_buf.h`）承载：
 像IOBuf聚合不连续的host内存块一样，GpuBuf聚合不连续的GPU显存块（显存池的block或用户注册的显存区间），
 每个block记录{所属分配（shared_ptr持有）、地址、长度、MR lkey}。
 
@@ -40,7 +96,7 @@ GPU数据不进入IOBuf（IOBuf始终只承载host内存），而是由独立的
 用户如果需要host部分，自行调用 `GpuBuf::copy_from_gpu(host_buf, n, 0, /*to_gpu=*/false)`
 把前缀拷回内存即可。
 
-发送侧：caller预先用ibv_reg_mr注册显存区间，然后通过
+发送侧：建议caller预先用ibv_reg_mr注册显存区间，然后通过
 `cntl->request_device_attachment().append_user_gpu_data_with_meta(data, size, mr->lkey, deleter)`
 传给brpc（deleter为空表示caller自持所有权；brpc在NIC读完该区间后调用deleter）。
 brpc直接从GpuBuf的block构建sge发送（使用block上的lkey），host部分照常从内存DMA发送，
@@ -59,14 +115,28 @@ brpc直接从GpuBuf的block构建sge发送（使用block上的lkey），host部�
 让数据GPU到GPU直达；需要代理转发的场景请直接使用普通TCP/RDMA链路。
 3. GDR目前不支持rpc dump功能。rpc dump会把请求采样落盘，但落盘的writev无法读取GPU显存地址；
 GDR连接上的GPU请求会被直接跳过采样（打印WARNING日志），不会被录制。
-4. GDR仅要求服务端打开（接收侧行为：该端口的连接收包全走显存池块）。对端client即使未打开GDR也能正常通信
-（收到的数据会被D2H回内存解析）；client带device attachment发送时要求连接为GDR连接，否则该请求以ENOSYS失败。
+4. GDR是单端功能，只影响本端接收：服务端打开后，该端口上收到的数据直接落入服务端显存池块；
+客户端打开后，收到的响应数据同样直接落入客户端显存池块。两端可以各自独立打开，也可以同时打开，
+未打开的一端收包走普通内存，数据仍然正确（由接收方在解析阶段D2H回内存）。
 5. device attachment不参与CRC32C校验（checksum_with_attachment只覆盖host attachment）。
+6. 发送device attachment要求**本端连接**是GDR连接（本端`SOCKET_MODE_GDR`），与对端是否打开GDR无关；
+   在非GDR连接上调用`Socket::Write`携带device字节时，该请求以ENOSYS失败。
+7. 整个body（含attachment）仍受`--max_body_size`限制，超过时对端以`PARSE_ERROR_TOO_BIG_DATA`断开；
+   显存池总量受`--max_gdr_regions`限制，区域用尽时新连接/新请求无法再分配显存块。
 
 # 使用示例
 
 发送端（client，带GPU数据）：
 ```cpp
+// 0. 客户端开启GDR：本端收到的响应数据直接落入本端显存；
+//    发送device attachment同样要求本端连接是GDR连接
+brpc::rdma::GlobalRdmaInitializeOrDie();
+brpc::rdma::GlobalGdrInitializeOrDie();
+brpc::ChannelOptions chopt;
+chopt.socket_mode = brpc::SOCKET_MODE_GDR;
+brpc::Channel channel;
+channel.Init(server_addr.c_str(), &chopt);
+
 // 1. 注册显存区间（一次）
 void* d_data;
 cudaMalloc(&d_data, size);
@@ -77,6 +147,10 @@ cntl->request_device_attachment().append_user_gpu_data_with_meta(
         d_data, size, mr->lkey, /*deleter=*/nullptr);
 stub.Test(&cntl, &req, &resp, done);
 ```
+
+`append_user_gpu_data_with_meta`挂上的区间在请求发送期间必须保持有效且不被改写（brpc不会拷贝，
+而是让NIC直接读取该显存）；deleter在NIC读完该区间后由brpc调用，传`nullptr`表示由caller自行管理生命周期。
+示例程序`example/rdma_performance`的对应参数为`--use_rdma --use_gdr --attachment_size`（服务端`--use_gdr`）。
 
 接收端（server）：
 ```cpp
@@ -94,13 +168,22 @@ cntl->response_device_attachment() = cntl->request_device_attachment();
 
 # GpuBuf主要接口
 
-* `append_user_gpu_data_with_meta(data, size, lkey, deleter)`：挂caller注册的显存区间（发送侧）；
-* `append(data, n)`：从连续显存D2D拷入显存池块（对标IOBuf::append）；
-* `copy_from_gpu(d, n, pos, to_gpu)`：把GpuBuf字节拷到连续缓冲（to_gpu=false为D2H，true为D2D）；
-* `cutn(out, n)` / `pop_front(n)` / `size()` / `empty()` / `clear()`：常规缓冲操作。
+* `append_user_gpu_data_with_meta(data, size, lkey, deleter)`：挂caller注册的显存区间（发送侧），
+  `lkey`即该MR的local key（caller注册MR时查得），成功返回0；
+* `append(data, n)`：从连续显存D2D拷入显存池块（对标IOBuf::append），成功返回0，失败返回-1；
+* `copy_from_gpu(d, n, pos, to_gpu)`：把`[pos, pos+n)`这段字节拷到连续缓冲`d`
+  （to_gpu=false为D2H到内存，true为D2D到显存），返回实际拷贝字节数；
+* `cutn(out, n)`：把头部n字节零拷贝移到`out`，返回实际移动字节数；
+* `pop_front(n)` / `size()` / `empty()` / `clear()` / `blocks()`：常规缓冲操作与block视图。
+
+`GpuBuf`支持拷贝构造/拷贝赋值（浅拷贝：共享底层block，由`shared_ptr`保证block存活），
+因此可以直接把request的attachment赋给response，如上面的回显示例。
 
 # 参数
 
 可配置参数说明：
 * gdr_block_size_kb: 使用gdr传送数据时，block的大小（单位为KB），默认为512；
-* max_gdr_regions: gdr显存池所使用Region的最大个数，每个Region大小为1GB；
+  该值减去32字节的iobuf block header后必须不小于握手要求的最小block size 1024（即至少2KB），否则初始化失败；
+* max_gdr_regions: gdr显存池所使用Region的最大个数，默认为32，每个Region大小为1GB（即显存池上限32GB）。
+  另有一个固定32MB的pinned host内存池（block固定为512B），用于接收侧解析header/meta的小块D2H回拷，
+  不受上面两个参数影响。
