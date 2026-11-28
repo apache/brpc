@@ -33,6 +33,10 @@
 #include <memory>
 #include <vector>
 
+// Forward declaration: GpuBuf only takes ibv_sge* in its signature, so the
+// wide ibv_sge definition is kept out of this widely included header.
+struct ibv_sge;
+
 namespace butil {
 
 class GpuBuf {
@@ -101,6 +105,26 @@ public:
     // (to_gpu == true, D2D). Returns bytes actually copied.
     size_t copy_from_gpu(void* d, size_t n, size_t pos = 0,
                          bool to_gpu = false) const;
+
+    // Cut the front of this GpuBuf into an ibv_sge list and move the sliced
+    // blocks into `to' (the GpuBuf counterpart of IOBuf's
+    // cut_into_sglist_and_iobuf). At most `max_sge' - *sge_index entries are
+    // appended and at most `max_len' bytes are cut; the last entry is trimmed
+    // when it would exceed `max_len'. Block lkeys are carried on the blocks,
+    // so no host-side region lookup happens here.
+    //
+    // `*in_pool' is always cleared to false when any byte is cut: the bytes
+    // live in device memory, so the caller must not inline them into the WQE
+    // (IBV_SEND_INLINE makes the CPU copy the payload, which cannot read
+    // device addresses). The parameter exists to mirror the IOBuf signature.
+    //
+    // Returns the bytes included in the sglist (always > 0 on success), or 0
+    // when nothing could be cut (`max_sge' exhausted, `max_len' reached, or
+    // this GpuBuf empty). Unlike the IOBuf version this never fails: device
+    // blocks always carry their lkey.
+    size_t cut_into_sglist_and_gpubuf(ibv_sge* sglist, size_t* sge_index,
+                                      GpuBuf* to, size_t max_sge,
+                                      size_t max_len, bool* in_pool);
 
     // Total size in bytes.
     size_t size() const { return _size; }

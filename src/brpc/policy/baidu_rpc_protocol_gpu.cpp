@@ -198,7 +198,9 @@ ParseResult ParseRpcMessageGpu(butil::GpuBuf* source, Socket* socket,
         // meta not covered by the prefetch: one more D2H copy into a host
         // buffer. Pool block when it fits, heap otherwise (pool blocks are
         // small and fixed-size). The buffer is released with the meta IOBuf.
-        bool meta_from_pool = meta_size <= (size_t)host_allocator->get_block_size();
+        const int64_t meta_block_size = host_allocator->get_block_size();
+        bool meta_from_pool = meta_block_size > 0
+                && meta_size <= (size_t)meta_block_size;
         void* meta_host = meta_from_pool
                 ? host_allocator->AllocateRaw(meta_size) : malloc(meta_size);
         if (meta_host == nullptr
@@ -262,7 +264,8 @@ static void* D2HFromGpuBuf(butil::GpuBuf* buf, size_t n, bool* from_pool) {
     butil::gdr::BlockPoolAllocator* host_allocator =
             butil::gdr::BlockPoolAllocators::GetInstance()->get_cpu_allocator();
     void* host = nullptr;
-    if (n <= host_allocator->get_block_size()) {
+    const int64_t block_size = host_allocator->get_block_size();
+    if (block_size > 0 && n <= (size_t)block_size) {
         host = host_allocator->AllocateRaw(n);
         if (host != nullptr && from_pool != nullptr) {
             *from_pool = true;
@@ -296,7 +299,7 @@ static void* D2HFromGpuBuf(butil::GpuBuf* buf, size_t n, bool* from_pool) {
 // [protobuf body][host attachment (attachment_size bytes)][device attachment
 // (device_attachment_size bytes)]. The protobuf body is D2H-copied into
 // `req_buf' (reusing the prefetched host buffer when it covers it); the
-// attachments are split afterwards by SplitAttachmentsGpu.
+// attachments are moved afterwards by MoveAttachmentsToDeviceGpu.
 bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_without_attachment_size) {
     int meta_size = msg->meta.size();
     int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
@@ -317,7 +320,7 @@ bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_witho
         msg->device_payload.pop_front(body_without_attachment_size);
     } else {
         bool host_from_pool = true;
-            void* host = D2HFromGpuBuf(&msg->device_payload, body_without_attachment_size, &host_from_pool);
+        void* host = D2HFromGpuBuf(&msg->device_payload, body_without_attachment_size, &host_from_pool);
         if (host == nullptr || req_buf->append_user_data(
                 host, body_without_attachment_size,
                 [host, host_from_pool](void*) {
@@ -348,10 +351,11 @@ bool FillReqBufGpu(butil::IOBuf* req_buf, MostCommonMessage* msg, int body_witho
 // stop processing this response (res_buf_ptr is left untouched).
 //
 // Data source is msg->device_payload (GpuBuf); see FillReqBufGpu for the
-// payload layout. On success the host attachment is in
-// cntl->response_attachment() (IOBuf, D2H-copied by SplitAttachmentsGpu) and
-// the device attachment is in cntl->response_device_attachment() (device
-// memory, unchanged).
+// payload layout. On success the body is in `res_buf' while BOTH attachments
+// (host part first, then device part) are left in msg->device_payload for
+// MoveAttachmentsToDeviceGpu, which moves them into
+// cntl->response_device_attachment(). cntl->response_attachment() stays empty
+// on the GDR path.
 bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta& meta,
                    butil::IOBuf** res_buf_ptr, Controller* cntl) {
     const int res_size = msg->device_payload.size();
@@ -426,19 +430,20 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
         *res_buf_ptr = res_buf;
     }
     // body_without_attachment_size == 0: the payload consists of attachments
-    // only; SplitAttachmentsGpu (called by the caller) consumes all of it.
+    // only; MoveAttachmentsToDeviceGpu (called by the caller) consumes all of it.
     return true;
 }
 
-// Splits the remaining bytes of `msg' (after the protobuf body was consumed)
-// into attachments. `host_size' is meta.attachment_size() (may be 0/absent),
-// `device_size' is meta.device_attachment_size(). Returns 0 on success, -1
-// on a mismatch (frame boundary violation), in which case the caller must
-// fail the RPC. See the declaration in baidu_rpc_protocol.h for the
-// all-bytes-to-device semantics.
-int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
-                        size_t device_size, butil::IOBuf* host_attachment,
-                        butil::GpuBuf* device_attachment) {
+// Moves ALL remaining bytes of `msg' (after the protobuf body was consumed)
+// into `device_attachment'. `host_size' is meta.attachment_size() (may be
+// 0/absent), `device_size' is meta.device_attachment_size(). This does NOT
+// split the host attachment out: on the GDR receive path the receive buffers
+// are GPU pool blocks, so BOTH parts are already in device memory. Returns 0
+// on success, -1 on a mismatch (frame boundary violation), in which case the
+// caller must fail the RPC. See the declaration in baidu_rpc_protocol.h.
+int MoveAttachmentsToDeviceGpu(MostCommonMessage* msg, size_t host_size,
+                               size_t device_size,
+                               butil::GpuBuf* device_attachment) {
     butil::GpuBuf& src = msg->device_payload;
     if (src.size() != host_size + device_size) {
         LOG(ERROR) << "Attachment size mismatch: payload left=" << src.size()
@@ -446,13 +451,11 @@ int SplitAttachmentsGpu(MostCommonMessage* msg, size_t host_size,
                    << " device_attachment_size=" << device_size;
         return -1;
     }
-    // On the GDR receive path the receive buffers are GPU pool blocks, so
-    // ALL attachment bytes are already in device memory: move the whole
-    // region (host part first, then the device part) into the device
-    // attachment without any D2H. `host_attachment' stays empty; a receiver
-    // that needs the host part on CPU copies the first `host_size' bytes
-    // back itself (GpuBuf::copy_from_gpu).
-    (void)host_attachment;
+    // Move the whole region (host part first, then the device part) into the
+    // device attachment without any D2H. `cntl->request_attachment()' /
+    // `response_attachment()' therefore stays empty on the GDR path; a
+    // receiver that needs the host part on CPU copies the first `host_size'
+    // bytes back itself (GpuBuf::copy_from_gpu).
     const size_t total = host_size + device_size;
     if (total > 0) {
         src.cutn(device_attachment, total);

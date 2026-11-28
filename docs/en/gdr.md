@@ -39,8 +39,8 @@ can therefore be enabled independently, or together:
 
 | This end | Peer | Effect |
 | --- | --- | --- |
-| on | off | This end receives into GPU memory with zero copy and D2H's for parsing; the peer works as usual |
-| off | on | This end receives into ordinary host memory; the peer D2H's while parsing |
+| on | off | This end receives into GPU memory with zero copy; the peer works as usual |
+| off | on | This end receives into ordinary host memory; the peer receives into its GPU memory with zero copy |
 | on | on | Zero copy in both directions, GPU-to-GPU (recommended) |
 
 A server enables it through `ServerOptions.socket_mode`:
@@ -74,8 +74,8 @@ suggested value instead of silently falling back to TCP at runtime.
 
 Note that whether this end enables GDR is a different question from whether it can SEND a device attachment:
 sending one only requires that this end's connection is a GDR connection (`SOCKET_MODE_GDR`) and is unrelated to
-the peer's setting. When the peer has GDR off, the data is simply D2H'd back to host memory while the peer parses
-it, and remains correct.
+the peer's setting. When the peer has GDR off, the peer receives the data into host memory over plain RDMA,
+and the data remains correct.
 
 
 Basic Implementation:
@@ -102,7 +102,7 @@ Using baidu master service (the proxy-forwarding mode) on a server with GDR enab
 
 GDR does not support rpc dump yet. rpc dump samples requests to disk, but the underlying writev cannot read GPU memory addresses; GPU-resident requests on GDR connections are skipped from sampling (a WARNING is logged) and are not recorded.
 
-GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver D2H's it back to host memory while parsing).
+GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver gets it into host memory over plain RDMA).
 
 The device attachment is not covered by CRC32C (checksum_with_attachment only covers the host attachment).
 

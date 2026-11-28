@@ -381,9 +381,9 @@ public:
         const size_t device_size = test->_device_attachment_size;
         // On the GDR receive path the response device attachment holds ALL
         // attachment bytes: the host attachment first, then the device part
-        // (SplitAttachmentsGpu moves the whole region without any D2H). The
-        // host part is empty in this test, but keep the offset explicit so the
-        // check stays right if a host attachment is ever added.
+        // (MoveAttachmentsToDeviceGpu moves the whole region without any D2H).
+        // response_attachment() stays empty on the GDR path, so host_size is
+        // always 0 here; kept for symmetry with the payload layout.
         const size_t host_size = test->_echo_attachment
                 ? closure->cntl->response_attachment().size() : 0;
         const size_t expected = host_size + device_size;

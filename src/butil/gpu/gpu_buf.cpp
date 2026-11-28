@@ -19,6 +19,9 @@
 
 #if BRPC_WITH_GDR
 
+#include <algorithm>
+#include <infiniband/verbs.h>
+
 #include "butil/logging.h"
 #include "butil/gpu/gpu_block_pool.h"
 
@@ -163,6 +166,37 @@ size_t GpuBuf::cutn(GpuBuf* out, size_t n) {
 size_t GpuBuf::pop_front(size_t n) {
     GpuBuf sink;
     return cutn(&sink, n);
+}
+
+size_t GpuBuf::cut_into_sglist_and_gpubuf(ibv_sge* sglist, size_t* sge_index,
+                                          GpuBuf* to, size_t max_sge,
+                                          size_t max_len, bool* in_pool) {
+    if (sglist == nullptr || sge_index == nullptr || to == nullptr) {
+        return 0;
+    }
+    size_t len = 0;
+    while (*sge_index < max_sge && len < max_len && !_blocks.empty()) {
+        Block& front = _blocks.front();
+        CHECK(front.length > 0);
+        const size_t take = std::min(front.length, max_len - len);
+        ibv_sge& sge = sglist[*sge_index];
+        sge.addr = (uint64_t)front.data;
+        sge.length = (uint32_t)take;
+        // The lkey travels on the block (pool block or caller-registered
+        // range), so no region lookup is needed here.
+        sge.lkey = front.lkey;
+        ++(*sge_index);
+        // cutn moves the sliced block (with its shared allocation and lkey)
+        // into `to', which keeps it alive for as long as the caller needs.
+        cutn(to, take);
+        len += take;
+    }
+    if (len > 0 && in_pool != nullptr) {
+        // Device memory can never be inlined into the WQE: the CPU cannot
+        // read it, so IBV_SEND_INLINE would copy garbage.
+        *in_pool = false;
+    }
+    return len;
 }
 
 size_t GpuBuf::copy_from_gpu(void* d, size_t n, size_t pos,

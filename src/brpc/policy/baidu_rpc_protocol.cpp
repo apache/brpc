@@ -354,22 +354,6 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     RpcMeta meta;
     RpcResponseMeta* response_meta = meta.mutable_response();
     response_meta->set_error_code(error_code);
-#if BRPC_WITH_GDR
-    // The device attachment is sent after the host attachment, so it is part
-    // of the same body_size accounting (device_attachment_size counts bytes
-    // inside body_size, after attachment_size host bytes).
-    const size_t device_attached_size = cntl->response_device_attachment().size();
-    if (device_attached_size) {
-        meta.set_device_attachment_size(device_attached_size);
-    }
-    if (attached_size) {
-        meta.set_attachment_size(attached_size);
-    }
-#else
-    if (attached_size) {
-        meta.set_attachment_size(attached_size);
-    }
-#endif  // BRPC_WITH_GDR
     if (!cntl->ErrorText().empty()) {
         // Only set error_text when it's not empty since protobuf Message
         // always new the string no matter if it's empty or not.
@@ -386,6 +370,15 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     if (attached_size > 0) {
         meta.set_attachment_size(attached_size);
     }
+#if BRPC_WITH_GDR
+    // The device attachment is sent after the host attachment, so it is part
+    // of the same body_size accounting (device_attachment_size counts bytes
+    // inside body_size, after attachment_size host bytes).
+    const size_t device_attached_size = cntl->response_device_attachment().size();
+    if (device_attached_size) {
+        meta.set_device_attachment_size(device_attached_size);
+    }
+#endif  // BRPC_WITH_GDR
     StreamId response_stream_id = INVALID_STREAM_ID;
     StreamUniquePtr stream_ptr;
     if (!response_stream_ids.empty()) {
@@ -930,18 +923,20 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                                     "Fail to copy request from gpu memory");
                     break;
                 }
-                // Split the remaining bytes into the host attachment (D2H
-                // into an IOBuf) and the device attachment (unchanged,
-                // device memory). A mismatch is a frame boundary violation.
+                // Move ALL remaining bytes (host attachment first, then the
+                // device attachment) into request_device_attachment(): on the
+                // GDR receive path both parts are still in device memory, so
+                // nothing is split out and request_attachment() stays empty.
+                // A mismatch is a frame boundary violation.
                 const size_t host_att = meta.has_attachment_size()
                         ? (size_t)meta.attachment_size() : 0;
                 const size_t dev_att = meta.has_device_attachment_size()
                         ? (size_t)meta.device_attachment_size() : 0;
-                if (SplitAttachmentsGpu(msg.get(), host_att, dev_att,
-                                        &cntl->request_attachment(),
-                                        &cntl->request_device_attachment()) != 0) {
+                if (MoveAttachmentsToDeviceGpu(
+                        msg.get(), host_att, dev_att,
+                        &cntl->request_device_attachment()) != 0) {
                     cntl->SetFailed(EREQUEST,
-                                    "Fail to split request attachments from gpu");
+                                    "Fail to move request attachments from gpu");
                     break;
                 }
             } else
@@ -954,8 +949,8 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                 && msg->device_payload.empty()
 #endif
                 ) {
-                // NOTE(BRPC_WITH_GDR): on the GDR path the host attachment
-                // was already filled by SplitAttachmentsGpu above.
+                // NOTE(BRPC_WITH_GDR): on the GDR path both attachments were
+                // already moved into request_device_attachment() above.
                 cntl->request_attachment().swap(msg->payload);
             }
 
@@ -1162,18 +1157,20 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
             if (!FillResBufGpu(&res_buf, msg.get(), meta, &res_buf_ptr, cntl)) {
                 break;
             }
-            // Split the remaining bytes into the host attachment (D2H into
-            // an IOBuf) and the device attachment (unchanged, device
-            // memory). A mismatch is a frame boundary violation.
+            // Move ALL remaining bytes (host attachment first, then the
+            // device attachment) into response_device_attachment(): on the
+            // GDR receive path both parts are still in device memory, so
+            // nothing is split out and response_attachment() stays empty.
+            // A mismatch is a frame boundary violation.
             const size_t host_att = meta.has_attachment_size()
                     ? (size_t)meta.attachment_size() : 0;
             const size_t dev_att = meta.has_device_attachment_size()
                     ? (size_t)meta.device_attachment_size() : 0;
-            if (SplitAttachmentsGpu(msg.get(), host_att, dev_att,
-                                    &cntl->response_attachment(),
-                                    &cntl->response_device_attachment()) != 0) {
+            if (MoveAttachmentsToDeviceGpu(
+                    msg.get(), host_att, dev_att,
+                    &cntl->response_device_attachment()) != 0) {
                 cntl->SetFailed(ERESPONSE,
-                                "Fail to split response attachments from gpu");
+                                "Fail to move response attachments from gpu");
                 break;
             }
         } else
