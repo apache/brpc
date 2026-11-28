@@ -434,6 +434,14 @@ void Controller::ResetNonPods() {
     delete _response_user_fields;
     _request_attachment.clear();
     _response_attachment.clear();
+#if BRPC_WITH_GDR
+    // Drop the device attachments as well. A request's GpuBuf is normally
+    // moved out by Socket::Write() (which consumes it), but a failed write
+    // leaves it in place; the response's GpuBuf is a borrowed view over brpc
+    // pool blocks that must not outlive Done().
+    _request_device_attachment.clear();
+    _response_device_attachment.clear();
+#endif  // BRPC_WITH_GDR
     if (_wpa) {
         _wpa->MarkRPCAsDone(Failed());
         _wpa.reset(nullptr);
@@ -1539,14 +1547,12 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
             packet_size = packet.size() + _request_device_attachment.size();
             rc = _current_call.sending_sock->Write(
                     &packet, &_request_device_attachment, &wopt);
-        } else {
+        } else
+#endif  // BRPC_WITH_GDR
+        {
             packet_size = packet.size();
             rc = _current_call.sending_sock->Write(&packet, &wopt);
         }
-#else
-        packet_size = packet.size();
-        rc = _current_call.sending_sock->Write(&packet, &wopt);
-#endif  // BRPC_WITH_GDR
     }
     if (_span) {
         if (_current_call.nretry == 0) {

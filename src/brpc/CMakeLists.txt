@@ -335,6 +335,12 @@ if(WITH_RDMA)
     list(APPEND brpc_libraries ${RDMA_LIB})
     string(APPEND brpc_private_libs " -libverbs")
 endif()
+if(WITH_GDR)
+    # libbrpc.a bundles butil (which carries the GDR/CUDA code), so consumers
+    # of the static library must resolve the CUDA symbols as well.
+    list(APPEND brpc_libraries ${CUDA_LIB} ${CUDART_LIB})
+    string(APPEND brpc_private_libs " -lcuda -lcudart")
+endif()
 if(WITH_URMA)
     message(STATUS "brpc compile with URMA (mock=${URMA_USE_MOCK_ENABLED})")
     if(NOT URMA_USE_MOCK_ENABLED)

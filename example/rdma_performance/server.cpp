@@ -91,13 +91,15 @@ public:
                     if (size > 0) {
                         void* gpu_addr = nullptr;
                         if (cudaMalloc(&gpu_addr, size) != cudaSuccess) {
-                            LOG(ERROR) << "Fail to alloc gpu memory for attachment";
+                            cntl->SetFailed(ENOMEM,
+                                            "Fail to alloc gpu memory for attachment");
                             return;
                         }
                         if (att.copy_from_gpu(gpu_addr, size, 0,
                                               /*to_gpu=*/true) != size) {
-                            LOG(ERROR) << "Fail to copy attachment to gpu memory";
                             cudaFree(gpu_addr);
+                            cntl->SetFailed(EIO,
+                                            "Fail to copy attachment to gpu memory");
                             return;
                         }
                         // gpu_addr now holds ALL attachment bytes in one

@@ -372,7 +372,7 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     Socket* get_socket() const {
         return _socket_and_control_bits.get();
     }
-    
+
     uint32_t pipelined_count() const {
         return _pc_and_udmsg.extra() & 0x3FFF;
     }
@@ -1895,9 +1895,27 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // continue it in KeepWrite thread.
     if (_conn) {
         butil::IOBuf* data_arr[1] = { &req->data };
+#if BRPC_WITH_GDR
+        if (!req->gpu_data.empty()) {
+            // The host bytes are all this call could ever write; the device
+            // bytes must be cut by the RDMA path (see DoWrite). Keep the
+            // request for KeepWrite instead of completing it without the
+            // device bytes.
+            goto KEEPWRITE_IN_BACKGROUND;
+        }
+#endif  // BRPC_WITH_GDR
         nw = _conn->CutMessageIntoFileDescriptor(fd(), data_arr, 1);
     } else {
-        nw = _transport->CutFromIOBuf(&req->data);
+#if BRPC_WITH_GDR
+        if (!req->gpu_data.empty()) {
+            butil::IOBuf* data_arr[1] = { &req->data };
+            butil::GpuBuf* gpu_arr[1] = { &req->gpu_data };
+            nw = _transport->CutFromIOBufList(data_arr, 1, gpu_arr);
+        } else
+#endif  // BRPC_WITH_GDR
+        {
+            nw = _transport->CutFromIOBuf(&req->data);
+        }
     }
     if (nw < 0) {
         // RTMP may return EOVERCROWDED
@@ -1951,7 +1969,13 @@ void* Socket::KeepWrite(void* void_arg) {
         // req was written, skip it.
         bool need_shutdown = false;
         if (req->next.load(butil::memory_order_relaxed) != nullptr &&
-            req->data.empty()) {
+            req->data.empty()
+#if BRPC_WITH_GDR
+            // Device bytes are tracked outside `data' and are only cut by the
+            // RDMA path; releasing the request early would drop them.
+            && req->gpu_data.empty()
+#endif  // BRPC_WITH_GDR
+            ) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
             req = req->next.load(butil::memory_order_relaxed);
@@ -1976,7 +2000,14 @@ void* Socket::KeepWrite(void* void_arg) {
         }
         // Release WriteRequest until non-empty data, last request or shutdown write.
         while (req->next.load(butil::memory_order_relaxed) != nullptr &&
-               req->data.empty()) {
+               req->data.empty()
+#if BRPC_WITH_GDR
+               // Device bytes count too: a request whose host bytes were all
+               // cut but whose device attachment is still pending must not be
+               // returned as successful (that would drop the device bytes).
+               && req->gpu_data.empty()
+#endif  // BRPC_WITH_GDR
+               ) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
             req = req->next.load(butil::memory_order_relaxed);

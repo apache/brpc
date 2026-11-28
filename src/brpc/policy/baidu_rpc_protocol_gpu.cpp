@@ -365,7 +365,16 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
     const int res_size = msg->device_payload.size();
     int meta_size = msg->meta.size();
     // The payload region is [body][host attachment][device attachment]; the
-    // body ends before BOTH attachments.
+    // body ends before BOTH attachments. attachment_size() must be validated
+    // before it is used as an offset (a negative value would otherwise make
+    // body_without_attachment_size larger than res_size).
+    if (meta.has_attachment_size() &&
+        (meta.attachment_size() < 0 || meta.attachment_size() > res_size)) {
+        cntl->SetFailed(
+                ERESPONSE, "Invalid attachment_size=%d (response_size=%d)",
+                meta.attachment_size(), res_size);
+        return false;
+    }
     const int device_attachment_size = meta.has_device_attachment_size()
             ? meta.device_attachment_size() : 0;
     if (device_attachment_size < 0 ||
@@ -378,17 +387,6 @@ bool FillResBufGpu(butil::IOBuf* res_buf, MostCommonMessage* msg, const RpcMeta&
     const int body_without_attachment_size = res_size - meta.attachment_size()
             - device_attachment_size;
     int64_t real_prefetch_d2h_size = msg->meta.get_first_data_meta();
-    if (meta.has_attachment_size()) {
-        // Mirror the CPU response path: attachment_size() < 0 must be
-        // rejected.
-        if (meta.attachment_size() < 0 ||
-            meta.attachment_size() > res_size) {
-            cntl->SetFailed(
-                    ERESPONSE, "Invalid attachment_size=%d (response_size=%d)",
-                    meta.attachment_size(), res_size);
-            return false;
-        }
-    }
     if (body_without_attachment_size > 0) {
         if (header_size + meta_size + body_without_attachment_size <= real_prefetch_d2h_size) {
             void* data = msg->meta.get_first_data_ptr();
