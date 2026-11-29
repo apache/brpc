@@ -21,6 +21,7 @@
 
 #include <sstream>
 #include <gflags/gflags.h>
+#include <butil/file_util.h>
 #include <butil/logging.h>
 #include <brpc/channel.h>
 #include "brpc/policy/mysql/mysql.h"
@@ -37,6 +38,9 @@ DEFINE_string(password, "12345678", "password");
 DEFINE_string(schema, "brpc_test", "schema");
 DEFINE_string(params, "", "params");
 DEFINE_string(collation, "utf8mb4_general_ci", "collation");
+DEFINE_string(server_public_key, "",
+              "Path to the server RSA public key (PEM) used by "
+              "caching_sha2_password full authentication");
 DEFINE_string(data, "ABCDEF", "data");
 DEFINE_int32(timeout_ms, 5000, "RPC timeout in milliseconds");
 DEFINE_int32(connect_timeout_ms, 5000, "RPC timeout in milliseconds");
@@ -127,8 +131,17 @@ int main(int argc, char* argv[]) {
     options.timeout_ms = FLAGS_timeout_ms /*milliseconds*/;
     options.connect_timeout_ms = FLAGS_connect_timeout_ms;
     options.max_retry = FLAGS_max_retry;
-    options.auth = new brpc::policy::MysqlAuthenticator(
+    brpc::policy::MysqlAuthenticator* auth = new brpc::policy::MysqlAuthenticator(
         FLAGS_user, FLAGS_password, FLAGS_schema, FLAGS_params, FLAGS_collation);
+    if (!FLAGS_server_public_key.empty()) {
+        std::string pem;
+        if (!butil::ReadFileToString(butil::FilePath(FLAGS_server_public_key), &pem)) {
+            LOG(ERROR) << "Fail to read " << FLAGS_server_public_key;
+            return -1;
+        }
+        auth->set_server_public_key(pem);
+    }
+    options.auth = auth;
     if (channel.Init(FLAGS_server.c_str(), FLAGS_port, &options) != 0) {
         LOG(ERROR) << "Fail to initialize channel";
         return -1;
