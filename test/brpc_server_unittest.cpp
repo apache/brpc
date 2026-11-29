@@ -910,6 +910,26 @@ TEST_F(ServerTest, restful_service_added_in_init_fn_is_rejected) {
     ASSERT_EQ(0, server.Join());
 }
 
+// A failure of bthread_init_fn happens after session data was reserved through
+// the caller's factory, so the data must be destroyed before Start() returns.
+TEST_F(ServerTest, failed_init_fn_cleans_reserved_session_data) {
+    CountingDataFactory factory;
+    EchoServiceImpl echo_svc;
+    g_restful_service_in_init = &echo_svc;
+    brpc::Server server;
+    brpc::ServerOptions opt;
+    opt.has_builtin_services = false;
+    opt.enabled_protocols = "baidu_std";
+    opt.bthread_init_fn = AddRestfulServiceInInit;
+    opt.bthread_init_args = &server;
+    opt.bthread_init_count = 1;
+    opt.session_local_data_factory = &factory;
+    opt.reserved_session_local_data = 4;
+    ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
+    ASSERT_EQ(4, factory.created);
+    ASSERT_EQ(4, factory.destroyed);
+}
+
 TEST_F(ServerTest, enabled_protocols_must_include_http_for_restful_services) {
     brpc::Server server;
     EchoServiceImpl echo_svc;

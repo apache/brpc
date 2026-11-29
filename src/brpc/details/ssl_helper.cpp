@@ -999,8 +999,9 @@ void Print(std::ostream& os, X509* cert, const char* sep) {
 
 std::string ALPNProtocolToString(const AdaptiveProtocolType& protocol) {
     butil::StringPiece name = protocol.name();
-    // Default use http 1.1 version
-    if (name.starts_with("http")) {
+    // http/1.1 is the ALPN name of the http protocol. Other protocols whose
+    // names merely start with "http" must keep their own name.
+    if (static_cast<ProtocolType>(protocol) == PROTOCOL_HTTP) {
         name.set("http/1.1");
     }
 

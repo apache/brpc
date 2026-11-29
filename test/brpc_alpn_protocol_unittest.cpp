@@ -116,6 +116,19 @@ private:
     EchoServerImpl _echo_server_impl;
 };
 
+TEST(ALPNProtocolToStringTest, OnlyHttpIsMappedToHttp11) {
+    // http is encoded with its ALPN name.
+    const std::string http = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType("http"));
+    ASSERT_EQ("http/1.1", http.substr(1));
+
+    // A protocol whose name merely starts with "http" keeps its own name,
+    // otherwise TLS could negotiate HTTP/1.1 without an http handler.
+    const std::string http_alt = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType("http_alt"));
+    ASSERT_EQ("http_alt", http_alt.substr(1));
+}
+
 TEST_F(ALPNTest, Server) {
     // Server alpn support h2 http baidu_std, test the following case:
     // 1. Client provides 1 protocol which is in the list supported by the server.

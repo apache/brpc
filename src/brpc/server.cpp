@@ -1588,6 +1588,11 @@ void Server::DestroyPreStartAllocations() {
         // Handled by Join().
         return;
     }
+    // Destroy data reserved through the caller's factory, which may be gone
+    // after a failed Start().
+    if (_session_local_data_pool != nullptr) {
+        _session_local_data_pool->Reset(nullptr);
+    }
     DestroyThreadLocalResources();
 }
 
