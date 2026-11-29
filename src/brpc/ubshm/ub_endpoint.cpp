@@ -1136,6 +1136,17 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                     released_sids.push_back(poller_sid.sid);
                     continue;
                 }
+                // This entry may be the stale registration of a previous
+                // connection: the endpoint can be reset and registered again on
+                // another poller while this one was resolving it, and
+                // AcquireRing() then returns the new ring. Polling it here
+                // would make two pollers read the same ring and input buffer.
+                if (ep->_poller_sid.load(butil::memory_order_seq_cst) !=
+                    poller_sid.sid) {
+                    ep->ReleaseRing();
+                    released_sids.push_back(poller_sid.sid);
+                    continue;
+                }
 
                 if (poller_sid.events & EPOLLIN) {
                     PollIn(ep, owner.get(), ring, poller_sid.events);
