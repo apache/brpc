@@ -371,3 +371,31 @@ test('manual scan validates an explicit PR number and scans all small backlogs',
   f.context.payload.inputs.pr_number = '-1';
   await assert.rejects(collect(f), /positive integer/);
 });
+
+test('batch skips idle unenrolled PRs but retains active and enrolled work', async () => {
+  const now = Date.parse('2026-11-29T00:00:00Z');
+  const ago = days => new Date(now - days * 86400000).toISOString();
+  for (const eventName of ['schedule', 'workflow_dispatch']) {
+    const f = fixture({ eventName, payload: { pull_request: undefined }, openPrs: [
+      { number: 1, updated_at: ago(91), labels: [] },
+      { number: 2, updated_at: ago(90), labels: [] },
+      { number: 3, updated_at: ago(1), labels: [], created_at: ago(365) },
+      { number: 4, updated_at: ago(365), labels: [{ name: AUTHOR }] },
+      { number: 5, updated_at: ago(365), labels: [{ name: 'area/http' }] },
+    ] });
+    assert.deepEqual(await collect({ ...f, now }), [2, 3, 4]);
+    assert.deepEqual(await collect({ ...f, now, idleDays: '30' }), [3, 4]);
+    f.context.payload.inputs = { pr_number: '1' };
+    assert.deepEqual(await collect({ ...f, now }), [1]);
+  }
+});
+
+test('batch rejects invalid idle thresholds; PR events bypass the age filter', async () => {
+  const f = fixture({ eventName: 'schedule', payload: { pull_request: undefined } });
+  for (const idleDays of [0, -1, 1.5, 'invalid', '']) {
+    await assert.rejects(collect({ ...f, idleDays }), /positive integer/);
+  }
+  const event = fixture({ payload: { pull_request: { number: 1,
+    updated_at: '2020-01-01T00:00:00Z' } } });
+  assert.deepEqual(await collect(event), [1]);
+});

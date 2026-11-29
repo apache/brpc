@@ -123,6 +123,10 @@ readiness for the old head regardless of commit creation time.
 - Every half hour, and on manual dispatch, a rotating batch of at most 20 open
   PRs is checked for lifecycle cleanup, missing/conflicting states and stale
   readiness. Explicit handoffs are preserved; unchanged PRs receive no comment.
+  Batch scans skip PRs without workflow labels last updated over 90 days ago. Set the
+  repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
+  change this threshold. Existing workflow labels, new events and an explicitly
+  requested PR bypass the age filter; age is based on update time, not creation.
 
 Fork review events use a read-only notification workflow and a default-branch
 receiver; no PR code or artifacts are executed with a write token. Services that

@@ -34,7 +34,7 @@ const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
-async function collect({ github, context }) {
+async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   const event = context.payload;
   if (context.eventName === 'issue_comment') {
     return event.issue.pull_request ? [event.issue.number] : [];
@@ -59,13 +59,22 @@ async function collect({ github, context }) {
     if (!number) throw new Error('pr_number must be a positive integer');
     return [number];
   }
+  const days = Number(idleDays);
+  if (!Number.isSafeInteger(days) || days <= 0) {
+    throw new Error('PR_WORKFLOW_IDLE_DAYS must be a positive integer');
+  }
+  const cutoff = now - days * 86400000;
   const prs = await github.paginate(github.rest.pulls.list,
     { owner, repo, state: 'open', per_page: 100 });
-  const numbers = prs.map(pr => pr.number).sort((a, b) => a - b);
+  // Keep enrolled PRs even when idle. Events and explicit requests above always
+  // bypass this batch-only filter; an old PR can resume through new activity.
+  const numbers = prs.filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name))
+    || !(Date.parse(pr.updated_at) < cutoff))
+    .map(pr => pr.number).sort((a, b) => a - b);
   // Bound batch work, rotating through unchanged PRs rather than letting the
   // same first page monopolize every scan. Events still synchronize their PR.
   if (numbers.length <= 20) return numbers;
-  const start = (Math.floor(Date.now() / 1800000) * 20) % numbers.length;
+  const start = (Math.floor(now / 1800000) * 20) % numbers.length;
   return [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, 20);
 }
 

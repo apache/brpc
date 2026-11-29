@@ -41,10 +41,14 @@ jobs:
           persist-credentials: false
       - uses: actions/github-script@v7
         id: prs
+        env:
+          PR_WORKFLOW_IDLE_DAYS: ${{ vars.PR_WORKFLOW_IDLE_DAYS || '90' }}
         with:
           script: |
             const { collect } = require('./.github/scripts/pr-status-label.cjs');
-            core.setOutput('numbers', JSON.stringify(await collect({ github, context })));
+            core.setOutput('numbers', JSON.stringify(await collect({
+              github, context, idleDays: process.env.PR_WORKFLOW_IDLE_DAYS,
+            })));
 
   sync:
     needs: collect
