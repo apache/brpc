@@ -39,7 +39,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v8
         id: prs
         env:
           PR_WORKFLOW_IDLE_DAYS: ${{ vars.PR_WORKFLOW_IDLE_DAYS || '90' }}
@@ -71,7 +71,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v8
         env:
           PR_NUMBER: ${{ matrix.number }}
         with:
