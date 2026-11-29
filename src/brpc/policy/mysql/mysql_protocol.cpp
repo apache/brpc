@@ -256,11 +256,12 @@ ParseError HandleAuthentication(const InputResponse* msg, const Socket* socket, 
                     parseCode = PARSE_ERROR_ABSOLUTELY_WRONG;
                     LOG(ERROR) << "[MYSQL PARSE] caching_sha2_password full authentication "
                                   "over a non-TLS connection requires a pinned server public "
-                                  "key; use TLS or MysqlAuthenticator::set_server_public_key()";
+                                  "key; set it with "
+                                  "MysqlAuthenticator::set_server_public_key()";
                     *error_desc = "Fail to authenticate with Mysql: caching_sha2_password full "
                                   "authentication over a non-TLS connection requires a pinned "
-                                  "server public key (use TLS or "
-                                  "MysqlAuthenticator::set_server_public_key)";
+                                  "server public key "
+                                  "(MysqlAuthenticator::set_server_public_key)";
                     goto END_OF_AUTH;
                 }
                 // Request the server's RSA public key (0x02), then wait for

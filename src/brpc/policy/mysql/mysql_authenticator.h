@@ -59,8 +59,8 @@ public:
     // full authentication over a plain-TCP connection.  Without a pinned
     // key such a connection is refused, because the key the server sends
     // in-band is unauthenticated and a man-in-the-middle could substitute
-    // its own key and recover the password.  Use TLS instead, or read the
-    // server's public key once out of band and pin it here.
+    // its own key and recover the password.  Read the server's public key
+    // once through a trusted channel and pin it here.
     void set_server_public_key(const butil::StringPiece& pem) {
         _server_public_key.assign(pem.data(), pem.size());
     }

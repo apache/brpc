@@ -92,16 +92,18 @@ const MysqlReply::Field& MysqlReply::Row::field(const uint64_t index) const;
 
 使用 caching_sha2_password 时，如果服务端要求全量认证（perform_full_authentication），
 密码需要加密后发送。非TLS连接下，服务端提供的RSA公钥来自尚未认证的连接，可能被中间人替换，
-因此brpc默认拒绝该场景，需要显式固定服务端公钥（PEM格式，可通过可信渠道提前获取）：
+因此brpc默认拒绝该场景，需要显式固定服务端公钥：公钥为PEM格式，可从服务端数据目录下的
+public_key.pem获取，并通过可信渠道传递给客户端。
 
 ```c++
 brpc::policy::MysqlAuthenticator* auth =
     new brpc::policy::MysqlAuthenticator(user, password, schema);
+// 读取可信渠道获得的服务端公钥（PEM）
 auth->set_server_public_key(server_public_key_pem);
 options.auth = auth;
 ```
 
-使用TLS连接时不需要固定公钥。
+example/mysql_c++下的示例程序通过-server_public_key指定公钥文件。
 
 # 事务操作
 
