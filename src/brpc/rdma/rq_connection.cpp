@@ -300,10 +300,8 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
     size_t total_len = 0;
     size_t current = 0;
-    uint32_t remote_rq_window_size =
-        _remote_rq_window_size.load(butil::memory_order_relaxed);
-    uint32_t sq_window_size =
-        _sq_window_size.load(butil::memory_order_relaxed);
+    uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
+    uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
     int max_sge = GetRdmaMaxSge();
     ibv_sge sglist[max_sge];
@@ -422,7 +420,8 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         // counters.
         remote_rq_window_size =
             _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
-        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
+        // This can also observe newly returned SQ credits for the next iteration.
+        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_acquire) - 1;
     }
 
     return total_len;
@@ -484,13 +483,15 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
                 _sq_sent = 0;
             }
         }
-        butil::subtle::MemoryBarrier();
-
-        _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_relaxed);
-        if (_remote_rq_window_size.load(butil::memory_order_relaxed) >=
-            _local_window_capacity / 8) {
-            // Do not wake up writing thread right after polling IBV_WC_SEND.
-            // Otherwise the writing thread may switch to background too quickly.
+        // Publish the _sbuf clears when returning SQ credits. Send() uses
+        // load(acquire) on entry and fetch_sub(acquire) for its next
+        // iteration. If either reads from this release or its release
+        // sequence, the clears happen before the writer reuses those slots,
+        // even when it needs no wakeup.
+        uint16_t old_sq = _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_release);
+        // Only a previously empty window can unblock the writer. The same
+        // CQ consumer handles both SQ completions and remote RQ credits.
+        if (old_sq == 0 && _remote_rq_window_size.load(butil::memory_order_relaxed) > 0) {
             _socket->WakeAsEpollOut();
         }
         return 0;
@@ -513,13 +514,8 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
         if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
             // Update window
             uint32_t acks = butil::NetToHost32(wc.imm_data);
-            uint32_t wnd_thresh = _local_window_capacity / 8;
-            uint32_t remote_rq_window_size =
-                _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
-            if (_sq_window_size.load(butil::memory_order_relaxed) > 0 &&
-                (remote_rq_window_size >= wnd_thresh || acks >= wnd_thresh)) {
-                // Do not wake up writing thread right after _remote_rq_window_size > 0.
-                // Otherwise the writing thread may switch to background too quickly.
+            uint16_t old_rq = _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
+            if (old_rq == 0 && _sq_window_size.load(butil::memory_order_relaxed) > 0) {
                 _socket->WakeAsEpollOut();
             }
         }
