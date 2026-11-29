@@ -40,6 +40,66 @@ size_t GetGdrBlockSize();
 void* get_gpu_mem(int gpu_id, int64_t gpu_mem_size);
 void* get_cpu_mem(int gpu_id, int64_t cpu_mem_size);
 
+// RAII guard that makes `gpu_id' the current CUDA device of the calling host
+// thread and restores the previous one on destruction.
+//
+// cudaSetDevice is per-host-thread state, but brpc's bthreads migrate between
+// pthreads, so the current device of the calling thread is unpredictable (a
+// worker that never touched CUDA defaults to device 0). Every CUDA call that
+// depends on the current device must therefore run under this guard, so that
+// (1) the call targets this pool's device and (2) a (possibly user-owned)
+// thread's device state is left exactly as it was found.
+//
+// The guard is a no-op when the calling thread is already on `gpu_id'.
+// `ok()' reports whether the switch (and later the restore) succeeded; on
+// failure the thread may be left on the wrong device, so callers must not
+// issue device-dependent CUDA calls and should report the error instead.
+class ScopedCudaDevice {
+public:
+    explicit ScopedCudaDevice(int gpu_id) {
+        int current = -1;
+        if (cudaGetDevice(&current) != cudaSuccess) {
+            // Without knowing the current device we cannot restore it; assume
+            // the default device 0 so a later destructor still has a target.
+            current = 0;
+            _ok = false;
+        }
+        if (current == gpu_id) {
+            // Already on the right device: nothing to switch and nothing to
+            // restore, so the thread state is trivially preserved.
+            return;
+        }
+        _saved = current;
+        if (cudaSetDevice(gpu_id) != cudaSuccess) {
+            LOG(ERROR) << "Fail to set cuda device to " << gpu_id;
+            _ok = false;
+        }
+    }
+
+    ~ScopedCudaDevice() {
+        if (_saved < 0) {
+            return;
+        }
+        if (cudaSetDevice(_saved) != cudaSuccess) {
+            // The caller's thread now points at the wrong device; report it
+            // loudly because every later CUDA call on this thread is suspect.
+            LOG(ERROR) << "Fail to restore cuda device to " << _saved;
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+    // True when the thread is on the requested device and the previous device
+    // was recorded for restoration.
+    bool ok() const { return _ok; }
+
+private:
+    // Device the thread was on before the switch; -1 when no switch happened.
+    int _saved {-1};
+    bool _ok {true};
+};
+
 bool InitGPUBlockPool(int gpu_id, ibv_pd* pd);
 
 struct Region {
@@ -86,6 +146,9 @@ class BlockPoolAllocator {
 
     ~BlockPoolAllocator();
 
+    // All CUDA work (freeing the regions, allocating them on demand) happens
+    // under ScopedCudaDevice, so it targets `_gpu_id' and leaves the calling
+    // thread's current device untouched.
     void* AllocateRaw(size_t num_bytes);
 
     void DeallocateRaw(void* ptr);

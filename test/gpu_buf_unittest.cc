@@ -25,6 +25,10 @@
 // wraps caller-registered MRs) and verify the slicing/ownership behavior.
 // The pool-backed GpuBuf::append() and copy_from_gpu() require a real GPU
 // and are exercised by the rdma_performance example instead.
+//
+// GpuBufTest (the fixture below) is also free of GPU work. The
+// CudaDeviceGuardTest suite at the bottom is the exception: it drives real
+// CUDA calls and skips itself when no GPU is usable.
 
 #include <gtest/gtest.h>
 
@@ -39,6 +43,8 @@
 #include <vector>
 
 #include "butil/gpu/gpu_buf.h"
+#include "butil/gpu/gpu_block_pool.h"
+#include "brpc/rdma/rdma_helper.h"
 
 namespace butil {
 
@@ -371,6 +377,238 @@ TEST_F(GpuBufTest, cut_into_sglist_and_gpubuf_drains_in_wqe_chunks) {
         moved += g.size();
     }
     EXPECT_EQ(total, moved);
+}
+
+// ---------------------------------------------------------------------------
+// ScopedCudaDevice: the guard that keeps CUDA's per-host-thread current device
+// from leaking out of the GDR pool.
+//
+// cudaSetDevice is per-host-thread state while brpc runs work on bthreads that
+// migrate between pthreads, so every device-dependent CUDA call of the pool
+// (region allocation/free, stream pool creation/destruction, D2H/D2D copies)
+// must run under this guard. If it did not, a worker that had never touched
+// CUDA would silently be left on the pool's device, and any later CUDA call
+// the user makes on that worker would target the wrong device.
+//
+// These tests need a real GPU and a second device to observe the restore; they
+// skip themselves when either is missing.
+// ---------------------------------------------------------------------------
+
+class CudaDeviceGuardTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess ||
+            device_count <= 0) {
+            GTEST_SKIP() << "no usable CUDA device; skipping device guard test";
+        }
+        ASSERT_EQ(cudaSuccess, cudaGetDevice(&original_device));
+    }
+
+    void TearDown() override {
+        // Leave the thread the way we found it even if an assertion aborted
+        // the test body early, so later tests are not affected.
+        cudaSetDevice(original_device);
+    }
+
+    // A device different from the thread's current one, or -1 when the machine
+    // has only that device (then the "restore" behavior cannot be observed).
+    int AnotherDevice() const {
+        for (int i = 0; i < device_count; ++i) {
+            if (i != original_device) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Current device of this thread, or -1 when the query fails.
+    int CurrentDevice() const {
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            return -1;
+        }
+        return dev;
+    }
+
+    int device_count {0};
+    int original_device {0};
+};
+
+TEST_F(CudaDeviceGuardTest, restores_previous_device_on_exit) {
+    const int other = AnotherDevice();
+    if (other < 0) {
+        GTEST_SKIP() << "only one CUDA device; nothing to switch to";
+    }
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
+    EXPECT_EQ(other, CurrentDevice());
+    {
+        ScopedCudaDevice guard(original_device);
+        EXPECT_TRUE(guard.ok());
+        // Inside the scope the thread is on the guarded device.
+        EXPECT_EQ(original_device, CurrentDevice());
+    }
+    // The caller's device is back, not the guarded one.
+    EXPECT_EQ(other, CurrentDevice());
+}
+
+TEST_F(CudaDeviceGuardTest, is_a_no_op_on_the_same_device) {
+    // Already on the target device: the guard must not switch (and therefore
+    // has nothing to restore), which keeps the hot path free of CUDA calls
+    // beyond the single cudaGetDevice probe.
+    {
+        ScopedCudaDevice guard(original_device);
+        EXPECT_TRUE(guard.ok());
+        EXPECT_EQ(original_device, CurrentDevice());
+    }
+    EXPECT_EQ(original_device, CurrentDevice());
+}
+
+TEST_F(CudaDeviceGuardTest, nested_guards_restore_the_innermost_device) {
+    const int other = AnotherDevice();
+    if (other < 0) {
+        GTEST_SKIP() << "only one CUDA device; nesting cannot be observed";
+    }
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
+    {
+        ScopedCudaDevice outer(original_device);
+        EXPECT_EQ(original_device, CurrentDevice());
+        {
+            ScopedCudaDevice inner(other);
+            EXPECT_EQ(other, CurrentDevice());
+        }
+        // The inner guard restores what the outer one installed...
+        EXPECT_EQ(original_device, CurrentDevice());
+    }
+    // ...and the outer one restores the thread's original device.
+    EXPECT_EQ(other, CurrentDevice());
+}
+
+// ---------------------------------------------------------------------------
+// Pool entry points that call into CUDA.
+//
+// The regression these guard: BlockPoolAllocator used to switch the calling
+// thread's device (region allocation through get_gpu_mem/get_cpu_mem, region
+// teardown in the destructor) and never restore it, so any bthread that
+// touched the pool pinned its worker pthread to the GPU -- later CUDA calls by
+// the user on that worker would then target the wrong device.
+//
+// A pool region is allocated and registered with RDMA at construction time, so
+// these tests need brpc's global RDMA state (a real HCA). They are skipped
+// when RDMA is unavailable.
+// ---------------------------------------------------------------------------
+
+class CudaDevicePoolTest : public CudaDeviceGuardTest {
+protected:
+    void SetUp() override {
+        CudaDeviceGuardTest::SetUp();
+        if (!brpc::IsRdmaAvailable()) {
+            GTEST_SKIP() << "RDMA is not available; skipping pool device test";
+        }
+    }
+};
+
+TEST_F(CudaDevicePoolTest, pool_operations_do_not_change_the_caller_device) {
+    const int other = AnotherDevice();
+    if (other < 0) {
+        GTEST_SKIP() << "only one CUDA device; a leak is not observable";
+    }
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
+
+    // A tiny region keeps the test fast: 16 blocks of 4KB.
+    const size_t block_size = 4096;
+    const size_t region_size = block_size * 16;
+
+    {
+        // Construction allocates and registers the first region on
+        // original_device through extendRegion().
+        gdr::BlockPoolAllocator pool(original_device, /*onGpu=*/true,
+                                     brpc::GetRdmaPd(), block_size, region_size);
+        EXPECT_EQ(other, CurrentDevice())
+            << "constructing the pool changed the calling thread's device";
+
+        // The first region is ready, so this allocation does not extend the
+        // pool; it must still leave the thread alone.
+        void* block = pool.AllocateRaw(block_size);
+        ASSERT_NE(nullptr, block);
+        EXPECT_EQ(other, CurrentDevice())
+            << "allocating a pool block changed the calling thread's device";
+        pool.DeallocateRaw(block);
+        EXPECT_EQ(other, CurrentDevice());
+    }
+    // Destruction frees the regions with cudaFree on the pool's device.
+    EXPECT_EQ(other, CurrentDevice())
+        << "destroying the pool changed the calling thread's device";
+
+    // The host (pinned) pool goes through cudaMallocHost, which is also
+    // device-dependent through the calling thread's current device.
+    {
+        gdr::BlockPoolAllocator host_pool(original_device, /*onGpu=*/false,
+                                          brpc::GetRdmaPd(), block_size,
+                                          region_size);
+        EXPECT_EQ(other, CurrentDevice())
+            << "constructing the host pool changed the calling thread's device";
+    }
+    EXPECT_EQ(other, CurrentDevice())
+        << "destroying the host pool changed the calling thread's device";
+}
+
+TEST_F(CudaDevicePoolTest, stream_pool_operations_do_not_change_the_caller_device) {
+    const int other = AnotherDevice();
+    if (other < 0) {
+        GTEST_SKIP() << "only one CUDA device; a leak is not observable";
+    }
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
+
+    const size_t bytes = 4096;
+    {
+        // Streams are created on the pool's device; the guard must restore the
+        // caller's device once they exist.
+        gdr::GPUStreamPool stream_pool(original_device);
+        EXPECT_EQ(other, CurrentDevice())
+            << "constructing the stream pool changed the calling thread's device";
+
+        // A D2D copy runs on the pool's streams and must not leak the device
+        // either (this is the path bthreads take on the send/receive side).
+        // The buffers are allocated on the thread's own device on purpose: the
+        // copy is expected to target original_device, so reading them back is
+        // not needed here -- only the thread's device state is asserted.
+        void* src = nullptr;
+        void* dst = nullptr;
+        ASSERT_EQ(cudaSuccess, cudaMalloc(&src, bytes));
+        ASSERT_EQ(cudaSuccess, cudaMalloc(&dst, bytes));
+        std::vector<void*> srcs(1, src);
+        std::vector<int64_t> lens(1, static_cast<int64_t>(bytes));
+        stream_pool.fast_d2d(srcs, lens, dst);
+        EXPECT_EQ(other, CurrentDevice())
+            << "a D2D copy changed the calling thread's device";
+        cudaFree(src);
+        cudaFree(dst);
+    }
+    EXPECT_EQ(other, CurrentDevice())
+        << "destroying the stream pool changed the calling thread's device";
+}
+
+TEST_F(CudaDeviceGuardTest, failed_pool_construction_does_not_change_the_device) {
+    // Failure paths are the interesting ones: extendRegion() frees the memory
+    // it just allocated before returning -1. That cleanup runs under the same
+    // guard and must not leave the thread on the pool's device either.
+    const int other = AnotherDevice();
+    if (other < 0) {
+        GTEST_SKIP() << "only one CUDA device; a leak is not observable";
+    }
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
+
+    // A device that does not exist: the guard itself fails, so the pool must
+    // report the error without touching the thread's device.
+    const int nonexistent = device_count + 1024;
+    gdr::BlockPoolAllocator broken(nonexistent, /*onGpu=*/true,
+                                   /*ibvPd=*/nullptr, /*blockSize=*/4096,
+                                   /*regionSize=*/4096 * 16);
+    EXPECT_EQ(other, CurrentDevice())
+        << "a failed pool construction changed the calling thread's device";
+    EXPECT_EQ(nullptr, broken.AllocateRaw(4096));
+    EXPECT_EQ(other, CurrentDevice())
+        << "a failed allocation changed the calling thread's device";
 }
 
 }  // namespace butil

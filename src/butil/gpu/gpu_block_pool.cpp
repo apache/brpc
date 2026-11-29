@@ -57,27 +57,32 @@ size_t GetGdrBlockSize() {
     return static_cast<size_t>(block_size);
 }
 
+// NOTE: both helpers are called from extendRegion() (and thus from
+// AllocateRaw) while a ScopedCudaDevice already made `gpu_id' current and
+// recorded the caller's previous device. They must therefore NOT switch
+// devices themselves -- a nested switch would overwrite the recorded previous
+// device and leak this pool's device into the calling thread -- and they must
+// not call cudaSetDevice on the way out either. Keeping them switch-free is
+// what makes the "restore the caller's device" guarantee hold for the whole
+// pool, including the path where the region allocation fails.
 void* get_gpu_mem(int gpu_id, int64_t gpu_mem_size) {
-    CHECK_CUDA(cudaSetDevice(gpu_id));
     void *d_data;
 
     LOG(INFO) << "try to alloc " << gpu_mem_size << " bytes from gpu " << gpu_id;
 
     CHECK_CUDA(cudaMalloc(&d_data, gpu_mem_size));
-    cudaDeviceSynchronize();
+    CHECK_CUDA(cudaDeviceSynchronize());
     return (void *)d_data;
 }
 
 void* get_cpu_mem(int gpu_id, int64_t cpu_mem_size) {
-    CHECK_CUDA(cudaSetDevice(gpu_id));
-
     LOG(INFO) << "try to alloc " << cpu_mem_size << " bytes from gpu " << gpu_id << "on host";
 
     void* mem = nullptr;
 
     CHECK_CUDA(cudaMallocHost(&mem, cpu_mem_size));
 
-    cudaDeviceSynchronize();
+    CHECK_CUDA(cudaDeviceSynchronize());
 
     return mem;
 }
@@ -181,6 +186,17 @@ BlockPoolAllocator::~BlockPoolAllocator() {
 #ifdef DEBUG
     printStatistics();
 #endif
+
+    // cudaFree/cudaFreeHost act on the calling thread's current device, which
+    // is arbitrary for a bthread (it may be a worker that never touched
+    // CUDA). Pin the thread to this pool's device for the frees and restore it
+    // afterwards so the thread state is not polluted by a teardown.
+    ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        LOG(ERROR) << "Fail to switch to cuda device " << _gpu_id
+                   << " while destroying the memory pool (on_gpu " << _on_gpu
+                   << "); the region memory may be freed on the wrong device";
+    }
 
     for (int i = 0; i < FLAGS_max_gdr_regions; i++) {
         Region* r = &_regions[i];
@@ -326,6 +342,18 @@ int BlockPoolAllocator::extendRegion() {
     void* aligned_ptr = nullptr;
     int alignment = 4096;
 
+    // The region memory is allocated on this pool's device, which is not
+    // necessarily the calling thread's current device (bthreads migrate
+    // between pthreads). Pin the thread for the whole allocation and restore
+    // its device on exit -- including the failure paths below, which free the
+    // memory they just allocated on the same device.
+    ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        LOG(ERROR) << "Fail to switch to cuda device " << _gpu_id
+                   << " to extend the memory pool (on_gpu " << _on_gpu << ")";
+        return -1;
+    }
+
     if (_on_gpu) {
         ptr = get_gpu_mem(_gpu_id, REGION_SIZE);
     } else {
@@ -412,32 +440,16 @@ int BlockPoolAllocator::extendRegion() {
     return 0;
 }
 
-// cudaSetDevice is per-host-thread state, but brpc's bthreads migrate
-// between pthreads, so the calling thread's current device is unpredictable
-// here (e.g. a worker bthread that never touched CUDA defaults to device 0).
-// Switch to this pool's device when needed, and restore the caller's device
-// on exit so the (possibly user-owned) thread state is untouched.
-class ScopedCudaDevice {
-public:
-    explicit ScopedCudaDevice(int gpu_id) : _saved(-1) {
-        int current = -1;
-        if (cudaGetDevice(&current) != cudaSuccess || current != gpu_id) {
-            _saved = current;
-            cudaSetDevice(gpu_id);
-        }
-    }
-    ~ScopedCudaDevice() {
-        if (_saved >= 0) {
-            cudaSetDevice(_saved);
-        }
-    }
-private:
-    int _saved;
-};
-
 GPUStreamPool::GPUStreamPool(int gpu_id) :
                     _gpu_id(gpu_id) {
-    CHECK_CUDA(cudaSetDevice(gpu_id));
+    // Streams are bound to the device that was current when they were created,
+    // so create them on this pool's device; restore the caller's device on
+    // exit like every other CUDA entry point of the pool does.
+    ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        LOG(FATAL) << "Fail to switch to cuda device " << _gpu_id
+                   << " to create the GPU stream pool";
+    }
     _d2d_streams.resize(kMaxConcurrent);
     _d2h_streams.resize(kMaxConcurrent);
     for (int i = 0; i < kMaxConcurrent; i++) {
@@ -448,6 +460,13 @@ GPUStreamPool::GPUStreamPool(int gpu_id) :
 }
 
 GPUStreamPool::~GPUStreamPool() {
+    // cudaStreamDestroy/cudaDeviceSynchronize act on the calling thread's
+    // current device; pin it to the device the streams were created on.
+    ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        LOG(ERROR) << "Fail to switch to cuda device " << _gpu_id
+                   << " while destroying the GPU stream pool";
+    }
     CHECK_CUDA(cudaDeviceSynchronize());
     for (int i = 0; i < kMaxConcurrent; i++) {
         CHECK_CUDA(cudaStreamDestroy(_d2d_streams[i]));
@@ -465,6 +484,12 @@ void GPUStreamPool::fast_d2d(std::vector<void*>& src_list,
         LOG(FATAL) << "src list size is not equal with length list size!!!";
     }
     ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        // Refuse to run on an unknown device: the copy would target the wrong
+        // device (and may silently corrupt memory).
+        LOG(FATAL) << "Fail to switch to cuda device " << _gpu_id
+                   << " for a D2D copy";
+    }
 
     int stream_idx = 0;
     {
@@ -495,6 +520,12 @@ void GPUStreamPool::fast_d2h(std::vector<void*>& src_list,
         LOG(FATAL) << "src list size is not equal with length list size!!!";
     }
     ScopedCudaDevice device_guard(_gpu_id);
+    if (!device_guard.ok()) {
+        // Refuse to run on an unknown device: the copy would read the wrong
+        // device's memory (and may silently corrupt memory).
+        LOG(FATAL) << "Fail to switch to cuda device " << _gpu_id
+                   << " for a D2H copy";
+    }
 
     int stream_idx = 0;
     {
