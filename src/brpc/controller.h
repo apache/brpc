@@ -344,13 +344,26 @@ public:
     // Device-memory attachment of the request (GDR only). On the client side
     // the caller appends caller-registered device ranges before CallMethod;
     // brpc holds a reference to each range until the NIC finishes reading it.
+    // Ranges appended with append_user_gpu_data_with_meta() carry an optional
+    // deleter that brpc invokes once the last GpuBuf referencing the range is
+    // gone (after the send completion for the WQE covering it, or without
+    // sending anything if the RPC fails earlier); a null deleter marks a
+    // borrowed range that brpc never releases, so the caller must keep it
+    // alive on its own until Done().
     // On the server side (GDR receive path) this holds ALL attachment bytes
-    // (the host attachment first — its length is the wire's attachment_size —
-    // followed by the device attachment), as a borrowed view over brpc's GDR
+    // (the host attachment first, its length is the wire's attachment_size,
+    // then the device attachment), as a borrowed view over brpc's GDR
     // pool blocks, valid only until Done() is called; the service copies the
     // host part back itself when needed (GpuBuf::copy_from_gpu over the
     // first attachment_size bytes). The attachment bytes bypass parsing,
-    // compression and CRC32C.
+    // compression and serialization; with checksum_with_attachment the device
+    // bytes are D2H-copied by brpc and covered by the checksum.
+    // NOTE on lifetime (same contract as the IOBuf attachments): the returned
+    // reference is valid only until the Controller is Reset/destroyed, so do
+    // not store the reference beyond Done(). A COPY of this GpuBuf is safe to
+    // keep (same as IOBuf): it shares the underlying blocks via shared_ptr,
+    // keeping them allocated (and thus their bytes unchanged) until the copy
+    // goes away.
     butil::GpuBuf& request_device_attachment() { return _request_device_attachment; }
     const butil::GpuBuf& request_device_attachment() const { return _request_device_attachment; }
 #endif  // BRPC_WITH_GDR
@@ -525,8 +538,14 @@ public:
     // brpc holds a reference to each range until the NIC finishes reading it.
     // On the client side this is a borrowed view over brpc's GDR pool blocks
     // and is valid only until Done() is called. The device bytes bypass
-    // parsing, compression and CRC32C; checksum_with_attachment only covers
-    // the host attachment above.
+    // parsing, compression and serialization; with checksum_with_attachment
+    // the device bytes are D2H-copied by brpc and covered by the checksum.
+    // NOTE on lifetime (same contract as the IOBuf attachments): the returned
+    // reference is valid only until the Controller is Reset/destroyed, so do
+    // not store the reference beyond Done(). A COPY of this GpuBuf is safe to
+    // keep (same as IOBuf): it shares the underlying blocks via shared_ptr,
+    // keeping them allocated (and thus their bytes unchanged) until the copy
+    // goes away.
     butil::GpuBuf& response_device_attachment() { return _response_device_attachment; }
     const butil::GpuBuf& response_device_attachment() const { return _response_device_attachment; }
 #endif  // BRPC_WITH_GDR

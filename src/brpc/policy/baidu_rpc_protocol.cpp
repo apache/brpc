@@ -849,6 +849,13 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
         // field is negotiated by the frame, not by the connection). Validate
         // both attachment sizes here so that neither path can compute a
         // negative body size.
+        //
+        // Only body_without_attachment_size is used below on the non-GDR
+        // path: there the device attachment is indistinguishable from the
+        // host attachment on the wire, so cutting the body leaves exactly
+        // [host attachment][device attachment] behind and both are handed to
+        // the user as one host attachment. The two sizes are consumed
+        // separately only by the GDR path (MoveAndChecksumAttachmentsGpu).
         int body_without_attachment_size = 0;
         size_t host_attachment_size = 0;
         size_t device_attachment_size = 0;
