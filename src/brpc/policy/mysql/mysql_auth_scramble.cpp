@@ -105,11 +105,18 @@ std::string WrapRsaPublicKeyAsSubjectPublicKeyInfo(const std::string& pkcs1) {
     return spki;
 }
 
+// Upper bound for a PEM-encoded RSA public key.  A MySQL server sends at
+// most an 8192-bit key (well below 2KB in PEM form); anything larger cannot
+// be a usable key, and the blob arrives from an unauthenticated peer, so it
+// must not drive the temporary buffers built while normalizing it.
+const size_t kMaxPublicKeyPemLen = 16 * 1024;
+
 // Parses a PEM-encoded public key.  Both "BEGIN PUBLIC KEY"
 // (SubjectPublicKeyInfo) and "BEGIN RSA PUBLIC KEY" (PKCS#1) are accepted.
-// Returns nullptr when |pem| is not a parseable public key.
+// Returns nullptr when |pem| is empty, oversized or not a parseable public
+// key.
 EVP_PKEY* ReadPublicKeyPem(const butil::StringPiece& pem) {
-    if (pem.empty()) {
+    if (pem.empty() || pem.size() > kMaxPublicKeyPemLen) {
         return nullptr;
     }
     // PEM_read_bio_PUBKEY() does not read the PKCS#1 form on every supported

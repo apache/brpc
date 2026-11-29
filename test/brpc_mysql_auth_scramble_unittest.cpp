@@ -428,6 +428,16 @@ TEST(MysqlCachingSha2RsaTest, BadSaltLengthReturnsEmpty) {
         butil::StringPiece("pw")).empty());
 }
 
+TEST(MysqlCachingSha2RsaTest, OversizedPubKeyReturnsEmpty) {
+    // The key arrives from an unauthenticated peer; anything far larger than
+    // a real RSA public key must be rejected before it is processed.
+    const std::string huge(64 * 1024, 'A');
+    EXPECT_TRUE(CachingSha2PasswordRsaEncrypt(
+        butil::StringPiece(huge),
+        butil::StringPiece(std::string(20, 'A')),
+        butil::StringPiece("pw")).empty());
+}
+
 TEST(MysqlCachingSha2RsaTest, InvalidPubKeyReturnsEmpty) {
     EXPECT_TRUE(CachingSha2PasswordRsaEncrypt(
         butil::StringPiece("not-a-pem-blob"),
@@ -576,6 +586,14 @@ TEST(MysqlServerPublicKeyMatchesTest, Pkcs1PemWithCrlfMatches) {
     }
     EXPECT_TRUE(ServerPublicKeyMatches(
         butil::StringPiece(kTestPubKeyPem), butil::StringPiece(crlf)));
+}
+
+TEST(MysqlServerPublicKeyMatchesTest, OversizedKeyDoesNotMatch) {
+    const std::string huge(64 * 1024, 'A');
+    EXPECT_FALSE(ServerPublicKeyMatches(
+        butil::StringPiece(kTestPubKeyPem), butil::StringPiece(huge)));
+    EXPECT_FALSE(ServerPublicKeyMatches(
+        butil::StringPiece(huge), butil::StringPiece(kTestPubKeyPem)));
 }
 
 TEST(MysqlServerPublicKeyMatchesTest, InvalidKeysDoNotMatch) {
