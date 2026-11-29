@@ -104,7 +104,8 @@ only ever sends the password encrypted under that key:
 | `PlainTcpWithoutPinnedKeyFails` | 0x04 on plain TCP without a pinned key fails before requesting a public key |
 | `PlainTcpWithMismatchedPinnedKeyFails` | a server key that differs from the pinned key is refused, no ciphertext is sent |
 | `PlainTcpWithPinnedKeySucceeds` | the matching pinned key is used, and the server recovers the password from the ciphertext |
-| `SecureTransportSendsCleartextRegardlessOfPin` | the TLS/secure-transport branch still sends the password in the clear, with or without a pin |
+| `PinnedKeyWithTabInParamsSucceeds` | connection params containing a `\t` and the pinned key both survive the auth context unchanged |
+| `SecureTransportSendsCleartextRegardlessOfPin` | the secure-transport branch (an already TLS-wrapped socket) still sends the password in the clear, with or without a pin |
 
 ```sh
 cd test && ./brpc_mysql_full_auth_unittest

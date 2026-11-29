@@ -252,7 +252,12 @@ enum class FullAuthMode {
 // and records what the client sent during the exchange.
 class FakeMysqlServer {
 public:
-    explicit FakeMysqlServer(FullAuthMode mode) : _mode(mode) {}
+    // When |expected_params_command| is not empty the client is expected to
+    // send it as its first command after the authentication OK, and the
+    // server answers it with OK before the first query.
+    explicit FakeMysqlServer(FullAuthMode mode,
+                            const std::string& expected_params_command = std::string())
+        : _mode(mode), _expected_params_command(expected_params_command) {}
 
     ~FakeMysqlServer() {
         Wait();
@@ -303,6 +308,9 @@ public:
     bool password_sent() const { return _password_sent; }
     // The password recovered from the ciphertext, empty when none arrived.
     const std::string& recovered_password() const { return _recovered_password; }
+    // The command packet the client sent for its connection params (the
+    // COM_QUERY byte followed by the SQL), empty when none was expected.
+    const std::string& params_command() const { return _params_command; }
     // Whether the whole exchange (including the query round trip) succeeded.
     bool completed() const { return _completed; }
 
@@ -349,6 +357,12 @@ private:
                 break;
             }
             if (!WritePacket(fd, MakeOkPayload(), seq + 1)) break;
+            if (!_expected_params_command.empty()) {
+                // Connection params are sent as a command right after OK.
+                if (!ReadPacket(fd, &payload, &seq)) break;
+                _params_command = payload;
+                if (!WritePacket(fd, MakeOkPayload(), seq + 1)) break;
+            }
             // The client now sends its first query; answer it so the RPC
             // completes and the connection phase is proven to be over.
             if (!ReadPacket(fd, &payload, &seq)) break;
@@ -359,6 +373,7 @@ private:
     }
 
     const FullAuthMode _mode;
+    const std::string _expected_params_command;
     int _listen_fd = -1;
     int _port = -1;
     std::thread _thread;
@@ -366,12 +381,13 @@ private:
     bool _password_sent = false;
     bool _completed = false;
     std::string _recovered_password;
+    std::string _params_command;
 };
 
 // Runs one RPC over a mysql Channel.  |pinned_pem| empty means no pin.
-void RunClient(int port, const std::string& pinned_pem,
+void RunClient(int port, const std::string& pinned_pem, const std::string& params,
                bool* failed, std::string* error_text) {
-    brpc::policy::MysqlAuthenticator auth("root", kPassword, "");
+    brpc::policy::MysqlAuthenticator auth("root", kPassword, "", params);
     if (!pinned_pem.empty()) {
         auth.set_server_public_key(pinned_pem);
     }
@@ -396,7 +412,7 @@ TEST(MysqlFullAuthTest, PlainTcpWithoutPinnedKeyFails) {
     ASSERT_TRUE(server.Start());
     bool failed = false;
     std::string error_text;
-    RunClient(server.port(), "", &failed, &error_text);
+    RunClient(server.port(), "", "", &failed, &error_text);
     server.Wait();
     EXPECT_TRUE(failed) << "full auth without a pinned key must be refused";
     // The failure must tell the operator how to proceed.
@@ -413,12 +429,31 @@ TEST(MysqlFullAuthTest, PlainTcpWithMismatchedPinnedKeyFails) {
     ASSERT_TRUE(server.Start());
     bool failed = false;
     std::string error_text;
-    RunClient(server.port(), GetServerKey()->public_pem, &failed, &error_text);
+    RunClient(server.port(), GetServerKey()->public_pem, "", &failed, &error_text);
     server.Wait();
     EXPECT_TRUE(failed) << "a server key that differs from the pinned key must be refused";
     EXPECT_NE(std::string::npos, error_text.find("does not match the pinned key")) << error_text;
     EXPECT_TRUE(server.pubkey_requested());
     EXPECT_FALSE(server.password_sent());
+}
+
+// Connection params may contain any byte (a '\t' in particular); the pinned
+// key and the params must both survive the serialization of the auth context
+// unchanged, and the params must reach the server as the SQL they encode.
+TEST(MysqlFullAuthTest, PinnedKeyWithTabInParamsSucceeds) {
+    ASSERT_NE(nullptr, GetServerKey());
+    const std::string params = "charset=utf8&init_command=SET\t@a=1";
+    const std::string expected = "SET NAMES utf8;SET init_command=SET\t@a=1;";
+    FakeMysqlServer server(FullAuthMode::kPinnedKey, expected);
+    ASSERT_TRUE(server.Start());
+    bool failed = true;
+    std::string error_text;
+    RunClient(server.port(), GetServerKey()->public_pem, params, &failed, &error_text);
+    server.Wait();
+    EXPECT_FALSE(failed) << error_text;
+    EXPECT_EQ(kPassword, server.recovered_password());
+    ASSERT_EQ(std::string(1, '\x03') + expected, server.params_command());
+    EXPECT_TRUE(server.completed());
 }
 
 TEST(MysqlFullAuthTest, PlainTcpWithPinnedKeySucceeds) {
@@ -427,7 +462,7 @@ TEST(MysqlFullAuthTest, PlainTcpWithPinnedKeySucceeds) {
     ASSERT_TRUE(server.Start());
     bool failed = true;
     std::string error_text;
-    RunClient(server.port(), GetServerKey()->public_pem, &failed, &error_text);
+    RunClient(server.port(), GetServerKey()->public_pem, "", &failed, &error_text);
     server.Wait();
     EXPECT_FALSE(failed) << error_text;
     EXPECT_TRUE(server.pubkey_requested());

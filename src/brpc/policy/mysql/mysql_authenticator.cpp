@@ -17,7 +17,10 @@
 //
 // Author(s): Yang,Liming <yangliming01@baidu.com>
 
+#include <sstream>
+#include <string>
 #include <vector>
+
 #include "brpc/policy/mysql/mysql_authenticator.h"
 #include "brpc/policy/mysql/mysql_auth_scramble.h"
 #include "brpc/policy/mysql/mysql_command.h"
@@ -34,22 +37,51 @@ namespace policy {
 namespace {
 const butil::StringPiece mysql_native_password("mysql_native_password");
 const butil::StringPiece caching_sha2_password("caching_sha2_password");
-const char* auth_param_delim = "\t";
 
-// Splits a serialized mysql auth string into its '\t'-separated fields.
-void MysqlSplitAuthFields(const butil::StringPiece& raw,
-                          std::vector<butil::StringPiece>* fields) {
+// The serialized authentication context is a sequence of length-prefixed
+// fields ("<decimal length>:<bytes>"), in this order: user, password, schema,
+// collation, connection params and the base64-encoded pinned server public
+// key.  Length prefixes are used instead of a delimiter because a password or
+// a connection parameter may contain any byte (a '\t' in particular).
+const size_t kAuthFieldCount = 6;
+
+void MysqlAppendAuthField(const butil::StringPiece& field, std::string* out) {
+    out->append(std::to_string(field.size()));
+    out->push_back(':');
+    out->append(field.data(), field.size());
+}
+
+// Splits a serialized authentication context into its length-prefixed fields.
+// Returns false when |raw| is malformed or does not have kAuthFieldCount
+// fields.
+bool MysqlSplitAuthFields(const butil::StringPiece& raw,
+                          std::vector<std::string>* fields) {
     fields->clear();
     size_t pos = 0;
-    while (true) {
-        const size_t next = raw.find(auth_param_delim, pos);
-        if (next == butil::StringPiece::npos) {
-            fields->push_back(raw.substr(pos));
-            return;
+    while (pos < raw.size()) {
+        const size_t colon = raw.find(':', pos);
+        if (colon == butil::StringPiece::npos || colon == pos) {
+            return false;
         }
-        fields->push_back(raw.substr(pos, next - pos));
-        pos = next + 1;
+        size_t len = 0;
+        for (size_t p = pos; p < colon; ++p) {
+            const char c = raw[p];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            len = len * 10 + static_cast<size_t>(c - '0');
+            if (len > raw.size()) {  // also rejects an overflowing length
+                return false;
+            }
+        }
+        const size_t start = colon + 1;
+        if (len > raw.size() - start) {
+            return false;
+        }
+        fields->push_back(std::string(raw.data() + start, len));
+        pos = start + len;
     }
+    return fields->size() == kAuthFieldCount;
 }
 
 bool MysqlHandleParams(const butil::StringPiece& params, std::string* param_cmd) {
@@ -85,29 +117,24 @@ bool MysqlHandleParams(const butil::StringPiece& params, std::string* param_cmd)
 }
 };  // namespace
 
-// user + "\t" + password + "\t" + schema + "\t" + collation + "\t" + param
-// + "\t" + base64(pinned server public key)
-//
-// The trailing pinned key is empty when it is not configured.  It is base64
-// encoded so that the PEM (multi-line, but also free of tabs in practice)
-// can never collide with the field delimiter.
+// The pinned key is empty when it is not configured.  It is base64 encoded
+// so that the parsed field is printable and space-free.
 bool MysqlAuthenticator::SerializeToString(std::string* str) const {
-    std::stringstream ss;
-    ss << _user << auth_param_delim;
-    ss << _passwd << auth_param_delim;
-    ss << _schema << auth_param_delim;
-    ss << _collation << auth_param_delim;
     std::string param_cmd;
-    if (MysqlHandleParams(_params, &param_cmd)) {
-        ss << param_cmd;
-    } else {
+    if (!MysqlHandleParams(_params, &param_cmd)) {
         LOG(ERROR) << "handle mysql authentication params failed, ignore it";
         return false;
     }
     std::string encoded_key;
     butil::Base64Encode(_server_public_key, &encoded_key);
-    ss << auth_param_delim << encoded_key;
-    *str = ss.str();
+    std::string out;
+    MysqlAppendAuthField(_user, &out);
+    MysqlAppendAuthField(_passwd, &out);
+    MysqlAppendAuthField(_schema, &out);
+    MysqlAppendAuthField(_collation, &out);
+    MysqlAppendAuthField(param_cmd, &out);
+    MysqlAppendAuthField(encoded_key, &out);
+    *str = out;
     return true;
 }
 
@@ -117,26 +144,21 @@ bool MysqlParseAuthenticator(const butil::StringPiece& raw,
                              std::string* schema,
                              std::string* collation,
                              std::string* server_public_key) {
-    std::vector<butil::StringPiece> fields;
-    MysqlSplitAuthFields(raw, &fields);
     user->clear();
     password->clear();
     schema->clear();
     collation->clear();
     server_public_key->clear();
-    // MysqlAuthenticator::SerializeToString() always writes user, password,
-    // schema, collation and params, so anything shorter is malformed.
-    if (fields.size() < 5) {
-        LOG(ERROR) << "malformed mysql authentication string, expected at least 4 '\\t' "
-                      "delimiters but found " << (fields.size() - 1);
+    std::vector<std::string> fields;
+    if (!MysqlSplitAuthFields(raw, &fields)) {
+        LOG(ERROR) << "malformed mysql authentication string";
         return false;
     }
-    user->assign(fields[0].data(), fields[0].size());
-    password->assign(fields[1].data(), fields[1].size());
-    schema->assign(fields[2].data(), fields[2].size());
-    collation->assign(fields[3].data(), fields[3].size());
-    if (fields.size() >= 6 && !fields[5].empty() &&
-        !butil::Base64Decode(fields[5], server_public_key)) {
+    *user = fields[0];
+    *password = fields[1];
+    *schema = fields[2];
+    *collation = fields[3];
+    if (!fields[5].empty() && !butil::Base64Decode(fields[5], server_public_key)) {
         LOG(ERROR) << "malformed base64 server public key in mysql authentication string";
         return false;
     }
@@ -144,12 +166,13 @@ bool MysqlParseAuthenticator(const butil::StringPiece& raw,
 }
 
 void MysqlParseParams(const butil::StringPiece& raw, std::string* params) {
-    std::vector<butil::StringPiece> fields;
-    MysqlSplitAuthFields(raw, &fields);
     params->clear();
-    if (fields.size() >= 5) {
-        params->assign(fields[4].data(), fields[4].size());
+    std::vector<std::string> fields;
+    if (!MysqlSplitAuthFields(raw, &fields)) {
+        LOG(ERROR) << "malformed mysql authentication string";
+        return;
     }
+    *params = fields[4];
 }
 
 int MysqlPackAuthenticator(const MysqlReply::Auth& auth,
