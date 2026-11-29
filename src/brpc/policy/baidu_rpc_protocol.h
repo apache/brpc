@@ -87,6 +87,12 @@ int MoveAttachmentsToDeviceGpu(MostCommonMessage* msg, size_t host_size,
                                size_t device_size,
                                butil::GpuBuf* device_attachment);
 
+// D2H-copies the whole `src' GpuBuf and appends the bytes to the host IOBuf
+// `out'. Used by the checksum paths only (checksum_with_attachment covers the
+// device attachment too, so its bytes must be readable on host). Returns true
+// on success, false on allocation or copy failure.
+bool CopyGpuBufToIOBuf(const butil::GpuBuf* src, butil::IOBuf* out);
+
 #endif
 }  // namespace policy
 } // namespace brpc

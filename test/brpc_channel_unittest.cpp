@@ -2473,6 +2473,92 @@ TEST(ResponseSocketTest, baidu_response_requires_sending_socket) {
     EXPECT_EQ(0, cntl.ErrorCode());
 }
 
+// A peer that has a device attachment always announces it in
+// device_attachment_size, and the bytes travel inside body_size right after the
+// host attachment. A receiver that is not GDR-capable gets those bytes in host
+// memory like any other byte of the frame, so it must hand BOTH attachments to
+// the user as one host attachment instead of exposing them as device memory.
+TEST(ResponseSocketTest, non_gdr_receiver_folds_device_attachment_into_host) {
+    brpc::Controller cntl;
+    test::EchoResponse res;
+    cntl._response = &res;
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(
+                     cntl.call_id(), nullptr, 2));
+    ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+
+    brpc::SocketId sending_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &sending_id));
+    ASSERT_EQ(0, brpc::Socket::Address(
+                     sending_id, &cntl._current_call.sending_sock));
+
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(cntl.current_id().value);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(7);
+
+    auto make_response = [&meta, &cntl]() {
+        auto* msg = brpc::policy::MostCommonMessage::Get();
+        butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
+        EXPECT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
+        test::EchoResponse response;
+        response.set_message("matched");
+        butil::IOBufAsZeroCopyOutputStream payload_stream(&msg->payload);
+        EXPECT_TRUE(response.SerializeToZeroCopyStream(&payload_stream));
+        // Body is followed by the host attachment and then the device
+        // attachment; both are plain host bytes on this receive path.
+        msg->payload.append("host!");
+        msg->payload.append("device!");
+        cntl._current_call.sending_sock->ReAddress(&msg->_socket);
+        cntl._current_call.sending_sock->PostponeEOF();
+        return msg;
+    };
+
+    brpc::policy::ProcessRpcResponse(make_response());
+    EXPECT_EQ(0, cntl.ErrorCode()) << cntl.ErrorText();
+    EXPECT_EQ("matched", res.message());
+    // Both attachments are exposed as host bytes, in wire order.
+    EXPECT_EQ("host!device!", cntl.response_attachment().to_string());
+}
+
+// A device_attachment_size that does not fit the frame is a protocol
+// violation and must fail the RPC instead of producing a negative body size.
+TEST(ResponseSocketTest, non_gdr_receiver_rejects_oversized_device_attachment) {
+    brpc::Controller cntl;
+    test::EchoResponse res;
+    cntl._response = &res;
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(
+                     cntl.call_id(), nullptr, 2));
+    ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+
+    brpc::SocketId sending_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &sending_id));
+    ASSERT_EQ(0, brpc::Socket::Address(
+                     sending_id, &cntl._current_call.sending_sock));
+
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(cntl.current_id().value);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(1000);
+
+    auto* msg = brpc::policy::MostCommonMessage::Get();
+    butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
+    ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
+    test::EchoResponse response;
+    response.set_message("matched");
+    butil::IOBufAsZeroCopyOutputStream payload_stream(&msg->payload);
+    ASSERT_TRUE(response.SerializeToZeroCopyStream(&payload_stream));
+    msg->payload.append("host!");
+    cntl._current_call.sending_sock->ReAddress(&msg->_socket);
+    cntl._current_call.sending_sock->PostponeEOF();
+
+    brpc::policy::ProcessRpcResponse(msg);
+    EXPECT_EQ(brpc::ERESPONSE, cntl.ErrorCode());
+    EXPECT_TRUE(res.message().empty());
+    EXPECT_TRUE(cntl.response_attachment().empty());
+}
+
 TEST(ResponseSocketTest, real_rpc_responses_match_sending_socket) {
     class EchoService : public test::EchoService {
         void Echo(google::protobuf::RpcController*,

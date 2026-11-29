@@ -107,6 +107,7 @@ public:
         , _iterations(0)
         , _stop(false)
         , _thread_index(thread_index)
+        , _pending(0)
     {
         if (attachment_size > 0) {
 #ifdef BRPC_WITH_GDR
@@ -158,6 +159,13 @@ public:
     }
 
     inline bool IsStop() { return _stop; }
+
+    // Number of requests whose response handler (including re-sends it may
+    // issue) has not fully returned yet. Test() drains this before deleting
+    // the test objects.
+    inline int PendingCount() const {
+        return _pending.load(butil::memory_order_relaxed);
+    }
 
     int Init() {
         brpc::ChannelOptions options;
@@ -231,11 +239,11 @@ public:
         request.set_echo_attachment(_echo_attachment);
         request.set_checksum(FLAGS_checksum);
         if (FLAGS_checksum) {
-            // Ask the server to checksum the request (incl. the host
-            // attachment) and let the client verify the response. Note the
-            // device attachment is NOT covered by checksum_with_attachment
-            // (the CRC is computed on the CPU, which cannot read device
-            // memory).
+            // Ask the server to checksum the request (incl. the attachments)
+            // and let the client verify the response. checksum_with_attachment
+            // covers BOTH the host and the device attachment: the device bytes
+            // are D2H-copied for the CRC computation only (the frame itself
+            // still sends them zero-copy from device memory).
             closure->cntl->set_request_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
             closure->cntl->set_request_checksum_attachment(true);
             closure->cntl->set_response_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
@@ -248,12 +256,13 @@ public:
         // (shallow copy) with `_device_attachment' so each request keeps the
         // range alive until its send completion.
         if (FLAGS_use_gdr && !_device_attachment.empty()) {
-            // The device attachment is not covered by checksum_with_attachment
-            // (the CRC runs on the CPU, which cannot read device memory), so
-            // --consume_on_gpu refills it with a fresh pattern for every
-            // request and verifies the echoed bytes against the copy kept in
-            // `_host_pattern'. The range is registered with the NIC and must
-            // stay put, so the pattern is staged on the host and copied in.
+            // The device attachment IS covered by checksum_with_attachment
+            // (the bytes are D2H-copied for the CRC computation only).
+            // --consume_on_gpu additionally refills the range with a fresh
+            // pattern for every request and verifies the echoed bytes against
+            // the copy kept in `_host_pattern'. The range is registered with
+            // the NIC and must stay put, so the pattern is staged on the host
+            // and copied in.
             //
             // One registered range is shared by all in-flight requests, so a
             // refill can only be matched to its own response when at most one
@@ -286,12 +295,30 @@ public:
 #endif
         g_total_bytes.fetch_add(sent_bytes, butil::memory_order_relaxed);
         closure->test = this;
+        // Count this request as in-flight before issuing it. The response
+        // handler (and every handler of the re-sent request chain it may
+        // start) decrements the counter only when it fully returns, so
+        // Test() can wait for the handlers to drain before deleting this
+        // object.
+        _pending.fetch_add(1, butil::memory_order_relaxed);
         google::protobuf::Closure* done = brpc::NewCallback(&HandleResponse, closure);
         test::PerfTestService_Stub stub(_channel);
         stub.Test(closure->cntl, &request, closure->resp, done);
     }
 
     static void HandleResponse(RespClosure* closure) {
+        // Decrement the in-flight count on every exit of this handler,
+        // including the re-send at the bottom (SendRequest re-increments it
+        // before the request is issued, so the counter never drops to zero
+        // across the re-send transition). This keeps `closure->test' alive:
+        // Test() deletes the test objects only after the counter drains.
+        struct PendingGuard {
+            PerformanceTest* test;
+            ~PendingGuard() {
+                test->_pending.fetch_sub(1, butil::memory_order_relaxed);
+            }
+        } pending_guard{closure->test};
+
         std::unique_ptr<brpc::Controller> cntl_guard(closure->cntl);
         std::unique_ptr<test::PerfTestResponse> response_guard(closure->resp);
         if (closure->cntl->Failed()) {
@@ -475,6 +502,11 @@ private:
     // Index of the thread owning this instance; used to give every thread its
     // own connection_group so that the channels do not share one socket.
     int _thread_index;
+    // Number of requests issued by this test whose response handler has not
+    // fully returned yet (a re-sent request counts as issued again before its
+    // predecessor's handler returns). Maintained by SendRequest/HandleResponse
+    // and drained by Test() before the test objects are deleted.
+    butil::atomic<int> _pending;
 };
 
 static void* DeleteTest(void* arg) {
@@ -521,6 +553,16 @@ void Test(int thread_num, int attachment_size) {
     for (int k = 0; k < thread_num; ++k) {
         while (!tests[k]->IsStop()) {
             bthread_usleep(10000);
+        }
+    }
+    // Wait for the in-flight response handlers (and the re-sends they issue)
+    // to drain before touching the statistics and deleting the test objects.
+    // A handler may still be running for a request whose response arrived
+    // after the worker set _stop; deleting its test object underneath it is
+    // a use-after-free (seen as a core dump in FillPattern/SendRequest).
+    for (int k = 0; k < thread_num; ++k) {
+        while (tests[k]->PendingCount() != 0) {
+            bthread_usleep(1000);
         }
     }
     uint64_t end_time = butil::cpuwide_time_us();

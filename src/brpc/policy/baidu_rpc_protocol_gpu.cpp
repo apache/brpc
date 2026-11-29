@@ -463,7 +463,38 @@ int MoveAttachmentsToDeviceGpu(MostCommonMessage* msg, size_t host_size,
     return 0;
 }
 
+
+// D2H-copies the whole `src' GpuBuf and appends the bytes to the host IOBuf
+// `out' (one contiguous buffer released with the IOBuf). Used by the checksum
+// paths only: with checksum_with_attachment the checksum covers the body plus
+// BOTH attachments (host part first, device part second), and the device
+// bytes must be readable on host for that. Returns true on success, false on
+// allocation or copy failure (nothing is appended in that case).
+bool CopyGpuBufToIOBuf(const butil::GpuBuf* src, butil::IOBuf* out) {
+    if (src == nullptr || src->empty()) {
+        return true;
+    }
+    const size_t n = src->size();
+    // The CPU pool blocks are small and fixed-size; the device attachment is
+    // typically much larger, so allocate from the heap.
+    void* host = malloc(n);
+    if (host == nullptr) {
+        LOG(ERROR) << "CopyGpuBufToIOBuf: fail to malloc " << n << " bytes";
+        return false;
+    }
+    if (src->copy_from_gpu(host, n) != n) {
+        LOG(ERROR) << "CopyGpuBufToIOBuf: fail to D2H " << n << " bytes";
+        free(host);
+        return false;
+    }
+    if (out->append_user_data(host, n, [](void* p) { free(p); }) != 0) {
+        free(host);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace policy
-} // namespace brpc
+}  // namespace brpc
 
 #endif

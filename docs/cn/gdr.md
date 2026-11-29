@@ -118,7 +118,9 @@ GDR连接上的GPU请求会被直接跳过采样（打印WARNING日志），不�
 4. GDR是单端功能，只影响本端接收：服务端打开后，该端口上收到的数据直接落入服务端显存池块；
 客户端打开后，收到的响应数据同样直接落入客户端显存池块。两端可以各自独立打开，也可以同时打开，
 未打开的一端收包走普通内存，数据仍然正确（由接收方走普通RDMA收到内存）。
-5. device attachment不参与CRC32C校验（checksum_with_attachment只覆盖host attachment）。
+5. device attachment参与CRC32C校验（checksum_with_attachment覆盖host attachment和device attachment，
+   顺序为先host后device）。计算/校验CRC时device字节会被D2H拷贝到host内存（仅为校验，帧本身仍零拷贝发送），
+   因此开启checksum后GDR的性能收益会下降，这是预期行为。
 6. 发送device attachment要求**本端连接**是GDR连接（本端`SOCKET_MODE_GDR`），与对端是否打开GDR无关；
    在非GDR连接上调用`Socket::Write`携带device字节时，该请求以ENOSYS失败。
    另外注意：连接刚建立、RDMA握手尚未完成时，带device attachment的首个请求也会以ENOSYS失败

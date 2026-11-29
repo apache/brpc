@@ -104,7 +104,7 @@ GDR does not support rpc dump yet. rpc dump samples requests to disk, but the un
 
 GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver gets it into host memory over plain RDMA).
 
-The device attachment is not covered by CRC32C (checksum_with_attachment only covers the host attachment).
+The device attachment IS covered by CRC32C (checksum_with_attachment covers both the host attachment and the device attachment, host part first). Computing/verifying the CRC D2H-copies the device bytes into host memory (for the checksum only; the frame itself is still sent zero-copy), so enabling the checksum reduces the GDR performance gain — this is expected.
 
 Sending a device attachment requires that THIS end's connection is a GDR connection (this end uses `SOCKET_MODE_GDR`); it is unrelated to whether the peer enabled GDR. Calling `Socket::Write` with device bytes on a non-GDR connection fails the request with ENOSYS.
 Note also that the first request carrying a device attachment on a freshly established connection (RDMA handshake not yet finished) also fails with ENOSYS: during the handshake the data must go over TCP, which cannot read device addresses. The handshake typically completes within milliseconds; enable retries (`ChannelOptions.max_retry`, default 3) so the request is automatically resent once the handshake is done.
