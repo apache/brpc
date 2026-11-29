@@ -331,18 +331,30 @@ TEST_F(CRC, Arm64PmullStripeBoundaries) {
   }
   ASSERT_TRUE(IsArm64PmullSelectedForTest());
 
-  // Includes 194..200 and 1010..1016 so misaligned offsets (1..7) land
-  // directly on post-alignment 192B and 1008B stripe boundaries.
-  const size_t lengths[] = {
-      0,    1,    7,    8,    15,   31,   63,   64,   65,   191,  192,  193,
-      194,  198,  199,  200,  335,  336,  337,  383,  384,  385,  1007, 1008,
-      1009, 1010, 1014, 1015, 1016, 1199, 1200, 1201, 2015, 2016, 2017};
+  // Cover short/stripe lengths plus the full contiguous [B - 1, B + 8] window
+  // around every PMULL block threshold B so every misalignment (addr % 8 in
+  // 0..7, consuming 0..7 preamble bytes) hits remaining == B - 1, B, and B + 1.
+  std::vector<size_t> lengths = {0, 1, 7, 8, 15, 31, 63, 64, 65, 335, 336, 337};
+  const size_t block_thresholds[] = {192, 384, 1008, 1200, 2016};
+  for (size_t ti = 0;
+       ti < sizeof(block_thresholds) / sizeof(block_thresholds[0]); ++ti) {
+    const size_t threshold = block_thresholds[ti];
+    for (size_t delta = 0; delta <= 9; ++delta) {
+      lengths.push_back(threshold - 1 + delta);
+    }
+  }
+  size_t max_len = 0;
+  for (size_t li = 0; li < lengths.size(); ++li) {
+    if (lengths[li] > max_len) {
+      max_len = lengths[li];
+    }
+  }
   const uint32_t seeds[] = {0U, 0x9e3779b9U, 0xffffffffU};
-  std::vector<char> storage(2017 + 16);
+  std::vector<char> storage(max_len + 16);
   for (size_t i = 0; i < storage.size(); ++i) {
     storage[i] = static_cast<char>(((i * 131) + 17) & 0xff);
   }
-  for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); ++li) {
+  for (size_t li = 0; li < lengths.size(); ++li) {
     const size_t len = lengths[li];
     for (size_t align = 0; align < 16; ++align) {
       const char* base = storage.data() + align;
