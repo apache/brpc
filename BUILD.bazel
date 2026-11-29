@@ -297,6 +297,7 @@ BUTIL_SRCS = [
     "src/butil/single_iobuf.cpp",
     "src/butil/iobuf_profiler.cpp",
     "src/butil/gpu/gpu_block_pool.cpp",
+    "src/butil/gpu/gpu_buf.cpp",
     "src/butil/binary_printer.cpp",
     "src/butil/recordio.cc",
     "src/butil/popen.cpp",

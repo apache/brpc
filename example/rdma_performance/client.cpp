@@ -285,10 +285,10 @@ public:
             closure->cntl->request_device_attachment() = _device_attachment;
         }
 #endif
-        // Count the request bytes actually sent. The device attachment is
-        // moved out of the controller on a successful Write (its GpuBuf is
-        // transferred to the endpoint), so it cannot be measured in
-        // HandleResponse; count here before the call instead.
+        // Count the request bytes actually sent. The device attachment
+        // stays valid in the controller across Write (the endpoint keeps the
+        // blocks alive via shared_ptr), but it is cleared when the controller
+        // is reset, so count it here before the call.
         size_t sent_bytes = closure->cntl->request_attachment().size();
 #if BRPC_WITH_GDR
         sent_bytes += closure->cntl->request_device_attachment().size();

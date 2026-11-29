@@ -552,8 +552,8 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
         }
 #if BRPC_WITH_GDR
         // The device attachment travels outside `res_buf'; the socket layer
-        // moves its GpuBuf out on success and fails the response with ENOSYS
-        // when the connection cannot send device bytes.
+        // takes a shallow copy of its GpuBuf on success and fails the
+        // response with ENOSYS when the connection cannot send device bytes.
         if (!cntl->response_device_attachment().empty()) {
             if (sock->Write(&res_buf,
                             &cntl->response_device_attachment(),
