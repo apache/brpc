@@ -62,6 +62,13 @@ bool IsBigEndianArm64() {
 #endif
 }
 
+#if defined(__aarch64__)
+bool IsRuntimeBigEndian() {
+  const uint32_t probe = 0x01020304U;
+  return reinterpret_cast<const uint8_t*>(&probe)[0] == 0x01U;
+}
+#endif
+
 uint32_t ReferenceExtend(uint32_t init_crc, const char* data, size_t n) {
   uint32_t c = init_crc ^ 0xffffffffU;
   const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
@@ -165,6 +172,28 @@ TEST_F(CRC, ChunkIndependence) {
       ASSERT_EQ(expected, chained) << "len=" << len << " step=" << step;
     }
   }
+}
+
+TEST_F(CRC, BigEndianArm64LegacyCompatibility) {
+#if !defined(__aarch64__)
+  GTEST_SKIP() << "Real big-endian ARM64 legacy compatibility test";
+#else
+  if (!IsBigEndianArm64() || !IsRuntimeBigEndian()) {
+    GTEST_SKIP() << "Real big-endian ARM64 legacy compatibility test";
+  }
+  EXPECT_FALSE(IsFastCrc32Supported());
+  EXPECT_FALSE(IsArm64PmullSelectedForTest());
+
+  // 16-byte-aligned vector from merge base: on real big-endian ARM64 where
+  // build_config.h sets ARCH_CPU_LITTLE_ENDIAN=1, DecodeFixed32 loads the
+  // first 4 bytes as 0x0a060000 and the next 4 bytes as 0x00000000, yielding
+  // 0x5014f1f7U (versus 0x298dd05fU for standard little-endian CRC32C).
+  alignas(16) const unsigned char data[8] = {
+      0x0a, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  ASSERT_EQ(0x5014f1f7U,
+            Extend(0, reinterpret_cast<const char*>(data), sizeof(data)));
+#endif
 }
 
 TEST_F(CRC, Mask) {
@@ -302,10 +331,12 @@ TEST_F(CRC, Arm64PmullStripeBoundaries) {
   }
   ASSERT_TRUE(IsArm64PmullSelectedForTest());
 
-  const size_t lengths[] = {0,    1,    7,    8,    15,   31,   63,
-                            64,   65,   191,  192,  193,  335,  336,
-                            337,  383,  384,  385,  1007, 1008, 1009,
-                            1199, 1200, 1201, 2015, 2016, 2017};
+  // Includes 194..200 and 1010..1016 so misaligned offsets (1..7) land
+  // directly on post-alignment 192B and 1008B stripe boundaries.
+  const size_t lengths[] = {
+      0,    1,    7,    8,    15,   31,   63,   64,   65,   191,  192,  193,
+      194,  198,  199,  200,  335,  336,  337,  383,  384,  385,  1007, 1008,
+      1009, 1010, 1014, 1015, 1016, 1199, 1200, 1201, 2015, 2016, 2017};
   const uint32_t seeds[] = {0U, 0x9e3779b9U, 0xffffffffU};
   std::vector<char> storage(2017 + 16);
   for (size_t i = 0; i < storage.size(); ++i) {
