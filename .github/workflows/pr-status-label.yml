@@ -1,0 +1,76 @@
+# Trusted default-branch code only; never checks out PR code. Uses GITHUB_TOKEN.
+name: PR status label
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, closed]
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows:
+      - PR review signal
+      - Build and Test on Linux
+      - Build on Macos
+      - FlatBuffers ON
+      - License Check
+      - PR workflow checks
+    types: [completed]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number; leave empty for a rotating batch of up to 20 open PRs'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      numbers: ${{ steps.prs.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        id: prs
+        with:
+          script: |
+            const { collect } = require('./.github/scripts/pr-status-label.cjs');
+            core.setOutput('numbers', JSON.stringify(await collect({ github, context })));
+
+  sync:
+    needs: collect
+    if: needs.collect.outputs.numbers != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        number: ${{ fromJSON(needs.collect.outputs.numbers) }}
+    concurrency:
+      group: pr-status-label-${{ matrix.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ matrix.number }}
+        with:
+          script: |
+            const { sync } = require('./.github/scripts/pr-status-label.cjs');
+            await sync({ github, context, core, number: Number(process.env.PR_NUMBER) });

@@ -1,0 +1,132 @@
+---
+name: pr-workflow
+description: Decide or explain the next-action workflow label of an apache/brpc pull request, or hand off a completed review. Use with any reviewer or AI service; it does not launch an AI review or authorize repository writes.
+license: Apache-2.0
+---
+
+# PR workflow labels
+
+Reference proposal: <https://github.com/apache/brpc/discussions/3719>.
+The status meanings and handoffs apply to other Git hosting systems too. GitHub
+Actions is an adapter for observable events, not the source of review decisions.
+
+## States
+
+- `status/ready-for-review`: new or revised work awaiting an arranged review.
+- `status/review-in-progress`: a human has started or an AI service has accepted
+  the review, including an accepted task waiting to run. A request alone is not
+  acceptance.
+- `status/awaiting-author`: review requires author changes or clarification.
+- `status/awaiting-maintainer`: a maintainer decision, verification, or approval
+  is needed, including evaluation of an author's answer or disputed AI finding.
+- `status/ready-to-merge`: a maintainer has accepted the current head, required
+  approvals and checks pass now, and no blocking feedback remains.
+- `status/blocked`: an external dependency prevents progress. The PR states the
+  reason and the condition that unblocks it.
+
+At most one status label applies. Draft/WIP and closed or merged changes have
+none. Labels identify the next action, not ownership; independent reviews of
+any scope are welcome and need no extra participation report.
+
+## Review and handoff
+
+1. Read the current head, lifecycle, labels, checks, reviews, review threads and
+   relevant author replies. A review summary alone may omit outstanding feedback.
+2. New work starts ready for review. Once a reviewer or service takes the task,
+   it can enter in progress. Starting a tool that was rejected is not acceptance.
+3. Finish the review through the ordinary review mechanism. Required author
+   changes go to awaiting author; otherwise hand off to awaiting maintainer.
+   Distinguish blocking findings from suggestions. Another positive review does
+   not resolve existing blocking feedback.
+4. An author reply requests verification, not automatic acceptance. A prepared
+   code revision can return to ready for review; clarification can return directly
+   to awaiting maintainer. A push alone does not answer the feedback.
+5. Maintainers decide whether to request changes, arrange more review, or accept
+   the current head and mark ready to merge. Passing CI or a COMMENT review alone
+   does not supply that decision. Never merge merely because the label is set.
+
+AI findings are advisory: authors can respond with code or an explanation;
+maintainers settle disagreements. No author needs an AI subscription. Use an
+available review service or local agent, or review directly. This skill requires
+no particular model, shared personal token, AW installation, or `/triage` command.
+
+## Decide the pending action
+
+Apply these distinctions:
+
+- Draft/closed/merged: no status label.
+- Concrete external blocker: blocked. Normal CI execution is not a blocker.
+- Unanswered blocking feedback: awaiting author.
+- A reply that needs evaluation, a disputed finding, or failed/cancelled review:
+  awaiting maintainer. An in-progress label must not conceal an abandoned task.
+- An accepted review still handling the current handoff: review in progress.
+- Explicit maintainer acceptance of the current head with merge requirements
+  satisfied now: ready to merge.
+- Completed review awaiting a decision: awaiting maintainer.
+- No review taken up for the new or revised work: ready for review.
+
+Keep the state when the pending action has not changed. An optional parallel
+review does not delay an otherwise completed handoff. If facts do not establish
+whether feedback was answered or accepted, leave that judgment to a maintainer;
+do not infer approval from words such as "LGTM" in an unrelated comment.
+
+## Using GitHub
+
+For example, read the basic facts with:
+
+```bash
+gh pr view <number> --repo apache/brpc --json \
+  number,title,isDraft,state,labels,headRefOid,reviewDecision,reviews,statusCheckRollup
+gh pr checks <number> --repo apache/brpc
+```
+
+Read review threads and author replies as needed, rather than treating an old
+review or unresolved disagreement as a fresh clean review. Report the current
+state, proposed state, and the deciding facts. Apply a label only when authorized
+by the user or by the explicitly invoked review workflow. Without label access,
+report the handoff for a maintainer; do not obtain a different credential.
+
+Immediately before writing, re-read the head, lifecycle and status labels. If
+another action changed them, discard the old decision. Required merge conditions
+must also still hold when marking ready to merge.
+
+```bash
+gh pr edit <number> --repo apache/brpc \
+  --remove-label status/<old> --add-label status/<new>
+gh pr view <number> --repo apache/brpc --json labels,headRefOid,state,isDraft
+```
+
+Omit removal or addition when that state is absent. The label APIs do not offer
+compare-and-swap; do not overwrite a concurrent handoff or claim atomicity.
+For blocked, include the dependency and unblock condition in a short comment.
+
+The ordinary Action records the head when a maintainer sets ready-to-merge using
+the GitHub UI or their normal CLI credentials. A separate automation using
+`GITHUB_TOKEN` does not trigger that event: it must record the verified full head
+as `<!-- pr-status-label:ready-to-merge sha=<40-character SHA> -->` before setting
+the label. Only the workflow bot's exact record is trusted. A new head invalidates
+readiness for the old head regardless of commit creation time.
+
+## Automatic synchronization boundary
+
+`.github/workflows/pr-status-label.yml` uses only `GITHUB_TOKEN` and rules:
+
+- PR lifecycle events maintain the initial state and remove stale readiness.
+- Review notifications re-read the current review. A maintainer's formal changes
+  request can route to author; COMMENT reviews, outside reviewers' requests and
+  approvals route to maintainer for interpretation. An approval never grants
+  ready-to-merge automatically.
+- Author conversation replies while awaiting author route to maintainer for
+  verification. Neither comment prose nor a push is interpreted as acceptance.
+- CI completion checks whether an existing ready-to-merge state still satisfies
+  GitHub's merge requirements. Optional failures do not become blocking findings.
+- Every half hour, and on manual dispatch, a rotating batch of at most 20 open
+  PRs is checked for lifecycle cleanup, missing/conflicting states and stale
+  readiness. Explicit handoffs are preserved; unchanged PRs receive no comment.
+
+Fork review events use a read-only notification workflow and a default-branch
+receiver; no PR code or artifacts are executed with a write token. Services that
+publish reviews using `GITHUB_TOKEN` do not generate downstream events and must
+perform their authorized handoff themselves. Semantic review, AI scheduling,
+review-service timeout detection, approval and merging stay with reviewers and
+maintainers, not this Action. There is no per-PR AI triage command or LLM scan.

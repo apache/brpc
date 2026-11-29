@@ -1,0 +1,26 @@
+name: PR workflow checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/pr-status-label*.cjs'
+      - '.github/workflows/pr-*.yml'
+      - '.github/skills/pr-workflow/**'
+  push:
+    branches: [master]
+    paths:
+      - '.github/scripts/pr-status-label*.cjs'
+      - '.github/workflows/pr-*.yml'
+      - '.github/skills/pr-workflow/**'
+
+permissions:
+  contents: read
+
+jobs:
+  handoffs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: node --test .github/scripts/pr-status-label.test.cjs

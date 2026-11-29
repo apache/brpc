@@ -1,0 +1,18 @@
+# Fork review events have a read-only token. Only event identity is forwarded;
+# PR status label re-reads the actual review through the API before acting.
+# No artifact, PR content, or PR code is trusted.
+name: PR review signal
+run-name: 'PR review signal #${{ github.event.pull_request.number }} review #${{ github.event.review.id }}'
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Review activity received; status synchronization re-reads the review.'
