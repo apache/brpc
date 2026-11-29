@@ -177,3 +177,24 @@ Configurable parameters:
 gdr_block_size_kb: The block size (in KB) used when transferring data via GDR. Default is 512. After subtracting the 32-byte iobuf block header it must be no smaller than the 1024-byte minimum block size required by the handshake (i.e. at least 2 KB), otherwise initialization fails.
 
 max_gdr_regions: The maximum number of regions used by the GDR GPU memory pool. Default is 32, and each region is 1 GB (so the pool is capped at 32 GB). A separate fixed 32 MB pinned host pool (with 512-byte blocks) is used for the small D2H copies of header/meta during parsing and is not affected by either parameter.
+
+Four combinations of client and server
+
+The client and the server may enable GDR independently (both require RDMA). All four combinations work, with the following semantics:
+
+| Mode | Client | Server | Sending capability | Receiving behavior |
+|---|---|---|---|---|
+| 1 | RDMA | RDMA | host attachment only on both ends | host attachment (same as with GDR disabled) |
+| 2 | RDMA+GDR | RDMA | client may send host+device attachment; server host only | server receives host+device bytes merged into its host attachment; client receives everything into its device attachment |
+| 3 | RDMA | RDMA+GDR | client host only; server may send host+device attachment | client receives host+device bytes merged into its host attachment; server receives everything into its device attachment |
+| 4 | RDMA+GDR | RDMA+GDR | host+device attachment on both ends | both ends receive host+device bytes into their device attachment |
+
+In short: **whether an end may send device attachment is decided by that end's own GDR setting; where received bytes land is decided by the receiving end's own GDR setting.** No negotiation with the peer is needed. `example/rdma_performance/run_server.sh` and `run_client.sh` are complete benchmark scripts covering all four modes (including echo, checksum, and consume-on-GPU scenarios) and can be used as a reference:
+
+```bash
+cd example/rdma_performance
+sh run_server.sh  # start one server (the script holds both GDR on/off configs, switch via comments)
+sh run_client.sh  # run the TCP/RDMA/GDR, 1/8-thread, echo, checksum, consume-on-GPU rounds
+```
+
+Note that machine-specific parameters in the scripts (`--rdma_device`, `--gpu_index`, the port, LD_LIBRARY_PATH) must be adapted to your environment. On non-GDR ends consider `--rdma_recv_block_type=huge` and enlarging `--rdma_memory_pool_max_regions` as needed (with large attachments the default 3 GB host pool limit may be exhausted, which disconnects the connections).

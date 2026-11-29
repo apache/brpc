@@ -192,3 +192,28 @@ cntl->response_device_attachment() = cntl->request_device_attachment();
 * max_gdr_regions: gdr显存池所使用Region的最大个数，默认为32，每个Region大小为1GB（即显存池上限32GB）。
   另有一个固定32MB的pinned host内存池（block固定为512B），用于接收侧解析header/meta的小块D2H回拷，
   不受上面两个参数影响。
+
+# 四种组合模式
+
+client端与server端可独立选择是否开启GDR（都要求开启RDMA），四种组合全部可用，收发语义如下：
+
+| 模式 | client | server | 发送能力 | 接收行为 |
+|---|---|---|---|---|
+| 1 | RDMA | RDMA | 双方仅host attachment | host attachment（与不开启GDR时一致） |
+| 2 | RDMA+GDR | RDMA | client可发host+device attachment；server仅host attachment | server收到的host+device字节合并进host attachment；client收到的全部进device attachment |
+| 3 | RDMA | RDMA+GDR | client仅host attachment；server可发host+device attachment | client收到的host+device字节合并进host attachment；server收到的全部进device attachment |
+| 4 | RDMA+GDR | RDMA+GDR | 双方均可发host+device attachment | 双方收到的host+device字节全部进本端device attachment |
+
+即：**发送能力由发送端自身是否开启GDR决定；接收行为由接收端自身是否开启GDR决定**，与对端配置无关，
+无需任何协商。`example/rdma_performance/run_server.sh`与`run_client.sh`是覆盖以上四种模式
+（含回显、checksum、GPU上消费等场景）的完整压测脚本，可直接参考使用：
+
+```bash
+cd example/rdma_performance
+sh run_server.sh  # 二选一启动server（脚本内含开/关GDR两种配置，注释切换）
+sh run_client.sh  # 依次跑TCP/RDMA/GDR、1/8线程、回显、checksum、GPU消费各轮压测
+```
+
+注意脚本中的机器相关参数（`--rdma_device`、`--gpu_index`、端口、LD_LIBRARY_PATH）需按实际环境修改；
+非GDR端建议配置`--rdma_recv_block_type=huge`并按需调大`--rdma_memory_pool_max_regions`（大attachment压测时
+host内存池默认上限3GB可能不足，耗尽会导致连接断开）。
