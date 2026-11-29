@@ -67,7 +67,6 @@ DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_disable_bthread);
-DECLARE_bool(rdma_use_srq);
 
 extern const size_t RESERVED_WR_NUM = 3;
 // Inline size asked for at QP creation, and on Mellanox/NVIDIA NICs the
@@ -1075,7 +1074,7 @@ void RqConnection::Debug(std::ostream& os, butil::StringPiece connector) const {
 
 int RqConnection::GlobalInitialize() {
     g_rdma_resource_mutex = new bthread::Mutex;
-    for (int i = 0; !FLAGS_rdma_use_srq && i < FLAGS_rdma_prepared_qp_cnt; ++i) {
+    for (int i = 0; i < FLAGS_rdma_prepared_qp_cnt; ++i) {
         RdmaResource* res = AllocateQpCq(FLAGS_rdma_prepared_qp_size,
                                          FLAGS_rdma_prepared_qp_size);
         if (!res) {

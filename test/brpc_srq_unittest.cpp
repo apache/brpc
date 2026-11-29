@@ -45,6 +45,7 @@ DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 namespace rdma {
 DECLARE_bool(rdma_trace_verbose);
+DECLARE_bool(rdma_connect_srq);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_client_handshake_version);
 DECLARE_bool(rdma_recv_zerocopy);
@@ -55,6 +56,8 @@ DECLARE_int32(rdma_srq_pool_blocks);
 DECLARE_int32(rdma_srq_pool_grow_blocks);
 DECLARE_int32(rdma_srq_tx_cq_size);
 DECLARE_int32(rdma_srq_control_reserve);
+extern int (*IbvQueryDevice)(ibv_context*, ibv_device_attr*);
+extern ibv_srq* (*IbvCreateSrq)(ibv_pd*, ibv_srq_init_attr*);
 extern int (*IbvPostSrqSend)(ibv_qp*, ibv_send_wr*, ibv_send_wr**);
 extern int (*IbvPostSrqRecv)(ibv_srq*, ibv_recv_wr*, ibv_recv_wr**);
 extern int (*IbvPollSrqCq)(ibv_cq*, int, ibv_wc*);
@@ -65,8 +68,6 @@ extern butil::atomic<void (*)(bool)> SrqFailureHookForTest;
 extern butil::atomic<void (*)(SrqWorker*)> SrqWorkerKickHookForTest;
 extern std::shared_ptr<SrqWorker> CreateSrqWorkerForTest();
 extern bool SrqWorkerIdleForTest(const SrqWorker* worker);
-extern int (*IbvQueryDevice)(ibv_context*, ibv_device_attr*);
-extern bool ValidateSrqDevice(ibv_context*);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 extern int (*IbvDestroyQp)(ibv_qp*);
 extern int (*IbvDestroySrq)(ibv_srq*);
@@ -119,92 +120,77 @@ static int64_t SrqCounter(const std::shared_ptr<rdma::SrqConnection>& connection
 
 TEST(RdmaSrqOptionsTest, requires_event_mode_and_valid_worker_count) {
     GFLAGS_NAMESPACE::FlagSaver flags;
-    rdma::FLAGS_rdma_use_srq = true;
-    rdma::FLAGS_rdma_use_polling = true;
-    EXPECT_FALSE(rdma::ValidateSrqOptions());
-    errno = 0;
-    EXPECT_EQ(-1, rdma::RdmaEndpoint::GlobalInitialize());
-    EXPECT_EQ(EINVAL, errno);
+    for (bool prefer_srq : {false, true}) {
+        rdma::FLAGS_rdma_connect_srq = prefer_srq;
+        rdma::FLAGS_rdma_srq_workers = 1;
+        rdma::FLAGS_rdma_use_polling = true;
+        EXPECT_FALSE(rdma::ValidateSrqOptions());
 
-    rdma::FLAGS_rdma_use_polling = false;
-    rdma::FLAGS_rdma_poller_num = 0;
-    rdma::FLAGS_rdma_srq_workers = 1;
-    EXPECT_TRUE(rdma::ValidateSrqOptions());
-    rdma::FLAGS_rdma_srq_workers = 0;
-    EXPECT_FALSE(rdma::ValidateSrqOptions());
-
-    // Private RQ ignores SRQ-specific options.
-    rdma::FLAGS_rdma_use_srq = false;
-    rdma::FLAGS_rdma_use_polling = true;
-    EXPECT_TRUE(rdma::ValidateSrqOptions());
+        rdma::FLAGS_rdma_use_polling = false;
+        rdma::FLAGS_rdma_poller_num = 0;
+        EXPECT_TRUE(rdma::ValidateSrqOptions());
+        rdma::FLAGS_rdma_srq_workers = 0;
+        EXPECT_FALSE(rdma::ValidateSrqOptions());
+    }
 }
-
-namespace {
-ibv_device_attr g_srq_device_attr;
-int QuerySrqTestDevice(ibv_context*, ibv_device_attr* attr) {
-    *attr = g_srq_device_attr;
-    return 0;
-}
-}  // namespace
 
 class RdmaSrqDeviceTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        _query_device = rdma::IbvQueryDevice;
-        rdma::IbvQueryDevice = QuerySrqTestDevice;
-        g_srq_device_attr = {};
-        g_srq_device_attr.max_srq = 1;
-        g_srq_device_attr.max_srq_sge = 1;
-        g_srq_device_attr.max_srq_wr = 32;
-        g_srq_device_attr.max_cqe = 128;
+        _attr.max_srq = 1;
+        _attr.max_srq_sge = 1;
+        _attr.max_srq_wr = 32;
+        _attr.max_cqe = 128;
+        _attr.max_qp_wr = 64;
+        rdma::FLAGS_rdma_srq_sq_size = 64;
         rdma::FLAGS_rdma_srq_depth = 32;
         rdma::FLAGS_rdma_srq_tx_cq_size = 128;
-        _context.device = &_device;
     }
 
-    void TearDown() override { rdma::IbvQueryDevice = _query_device; }
     GFLAGS_NAMESPACE::FlagSaver _flags;
-    decltype(rdma::IbvQueryDevice) _query_device = nullptr;
-    ibv_device _device = {};
-    ibv_context _context = {};
+    ibv_device_attr _attr = {};
 };
 
-TEST_F(RdmaSrqDeviceTest, accepts_capabilities_independent_of_vendor_and_name) {
+TEST_F(RdmaSrqDeviceTest, accepts_capabilities_independent_of_vendor) {
     for (uint32_t vendor : {0u, 0x02c9u, 0x8086u}) {
-        g_srq_device_attr.vendor_id = vendor;
-        for (const char* name : {"mlx5_0", "rdma_0", "renamed_device"}) {
-            SCOPED_TRACE(name);
-            snprintf(_device.name, sizeof(_device.name), "%s", name);
-            EXPECT_TRUE(rdma::ValidateSrqDevice(&_context));
-        }
+        _attr.vendor_id = vendor;
+        EXPECT_TRUE(rdma::ValidateSrqDevice(_attr));
     }
 }
 
 TEST_F(RdmaSrqDeviceTest, rejects_missing_srq_or_receive_sge_support) {
-    g_srq_device_attr.max_srq = 0;
-    EXPECT_FALSE(rdma::ValidateSrqDevice(&_context));
+    _attr.max_srq = 0;
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
     EXPECT_EQ(ENOTSUP, errno);
-    g_srq_device_attr.max_srq = 1;
-    g_srq_device_attr.max_srq_sge = 0;
-    EXPECT_FALSE(rdma::ValidateSrqDevice(&_context));
+    _attr.max_srq = 1;
+    _attr.max_srq_sge = 0;
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
     EXPECT_EQ(ENOTSUP, errno);
 }
 
 TEST_F(RdmaSrqDeviceTest, rejects_depths_exceeding_device_limits) {
-    g_srq_device_attr.max_srq_wr = 31;
-    EXPECT_FALSE(rdma::ValidateSrqDevice(&_context));
+    _attr.max_srq_wr = 31;
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
     EXPECT_EQ(EINVAL, errno);
-    g_srq_device_attr.max_srq_wr = 32;
-    g_srq_device_attr.max_cqe = 127;
-    EXPECT_FALSE(rdma::ValidateSrqDevice(&_context));
+    _attr.max_srq_wr = 32;
+    _attr.max_cqe = 127;
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
     EXPECT_EQ(EINVAL, errno);
-    g_srq_device_attr.max_cqe = 128;
-    g_srq_device_attr.max_srq_wr = 129;
+    _attr.max_cqe = 128;
+    _attr.max_srq_wr = 129;
     rdma::FLAGS_rdma_srq_depth = 129;
-    EXPECT_FALSE(rdma::ValidateSrqDevice(&_context));
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
     EXPECT_EQ(EINVAL, errno);
     rdma::FLAGS_rdma_srq_depth = 128;
-    EXPECT_TRUE(rdma::ValidateSrqDevice(&_context));
+    EXPECT_TRUE(rdma::ValidateSrqDevice(_attr));
+}
+
+TEST_F(RdmaSrqDeviceTest, checks_send_queue_depth_against_qp_limit) {
+    rdma::FLAGS_rdma_srq_sq_size = 65;
+    EXPECT_FALSE(rdma::ValidateSrqDevice(_attr));
+    EXPECT_EQ(EINVAL, errno);
+    rdma::FLAGS_rdma_srq_sq_size = 64;
+    EXPECT_TRUE(rdma::ValidateSrqDevice(_attr));
 }
 
 // These synchronization tests run in ordinary CI without a device, QP, server
@@ -257,7 +243,7 @@ protected:
         rdma::StopAllSrqWorkers();
         ASSERT_TRUE(WaitUntil([] { return rdma::SrqReceivePool::LivePools() == 0; }));
         _flags = std::make_unique<GFLAGS_NAMESPACE::FlagSaver>();
-        rdma::FLAGS_rdma_use_srq = true;
+        rdma::FLAGS_rdma_connect_srq = true;
         rdma::FLAGS_rdma_client_handshake_version = 3;
         rdma::FLAGS_rdma_srq_workers = 1;
         rdma::FLAGS_rdma_srq_depth = 32;
@@ -402,6 +388,43 @@ protected:
 
     std::unique_ptr<GFLAGS_NAMESPACE::FlagSaver> _flags;
 };
+
+TEST_F(RdmaSrqPoolTest, retries_worker_creation_with_cached_device_capabilities) {
+    ASSERT_TRUE(rdma::IsSrqAvailable());
+    // Startup already queried the device. A new worker must use that result.
+    auto query_device = rdma::IbvQueryDevice;
+    rdma::IbvQueryDevice = [](ibv_context*, ibv_device_attr*) { return EIO; };
+    BUTIL_SCOPE_EXIT { rdma::IbvQueryDevice = query_device; };
+    {
+        auto create_srq = rdma::IbvCreateSrq;
+        rdma::IbvCreateSrq = [](ibv_pd*, ibv_srq_init_attr*) -> ibv_srq* {
+            errno = ENOMEM;
+            return nullptr;
+        };
+        BUTIL_SCOPE_EXIT { rdma::IbvCreateSrq = create_srq; };
+        Channel channel;
+        ASSERT_NO_FATAL_FAILURE(InitChannel(&channel, "srq_worker_exhausted"));
+        EXPECT_FALSE(Connection(channel));
+    }
+    Channel retry;
+    ASSERT_NO_FATAL_FAILURE(InitChannel(&retry, "srq_worker_recovered"));
+    EXPECT_TRUE(Connection(retry));
+}
+
+TEST_F(RdmaSrqPoolTest, closing_srq_admission_preserves_established_connections) {
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("rdma_accept_srq", "true").empty());
+    Channel established;
+    ASSERT_NO_FATAL_FAILURE(InitChannel(&established, "srq_before_admission_change"));
+    auto srq = Connection(established);
+    ASSERT_TRUE(srq);
+
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("rdma_accept_srq", "false").empty());
+    Channel fresh;
+    ASSERT_NO_FATAL_FAILURE(InitChannel(&fresh, "private_after_admission_change"));
+    EXPECT_FALSE(Connection(fresh));
+    EXPECT_EQ(1, SendEchoRpcs(established, 1, 0));
+    EXPECT_EQ(srq, Connection(established));
+}
 
 TEST_F(RdmaSrqPoolTest, zero_copy_attachment_outlives_worker) {
     rdma::FLAGS_rdma_srq_pool_blocks = 1024;

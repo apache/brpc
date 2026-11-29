@@ -71,6 +71,9 @@ enum class RemoteHelloResult {
     NEGOTIATED,
     // A full hello was read but negotiation failed.
     FALLBACK,
+    // (v3 client only) The reply sets declined=true or matches a legacy
+    // refusal. A client that offered SRQ may retry with a private RQ.
+    DECLINED,
     // (server only) Not enough data yet.
     NEED_MORE,
     // (v3 client only) The peer closed before identifying itself as v3, or
@@ -119,7 +122,7 @@ public:
     // convention to signal "I am falling back" to the peer:
     //   - v2: zero hello_ver/impl_ver so the peer's HelloNegotiationValid
     //         rejects it.
-    //   - v3: qp_num==0 so the peer's ValidRdmaHello rejects it.
+    //   - v3: all required fields zero, including the 16-byte GID.
     virtual int SendLocalHello() = 0;
 
     // Read and parse the peer's hello into *remote.

@@ -19,6 +19,7 @@
 
 #include "brpc/rdma/rdma_handshake.h"
 #include "brpc/rdma/rdma_handshake_constants.h"
+#include "brpc/rdma/rdma_handshake_server.h"
 
 #include <string.h>
 #include <algorithm>            // std::min
@@ -258,7 +259,7 @@ int RdmaHandshakeServerV2::SendLocalHello() {
 
 namespace v3_wire {
 
-bool ValidRdmaHello(const RdmaHello& msg) {
+static bool ValidHelloParameters(const RdmaHello& msg) {
     if (msg.gid().size() != sizeof(ibv_gid)) {
         return false;
     }
@@ -282,10 +283,6 @@ bool ValidRdmaHello(const RdmaHello& msg) {
                msg.rq_size() < MIN_QP_SIZE) {
         return false;
     }
-    // qp_num == 0 only happens in UT (no real QP allocated).
-    if (msg.qp_num() == 0 && !g_skip_rdma_init) {
-        return false;
-    }
     // Validate MTU: must be a valid ibv_mtu enum value (IBV_MTU_256..IBV_MTU_4096)
     // to prevent invalid values from being passed to ibv_modify_qp.
     if (msg.has_mtu() &&
@@ -293,6 +290,30 @@ bool ValidRdmaHello(const RdmaHello& msg) {
         return false;
     }
     return true;
+}
+
+bool ValidRdmaHello(const RdmaHello& msg) {
+    return (msg.qp_num() != 0 || g_skip_rdma_init) && ValidHelloParameters(msg);
+}
+
+bool IsLegacyDeclinedHello(const RdmaHello& msg) {
+    if (msg.qp_num() != 0 || msg.has_ece() || msg.has_mtu() ||
+        msg.has_srq_protocol() || msg.has_fc_window()) {
+        return false;
+    }
+    // Early v3 servers sent their private RQ parameters even when they had
+    // declined the hello before allocating a QP.
+    if (ValidHelloParameters(msg)) {
+        return true;
+    }
+    // A legacy all-zero reply asks the client to send ACK=0 and use TCP on
+    // this connection. Both TCP-only servers and RDMA servers declining the
+    // current handshake sent it, so support for a private RQ is unknown.
+    // A client that offered SRQ may choose to try a private RQ on a new connection.
+    ibv_gid zero_gid{};
+    return msg.block_size() == 0 && msg.sq_size() == 0 && msg.rq_size() == 0 &&
+           msg.lid() == 0 && msg.gid().size() == sizeof(zero_gid) &&
+           memcmp(msg.gid().data(), zero_gid.raw, sizeof(zero_gid)) == 0;
 }
 
 void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
@@ -453,8 +474,12 @@ RemoteHelloResult RdmaHandshakeClientV3::ReceiveAndParseRemoteHello(ParsedHello*
     if (v3_wire::ReadAndParseV3Hello(_ep, &remote_msg) < 0) {
         return RemoteHelloResult::ERROR;
     }
+    if (remote_msg.declined()) {
+        return RemoteHelloResult::DECLINED;
+    }
     if (!v3_wire::ValidRdmaHello(remote_msg)) {
-        return RemoteHelloResult::FALLBACK;
+        return v3_wire::IsLegacyDeclinedHello(remote_msg) ? RemoteHelloResult::DECLINED
+                                                          : RemoteHelloResult::FALLBACK;
     }
     v3_wire::TranslateHello(remote_msg, remote);
     return RemoteHelloResult::NEGOTIATED;
@@ -505,14 +530,7 @@ int RdmaHandshakeServerV3::SendLocalHello() {
     RdmaHello local_msg{};
     auto rdma_transport = static_cast<RdmaTransport*>(_ep->_socket->_transport.get());
     if (rdma_transport->_rdma_state == RdmaTransport::RDMA_OFF) {
-        // Un-negotiable hello: all body fields are zero so the client's
-        // rejects it and downgrades to TCP on the same connection.
-        local_msg.set_block_size(0);
-        local_msg.set_sq_size(0);
-        local_msg.set_rq_size(0);
-        local_msg.set_lid(0);
-        local_msg.set_gid(std::string(sizeof(ibv_gid), '\0'));
-        local_msg.set_qp_num(0);
+        FillDeclinedV3Hello(&local_msg);
     } else {
         v3_wire::FillLocalRdmaHello(_ep, &local_msg);
     }
