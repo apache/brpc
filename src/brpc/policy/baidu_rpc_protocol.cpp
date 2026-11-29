@@ -314,9 +314,19 @@ namespace {
 // send, and the receiver may or may not be GDR-capable, so the field has to be
 // validated against the frame on both receive paths. Returns false (and sets
 // `*err_text') when the announced sizes do not fit in `payload_size'.
+//
+// `payload_size' is the size_t frame length narrowed to int by the caller, so
+// it is checked here as well: a frame larger than INT_MAX wraps to a negative
+// value, and every comparison below would then fail with a misleading
+// "Invalid attachment_size" even for a well-formed frame (max_body_size can be
+// configured above 2GB).
 bool SplitPayloadSizes(const RpcMeta& meta, int payload_size,
                        int* body_size, size_t* host_attachment_size,
                        size_t* device_attachment_size, const char** err_text) {
+    if (payload_size < 0) {
+        *err_text = "Payload size exceeds INT_MAX";
+        return false;
+    }
     if (meta.has_attachment_size() &&
         (meta.attachment_size() < 0 || meta.attachment_size() > payload_size)) {
         *err_text = "Invalid attachment_size";
@@ -339,6 +349,17 @@ bool SplitPayloadSizes(const RpcMeta& meta, int payload_size,
 }
 
 }  // namespace
+
+// Thin wrapper over the file-local SplitPayloadSizes() so unit tests can
+// exercise the size validation directly. Used by UT, can't be static.
+bool SplitPayloadSizesForTest(const RpcMeta& meta, int payload_size,
+                              int* body_size, size_t* host_attachment_size,
+                              size_t* device_attachment_size,
+                              const char** err_text) {
+    return SplitPayloadSizes(meta, payload_size, body_size,
+                             host_attachment_size, device_attachment_size,
+                             err_text);
+}
 
 // Used by UT, can't be static.
 void SendRpcResponse(int64_t correlation_id, Controller* cntl,

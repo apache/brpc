@@ -36,6 +36,16 @@ void ProcessRpcRequest(InputMessageBase* msg);
 // Actions to a (server) response in baidu_std format.
 void ProcessRpcResponse(InputMessageBase* msg);
 
+// Split the payload region of a baidu_std frame into
+//   [protobuf body][host attachment][device attachment]
+// Returns false (and sets `*err_text') when the announced sizes do not fit in
+// `payload_size', including when `payload_size' is negative (the frame length
+// narrowed from size_t to int overflowed). Exposed for unit tests only.
+bool SplitPayloadSizesForTest(const RpcMeta& meta, int payload_size,
+                              int* body_size, size_t* host_attachment_size,
+                              size_t* device_attachment_size,
+                              const char** err_text);
+
 // Verify authentication information in baidu_std format
 bool VerifyRpcRequest(const InputMessageBase* msg);
 

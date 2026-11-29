@@ -1,4 +1,4 @@
-Compile GDR:
+# Compile
 
 GPU Direct RDMA. GDR is a special mode of RDMA that allows data to be received directly into the GPU’s memory through RDMA.
 Because GDR requires specific drivers and hardware support, it is currently only available for compilation and execution on Linux systems.
@@ -10,28 +10,34 @@ CMake honors the `CUDA_HOME` environment variable first and falls back to common
 
 To use CMake:
 
+```bash
 cmake -B build -DWITH_GDR=ON   # WITH_GDR turns WITH_RDMA on automatically
 cmake --build build -j6
+```
 
 Note that `libbrpc.a` bundles butil's GDR/CUDA code, so consumers linking the static library also need
 `-lcuda -lcudart` (handled automatically by CMake's `BRPC_PRIVATE_LIBS` and Bazel's `linkopts`).
 
 To use config_brpc:
 
+```bash
 sh config_brpc.sh --with-rdma --with-gdr --headers="/usr/include" --libs="/usr/lib64 /usr/bin"
 make
+
 cd example/rdma_performance   # Example program
 make
+```
 
 To use Bazel:
 
+```bash
 # Server
 bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdma_performance_server
-
 # Client
 bazel build --define=BRPC_WITH_RDMA=true --define=BRPC_WITH_GDR=true example:rdma_performance_client
+```
 
-Enabling GDR:
+# Enabling GDR
 
 GDR is a PER-END feature: it only decides whether data received by THIS end is placed directly into this end's
 GPU memory. It neither requires the peer to enable it nor affects the peer's behavior. The server and the client
@@ -77,8 +83,7 @@ sending one only requires that this end's connection is a GDR connection (`SOCKE
 the peer's setting. When the peer has GDR off, the peer receives the data into host memory over plain RDMA,
 and the data remains correct.
 
-
-Basic Implementation:
+# Basic Implementation
 
 GDR is a special form of RDMA. Before using GDR, both RDMA and GDR must be globally initialized.
 
@@ -92,26 +97,19 @@ Receive side: on a GDR connection received data lands directly in GPU pool block
 
 Send side: it is RECOMMENDED that the caller pre-registers a device range with ibv_reg_mr and hands it to brpc via `cntl->request_device_attachment().append_user_gpu_data_with_meta(data, size, mr->lkey, deleter)` (a null deleter means the caller keeps ownership; brpc invokes the deleter after the NIC finishes reading the range). brpc builds the sge entries directly from the GpuBuf blocks (using the lkey carried on each block); the host part is still DMA'd from host memory. Within a frame the host part comes first, followed by the device part, so frame boundaries stay intact.
 
-On the wire, RpcMeta's `device_attachment_size` (field 14) describes the device-attachment byte count (counted in body_size, after the host attachment). The device attachment bypasses parsing, compression and CRC32C.
+On the wire, RpcMeta's `device_attachment_size` (field 14) describes the device-attachment byte count (counted in body_size, after the host attachment). The device attachment bypasses parsing and compression. Whether it is covered by CRC32C depends on whether this end enables `checksum_with_attachment`; see item 5 below.
 
-Note:
+# Notes
 
-When using GDR, the environment variable MLX5_SCATTER_TO_CQE must be set to 0. This is because GPUDirect RDMA requires that all received data be written to the GPU memory buffer specified in the post‑receive operation. However, when MLX5_SCATTER_TO_CQE is enabled, small messages are directly inlined into host memory, which violates this requirement and consequently causes operation failures.
+1. When using GDR, the environment variable MLX5_SCATTER_TO_CQE must be set to 0. This is because GPUDirect RDMA requires that all received data be written to the GPU memory buffer specified in the post‑receive operation. However, when MLX5_SCATTER_TO_CQE is enabled, small messages are directly inlined into host memory, which violates this requirement and consequently causes operation failures. Note that `GlobalGdrInitializeOrDie()` **forcibly overrides the variable to 0** before `ibv_open_device` (libmlx5 reads it when the device context is created, so setting it later has no effect). Since it is a process-wide environment variable, ordinary RDMA connections in the same process are affected too: if your application depends on MLX5_SCATTER_TO_CQE=1, do not enable GDR in that process.
+2. Using baidu master service (the proxy-forwarding mode) on a server with GDR enabled is not supported. The master service forwards each request verbatim to a backend, which is usually not GDR-capable, so the GPU-resident payload cannot be written out over a plain TCP link. Requests arriving on GDR connections are therefore rejected directly (failing with "baidu_master_service is not supported with GDR"). GDR targets clients directly connecting to GPU services (e.g. training/inference servers) so that data goes GPU-to-GPU; for scenarios that require proxy forwarding, use a plain TCP/RDMA link instead.
+3. GDR does not support rpc dump yet. rpc dump samples requests to disk, but the underlying writev cannot read GPU memory addresses; GPU-resident requests on GDR connections are skipped from sampling (a WARNING is logged) and are not recorded.
+4. GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver gets it into host memory over plain RDMA).
+5. The device attachment IS covered by CRC32C (checksum_with_attachment covers both the host attachment and the device attachment, host part first). Computing/verifying the CRC D2H-copies the device bytes into host memory (for the checksum only; the frame itself is still sent zero-copy), so enabling the checksum reduces the GDR performance gain — this is expected. **Compatibility**: this checksum semantic is NOT compatible with older (pre-upgrade) peers — an old peer only checksums the host attachment, so a request carrying a device attachment with the checksum enabled always fails verification there. A GDR request with `checksum_with_attachment` may therefore only be sent to a peer that has been upgraded to this version; when the peer's version is unknown, disable the checksum (the RDMA transport already provides link-level reliability; the checksum only guards against memory bit flips).
+6. Sending a device attachment requires that THIS end's connection is a GDR connection (this end uses `SOCKET_MODE_GDR`); it is unrelated to whether the peer enabled GDR. Calling `Socket::Write` with device bytes on a non-GDR connection fails the request with ENOSYS. Note also that the first request carrying a device attachment on a freshly established connection (RDMA handshake not yet finished) also fails with ENOSYS: during the handshake the data must go over TCP, which cannot read device addresses. The handshake typically completes within milliseconds; enable retries (`ChannelOptions.max_retry`, default 3) so the request is automatically resent once the handshake is done.
+7. The whole body (attachments included) is still bounded by `--max_body_size`; a larger message makes the peer fail with `PARSE_ERROR_TOO_BIG_DATA` and disconnect. The GPU pool is bounded by `--max_gdr_regions`; once the regions are exhausted no new device blocks can be allocated.
 
-Using baidu master service (the proxy-forwarding mode) on a server with GDR enabled is not supported. The master service forwards each request verbatim to a backend, which is usually not GDR-capable, so the GPU-resident payload cannot be written out over a plain TCP link. Requests arriving on GDR connections are therefore rejected directly (failing with "baidu_master_service is not supported with GDR"). GDR targets clients directly connecting to GPU services (e.g. training/inference servers) so that data goes GPU-to-GPU; for scenarios that require proxy forwarding, use a plain TCP/RDMA link instead.
-
-GDR does not support rpc dump yet. rpc dump samples requests to disk, but the underlying writev cannot read GPU memory addresses; GPU-resident requests on GDR connections are skipped from sampling (a WARNING is logged) and are not recorded.
-
-GDR is a per-end feature that only affects what this end receives: with GDR on, a server places the data received on that port directly into the server's GPU pool blocks, and a client places the responses it receives directly into the client's GPU pool blocks. Either end can be enabled independently or both together; the end without GDR receives into ordinary host memory and the data is still correct (the receiver gets it into host memory over plain RDMA).
-
-The device attachment IS covered by CRC32C (checksum_with_attachment covers both the host attachment and the device attachment, host part first). Computing/verifying the CRC D2H-copies the device bytes into host memory (for the checksum only; the frame itself is still sent zero-copy), so enabling the checksum reduces the GDR performance gain — this is expected.
-
-Sending a device attachment requires that THIS end's connection is a GDR connection (this end uses `SOCKET_MODE_GDR`); it is unrelated to whether the peer enabled GDR. Calling `Socket::Write` with device bytes on a non-GDR connection fails the request with ENOSYS.
-Note also that the first request carrying a device attachment on a freshly established connection (RDMA handshake not yet finished) also fails with ENOSYS: during the handshake the data must go over TCP, which cannot read device addresses. The handshake typically completes within milliseconds; enable retries (`ChannelOptions.max_retry`, default 3) so the request is automatically resent once the handshake is done.
-
-The whole body (attachments included) is still bounded by `--max_body_size`; a larger message makes the peer fail with `PARSE_ERROR_TOO_BIG_DATA` and disconnect. The GPU pool is bounded by `--max_gdr_regions`; once the regions are exhausted no new device blocks can be allocated.
-
-Usage Example:
+# Usage Example
 
 Send side (client, with GPU data):
 
@@ -159,7 +157,7 @@ att.copy_from_gpu(host_buf, host_attachment_size, 0, /*to_gpu=*/false);
 cntl->response_device_attachment() = cntl->request_device_attachment();
 ```
 
-Main GpuBuf APIs:
+# Main GpuBuf APIs
 
 * `append_user_gpu_data_with_meta(data, size, lkey, deleter)`: attach a caller-registered device range (send side); `lkey` is the local key of that MR (queried by the caller at registration). Returns 0 on success;
 * `append(data, n)`: D2D copy from a contiguous device buffer into GPU pool blocks (the counterpart of IOBuf::append). Returns 0 on success, -1 on failure;
@@ -170,15 +168,14 @@ Main GpuBuf APIs:
 `GpuBuf` supports copy construction/assignment (shallow: the underlying blocks are shared and kept alive by
 `shared_ptr`), so a request attachment can be assigned to a response directly, as in the echo example above.
 
-Parameters
+# Parameters
 
 Configurable parameters:
 
-gdr_block_size_kb: The block size (in KB) used when transferring data via GDR. Default is 512. After subtracting the 32-byte iobuf block header it must be no smaller than the 1024-byte minimum block size required by the handshake (i.e. at least 2 KB), otherwise initialization fails.
+* gdr_block_size_kb: The block size (in KB) used when transferring data via GDR. Default is 512. After subtracting the 32-byte iobuf block header it must be no smaller than the 1024-byte minimum block size required by the handshake (i.e. at least 2 KB), otherwise initialization fails.
+* max_gdr_regions: The maximum number of regions used by the GDR GPU memory pool. Default is 32, and each region is 1 GB (so the pool is capped at 32 GB). A separate fixed 32 MB pinned host pool (with 512-byte blocks) is used for the small D2H copies of header/meta during parsing and is not affected by either parameter.
 
-max_gdr_regions: The maximum number of regions used by the GDR GPU memory pool. Default is 32, and each region is 1 GB (so the pool is capped at 32 GB). A separate fixed 32 MB pinned host pool (with 512-byte blocks) is used for the small D2H copies of header/meta during parsing and is not affected by either parameter.
-
-Four combinations of client and server
+# Four combinations of client and server
 
 The client and the server may enable GDR independently (both require RDMA). All four combinations work, with the following semantics:
 

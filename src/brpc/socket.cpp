@@ -1786,11 +1786,15 @@ int Socket::Write(butil::IOBuf* data, butil::GpuBuf* gpu_data,
 
     req->data.swap(*data);
     // Shallow-copy the GpuBuf instead of moving it: the copy shares the
-    // underlying blocks (kept alive by shared_ptr) at almost no cost, and the
-    // caller keeps its device attachment so a retry (e.g. across the RDMA
-    // handshake window or after ENOSYS/EOVERCROWDED) can resend the device
-    // bytes. Moving would silently drop them and produce a short frame whose
-    // meta still announces them.
+    // underlying blocks at almost no cost, and the caller keeps its device
+    // attachment so a retry (e.g. across the RDMA handshake window or after
+    // ENOSYS/EOVERCROWDED) can resend the device bytes. Moving would silently
+    // drop them and produce a short frame whose meta still announces them.
+    //
+    // Ownership: `req->gpu_data' holds its own shared_ptr references to the
+    // blocks, so they stay alive for as long as this WriteRequest exists --
+    // not beyond. The caller must not release its own reference (or assume the
+    // endpoint took one) while the request is still in flight.
     req->gpu_data = *gpu_data;
     // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
     // wait until it points to a valid WriteRequest or nullptr.

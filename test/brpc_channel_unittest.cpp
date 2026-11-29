@@ -2735,6 +2735,52 @@ TEST(BaiduAttachmentSizeTest, negative_request_attachment_size_is_rejected) {
     server.Join();
 }
 
+// The payload size handed to the split helper is the frame length narrowed
+// from size_t to int. A frame larger than INT_MAX (allowed by a large
+// --max_body_size) wraps negative; every "attachment fits the payload"
+// comparison would then fail and the RPC would be rejected as
+// "Invalid attachment_size" even though the frame is well formed. The helper
+// must report the real cause and never derive a body size from it.
+TEST(BaiduAttachmentSizeTest, oversized_payload_size_is_rejected) {
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(1);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(7);
+
+    int body_size = 0;
+    size_t host_attachment_size = 0;
+    size_t device_attachment_size = 0;
+    const char* err_text = nullptr;
+
+    // A negative payload must be reported as an oversized payload, not as an
+    // invalid attachment (which is what the attachment checks would say).
+    EXPECT_FALSE(brpc::policy::SplitPayloadSizesForTest(
+                     meta, -1, &body_size, &host_attachment_size,
+                     &device_attachment_size, &err_text));
+    ASSERT_NE(nullptr, err_text);
+    EXPECT_STREQ("Payload size exceeds INT_MAX", err_text);
+
+    // INT_MIN is the extreme truncation result; the guard must not overflow
+    // while computing the body size.
+    err_text = nullptr;
+    EXPECT_FALSE(brpc::policy::SplitPayloadSizesForTest(
+                     meta, INT32_MIN, &body_size, &host_attachment_size,
+                     &device_attachment_size, &err_text));
+    ASSERT_NE(nullptr, err_text);
+    EXPECT_STREQ("Payload size exceeds INT_MAX", err_text);
+
+    // The same meta with a valid payload still splits correctly, so the new
+    // guard does not reject well-formed frames.
+    err_text = nullptr;
+    ASSERT_TRUE(brpc::policy::SplitPayloadSizesForTest(
+                    meta, 100, &body_size, &host_attachment_size,
+                    &device_attachment_size, &err_text));
+    EXPECT_EQ(88, body_size);
+    EXPECT_EQ(5u, host_attachment_size);
+    EXPECT_EQ(7u, device_attachment_size);
+}
+
 TEST_F(ChannelTest, intrusive_ptr_sanity) {
     MyShared::nctor = 0;
     MyShared::ndtor = 0;

@@ -103,12 +103,17 @@ brpc直接从GpuBuf的block构建sge发送（使用block上的lkey），host部�
 同一帧内host部分在前、device部分在后，帧边界保持不变。
 
 协议上通过RpcMeta的`device_attachment_size`（field 14）描述device attachment字节数
-（计入body_size，位于host attachment之后）；device attachment不参与解析、压缩与CRC32C。
+（计入body_size，位于host attachment之后）；device attachment不参与解析与压缩。
+是否参与CRC32C取决于本端是否开启`checksum_with_attachment`，详见下方"注意"第5条。
 
 
-注意：
+# 注意
+
 1. 在使用gdr功能时，需要将环境变量MLX5_SCATTER_TO_CQE设置为0. 这是因为gdr要求所有接收到的数据都写入post recv 时指定的 GPU 显存 buffer 中，
 而MLX5_SCATTER_TO_CQE打开时，小消息直接内联写入了内存，破坏了这个要求，从而会引发操作失败。
+   注意：brpc在`GlobalGdrInitializeOrDie()`中会在`ibv_open_device`之前**强制将该变量覆盖为0**
+   （libmlx5在创建设备context时读取该变量，晚了就不生效）。由于它是进程级环境变量，同进程内的
+   普通RDMA连接同样会受影响。若业务依赖MLX5_SCATTER_TO_CQE=1，请不要在同一进程内开启GDR。
 2. 不支持在打开GDR的服务上使用baidu master service（代理转发模式）。master service会把请求原样转发给后端，
 而后端通常不支持GDR，转发的GPU显存数据无法通过普通TCP链路写出；因此GDR连接上的请求会被直接拒绝
 （报错"baidu_master_service is not supported with GDR"）。GDR的目标场景是客户端直连GPU服务（如训练/推理服务），
@@ -121,6 +126,10 @@ GDR连接上的GPU请求会被直接跳过采样（打印WARNING日志），不�
 5. device attachment参与CRC32C校验（checksum_with_attachment覆盖host attachment和device attachment，
    顺序为先host后device）。计算/校验CRC时device字节会被D2H拷贝到host内存（仅为校验，帧本身仍零拷贝发送），
    因此开启checksum后GDR的性能收益会下降，这是预期行为。
+   **兼容性**：该校验语义与未升级的老版本（master）不兼容——老版本只校验host attachment部分，
+   收到带device attachment且开启checksum的请求时必然校验失败。因此**开启`checksum_with_attachment`的
+   GDR请求只能发给同样升级到本版本的peer**；对端版本不确定时请关闭checksum（GDR链路本身已有RDMA的
+   transport级可靠性，checksum主要防内存位翻转）。
 6. 发送device attachment要求**本端连接**是GDR连接（本端`SOCKET_MODE_GDR`），与对端是否打开GDR无关；
    在非GDR连接上调用`Socket::Write`携带device字节时，该请求以ENOSYS失败。
    另外注意：连接刚建立、RDMA握手尚未完成时，带device attachment的首个请求也会以ENOSYS失败
