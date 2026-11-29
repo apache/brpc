@@ -862,13 +862,6 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                             meta.device_attachment_size());
             break;
         }
-#if !BRPC_WITH_GDR
-        // Without GDR the device attachment is indistinguishable from the host
-        // attachment on the wire, so both parts are already accounted for in
-        // the split above; only the sizes are needed to cut the body.
-        (void)host_attachment_size;
-        (void)device_attachment_size;
-#endif  // !BRPC_WITH_GDR
 
         google::protobuf::Service* svc = nullptr;
         google::protobuf::MethodDescriptor* method = nullptr;
@@ -1008,7 +1001,9 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                 // GDR receive path: the whole payload region is in device
                 // memory, so the protobuf body is D2H-copied and BOTH
                 // attachments (host part first, then device part) are moved
-                // into request_device_attachment() as one region.
+                // into request_device_attachment() as one region (zero copy);
+                // with checksum_with_attachment they are additionally D2H-
+                // copied into device_checksum_part for the checksum below.
                 if (!FillReqBufGpu(&req_buf, msg.get(), body_without_attachment_size)) {
                     // GPU -> host copy failed; fail this request instead of
                     // feeding a corrupt/empty buffer to the service.
@@ -1016,32 +1011,13 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                                     "Fail to copy request from gpu memory");
                     break;
                 }
-                if (MoveAttachmentsToDeviceGpu(
+                if (MoveAndChecksumAttachmentsGpu(
                         msg.get(), host_attachment_size, device_attachment_size,
-                        &cntl->request_device_attachment()) != 0) {
-                    cntl->SetFailed(EREQUEST,
-                                    "Fail to move request attachments from gpu");
+                        meta.checksum_with_attachment(),
+                        &cntl->request_device_attachment(),
+                        &device_checksum_part, cntl.get(), EREQUEST,
+                        "request") != 0) {
                     break;
-                }
-                if (meta.checksum_with_attachment() &&
-                    !cntl->request_device_attachment().empty()) {
-                    // With checksum_with_attachment the sender computed the
-                    // checksum over the body plus the host attachment plus
-                    // the device attachment (in this order). On the GDR path
-                    // BOTH attachment parts are in device memory, so D2H-copy
-                    // them into a temporary IOBuf and fold it into the
-                    // checksum input below. request_attachment() itself stays
-                    // empty on the GDR path (zero copy).
-                    if (!policy::CopyGpuBufToIOBuf(
-                            &cntl->request_device_attachment(),
-                            &device_checksum_part)) {
-                        cntl->SetFailed(
-                            EREQUEST,
-                            "Fail to D2H copy request attachments (size=%zu)"
-                            " for checksum",
-                            cntl->request_device_attachment().size());
-                        break;
-                    }
                 }
             } else
 #endif  // BRPC_WITH_GDR
@@ -1277,38 +1253,21 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
             // Move ALL remaining bytes (host attachment first, then the
             // device attachment) into response_device_attachment(): on the
             // GDR receive path both parts are still in device memory, so
-            // nothing is split out and response_attachment() stays empty.
-            // A mismatch is a frame boundary violation.
+            // nothing is split out and response_attachment() stays empty
+            // (zero copy); with checksum_with_attachment they are
+            // additionally D2H-copied into device_checksum_part for the
+            // checksum below. A size mismatch is a frame boundary violation.
             const size_t host_att = meta.has_attachment_size()
                     ? (size_t)meta.attachment_size() : 0;
             const size_t dev_att = meta.has_device_attachment_size()
                     ? (size_t)meta.device_attachment_size() : 0;
-            if (MoveAttachmentsToDeviceGpu(
+            if (MoveAndChecksumAttachmentsGpu(
                     msg.get(), host_att, dev_att,
-                    &cntl->response_device_attachment()) != 0) {
-                cntl->SetFailed(ERESPONSE,
-                                "Fail to move response attachments from gpu");
+                    meta.checksum_with_attachment(),
+                    &cntl->response_device_attachment(),
+                    &device_checksum_part, cntl, ERESPONSE,
+                    "response") != 0) {
                 break;
-            }
-            if (meta.checksum_with_attachment() &&
-                !cntl->response_device_attachment().empty()) {
-                // With checksum_with_attachment the sender computed the
-                // checksum over the body plus the host attachment plus the
-                // device attachment (in this order). On the GDR path BOTH
-                // attachment parts are in device memory, so D2H-copy them
-                // into a temporary IOBuf and fold it into the checksum input
-                // below. response_attachment() itself stays empty on the GDR
-                // path (zero copy).
-                if (!policy::CopyGpuBufToIOBuf(
-                        &cntl->response_device_attachment(),
-                        &device_checksum_part)) {
-                    cntl->SetFailed(
-                        ERESPONSE,
-                        "Fail to D2H copy response attachments (size=%zu)"
-                        " for checksum",
-                        cntl->response_device_attachment().size());
-                    break;
-                }
             }
         } else
 #endif  // BRPC_WITH_GDR

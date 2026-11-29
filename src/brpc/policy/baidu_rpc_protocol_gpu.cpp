@@ -494,6 +494,45 @@ bool CopyGpuBufToIOBuf(const butil::GpuBuf* src, butil::IOBuf* out) {
     return true;
 }
 
+// Moves ALL remaining bytes of `msg' (after the protobuf body was consumed,
+// either by FillReqBufGpu or FillResBufGpu) into `device_attachment' and,
+// when `checksum_with_attachment' is set, D2H-copies the attachments into
+// `checksum_part' so the caller can feed the checksum with the same byte
+// range the sender covered ([host attachment][device attachment]). This is
+// the shared tail of the GDR branches in ProcessRpcRequest and
+// ProcessRpcResponse; `err_code'/`what' tell SetFailed apart.
+// Returns 0 on success, -1 on failure (cntl is SetFailed).
+int MoveAndChecksumAttachmentsGpu(MostCommonMessage* msg,
+                                  size_t host_size, size_t device_size,
+                                  bool checksum_with_attachment,
+                                  butil::GpuBuf* device_attachment,
+                                  butil::IOBuf* checksum_part,
+                                  Controller* cntl, int err_code,
+                                  const char* what) {
+    if (MoveAttachmentsToDeviceGpu(
+            msg, host_size, device_size, device_attachment) != 0) {
+        cntl->SetFailed(err_code, "Fail to move %s attachments from gpu", what);
+        return -1;
+    }
+    if (checksum_with_attachment && !device_attachment->empty()) {
+        // With checksum_with_attachment the sender computed the checksum over
+        // the body plus the host attachment plus the device attachment (in
+        // this order). On the GDR path BOTH attachment parts are in device
+        // memory, so D2H-copy them into a temporary IOBuf and fold it into
+        // the checksum input in the caller. The user-facing attachment
+        // (request_attachment()/response_attachment()) stays empty on the
+        // GDR path (zero copy).
+        if (!CopyGpuBufToIOBuf(device_attachment, checksum_part)) {
+            cntl->SetFailed(err_code,
+                            "Fail to D2H copy %s attachments (size=%zu)"
+                            " for checksum",
+                            what, device_attachment->size());
+            return -1;
+        }
+    }
+    return 0;
+}
+
 }  // namespace policy
 }  // namespace brpc
 

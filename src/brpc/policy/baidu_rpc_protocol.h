@@ -97,6 +97,20 @@ int MoveAttachmentsToDeviceGpu(MostCommonMessage* msg, size_t host_size,
                                size_t device_size,
                                butil::GpuBuf* device_attachment);
 
+// Shared tail of the GDR branches in ProcessRpcRequest/ProcessRpcResponse:
+// moves all remaining bytes of `msg' into `device_attachment' and, when
+// `checksum_with_attachment' is set, D2H-copies them into `checksum_part' so
+// the caller can feed the checksum with the sender's byte range. `err_code'
+// (EREQUEST/ERESPONSE) and `what' ("request"/"response") shape the SetFailed
+// message. Returns 0 on success, -1 on failure (cntl is SetFailed).
+int MoveAndChecksumAttachmentsGpu(MostCommonMessage* msg,
+                                  size_t host_size, size_t device_size,
+                                  bool checksum_with_attachment,
+                                  butil::GpuBuf* device_attachment,
+                                  butil::IOBuf* checksum_part,
+                                  Controller* cntl, int err_code,
+                                  const char* what);
+
 // D2H-copies the whole `src' GpuBuf and appends the bytes to the host IOBuf
 // `out'. Used by the checksum paths only (checksum_with_attachment covers the
 // device attachment too, so its bytes must be readable on host). Returns true

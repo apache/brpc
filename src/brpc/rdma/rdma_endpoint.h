@@ -110,15 +110,15 @@ public:
 
     // Cut data from the given IOBuf list and use RDMA to send
     // Return bytes cut if success, -1 if failed and errno set
-    // `gpu' (#if BRPC_WITH_GDR, may be null): when non-null it is parallel
-    // to `data' and carries the device bytes (the device attachment) of each
+    // `gfrom' (#if BRPC_WITH_GDR, may be null): when non-null it is parallel
+    // to `from' and carries the device bytes (the device attachment) of each
     // message, sent right after the host bytes of the same message so the
     // receiver sees the frame boundaries intact. Null (or all-empty entries)
     // degenerates to the plain host-only path; the extra branches compile
     // out at runtime via the null checks.
-    ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata
+    ssize_t CutFromIOBufList(butil::IOBuf** from, size_t ndata
 #if BRPC_WITH_GDR
-                             , butil::GpuBuf** gpu = nullptr
+                             , butil::GpuBuf** gfrom = nullptr
 #endif  // BRPC_WITH_GDR
                              );
 
