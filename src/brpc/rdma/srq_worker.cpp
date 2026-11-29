@@ -107,6 +107,7 @@ DEFINE_int32(rdma_srq_control_reserve, 64, "TX CQ slots reserved for pure grants
 
 namespace {
 using ConnectionPtr = std::shared_ptr<SrqConnection>;
+using WeakConnectionPtr = std::weak_ptr<SrqConnection>;
 using ProgressCallback = std::function<ProgressRound()>;
 using ProgressQueue = butil::MPSCQueue<
     ProgressCallback, butil::ObjectPoolAllocator<ProgressCallback>>;
@@ -314,10 +315,10 @@ public:
 
     // Callbacks capture and retain their own context and are responsible for
     // requeueing or handing off progress. Each enqueue executes once. Callers
-    // coalesce requests and synchronize publication with close. Late async
-    // events capture only weak references because teardown may have finished
-    // draining the queue. Callbacks run under `_progress_mutex` and return
-    // Socket notifications and user payloads through `ProgressRound` for
+    // coalesce requests and publish under _post_mutex or _progress_mutex
+    // while the QP is live. DestroyAll closes each connection under both
+    // locks before the final drain. Callbacks run under _progress_mutex and
+    // return Socket notifications and user payloads through `ProgressRound` for
     // execution or release outside the lock.
     // External producers must Kick after enqueue has fully published, either
     // here with `wake` or after a batch of enqueues. `TryDequeue` may return
@@ -505,9 +506,12 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     // Event notification generation. Zero means no task owns the event loop.
     // Coalesces notifications while preserving the handoff to the next owner.
     butil::atomic<uint64_t> _events{0};
-    // Multi-producer queue for progress, async errors and Socket notifications.
+    // Multi-producer queue for progress and Socket notifications.
     // Each callback captures its own context and returns a `ProgressRound`.
     ProgressQueue _commands;
+    // Device event readers can still be publishing after QP teardown. An
+    // unlinked error must not hide commands from the final RunPending().
+    butil::MPSCQueue<WeakConnectionPtr, butil::ObjectPoolAllocator<WeakConnectionPtr>> _qp_errors;
     // QPN-to-connection ownership table. Remove entries only after safe QP
     // teardown. Pointers returned by `seek()` stay inside `_progress_mutex`
     // and must not survive a table mutation. Deferred work copies the value.
@@ -1196,6 +1200,19 @@ ProgressRound SrqWorker::RunPending() {
     // publication retries any temporarily unavailable command segment.
     while (_commands.TryDequeue(callback)) {
         round.callbacks.push_back(std::move(callback));
+    }
+    WeakConnectionPtr weak;
+    while (_qp_errors.TryDequeue(weak)) {
+        if (auto connection = weak.lock()) {
+            // QP retirement is serialized by _progress_mutex. Keep the
+            // upgraded reference until after unlocking, even for a retired QP.
+            if (!broken() && connection->_qp != nullptr) {
+                connection->RequestCloseFromWorker(ERDMA);
+                // A new close callback goes into the next command batch.
+                round.progressed = true;
+            }
+            round.writers.push_back(std::move(connection));
+        }
     }
     size_t end = round.callbacks.size();
     for (size_t i = 0; i < end; ++i) {
@@ -2403,6 +2420,7 @@ ssize_t SrqConnection::Send(butil::IOBuf** from, size_t count) {
 
 void SrqConnection::Close(int error) {
     bool changed = false;
+    SocketFailure retired_failure;
     {
         PostLock lock(this);
         auto result = RequestCloseLocked(error);
@@ -2410,7 +2428,11 @@ void SrqConnection::Close(int error) {
         if (changed) {
             ScheduleProgressLocked(false);
         }
-        if (result.failure != nullptr) {
+        if (_qp == nullptr) {
+            // A normally retired QP is already out of the worker's connection
+            // table. Its first error can arrive after the final command drain.
+            retired_failure = std::move(result.failure);
+        } else if (result.failure != nullptr) {
             // External close has no current worker round. Queue only the
             // notification handoff, keeping Socket access outside the locks.
             _worker->Schedule([failure = std::move(result.failure)]() mutable {
@@ -2424,6 +2446,9 @@ void SrqConnection::Close(int error) {
     // cover the event-loop exit race even if another owner is still running.
     if (changed) {
         _worker->Kick();
+    }
+    if (retired_failure) {
+        _worker->DispatchNotifications({}, {std::move(retired_failure)});
     }
     WakeWriter();
 }
@@ -2504,26 +2529,8 @@ std::function<void()> SrqConnection::PrepareAsyncEvent(ibv_event_type type) {
             // acknowledge another event. Queue the failure for worker progress
             // instead. A late callback may enqueue after shutdown drained the
             // queue, so it must not retain the connection or worker strongly.
-            self->_worker->Schedule([weak = std::weak_ptr<SrqConnection>(self)] {
-                ProgressRound round;
-                auto connection = weak.lock();
-                if (connection == nullptr) {
-                    return round;
-                }
-                // Keep the upgraded reference until after the owner unlocks,
-                // including when the QP was already retired. Final connection
-                // destruction may release input buffers with user deleters.
-                round.writers.push_back(connection);
-                // `_progress_mutex` protects QP retirement. The weak reference
-                // identifies this connection even if QPN or SocketId is reused.
-                if (!connection->_worker->broken() && connection->_qp != nullptr) {
-                    connection->RequestCloseFromWorker(ERDMA);
-                    // A newly registered close callback enters the next batch.
-                    // The owner must revisit it without another event.
-                    round.progressed = true;
-                }
-                return round;
-            }, true);
+            self->_worker->_qp_errors.Emplace(self);
+            self->_worker->Kick();
         }
     };
 }
