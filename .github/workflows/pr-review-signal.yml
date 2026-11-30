@@ -15,15 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Fork review events have a read-only token. Only event identity is forwarded;
-# PR status label re-reads the actual review through the API before acting.
+# Fork review events have a read-only token. This only wakes reconciliation;
+# PR associations and review activity are re-read from GitHub API history.
 # No artifact, PR content, or PR code is trusted.
 name: PR review signal
-run-name: 'PR review signal #${{ github.event.pull_request.number }} review #${{ github.event.review.id }}'
 
 on:
   pull_request_review:
-    types: [submitted, edited, dismissed]
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
 
 permissions: {}
 

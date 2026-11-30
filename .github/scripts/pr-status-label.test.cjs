@@ -42,7 +42,9 @@ function fixture(options = {}) {
   const context = { repo: { owner: 'apache', repo: 'brpc' },
     eventName: options.eventName || 'pull_request_target',
     payload: { action: options.action || 'opened', pull_request: {
-      number: 1, head: { sha: options.eventHead || HEAD } },
+      number: 1, head: { sha: options.eventHead || HEAD },
+      updated_at: options.eventAt || options.timeline?.filter(item => item.event === 'labeled'
+        && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z' },
       label: { name: options.eventLabel },
       sender: { login: 'labeler' },
       repository: { default_branch: 'master' }, ...options.payload } };
@@ -70,11 +72,11 @@ function fixture(options = {}) {
       if (index >= 0) comments.splice(index, 1);
     },
   };
-  const pulls = { list() {}, listReviews() {}, async get() {
+  const pulls = { list() {}, listReviews() {}, listReviewComments() {}, async get() {
     options.onRead?.(pr, ++reads);
     return { data: structuredClone(pr) };
   } };
-  const repos = { listPullRequestsAssociatedWithCommit() {},
+  const repos = { listPullRequestsAssociatedWithCommit() {}, getBranchRules() {},
     async getCollaboratorPermissionLevel() {
       if (options.permissionError) throw Object.assign(new Error('Permission lookup failed'),
         { status: options.permissionError });
@@ -84,7 +86,14 @@ function fixture(options = {}) {
     rest: { pulls, issues, repos },
     async paginate(method) {
       if (method === issues.listComments) return structuredClone(comments);
-      if (method === issues.listEventsForTimeline) return options.timeline || [];
+      if (method === issues.listEventsForTimeline) return options.timeline || (options.labels || [])
+        .filter(name => name.startsWith('status/')).map((name, i) => ({
+          id: i + 1, event: 'labeled', label: { name }, actor: { login: name === AUTHOR ? 'github-actions[bot]' : 'labeler' },
+          created_at: name === AUTHOR ? '2026-11-28T02:30:00Z' : '2026-11-28T01:00:00Z',
+        }));
+      if (method === pulls.listReviewComments) return options.threadReplies || [];
+      if (method === repos.getBranchRules) return options.rules || [];
+      if (method === repos.listPullRequestsAssociatedWithCommit) return options.associatedPrs || [];
       if (method === pulls.listReviews) return structuredClone(options.reviews || []);
       if (method === pulls.list) return options.openPrs || [];
       throw new Error('Unexpected API pagination');
@@ -98,7 +107,7 @@ function fixture(options = {}) {
   };
   return { pr, github, context, comments, writes,
     async run() {
-      await sync({ github, context, core: { info() {} }, number: 1 });
+      await sync({ github, context, core: { info() {} }, number: 1, now: options.now });
       return pr.labels.map(label => label.name).sort();
     } };
 }
@@ -106,6 +115,8 @@ function fixture(options = {}) {
 function signalOptions(reviews, extra = {}) {
   return { labels: [PROGRESS], reviews, eventName: 'workflow_run',
     payload: { workflow_run: { name: 'PR review signal',
+      event: 'pull_request_review', head_sha: HEAD,
+      pull_requests: [{ number: 1, head: { sha: HEAD }, base: { repo: { full_name: 'apache/brpc' } } }],
       display_title: `PR review signal #1 review #${reviews[reviews.length - 1].id}` } }, ...extra };
 }
 
@@ -187,7 +198,7 @@ test('forged or quoted trackers cannot preserve readiness or be edited/deleted',
     { id: 2, user: { login: 'github-actions[bot]' }, body: `Quoted example: ${marker(HEAD)}` },
   ]) {
     const f = fixture({ labels: [READY], action: 'synchronize', comments: [comment] });
-    assert.deepEqual(await f.run(), [REVIEWABLE]);
+    assert.deepEqual(await f.run(), [MAINTAINER]);
     assert.deepEqual(f.comments, [comment]);
   }
 });
@@ -317,27 +328,30 @@ test('reviewer COMMENT does not withdraw their existing formal changes request',
   assert.deepEqual(await fixture(signalOptions(reviews)).run(), [AUTHOR]);
 });
 
-test('dismissal or withdrawal of a blocking review returns to maintainer', async () => {
-  for (const reviews of [[review('DISMISSED')],
-    [review('CHANGES_REQUESTED'), review('APPROVED', { id: 11 })]]) {
-    const f = fixture(signalOptions(reviews, { labels: [AUTHOR] }));
-    assert.deepEqual(await f.run(), [MAINTAINER]);
-  }
+test('withdrawal of the active blocking review returns to maintainer', async () => {
+  const reviews = [review('CHANGES_REQUESTED'), review('APPROVED',
+    { id: 11, submitted_at: '2026-11-28T03:00:00Z' })];
+  const f = fixture(signalOptions(reviews, { labels: [AUTHOR] }));
+  assert.deepEqual(await f.run(), [MAINTAINER]);
 });
 
-test('dismissal is ordered by the notification rather than original submission time', async () => {
-  const f = fixture(signalOptions([review('DISMISSED')], { labels: [AUTHOR],
-    timeline: [{ event: 'labeled', label: { name: AUTHOR }, created_at: '2026-11-28T03:00:00Z' }],
-    payload: { workflow_run: { name: 'PR review signal',
-      display_title: 'PR review signal #1 review #10', created_at: '2026-11-28T04:00:00Z' } },
-  }));
+test('dismissal uses GitHub history rather than relay creation time', async () => {
+  const f = fixture(signalOptions([review('DISMISSED')], { labels: [AUTHOR], timeline: [
+    { id: 1, event: 'labeled', label: { name: AUTHOR }, actor: { login: 'github-actions[bot]' },
+      created_at: '2026-11-28T03:00:00Z' },
+    { event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+      dismissed_review: { review_id: 10, state: 'changes_requested' } },
+  ] }));
   assert.deepEqual(await f.run(), [MAINTAINER]);
 });
 
 test('author reply asks maintainer to verify; other comments do not change handoff', async () => {
   for (const [login, expected] of [['author', MAINTAINER], ['other', AUTHOR]]) {
     const f = fixture({ labels: [AUTHOR], eventName: 'issue_comment',
-      payload: { comment: { user: { login }, body: 'Here is the clarification.' } } });
+      payload: { comment: { user: { login }, body: 'Here is the clarification.',
+        created_at: '2026-11-28T04:00:00Z' }
+      }, comments: [{ user: { login }, body: 'Here is the clarification.',
+        created_at: '2026-11-28T04:00:00Z' }] });
     assert.deepEqual(await f.run(), [expected]);
   }
 });
@@ -370,7 +384,9 @@ test('an old review completion does not replay over a newer accepted task', asyn
 });
 
 test('routine scans preserve an explicit handoff even when old reviews exist', async () => {
-  const f = fixture({ labels: [PROGRESS], reviews: [review('COMMENTED')], eventName: 'schedule' });
+  const f = fixture({ labels: [PROGRESS], reviews: [review('COMMENTED')], eventName: 'schedule',
+    timeline: [{ id: 1, event: 'labeled', label: { name: PROGRESS },
+      created_at: '2026-11-28T03:00:00Z' }] });
   assert.deepEqual(await f.run(), [PROGRESS]);
   assert.equal(f.writes.length, 0);
 });
@@ -397,10 +413,30 @@ test('collection ignores issues and accepts PR comments without slash commands',
   }
 });
 
-test('fork review notification identifies the PR without a privileged PR checkout', async () => {
-  const f = fixture(signalOptions([review('COMMENTED')], { payload: { pull_request: undefined,
-    workflow_run: { name: 'PR review signal', display_title: 'PR review signal #1 review #10' } } }));
+test('relay collection ignores titles and uses only GitHub PR associations', async () => {
+  const f = fixture({ eventName: 'workflow_run', payload: { pull_request: undefined,
+    workflow_run: { name: 'PR review signal', event: 'pull_request_review', head_sha: HEAD,
+      display_title: 'PR review signal #999 review #10',
+      pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }] } } });
   assert.deepEqual(await collect(f), [1]);
+  f.context.payload.workflow_run.event = 'push';
+  assert.deepEqual(await collect(f), []);
+  f.context.payload.workflow_run.event = 'pull_request_review_comment';
+  f.context.payload.workflow_run.pull_requests = [];
+  assert.deepEqual(await collect(f), []); // A forged title cannot fill a missing association.
+  const fallback = fixture({ eventName: 'workflow_run', associatedPrs: [
+    { number: 2, base: { repo: { full_name: 'apache/brpc' } } },
+    { number: 3, base: { repo: { full_name: 'other/brpc' } } },
+  ], payload: { pull_request: undefined, workflow_run: {
+    name: 'PR review signal', event: 'pull_request_review', head_sha: HEAD } } });
+  assert.deepEqual(await collect(fallback), [2]);
+  f.context.payload.repository.id = 123;
+  f.context.payload.workflow_run.pull_requests = [
+    { number: 4, base: { repo: { id: 123 } } },
+    { number: 5, base: { repo: { id: 456 } } },
+    { number: 6 },
+  ];
+  assert.deepEqual(await collect(f), [4]);
 });
 
 test('manual scan validates an explicit PR number and scans all small backlogs', async () => {
@@ -439,4 +475,171 @@ test('batch rejects invalid idle thresholds; PR events bypass the age filter', a
   const event = fixture({ payload: { pull_request: { number: 1,
     updated_at: '2020-01-01T00:00:00Z' } } });
   assert.deepEqual(await collect(event), [1]);
+});
+
+const labelEvent = (name, at, extra = {}) => ({ id: 1, event: 'labeled', label: { name },
+  actor: { login: 'labeler' }, created_at: `2026-11-28T${at}:00Z`, ...extra });
+const botRecord = body => ({ id: 99, user: { login: 'github-actions[bot]' }, body });
+const progressMarker = (sha, id = 1) =>
+  `<!-- pr-status-label:review-in-progress sha=${sha} label=${id} -->`;
+
+test('a new relay cannot replay an edited review over a later handoff', async () => {
+  for (const state of [PROGRESS, READY]) {
+    const f = fixture(signalOptions([review('COMMENTED')], { labels: [state],
+      timeline: [labelEvent(state, '03:00')],
+      comments: state === READY ? [botRecord(marker(HEAD))] : [],
+      payload: { workflow_run: { name: 'PR review signal',
+        display_title: 'PR review signal #1 review #10', created_at: '2026-11-28T05:00:00Z' } },
+    }));
+    assert.deepEqual(await f.run(), [state]);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('author self-review cannot complete an independent review but can answer feedback', async () => {
+  const selfReview = review('COMMENTED', { user: { login: 'author' }, body: 'Please verify.',
+    submitted_at: '2026-11-28T04:00:00Z' });
+  for (const state of [REVIEWABLE, PROGRESS, AUTHOR]) {
+    const f = fixture(signalOptions([selfReview], { labels: [state] }));
+    assert.deepEqual(await f.run(), [state === AUTHOR ? MAINTAINER : state]);
+  }
+});
+
+test('queued or edited old author replies do not answer a newer handoff', async () => {
+  const reply = { user: { login: 'author' }, body: 'Old clarification.',
+    created_at: '2026-11-28T01:00:00Z', updated_at: '2026-11-28T04:00:00Z' };
+  for (const eventName of ['issue_comment', 'schedule']) {
+    const f = fixture({ eventName, labels: [AUTHOR], comments: [reply],
+      payload: { comment: reply }, reviews: [review('CHANGES_REQUESTED'),
+        review('APPROVED', { id: 11, user: { login: 'other' },
+          submitted_at: '2026-11-28T05:00:00Z' })] });
+    assert.deepEqual(await f.run(), [AUTHOR]);
+  }
+});
+
+test('a fresh review-thread reply asks for verification and an old one does not', async () => {
+  for (const [at, expected] of [['01:00', AUTHOR], ['04:00', MAINTAINER]]) {
+    const f = fixture({ eventName: 'schedule', labels: [AUTHOR],
+      reviews: [review('CHANGES_REQUESTED')], threadReplies: [
+        { user: { login: 'author' }, body: 'Addressed here.', in_reply_to_id: 123,
+          created_at: `2026-11-28T${at}:00Z` },
+      ] });
+    assert.deepEqual(await f.run(), [expected]);
+  }
+});
+
+test('scheduled reconciliation recovers a missed completion without resetting a newer review', async () => {
+  const f = fixture({ eventName: 'schedule', labels: [PROGRESS], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+  const newer = fixture({ eventName: 'schedule', labels: [PROGRESS],
+    reviews: [review('COMMENTED')], timeline: [labelEvent(PROGRESS, '03:00')] });
+  assert.deepEqual(await newer.run(), [PROGRESS]);
+});
+
+test('readiness records survive either order of a maintainer label swap', async () => {
+  const f = fixture({ labels: [READY], action: 'unlabeled', eventLabel: MAINTAINER,
+    now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
+  assert.deepEqual(await f.run(), [READY]);
+  assert.equal(f.writes.length, 0); // The exact-head recording job is still pending.
+  f.context.payload.action = 'labeled';
+  f.context.payload.label.name = READY;
+  f.context.payload.pull_request.updated_at = '2026-11-28T04:00:00Z';
+  assert.deepEqual(await f.run(), [READY]);
+  assert.equal(f.comments[0].body, marker(HEAD));
+
+  const swapped = fixture({ labels: [MAINTAINER, READY], action: 'labeled', eventLabel: READY });
+  await swapped.run();
+  assert.ok(swapped.comments.some(comment => comment.body === marker(HEAD)));
+  swapped.pr.labels = [{ name: READY }];
+  swapped.context.payload.action = 'unlabeled';
+  swapped.context.payload.label.name = MAINTAINER;
+  assert.deepEqual(await swapped.run(), [READY]);
+});
+
+test('missing readiness confirmation expires and a push cannot borrow the grace period', async () => {
+  for (const [action, now] of [
+    ['opened', '2026-11-28T04:11:00Z'], ['synchronize', '2026-11-28T04:01:00Z'],
+  ]) {
+    const f = fixture({ labels: [READY], action, now: Date.parse(now),
+      timeline: [labelEvent(READY, '04:00')] });
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+    assert.equal(f.comments.length, 0);
+  }
+});
+
+test('accepted review head is recorded and only its superseded handoff is requeued', async () => {
+  const accepted = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS });
+  assert.deepEqual(await accepted.run(), [PROGRESS]);
+  assert.equal(accepted.comments[0].body, progressMarker(HEAD));
+  for (const eventName of ['pull_request_target', 'schedule', 'workflow_run']) {
+    const f = fixture({ labels: [PROGRESS], eventName, action: 'synchronize',
+      comments: [botRecord(progressMarker(OLD))] });
+    assert.deepEqual(await f.run(), [REVIEWABLE]);
+    assert.equal(f.comments.length, 0);
+  }
+  const newer = fixture({ labels: [PROGRESS], comments: [botRecord(progressMarker(OLD))],
+    timeline: [labelEvent(PROGRESS, '04:00', { id: 2 })] });
+  assert.deepEqual(await newer.run(), [PROGRESS]);
+});
+
+test('an approval on a revised head can withdraw the active automated changes request', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+    review('CHANGES_REQUESTED', { commit_id: OLD }),
+    review('APPROVED', { id: 11, submitted_at: '2026-11-28T04:00:00Z' }),
+  ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('unrelated dismissals and manual author questions cannot be cleared by withdrawal', async () => {
+  const dismissed = fixture({ labels: [AUTHOR], reviews: [review('DISMISSED')], timeline: [
+    labelEvent(AUTHOR, '03:00', { actor: { login: 'github-actions[bot]' } }),
+    { event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+      dismissed_review: { review_id: 10, state: 'approved' } },
+  ] });
+  assert.deepEqual(await dismissed.run(), [AUTHOR]);
+  const manual = fixture({ labels: [AUTHOR], timeline: [labelEvent(AUTHOR, '03:00')], reviews: [
+    review('CHANGES_REQUESTED'), review('APPROVED',
+      { id: 11, submitted_at: '2026-11-28T04:00:00Z' }),
+  ] });
+  assert.deepEqual(await manual.run(), [AUTHOR]);
+});
+
+test('BEHIND blocks readiness only when legacy protection or rulesets require an up-to-date branch', async () => {
+  for (const [protection, rules, expected] of [
+    [true, [], MAINTAINER],
+    [false, [{ type: 'required_status_checks', parameters: {
+      strict_required_status_checks_policy: true } }], MAINTAINER],
+    [false, [], READY],
+  ]) {
+    const f = fixture({ labels: [READY], comments: [botRecord(marker(HEAD))],
+      merge: { mergeStateStatus: 'BEHIND', baseRef: { name: 'master',
+        branchProtectionRule: { requiresStrictStatusChecks: protection } } }, rules });
+    assert.deepEqual(await f.run(), [expected]);
+  }
+});
+
+test('new parallel feedback does not erase an earlier author answer awaiting verification', async () => {
+  const f = fixture({ labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '04:00')],
+    comments: [{ user: { login: 'author' }, body: 'Please verify.',
+      created_at: '2026-11-28T03:00:00Z' }], reviews: [review('CHANGES_REQUESTED'),
+      review('COMMENTED', { id: 11, user: { login: 'other' },
+        submitted_at: '2026-11-28T05:00:00Z' })] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('withdrawing one blocking opinion leaves another unanswered request with author', async () => {
+  const f = fixture({ labels: [AUTHOR], reviews: [review('CHANGES_REQUESTED'),
+    review('CHANGES_REQUESTED', { id: 11, user: { login: 'other' } }),
+    review('APPROVED', { id: 12, submitted_at: '2026-11-28T04:00:00Z' })] });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+});
+
+
+test('a delayed unauthorized label application cannot undo a newer authorized readiness', async () => {
+  const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T01:00:00Z', comments: [botRecord(marker(HEAD))],
+    timeline: [labelEvent(READY, '03:00', { actor: { login: 'maintainer' } })],
+    permission: 'triage' });
+  assert.deepEqual(await f.run(), [READY]);
+  assert.equal(f.writes.length, 0);
 });

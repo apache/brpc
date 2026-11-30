@@ -128,32 +128,64 @@ as `<!-- pr-status-label:ready-to-merge sha=<40-character SHA> -->` before setti
 the label. Only the workflow bot's exact record is trusted. A new head invalidates
 readiness for the old head regardless of commit creation time.
 
+During a label swap, the recording job may run after the job that removes the
+previous label. An authorized readiness application gets up to ten minutes for
+its exact-head record to arrive; an unconfirmed application then returns to
+awaiting maintainer. A push does not receive this grace period. Never merge
+solely on an unconfirmed label.
+
+When review-in-progress is applied, the Action records the accepted head and the
+GitHub label-event ID as
+`<!-- pr-status-label:review-in-progress sha=<40-character SHA> label=<event ID> -->`.
+A head change requeues that recorded review, while a newer label application
+protects a newly accepted task. Automation that sets this label using
+`GITHUB_TOKEN` must supply its own bot-owned record for the actual accepted head
+and label-event ID. An existing in-progress label without such a record needs
+human judgment about which head is being reviewed; the Action does not guess.
+
 ## Automatic synchronization boundary
 
 `.github/workflows/pr-status-label.yml` uses only `GITHUB_TOKEN` and rules:
 
-- PR lifecycle events maintain the initial state and remove stale readiness.
-- Review notifications re-read the current review. A maintainer's formal changes
+- PR lifecycle events maintain the initial state, remove stale readiness and
+  requeue a review whose recorded head has been superseded.
+- Notifications only wake reconciliation. PR selection uses GitHub-owned run
+  associations, never a relay title or a claimed review ID. Review submissions
+  and dismissal history are compared with the current label handoff; the relay
+  run's time and edits to old reviews cannot replay an old completion.
+- A maintainer's formal changes
   request can route to author; COMMENT reviews, outside reviewers' requests and
   approvals route to maintainer for interpretation. An approval never grants
   ready-to-merge automatically. New COMMENT reviews and outside changes requests
   also revoke existing readiness for maintainer evaluation; a positive optional
   review alone does not revoke it.
-- Author conversation replies while awaiting author route to maintainer for
-  verification. Neither comment prose nor a push is interpreted as acceptance.
+- New author conversation replies, review-thread replies and nonempty self-review
+  bodies while awaiting author route to maintainer for verification. Replies
+  predating the active handoff do not answer it. Author self-reviews never count
+  as an independent review completion. Neither prose nor a push is acceptance.
+- A withdrawal can return an automated author handoff to maintainer when it
+  removes the corresponding trusted blocking opinion. Dismissing an unrelated
+  approval does not clear feedback; manual author questions still need a reply.
 - CI completion checks whether an existing ready-to-merge state still satisfies
-  GitHub's merge requirements. Optional failures do not become blocking findings.
+  GitHub's merge requirements. BEHIND revokes readiness only when branch
+  protection or a ruleset requires an up-to-date branch. Optional failures do
+  not become blocking findings.
 - Every half hour, and on manual dispatch, a rotating batch of at most 20 open
   PRs is checked for lifecycle cleanup, missing/conflicting states and stale
-  readiness. Explicit handoffs are preserved; unchanged PRs receive no comment.
-  Batch scans skip PRs without workflow labels last updated over 90 days ago. Set the
+  readiness and activity newer than the current handoff. This recovers missed
+  notifications without replaying older work over an explicit handoff.
+  Unchanged PRs receive no comment. Batch scans skip PRs without workflow labels
+  last updated over 90 days ago. Set the
   repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
   change this threshold. Existing workflow labels, new events and an explicitly
   requested PR bypass the age filter; age is based on update time, not creation.
 
-Fork review events use a read-only notification workflow and a default-branch
-receiver; no PR code or artifacts are executed with a write token. Services that
-publish reviews using `GITHUB_TOKEN` do not generate downstream events and must
-perform their authorized handoff themselves. Semantic review, AI scheduling,
+Fork review and thread-reply events use a read-only notification workflow and a
+default-branch receiver; no PR code or artifacts run with a write token. Per-PR
+writes are serialized with `queue: max` (up to 100 pending jobs); API-history
+reconciliation also recovers missed activity during batch scans. Services that
+publish reviews using `GITHUB_TOKEN` do not generate downstream events; they
+should perform their authorized handoff for prompt updates rather than waiting
+for a batch scan. Semantic review, AI scheduling,
 review-service timeout detection, approval and merging stay with reviewers and
 maintainers, not this Action. There is no per-PR AI triage command or LLM scan.
