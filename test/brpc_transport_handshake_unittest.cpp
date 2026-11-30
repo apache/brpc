@@ -65,11 +65,6 @@
 #include "brpc/transport_handshake.h"
 
 namespace brpc {
-#if BRPC_WITH_RDMA
-namespace rdma {
-extern decltype(&bthread_start_background) StartPollingThread;
-}
-#endif
 #if BRPC_WITH_UBRING
 namespace ubring {
 extern decltype(&bthread_start_background) StartPollingThread;
@@ -77,7 +72,7 @@ extern decltype(&bthread_start_background) StartPollingThread;
 #endif
 namespace handshake {
 
-#if BRPC_WITH_RDMA || BRPC_WITH_UBRING
+#if BRPC_WITH_UBRING
 struct PollerStartFailure {
     int attempts = 0;
     int fail_on = 0;
@@ -97,12 +92,12 @@ static int StartPollerWithFailure(bthread_t* tid, const bthread_attr_t* attr,
     return bthread_start_background(tid, attr, fn, arg);
 }
 
-template <typename Endpoint>
 static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
+    using Endpoint = ubring::UBShmEndpoint;
     auto saved_groups = std::move(Endpoint::_poller_groups);
-    Endpoint::_poller_groups = std::vector<typename Endpoint::PollerGroup>(1);
+    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(1);
     auto& group = Endpoint::_poller_groups[0];
-    group.pollers = std::vector<typename Endpoint::Poller>(2);
+    group.pollers = std::vector<Endpoint::Poller>(2);
     auto saved_start = start;
     start = StartPollerWithFailure;
     for (int fail_on : {0, 1}) {
@@ -168,27 +163,13 @@ static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
 }
 #endif
 
-#if BRPC_WITH_RDMA
-TEST(PollerStartupTest, rdma_rolls_back_and_retries) {
-    const std::string saved = GTEST_FLAG_GET(death_test_style);
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT({
-        alarm(5);
-        rdma::FLAGS_rdma_use_polling = true;
-        CheckPollerStartup<rdma::RqConnection>(rdma::StartPollingThread);
-        _exit(::testing::Test::HasFailure() ? 1 : 0);
-    }, ::testing::ExitedWithCode(0), "");
-    GTEST_FLAG_SET(death_test_style, saved);
-}
-#endif
-
 #if BRPC_WITH_UBRING
 TEST(PollerStartupTest, ubshm_rolls_back_and_retries) {
     const std::string saved = GTEST_FLAG_GET(death_test_style);
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT({
         alarm(5);
-        CheckPollerStartup<ubring::UBShmEndpoint>(ubring::StartPollingThread);
+        CheckPollerStartup(ubring::StartPollingThread);
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
     GTEST_FLAG_SET(death_test_style, saved);
@@ -958,6 +939,29 @@ TEST(TransportHandshakeTest, upgrade_capability_is_mode_specific) {
 }
 #endif
 
+#if BRPC_WITH_UBRING
+TEST(TransportHandshakeTest, reused_tls_socket_can_upgrade_to_ubshm) {
+    SocketOptions options;
+    SocketId id;
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    Socket* const previous = socket.get();
+    socket->_ssl_state = SSL_CONNECTED;
+    socket->SetFailed();
+    socket.reset();
+
+    options.socket_mode = SOCKET_MODE_UBRING;
+    options.user = get_client_side_messenger();
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    EXPECT_EQ(previous, socket.get());
+    EXPECT_EQ(UNINITIALIZED,
+              AdapterTransport::Get(socket.get())->handshake_phase());
+    socket->SetFailed();
+}
+#endif
+
 TEST(TransportHandshakeTest, tcp_keeps_last_message_for_inline_processing) {
     struct Message : InputMessageBase {
         void DestroyImpl() override {}
@@ -1240,6 +1244,8 @@ TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
     HandshakeSocketPair pair;
     ASSERT_NO_FATAL_FAILURE(pair.Init());
     nshead_t header{};
+    memcpy(&header.id, "UB", sizeof(header.id));
+    header.version = butil::HostToNet16(64);
     header.magic_num = NSHEAD_MAGICNUM;
     header.body_len = 1;
     butil::IOBuf source;

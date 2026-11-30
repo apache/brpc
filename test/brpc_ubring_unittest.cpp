@@ -1197,7 +1197,7 @@ TEST_F(UBShmEndpointOneTrxTest, reject_truncated_local_shm_name) {
     EXPECT_EQ(0, brpc::ubring::UBRingManager::ReleaseUbrTrxFromMgr(trx));
 }
 
-TEST_F(UBShmEndpointTest, repeated_ipc_unlink_keeps_mapping_for_unmap) {
+TEST_F(UBShmEndpointTest, ipc_unlink_keeps_mapping_and_releases_name_ownership) {
     static std::atomic<uint32_t> name_sequence(0);
     const std::string name = "/brpc_u_" + std::to_string(getpid()) + "_" +
         std::to_string(name_sequence.fetch_add(1, std::memory_order_relaxed));
@@ -1207,10 +1207,18 @@ TEST_F(UBShmEndpointTest, repeated_ipc_unlink_keeps_mapping_for_unmap) {
     ASSERT_EQ(0, brpc::ubring::IpcShmLocalMalloc(&shm));
     uint8_t* const addr = shm.addr;
 
+    brpc::ubring::SHM replacement = shm;
+    replacement.addr = nullptr;
     ASSERT_EQ(0, brpc::ubring::IpcShmFree(&shm));
+    BRPC_SCOPE_EXIT { brpc::ubring::IpcShmMunmap(&shm); };
+    ASSERT_EQ(0, brpc::ubring::IpcShmLocalMalloc(&replacement));
+    BRPC_SCOPE_EXIT { brpc::ubring::IpcShmLocalFree(&replacement); };
     EXPECT_EQ(SHM_ERR_NOT_FOUND, brpc::ubring::IpcShmFree(&shm));
     EXPECT_EQ(addr, shm.addr);
     EXPECT_EQ(0, brpc::ubring::IpcShmMunmap(&shm));
+    EXPECT_EQ(0u, shm.len);
+    butil::fd_guard fd(shm_open(name.c_str(), O_RDONLY, 0));
+    EXPECT_GE(fd, 0);
 }
 
 TEST_F(UBShmEndpointTest, ipc_local_cleanup_retries_unmap_and_unlink_separately) {
@@ -1218,9 +1226,10 @@ TEST_F(UBShmEndpointTest, ipc_local_cleanup_retries_unmap_and_unlink_separately)
     SHM shm = {nullptr, 4096, 0, {0}, 0};
     snprintf(shm.name, sizeof(shm.name), "/brpc_ipc_cleanup_%d", getpid());
     ASSERT_EQ(UBRING_OK, IpcShmLocalMalloc(&shm));
+    const std::string name = shm.name;
     BRPC_SCOPE_EXIT {
         IpcShmMunmap(&shm);
-        shm_unlink(shm.name);
+        shm_unlink(name.c_str());
     };
 
     SHM invalid_mapping = shm;
@@ -1232,7 +1241,9 @@ TEST_F(UBShmEndpointTest, ipc_local_cleanup_retries_unmap_and_unlink_separately)
 
     ASSERT_EQ(UBRING_OK, IpcShmMunmap(&shm));
     ASSERT_EQ(UBRING_OK, IpcShmLocalFree(&shm));
-    butil::fd_guard removed(shm_open(shm.name, O_RDONLY, 0));
+    EXPECT_EQ(0u, shm.len);
+    EXPECT_EQ(SHM_ERR_NOT_FOUND, IpcShmLocalFree(&shm));
+    butil::fd_guard removed(shm_open(name.c_str(), O_RDONLY, 0));
     EXPECT_EQ(-1, removed);
     EXPECT_EQ(ENOENT, errno);
 }
@@ -1378,17 +1389,11 @@ TEST_F(UBShmEndpointTest, concurrent_close_schedules_one_cleanup_timer) {
     EXPECT_GE(fcntl(trx.clear_timer_fd, F_GETFD), 0);
 }
 
-TEST_F(UBShmEndpointTest, failed_cleanup_timer_releases_transaction_after_io_wait) {
+TEST_F(UBShmEndpointTest, fd_exhaustion_defers_transaction_cleanup) {
     using namespace brpc::ubring;
     const int saved_timeout = FLAGS_ub_flying_io_timeout_s;
     FLAGS_ub_flying_io_timeout_s = 1;
     BRPC_SCOPE_EXIT { FLAGS_ub_flying_io_timeout_s = saved_timeout; };
-    struct sigaction action{};
-    struct sigaction saved_action;
-    action.sa_handler = [](int) {};
-    sigemptyset(&action.sa_mask);
-    ASSERT_EQ(0, sigaction(SIGUSR1, &action, &saved_action));
-    BRPC_SCOPE_EXIT { sigaction(SIGUSR1, &saved_action, nullptr); };
     struct rlimit limit;
     ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &limit));
     for (UbrCloseType type : {UBR_SEND_CLOSE, UBR_CALL_BACK_CLOSE}) {
@@ -1398,14 +1403,6 @@ TEST_F(UBShmEndpointTest, failed_cleanup_timer_releases_transaction_after_io_wai
         const std::string name = "timer_failure_" + std::to_string(getpid());
         ASSERT_EQ(UBRING_OK, ring.UbrAllocateLocalShm(&local, name.c_str()));
         UbrTrx* trx = ring._trx;
-        BRPC_SCOPE_EXIT {
-            if (UBRingManager::g_ubr_mgr.trx_num != allocated) {
-                DeleteTimerSafe(trx->timer_fd);
-                DeleteTimerSafe(trx->hb_timer_fd);
-                UBRing::UbrTrxFreeShm(trx);
-                UBRingManager::ReleaseUbrTrxFromMgr(trx);
-            }
-        };
         SHM remote = local;
         ASSERT_EQ(UBRING_OK, ShmRemoteMalloc(&remote));
         ASSERT_EQ(UBRING_OK, ring.UbrTrxMapRemoteShm(&remote));
@@ -1424,29 +1421,36 @@ TEST_F(UBShmEndpointTest, failed_cleanup_timer_releases_transaction_after_io_wai
         ASSERT_GE(trx->timer_fd, 0);
         ASSERT_GE(trx->hb_timer_fd, 0);
 
-        const pthread_t closing_thread = pthread_self();
-        std::thread interrupt([closing_thread] {
-            usleep(100000);
-            pthread_kill(closing_thread, SIGUSR1);
-        });
-        BRPC_SCOPE_EXIT { interrupt.join(); };
         // Closing existing descriptors still works, but timerfd_create fails.
         struct rlimit exhausted = limit;
         exhausted.rlim_cur = 0;
         ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &exhausted));
         BRPC_SCOPE_EXIT { setrlimit(RLIMIT_NOFILE, &limit); };
-        const int64_t start = butil::gettimeofday_us();
+        const int64_t start = butil::monotonic_time_us();
         const RETURN_CODE result = type == UBR_SEND_CLOSE
             ? ring.UbrTrxClose()
             : UBRing::ClearTrxResource(trx, type);
-        const int64_t elapsed = butil::gettimeofday_us() - start;
+        const int64_t elapsed = butil::monotonic_time_us() - start;
         ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
         if (type == UBR_CALL_BACK_CLOSE) {
             EXPECT_EQ(UBRING_OK, ring.UbrTrxClose());
         }
         EXPECT_EQ(UBRING_OK, result);
-        EXPECT_GE(elapsed, 1000000);
-        EXPECT_EQ(allocated, UBRingManager::g_ubr_mgr.trx_num);
+        EXPECT_LT(elapsed, 1000000);
+        uint32_t remaining;
+        const int64_t deadline = start + 5000000;
+        do {
+            {
+                std::lock_guard<pthread_mutex_t> lock(
+                    UBRingManager::g_ubr_trx_mgr_mtx);
+                remaining = UBRingManager::g_ubr_mgr.trx_num;
+            }
+            if (remaining == allocated) {
+                break;
+            }
+            bthread_usleep(1000);
+        } while (butil::monotonic_time_us() < deadline);
+        ASSERT_EQ(allocated, remaining);
         EXPECT_EQ(nullptr, trx->local_shm.addr);
         EXPECT_EQ(nullptr, trx->remote_shm.addr);
         if (type == UBR_SEND_CLOSE) {
@@ -2659,11 +2663,15 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
     exhausted.rlim_cur = 0;
     ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &exhausted));
     int result = 0;
+    bthread::CountdownEvent returned;
     std::thread allocate([&] {
-        result = ring.UbrAllocateServerShm(&remote, &local, UBR_DATA_FORMAT_LEGACY_64);
+        result = ring.UbrAllocateServerShm(
+            &remote, &local, UBR_DATA_FORMAT_LEGACY_64);
+        returned.signal();
     });
     const int entered = state.entered.timed_wait(butil::milliseconds_from_now(3000));
     EXPECT_EQ(0, entered);
+    EXPECT_EQ(0, returned.timed_wait(butil::milliseconds_from_now(1000)));
     EXPECT_EQ(1u, TransactionCount());
     g_shm_list = list;
     state.unmap_error.store(0);
@@ -2672,7 +2680,7 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
     allocate.join();
     EXPECT_EQ(-1, result);
     EXPECT_EQ(nullptr, ring._trx);
-    EXPECT_EQ(0u, TransactionCount());
+    ASSERT_TRUE(WaitForUBCondition([this] { return TransactionCount() == 0; }));
     EXPECT_EQ(0u, list->size);
     EXPECT_EQ(4, state.unmaps.load());
     EXPECT_EQ(1, state.deallocates.load());
