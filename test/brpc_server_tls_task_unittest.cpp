@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
+#include <thread>
 #include <vector>
 
 #include "bthread/bthread.h"
@@ -30,6 +31,11 @@
 #include "brpc/details/server_tls_task_binding.h"
 
 DECLARE_int32(task_group_ntags);
+
+namespace bthread {
+class TaskGroup;
+TaskGroup*& tls_task_group_nosignal();
+}
 
 namespace {
 using brpc::details::ServerTLSContext;
@@ -396,6 +402,61 @@ INSTANTIATE_TEST_SUITE_P(StartRoutes, ManagedTaskTest,
 void* CountRun(void* arg) {
     static_cast<butil::atomic<int>*>(arg)->fetch_add(1, butil::memory_order_relaxed);
     return nullptr;
+}
+
+TEST_F(ManagedPoolTest, rejected_nosignal_start_preserves_native_batch_state) {
+    context->BeginDrain();
+    for (bool urgent : {false, true}) {
+        for (bool pthread_stack : {false, true}) {
+            std::thread caller([&] {
+                butil::atomic<int> runs{0};
+                EXPECT_EQ(nullptr, bthread::tls_task_group_nosignal());
+                bthread_attr_t rejected = Attr(pthread_stack, 0);
+                rejected.flags |= BTHREAD_NOSIGNAL;
+                bthread_t tid = 12345;
+                const int rc = Start(urgent, &tid, &rejected, CountRun, &runs);
+                EXPECT_EQ(ECANCELED, rc);
+                EXPECT_EQ(12345u, tid);
+                EXPECT_EQ(nullptr, bthread::tls_task_group_nosignal());
+                // Keep failure cleanup safe even if admission regresses.
+                if (bthread::tls_task_group_nosignal() != nullptr) {
+                    bthread_flush();
+                }
+                if (rc == 0) {
+                    EXPECT_EQ(0, bthread_join(tid, nullptr));
+                }
+
+                bthread_attr_t accepted = BTHREAD_ATTR_NORMAL;
+                accepted.flags |= BTHREAD_NOSIGNAL;
+                accepted.tag = 1;
+                tid = INVALID_BTHREAD;
+                const int accepted_rc = Start(
+                    urgent, &tid, &accepted, CountRun, &runs);
+                EXPECT_EQ(0, accepted_rc);
+                auto* batch = bthread::tls_task_group_nosignal();
+                EXPECT_NE(nullptr, batch);
+
+                // A rejected start must also preserve an existing batch so
+                // bthread_flush() can still wake its successfully queued task.
+                rejected.tag = 1;
+                bthread_t rejected_tid = 12345;
+                const int rejected_rc = Start(
+                    urgent, &rejected_tid, &rejected, CountRun, &runs);
+                EXPECT_EQ(ECANCELED, rejected_rc);
+                EXPECT_EQ(12345u, rejected_tid);
+                EXPECT_EQ(batch, bthread::tls_task_group_nosignal());
+                bthread_flush();
+                if (accepted_rc == 0) {
+                    EXPECT_EQ(0, bthread_join(tid, nullptr));
+                }
+                if (rejected_rc == 0) {
+                    EXPECT_EQ(0, bthread_join(rejected_tid, nullptr));
+                }
+                EXPECT_EQ(1, runs.load(butil::memory_order_relaxed));
+            });
+            caller.join();
+        }
+    }
 }
 
 TEST_F(ManagedPoolTest, closed_pool_rejects_before_tid_publication_or_execution) {
