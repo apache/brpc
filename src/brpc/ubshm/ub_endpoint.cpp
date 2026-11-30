@@ -150,6 +150,11 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm,
         return 0;
     }
 
+    // The first RPC may connect from a different tag than Channel::Init.
+    if (!InitPollingModeWithTag(_socket->_io_event.bthread_tag())) {
+        return -1;
+    }
+
     CHECK(_ub_ring == nullptr);
     // TODO: Pooling management
     _ub_ring = new UBRing();
@@ -343,6 +348,11 @@ void UBShmEndpoint::Poll(const PollerSidOp& op) {
 }
 
 int UBShmEndpoint::GlobalInitialize() {
+    if (FLAGS_ub_poller_num <= 0) {
+        LOG(ERROR) << "ub_poller_num must be positive";
+        errno = EINVAL;
+        return -1;
+    }
     _poller_groups = std::vector<PollerGroup>(FLAGS_task_group_ntags);
     // Stop polling before the static poller storage is destroyed.
     static const int registered = std::atexit(GlobalRelease);
@@ -367,8 +377,9 @@ UBShmEndpoint::PollerGroup::~PollerGroup() {
 
 std::vector<UBShmEndpoint::PollerGroup> UBShmEndpoint::_poller_groups;
 
-// Thread creation is replaceable in startup failure tests.
+#if defined(UNIT_TEST)
 decltype(&bthread_start_background) StartPollingThread = bthread_start_background;
+#endif
 
 void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock) {
     // A poller callback cannot join its own group.
@@ -406,6 +417,10 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                                         std::function<void()> callback,
                                         std::function<void()> init_fn,
                                         std::function<void()> release_fn) {
+    if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
+        errno = EINVAL;
+        return -1;
+    }
     auto& group = _poller_groups[tag];
     auto& pollers = group.pollers;
     auto& running = group.running;
@@ -481,8 +496,13 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         pollers[i].callback = callback;
         pollers[i].init_fn = init_fn;
         pollers[i].release_fn = release_fn;
+#if defined(UNIT_TEST)
+        const auto start_polling_thread = StartPollingThread;
+#else
+        const auto start_polling_thread = bthread_start_background;
+#endif
         const int rc = args == nullptr ? ENOMEM
-            : StartPollingThread(&pollers[i].tid, &attr, fn, args);
+            : start_polling_thread(&pollers[i].tid, &attr, fn, args);
         if (rc != 0) {
             pollers[i].tid = INVALID_BTHREAD;
             delete args;

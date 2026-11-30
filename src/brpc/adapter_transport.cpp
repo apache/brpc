@@ -288,7 +288,7 @@ ssize_t AdapterTransport::CutFromIOBufList(
 }
 
 int AdapterTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
-                                  bool pollin, timespec duetime) {
+                                   bool pollin, timespec duetime) {
     return ActiveTransport()->WaitEpollOut(
         epollout_butex, pollin, duetime);
 }

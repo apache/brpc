@@ -107,14 +107,8 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
                     return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
                 }
             } else {
-                // Try other protocols.
-                //
-                // A handler may lean on this: returning PARSE_ERROR_NOT_ENOUGH_DATA
-                // above keeps `preferred_index' pinned on it, TRY_OTHERS here gives
-                // it up. RdmaEndpoint::ExecuteServerHandshake() pins itself that way
-                // to keep the last handshake read from being taken for a protocol
-                // detection. See the tail of its phase 2 before changing what
-                // happens to `preferred_index' here.
+                // NOT_ENOUGH_DATA keeps the handshake parser selected while
+                // it waits for more bytes. TRY_OTHERS resumes protocol probing.
                 break;
             }
         } while (true);

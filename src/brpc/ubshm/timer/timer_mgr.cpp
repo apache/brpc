@@ -313,10 +313,10 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 #elif defined(OS_MACOSX)
     struct kevent event;
     uint64_t timeout_nsec = time->it_value.tv_sec * 1000000000ULL + time->it_value.tv_nsec;
-    uint64_t interval_nsec = time->it_interval.tv_sec * 1000000000ULL + time->it_interval.tv_nsec;
+    const auto generation = g_timer_fd_ctx_map[timer_fd].generation;
     EV_SET(&event, timer_fd, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0,
            timeout_nsec / 1000000,
-           reinterpret_cast<void*>(static_cast<uintptr_t>(g_timer_fd_ctx_map[timer_fd].generation)));
+           reinterpret_cast<void*>(static_cast<uintptr_t>(generation)));
     int32_t ret = kevent(g_epoll_fd, &event, 1, nullptr, 0, nullptr);
 #endif
 

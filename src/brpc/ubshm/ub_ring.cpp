@@ -50,7 +50,7 @@ constexpr int IO_CLEANUP_PENDING = 1 << 30;
 void UBRing::ScopedIo::Release(UbrTrx* trx) {
     if (ATOMIC_SUB(trx->active_io, 1) == IO_CLEANUP_PENDING + 1) {
         const int saved_errno = errno;
-        FinishTrxCleanup(trx);
+        UBRingManager::ScheduleCleanup(trx, 0);
         errno = saved_errno;
     }
 }
@@ -341,7 +341,11 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
     const itimerspec time_spec = {
         {0, 0}, {delay_s, delay_s == 0 ? MSEC_TO_NSEC : 0}
     };
-    if (TimerStart(&time_spec, UbrAsynClearCallback, trx,
+    auto enqueue_cleanup = [](void* args) -> void* {
+        UBRingManager::ScheduleCleanup(static_cast<UbrTrx*>(args), 0);
+        return nullptr;
+    };
+    if (TimerStart(&time_spec, enqueue_cleanup, trx,
                    &trx->clear_timer_fd) >= 0) {
         return UBRING_OK;
     }
@@ -359,8 +363,7 @@ void *UBRing::UbrAsynClearCallback(void *args)
         return nullptr;
     }
 
-    // Once cleanup is due, let the last in-flight operation unmap the
-    // queues. The cleanup reference stays with the transaction until then.
+    // The last in-flight operation requeues cleanup using the same reference.
     const int count = trx->active_io.fetch_or(IO_CLEANUP_PENDING);
     if ((count & ~IO_CLEANUP_PENDING) == 0) {
         FinishTrxCleanup(trx);

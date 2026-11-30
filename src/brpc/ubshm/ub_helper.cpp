@@ -70,8 +70,7 @@ static void GlobalUBInitializeOrDieImpl() {
     }
 
     if (UBShmEndpoint::GlobalInitialize() < 0) {
-        LOG(ERROR) << "ubring_recv_block_type incorrect "
-                   << "(valid value: default/large/huge)";
+        LOG(ERROR) << "Fail to initialize UBSHM poller groups";
         ExitWithError();
     }
 

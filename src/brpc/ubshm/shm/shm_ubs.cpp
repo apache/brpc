@@ -159,7 +159,7 @@ static bool TryUbsCleanup(ShmListNode* task) {
 }
 
 static RETURN_CODE ReleaseUbsShmLocked(ShmList* list, SHM* shm,
-                                      ShmListNode* task) {
+                                       ShmListNode* task) {
     if (list != nullptr) {
         for (ShmListNode* node = list->head; node != nullptr; node = node->next) {
             if (node->shm.addr == task->shm.addr &&
