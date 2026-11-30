@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <mutex>
 #include <gflags/gflags.h>
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "butil/logging.h"
+#include "butil/scoped_lock.h"
+#include "butil/time.h"
 
 namespace brpc {
 namespace ubring {
@@ -31,6 +34,57 @@ pthread_mutex_t UBRingManager::g_ubr_trx_mgr_mtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t UBRingManager::g_ubr_listener_mgr_mtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t UBRingManager::g_link_info_mgr_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ubr_trx_idle = PTHREAD_COND_INITIALIZER;
+static bool g_ubr_mgr_draining = false;
+
+namespace {
+pthread_mutex_t g_cleanup_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_cleanup_ready = PTHREAD_COND_INITIALIZER;
+pthread_t g_cleanup_thread;
+UbrTrx* g_cleanup_head = nullptr;
+bool g_cleanup_stop = false;
+
+void* RunDeferredCleanup(void*) {
+    std::unique_lock<pthread_mutex_t> lock(g_cleanup_mutex);
+    while (!g_cleanup_stop) {
+        UbrTrx* trx = g_cleanup_head;
+        if (trx == nullptr) {
+            pthread_cond_wait(&g_cleanup_ready, &g_cleanup_mutex);
+            continue;
+        }
+        const int64_t remaining =
+            trx->cleanup_deadline_us - butil::monotonic_time_us();
+        if (remaining > 0) {
+            const timespec deadline = butil::microseconds_from_now(remaining);
+            pthread_cond_timedwait(&g_cleanup_ready, &g_cleanup_mutex,
+                                   &deadline);
+            continue;
+        }
+        g_cleanup_head = trx->cleanup_next;
+        trx->cleanup_next = nullptr;
+        lock.unlock();
+        UBRing::UbrAsynClearCallback(trx);
+        lock.lock();
+    }
+    return nullptr;
+}
+}  // namespace
+
+void UBRingManager::ScheduleCleanup(UbrTrx* trx, int64_t delay_us) {
+    // The caller transfers its cleanup reference to the queue. The link is
+    // part of the transaction slot so queuing needs neither memory nor an fd.
+    LOCK_GUARD(g_cleanup_mutex);
+    trx->cleanup_deadline_us = butil::monotonic_time_us() + delay_us;
+    UbrTrx** position = &g_cleanup_head;
+    while (*position != nullptr &&
+           (*position)->cleanup_deadline_us <= trx->cleanup_deadline_us) {
+        position = &(*position)->cleanup_next;
+    }
+    trx->cleanup_next = *position;
+    *position = trx;
+    if (position == &g_cleanup_head) {
+        pthread_cond_signal(&g_cleanup_ready);
+    }
+}
 
 uint64_t g_ubr_trx_num = 0;
 uint64_t g_ub_event_cnt = 0;
@@ -61,7 +115,7 @@ RETURN_CODE UBRingManager::UbrMgrDefault()
 RETURN_CODE UBRingManager::UbrMgrInit() {
     LOCK_GUARD(g_ubr_trx_mgr_mtx);
     if (g_ubr_mgr.trx_mgr != nullptr) {
-        return UBRING_OK;
+        return g_ubr_mgr_draining ? UBRING_ERR : UBRING_OK;
     }
     RETURN_CODE rc = UbrMgrDefault();
     if (UNLIKELY(rc != UBRING_OK)) {
@@ -82,6 +136,17 @@ RETURN_CODE UBRingManager::UbrMgrInit() {
         return UBRING_ERR;
     }
 
+    g_cleanup_stop = false;
+    const int thread_error = pthread_create(
+        &g_cleanup_thread, nullptr, RunDeferredCleanup, nullptr);
+    if (thread_error != 0) {
+        LOG(ERROR) << "Failed to start UBSHM cleanup worker, error="
+                   << thread_error;
+        FREE_PTR(g_ubr_mgr.trx_mgr);
+        FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
+        g_ubr_mgr.trx_cap = 0;
+        return UBRING_ERR;
+    }
     memset(g_ubr_mgr.trx_mgr, 0, trx_mgr_size);
     memset(g_ubr_mgr.trx_mgr_unit_status, UBR_MGR_UNIT_FREE, trx_mgr_status_size);
     LinkInfoInit();
@@ -89,20 +154,36 @@ RETURN_CODE UBRingManager::UbrMgrInit() {
 }
 
 void UBRingManager::UbrMgrFini() {
-    {
-        LOCK_GUARD(g_ubr_trx_mgr_mtx);
-        // Connections and cleanup callbacks retain transaction slots.
-        while (g_ubr_mgr.trx_num != 0) {
+    LOCK_GUARD(g_ubr_trx_mgr_mtx);
+    if (g_ubr_mgr_draining) {
+        while (g_ubr_mgr_draining) {
             pthread_cond_wait(&g_ubr_trx_idle, &g_ubr_trx_mgr_mtx);
         }
-        FREE_PTR(g_ubr_mgr.trx_mgr);
-        FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
-        g_ubr_mgr.trx_cap = 0;
+        return;
     }
+    if (g_ubr_mgr.trx_mgr == nullptr) {
+        return;
+    }
+    g_ubr_mgr_draining = true;
+    // Connections and cleanup callbacks retain transaction slots.
+    while (g_ubr_mgr.trx_num != 0) {
+        pthread_cond_wait(&g_ubr_trx_idle, &g_ubr_trx_mgr_mtx);
+    }
+    {
+        LOCK_GUARD(g_cleanup_mutex);
+        g_cleanup_stop = true;
+        pthread_cond_signal(&g_cleanup_ready);
+    }
+    pthread_join(g_cleanup_thread, nullptr);
+    FREE_PTR(g_ubr_mgr.trx_mgr);
+    FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
+    g_ubr_mgr.trx_cap = 0;
     {
         LOCK_GUARD(g_ubr_listener_mgr_mtx);
     }
     LinkInfoFini();
+    g_ubr_mgr_draining = false;
+    pthread_cond_broadcast(&g_ubr_trx_idle);
 }
 
 RETURN_CODE UBRingManager::AcquireUbrTrxFromMgr(UbrTrx **trx) {
@@ -112,8 +193,8 @@ RETURN_CODE UBRingManager::AcquireUbrTrxFromMgr(UbrTrx **trx) {
     }
 
     LOCK_GUARD(g_ubr_trx_mgr_mtx);
-    if (UNLIKELY(g_ubr_mgr.trx_mgr == nullptr)) {
-        LOG(ERROR) << "Acquire trx failed, trx_mgr is null.";
+    if (UNLIKELY(g_ubr_mgr.trx_mgr == nullptr || g_ubr_mgr_draining)) {
+        LOG(ERROR) << "UBSHM transaction manager is unavailable.";
         return UBRING_ERR;
     }
 

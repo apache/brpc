@@ -23,7 +23,6 @@
 
 #include "brpc/input_messenger.h"
 #include "brpc/handshake/handshake_adapter.h"
-#include "brpc/tcp_transport.h"
 
 namespace brpc {
 namespace {
@@ -229,8 +228,7 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
         }
     }
     _handshake.Reset(socket);
-    _tcp_transport = std::make_unique<TcpTransport>();
-    _tcp_transport->Init(socket, options);
+    _tcp_transport.Init(socket, options);
 
     if (_upgrade) {
         _high_speed_transport = _upgrade->create();
@@ -242,14 +240,14 @@ void AdapterTransport::Release() {
     if (_high_speed_transport) {
         _high_speed_transport->Release();
     }
-    _tcp_transport->Release();
+    _tcp_transport.Release();
 }
 
 int AdapterTransport::Reset(int32_t expected_nref) {
     if (_high_speed_transport) {
         _high_speed_transport->Reset(expected_nref);
     }
-    _tcp_transport->Reset(expected_nref);
+    _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
     return 0;
 }
@@ -264,20 +262,20 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
         _socket->user() == client_messenger) {
         // This socket keeps the unwrapped AppConnect across health-check
         // resets, so its read path must not depend on another handshake.
-        _on_edge_trigger = _tcp_transport->GetOnEdgeTrigger();
+        _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
-        return AdapterConnect::Unwrap(_tcp_transport->Connect());
+        return AdapterConnect::Unwrap(_tcp_transport.Connect());
     }
-    return _tcp_transport->Connect();
+    return _tcp_transport.Connect();
 }
 
-Transport* AdapterTransport::ActiveTransport() const {
+Transport* AdapterTransport::ActiveTransport() {
     if (_high_speed_transport &&
         _handshake.phase(butil::memory_order_acquire) ==
             handshake::ESTABLISHED) {
         return _high_speed_transport.get();
     }
-    return _tcp_transport.get();
+    return &_tcp_transport;
 }
 
 int AdapterTransport::CutFromIOBuf(butil::IOBuf* buf) {

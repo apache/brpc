@@ -21,13 +21,13 @@
 #include <memory>
 
 #include "brpc/socket_mode.h"
+#include "brpc/tcp_transport.h"
 #include "brpc/transport.h"
 #include "brpc/handshake/handshake_adapter.h"
 #include "brpc/parse_result.h"
 
 namespace brpc {
 
-class TcpTransport;
 
 // The top-level Transport installed in Socket. It starts on TcpTransport and
 // may switch to a high-speed Transport after a successful
@@ -74,7 +74,7 @@ private:
         const handshake::HandshakeRegistration::Upgrade* upgrade);
     ~AdapterTransport() override;
 
-    Transport* ActiveTransport() const;
+    Transport* ActiveTransport();
     int StartUpgradeReceive();
     void FallbackToTcp();
     void ProcessTcpEvent();
@@ -89,7 +89,7 @@ private:
 
     const handshake::HandshakeRegistration::Upgrade* const _upgrade;
     handshake::HandshakeSession _handshake;
-    std::unique_ptr<TcpTransport> _tcp_transport;
+    TcpTransport _tcp_transport;
     std::unique_ptr<Transport> _high_speed_transport;
 };
 

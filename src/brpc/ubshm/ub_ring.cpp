@@ -21,11 +21,8 @@
 #include <ctime>
 #include <limits>
 #include "bthread/bthread.h"
-#include "bthread/unstable.h"
-#include "butil/errno.h"
 #include "butil/logging.h"
 #include "butil/scoped_lock.h"
-#include "butil/time.h"
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
@@ -349,18 +346,8 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
         return UBRING_OK;
     }
 
-    // The shared bthread timer can schedule cleanup without another fd.
-    const timespec deadline = delay_s == 0 ? butil::milliseconds_from_now(1)
-                                          : butil::seconds_from_now(delay_s);
-    bthread_timer_t timer;
-    const int rc = bthread_timer_add(&timer, deadline, [](void* arg) {
-        UbrAsynClearCallback(arg);
-    }, trx);
-    if (rc != 0) {
-        LOG(ERROR) << "Start UBRing cleanup timer failed for "
-                   << trx->local_shm.name << ": " << berror(rc);
-        return UBRING_ERR;
-    }
+    UBRingManager::ScheduleCleanup(
+        trx, delay_s == 0 ? 1000 : static_cast<int64_t>(delay_s) * 1000000);
     return UBRING_OK;
 }
 

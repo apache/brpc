@@ -78,6 +78,8 @@ private:
     UBRingManager() {
     }
 
+    static void ScheduleCleanup(UbrTrx* trx, int64_t delay_us);
+
     static UbrMgr g_ubr_mgr;
     static UbrLinkInfoMgr g_link_info_mgr;
     static pthread_mutex_t g_ubr_trx_mgr_mtx;

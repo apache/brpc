@@ -2673,11 +2673,24 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
     EXPECT_EQ(0, entered);
     EXPECT_EQ(0, returned.timed_wait(butil::milliseconds_from_now(1000)));
     EXPECT_EQ(1u, TransactionCount());
+    bthread::CountdownEvent rpc_timer_fired;
+    bthread_timer_t rpc_timer;
+    const int timer_rc = bthread_timer_add(
+        &rpc_timer, butil::milliseconds_from_now(1), [](void* arg) {
+            static_cast<bthread::CountdownEvent*>(arg)->signal();
+        }, &rpc_timer_fired);
+    EXPECT_EQ(0, timer_rc);
+    if (timer_rc == 0) {
+        EXPECT_EQ(0, rpc_timer_fired.timed_wait(butil::milliseconds_from_now(500)));
+    }
     g_shm_list = list;
     state.unmap_error.store(0);
     setrlimit(RLIMIT_NOFILE, &limit);
     state.resume.signal();
     allocate.join();
+    if (timer_rc == 0) {
+        rpc_timer_fired.wait();
+    }
     EXPECT_EQ(-1, result);
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([this] { return TransactionCount() == 0; }));

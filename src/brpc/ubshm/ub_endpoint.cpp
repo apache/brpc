@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <cstdlib>
+#include <new>
 
 #include "brpc/errno.pb.h"
 #include "brpc/event_dispatcher.h"
@@ -31,6 +32,7 @@
 #include "brpc/ubshm/ubr_trx.h"
 #include "brpc/ubshm_transport.h"
 #include "bthread/bthread.h"
+#include "bthread/butex.h"
 #include "butil/scoped_lock.h"
 #include "butil/logging.h" // CHECK, LOG
 #include <gflags/gflags.h>
@@ -353,6 +355,16 @@ void UBShmEndpoint::GlobalRelease() {
     }
 }
 
+UBShmEndpoint::PollerGroup::PollerGroup()
+    : pollers(FLAGS_ub_poller_num),
+      startup_result(bthread::butex_create_checked<butil::atomic<int>>()) {
+    CHECK(startup_result != nullptr);
+}
+
+UBShmEndpoint::PollerGroup::~PollerGroup() {
+    bthread::butex_destroy(startup_result);
+}
+
 std::vector<UBShmEndpoint::PollerGroup> UBShmEndpoint::_poller_groups;
 
 // Thread creation is replaceable in startup failure tests.
@@ -406,14 +418,25 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         return 0;
     }
     running.store(true, std::memory_order_relaxed);
+    group.startup_result->store(PollerGroup::PENDING,
+                                butil::memory_order_relaxed);
     struct FnArgs {
         Poller* poller;
-        std::atomic<bool>* running;
+        PollerGroup* group;
     };
     auto fn = [](void* p) -> void* {
         std::unique_ptr<FnArgs> args(static_cast<FnArgs*>(p));
         auto poller = args->poller;
-        auto running = args->running;
+        auto* startup_result = args->group->startup_result;
+        int result;
+        while ((result = startup_result->load(butil::memory_order_acquire)) ==
+               PollerGroup::PENDING) {
+            bthread::butex_wait(startup_result, PollerGroup::PENDING, nullptr);
+        }
+        if (result == PollerGroup::ABORTED) {
+            return nullptr;
+        }
+        auto* running = &args->group->running;
         std::unordered_set<PollerSidOp, PollerSidOpHash, PollerSidOpEqual> cq_sids;
         PollerSidOp op;
 
@@ -450,17 +473,22 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         return nullptr;
     };
     for (size_t i = 0; i < pollers.size(); ++i) {
-        auto args = new FnArgs{&pollers[i], &running};
+        auto* args = new (std::nothrow) FnArgs{&pollers[i], &group};
         auto attr =
             FLAGS_ub_disable_bthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
         attr.tag = tag;
         bthread_attr_set_name(&attr, "UBPolling");
         pollers[i].callback = callback;
-        pollers[i].init_fn = init_fn; 
+        pollers[i].init_fn = init_fn;
         pollers[i].release_fn = release_fn;
-        auto rc = StartPollingThread(&pollers[i].tid, &attr, fn, args);
+        const int rc = args == nullptr ? ENOMEM
+            : StartPollingThread(&pollers[i].tid, &attr, fn, args);
         if (rc != 0) {
+            pollers[i].tid = INVALID_BTHREAD;
             delete args;
+            group.startup_result->store(PollerGroup::ABORTED,
+                                        butil::memory_order_release);
+            bthread::butex_wake_except(group.startup_result, INVALID_BTHREAD);
             group.Stop(lock);
             LOG(ERROR) << "Fail to start ubring polling bthread: "
                        << berror(rc);
@@ -468,6 +496,9 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
             return -1;
         }
     }
+    group.startup_result->store(PollerGroup::SUCCEEDED,
+                                butil::memory_order_release);
+    bthread::butex_wake_except(group.startup_result, INVALID_BTHREAD);
     return 0;
 }
 
@@ -478,14 +509,13 @@ void UBShmEndpoint::PollingModeRelease(bthread_tag_t tag) {
 }
 
 void UBShmEndpoint::PollerRegisterEvent(PollerSidOp::OpType op, uint32_t events) {
-    auto index = butil::fmix32(_poller_sid) % FLAGS_ub_poller_num;
-    auto& group = _poller_groups[bthread_self_tag()];
-    auto& pollers = group.pollers;
-    auto& poller = pollers[index];
-    if (INVALID_SOCKET_ID != _poller_sid) {
-        poller.op_queue.Enqueue(
-            PollerSidOp{_poller_sid, _socket_id, events, op});
+    if (_poller_sid == INVALID_SOCKET_ID) {
+        return;
     }
+    // Write and close may be initiated from a different bthread tag.
+    auto& pollers = _poller_groups[_socket->_io_event.bthread_tag()].pollers;
+    auto& poller = pollers[butil::fmix32(_poller_sid) % pollers.size()];
+    poller.op_queue.Enqueue(PollerSidOp{_poller_sid, _socket_id, events, op});
 }
 
 }  // namespace ubring

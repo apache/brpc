@@ -40,6 +40,7 @@
 #include "bthread/countdown_event.h"
 #include "bthread/unstable.h"
 #include "butil/fd_guard.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/sys_byteorder.h"
 #include "butil/time.h"
 #include "brpc/adapter_transport.h"
@@ -108,10 +109,15 @@ static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
         std::atomic<int> released{0};
         std::atomic<int> rejected_reentry{0};
         std::atomic<bool> pause_release{false};
+        bthread::CountdownEvent all_initialized(2);
         bthread::CountdownEvent release_entered(2), release_resume;
         auto initialize = [&] {
             return Endpoint::PollingModeInitialize(
-                0, nullptr, [&] { ++initialized; }, [&] {
+                0, nullptr, [&] {
+                    ++initialized;
+                    all_initialized.signal();
+                    all_initialized.wait();
+                }, [&] {
                     if (pause_release.load()) {
                         release_entered.signal();
                         release_resume.wait();
@@ -138,7 +144,8 @@ static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
         first.join();
         EXPECT_EQ(-1, first_rc);
         EXPECT_FALSE(group.running.load());
-        EXPECT_EQ(fail_on, released.load());
+        EXPECT_EQ(0, initialized.load());
+        EXPECT_EQ(0, released.load());
         for (const auto& poller : group.pollers) {
             EXPECT_EQ(INVALID_BTHREAD, poller.tid);
         }
@@ -153,7 +160,7 @@ static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
         release_resume.signal();
         first_release.join();
         second_release.join();
-        EXPECT_EQ(fail_on + 2, initialized.load());
+        EXPECT_EQ(2, initialized.load());
         EXPECT_EQ(initialized.load(), released.load());
         EXPECT_EQ(released.load(), rejected_reentry.load());
     }
@@ -164,6 +171,33 @@ static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
 #endif
 
 #if BRPC_WITH_UBRING
+TEST(PollerStartupTest, ubshm_operations_use_the_socket_tag) {
+    using Endpoint = ubring::UBShmEndpoint;
+    auto saved_groups = std::move(Endpoint::_poller_groups);
+    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(2);
+    BRPC_SCOPE_EXIT { Endpoint::_poller_groups = std::move(saved_groups); };
+
+    SocketOptions options;
+    options.bthread_tag = 1;
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+
+    Endpoint endpoint(socket.get());
+    endpoint._poller_sid = id;
+    using Op = Endpoint::PollerSidOp;
+    for (const auto type : {Op::ADD, Op::MOD, Op::REMOVE}) {
+        endpoint.PollerRegisterEvent(type);
+        Op op{};
+        auto& groups = Endpoint::_poller_groups;
+        ASSERT_FALSE(groups[0].pollers[0].op_queue.Dequeue(op));
+        ASSERT_TRUE(groups[1].pollers[0].op_queue.Dequeue(op));
+        EXPECT_EQ(type, op.type);
+    }
+}
+
 TEST(PollerStartupTest, ubshm_rolls_back_and_retries) {
     const std::string saved = GTEST_FLAG_GET(death_test_style);
     GTEST_FLAG_SET(death_test_style, "threadsafe");

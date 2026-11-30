@@ -172,10 +172,13 @@ private:
     };
     // Poller group
     struct BAIDU_CACHELINE_ALIGNMENT PollerGroup {
-        PollerGroup() : pollers(FLAGS_ub_poller_num), running(false) {}
+        enum StartupResult { PENDING, SUCCEEDED, ABORTED };
+        PollerGroup();
+        ~PollerGroup();
         bthread::Mutex mutex;
         std::vector<Poller> pollers;
-        std::atomic<bool> running;
+        std::atomic<bool> running{false};
+        butil::atomic<int>* startup_result;
         bool stopping{false};
         bthread::ConditionVariable stopped;
         void Stop(std::unique_lock<bthread::Mutex>& lock);

@@ -148,6 +148,8 @@ typedef struct TagUbrTrx {
     int timer_fd;
     int hb_timer_fd;
     int clear_timer_fd;
+    struct TagUbrTrx* cleanup_next;
+    int64_t cleanup_deadline_us;
     // The ring, cleanup callback and device-event callback hold references.
     AtomicInt ref_count;
     // SDK events defer cleanup until queue initialization has completed.
