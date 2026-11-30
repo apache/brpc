@@ -136,7 +136,9 @@ readiness for the old head regardless of commit creation time.
 - Review notifications re-read the current review. A maintainer's formal changes
   request can route to author; COMMENT reviews, outside reviewers' requests and
   approvals route to maintainer for interpretation. An approval never grants
-  ready-to-merge automatically.
+  ready-to-merge automatically. New COMMENT reviews and outside changes requests
+  also revoke existing readiness for maintainer evaluation; a positive optional
+  review alone does not revoke it.
 - Author conversation replies while awaiting author route to maintainer for
   verification. Neither comment prose nor a push is interpreted as acceptance.
 - CI completion checks whether an existing ready-to-merge state still satisfies

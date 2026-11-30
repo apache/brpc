@@ -290,6 +290,9 @@ async function sync({ github, context, core, number }) {
       && review.id < notifiedReview.id));
   if (unanswered) {
     await setStatus('status/awaiting-author');
+  } else if (state === READY
+      && ['COMMENTED', 'CHANGES_REQUESTED'].includes(notifiedReview?.state)) {
+    await setStatus('status/awaiting-maintainer');
   } else if (state === READY) {
     await checkReadiness();
   } else if (state !== 'status/awaiting-author' || authorComments.length || withdrewRequest) {

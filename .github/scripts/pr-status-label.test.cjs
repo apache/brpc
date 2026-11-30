@@ -276,6 +276,15 @@ test('an optional positive review does not undo maintainer merge readiness', asy
   assert.deepEqual(await f.run(), [READY]);
 });
 
+test('new ambiguous or outside feedback revokes readiness for maintainer evaluation', async () => {
+  for (const state of ['COMMENTED', 'CHANGES_REQUESTED']) {
+    const f = fixture(signalOptions([review(state)], { labels: [READY], permission: 'none',
+      comments: [{ id: 1, user: { login: 'github-actions[bot]' }, body: marker(HEAD) }] }));
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+    assert.equal(f.comments.length, 0);
+  }
+});
+
 test('missing collaborators are untrusted while other permission errors propagate', async () => {
   for (const permissionError of [404, 403, 500]) {
     for (const f of [
