@@ -83,6 +83,18 @@ async function sync({ github, context, core, number }) {
   const { owner, repo } = context.repo;
   const args = { owner, repo, issue_number: number };
   const event = context.payload;
+  const canDecide = async username => {
+    if (!username) return false;
+    try {
+      const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+        owner, repo, username,
+      });
+      return ['write', 'maintain', 'admin'].includes(data.permission);
+    } catch (error) {
+      if (error.status === 404) return false;
+      throw error;
+    }
+  };
   const readPr = async () => (await github.rest.pulls.get({
     owner, repo, pull_number: number,
   })).data;
@@ -204,6 +216,10 @@ async function sync({ github, context, core, number }) {
     if (context.eventName === 'pull_request_target' && event.action === 'labeled'
         && event.label?.name === READY && event.pull_request.head.sha === pr.head.sha) {
       if (!unchanged(pr, await readPr())) return;
+      if (!await canDecide(event.sender?.login)) {
+        await setStatus('status/awaiting-maintainer');
+        return;
+      }
       await recordTracker(pr.head.sha);
     }
     const records = await trackers();
@@ -261,10 +277,7 @@ async function sync({ github, context, core, number }) {
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-      owner, repo, username: review.user.login,
-    });
-    if (['write', 'maintain', 'admin'].includes(data.permission)) requests.push(review);
+    if (await canDecide(review.user.login)) requests.push(review);
   }
   const authorComments = requests.length ? (await comments()).filter(comment =>
     comment.user?.login === pr.user.login && comment.body.trim()

@@ -120,7 +120,9 @@ compare-and-swap; do not overwrite a concurrent handoff or claim atomicity.
 For blocked, include the dependency and unblock condition in a short comment.
 
 The ordinary Action records the head when a maintainer sets ready-to-merge using
-the GitHub UI or their normal CLI credentials. A separate automation using
+the GitHub UI or their normal CLI credentials. The labeler must have repository
+write, maintain or admin permission; triage permission alone cannot grant merge
+readiness. A separate automation using
 `GITHUB_TOKEN` does not trigger that event: it must record the verified full head
 as `<!-- pr-status-label:ready-to-merge sha=<40-character SHA> -->` before setting
 the label. Only the workflow bot's exact record is trusted. A new head invalidates

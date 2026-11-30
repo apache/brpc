@@ -44,6 +44,7 @@ function fixture(options = {}) {
     payload: { action: options.action || 'opened', pull_request: {
       number: 1, head: { sha: options.eventHead || HEAD } },
       label: { name: options.eventLabel },
+      sender: { login: 'labeler' },
       repository: { default_branch: 'master' }, ...options.payload } };
   const issues = {
     listComments() {}, listEventsForTimeline() {},
@@ -75,6 +76,8 @@ function fixture(options = {}) {
   } };
   const repos = { listPullRequestsAssociatedWithCommit() {},
     async getCollaboratorPermissionLevel() {
+      if (options.permissionError) throw Object.assign(new Error('Permission lookup failed'),
+        { status: options.permissionError });
       return { data: { permission: options.permission || 'write' } };
     } };
   const github = {
@@ -141,6 +144,19 @@ test('current-head readiness is recorded only after a single valid label', async
   const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY });
   assert.deepEqual(await f.run(), [READY]);
   assert.equal(f.comments[0].body, marker(HEAD));
+});
+
+test('readiness requires a labeler with write, maintain or admin permission', async () => {
+  for (const permission of ['write', 'maintain', 'admin', 'triage', 'read', 'none']) {
+    const allowed = ['write', 'maintain', 'admin'].includes(permission);
+    const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY, permission });
+    assert.deepEqual(await f.run(), [allowed ? READY : MAINTAINER]);
+    assert.equal(f.comments.length, allowed ? 1 : 0);
+  }
+  const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    payload: { sender: undefined } });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+  assert.equal(f.comments.length, 0);
 });
 
 test('new head invalidates readiness without using commit timestamps', async () => {
@@ -258,6 +274,22 @@ test('an optional positive review does not undo maintainer merge readiness', asy
   const f = fixture(signalOptions([review('APPROVED')], { labels: [READY],
     comments: [{ id: 1, user: { login: 'github-actions[bot]' }, body: marker(HEAD) }] }));
   assert.deepEqual(await f.run(), [READY]);
+});
+
+test('missing collaborators are untrusted while other permission errors propagate', async () => {
+  for (const permissionError of [404, 403, 500]) {
+    for (const f of [
+      fixture(signalOptions([review('CHANGES_REQUESTED')], { permissionError })),
+      fixture({ labels: [READY], action: 'labeled', eventLabel: READY, permissionError }),
+    ]) {
+      if (permissionError === 404) {
+        assert.deepEqual(await f.run(), [MAINTAINER]);
+      } else {
+        await assert.rejects(f.run(), error => error.status === permissionError);
+        assert.equal(f.writes.length, 0);
+      }
+    }
+  }
 });
 
 test('another reviewer approval does not clear a blocking request', async () => {
