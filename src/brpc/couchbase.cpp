@@ -1535,7 +1535,11 @@ bool CouchbaseOperations::CouchbaseResponse::popCollectionId(
   // collection id). total_body_length counts those extras, so it must be at
   // least 12 as well; both fields are attacker-controlled and independent.
   if (header.extras_length < 12 || header.total_body_length < 12) {
-    butil::string_printf(&_err, "Extras too small to contain collection ID");
+    butil::string_printf(&_err,
+                         "extras_length=%u/total_body_length=%u is smaller "
+                         "than the 12 bytes a collection ID requires",
+                         static_cast<unsigned>(header.extras_length),
+                         static_cast<unsigned>(header.total_body_length));
     // remove the response from buffer so you don't re‐process
     _buf.pop_front(sizeof(header) + header.total_body_length);
     return false;
