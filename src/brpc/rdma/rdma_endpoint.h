@@ -83,12 +83,14 @@ public:
     void SetOutgoingEce(const ibv_ece& ece);
     int ReconnectForHandshake();
 
-    // Initialize polling mode
+    // Initialize polling mode for this tag. Creation failures are permanent.
+    // Success means all poller threads were created, not that init_fn finished.
     static int PollingModeInitialize(bthread_tag_t tag,
                                      std::function<void(void)> callback,
                                      std::function<void(void)> init_fn,
                                      std::function<void(void)> release_fn);
 
+    // Final shutdown. Poller callbacks request a stop; other callers wait.
     static void PollingModeRelease(bthread_tag_t tag);
 
 private:

@@ -746,7 +746,6 @@ int Socket::OnCreated(const SocketOptions& options) {
     _need_on_edge_trigger = options.need_on_edge_trigger;
     _user = options.user;
     _conn = options.conn;
-    _app_connect = _transport->Connect();
     _connect_deadline_us = -1;
     _preferred_index = -1;
     _hc_count = 0;
@@ -773,6 +772,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _ssl_state = (options.initial_ssl_ctx == nullptr ? SSL_OFF : SSL_UNKNOWN);
     _ssl_session = nullptr;
     _ssl_ctx = options.initial_ssl_ctx;
+    _app_connect = _transport->Connect();
     _connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
     _controller_released_socket.store(false, butil::memory_order_relaxed);
     // Maybe non-zero for RTMP connections.

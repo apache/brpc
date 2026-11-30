@@ -24,6 +24,7 @@
 #include "bthread/condition_variable.h"
 #include "butil/atomicops.h"
 #include "butil/containers/mpsc_queue.h"
+#include "bthread/mutex.h"
 #include "brpc/socket.h"
 #include "brpc/rdma/rdma_async_event.h"
 #include "brpc/rdma/rdma_connection.h"
@@ -239,16 +240,24 @@ private:
     };
     // Poller group
     struct BAIDU_CACHELINE_ALIGNMENT PollerGroup {
-        PollerGroup() : pollers(FLAGS_rdma_poller_num), running(false) {}
+        enum State { UNINITIALIZED, STARTED, FAILED, RELEASED };
+        enum StartupResult { PENDING, SUCCEEDED, ABORTED };
+
+        PollerGroup();
+        ~PollerGroup();
         // Pollers belonging to this bthread scheduling tag.
         std::vector<Poller> pollers;
+        // Serialize initialization, rollback and final shutdown for this tag.
+        bthread::Mutex lifecycle_mutex;
+        State state;
+        int error;
+        bool joining{false};
+        bthread::ConditionVariable joined;
         // Stops all poller loops in this tag when cleared.
         butil::atomic<bool> running;
-        bthread::Mutex mutex;
-        bool stopping{false};
-        bthread::ConditionVariable stopped;
-
-        void Stop(std::unique_lock<bthread::Mutex>& lock);
+        // Separate from running: successful batches must execute all init_fn
+        // callbacks even if shutdown begins before a poller is scheduled.
+        butil::atomic<int>* startup_result;
     };
     // Independent polling groups indexed by bthread tag.
     static std::vector<PollerGroup> _poller_groups;

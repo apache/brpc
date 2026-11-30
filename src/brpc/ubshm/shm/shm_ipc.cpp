@@ -119,26 +119,35 @@ RETURN_CODE IpcShmMunmap(SHM *shm)
 
     shm->addr = nullptr;
     LOG(INFO) << "IPC unmap shm=" << shm->name << " length=" << shm->len << " success.";
+    if (shm->name[0] == '\0') {
+        shm->len = 0;
+    }
     return UBRING_OK;
 }
 
 RETURN_CODE IpcShmFree(SHM *shm)
 {
-    // free
-    int ret = shm_unlink(shm->name);
-    if (ret != UBRING_OK) {
+    if (shm->name[0] == '\0') {
+        return SHM_ERR_NOT_FOUND;
+    }
+    RETURN_CODE rc = UBRING_OK;
+    if (shm_unlink(shm->name) != 0) {
         if (errno == EBUSY) {
             LOG_EVERY_SECOND(ERROR) << "IPC free shm=" << shm->name << " failed, errno=" << errno;
             return SHM_ERR_RESOURCE_ATTACHED;
         }
-        if (errno == ENOENT) {
-            LOG(INFO) << "IPC free shm=" << shm->name << " already deleted.";
-            return SHM_ERR_NOT_FOUND;
+        if (errno != ENOENT) {
+            LOG_EVERY_SECOND(ERROR) << "IPC free shm=" << shm->name << " failed, errno=" << errno;
+            return SHM_ERR;
         }
-        LOG_EVERY_SECOND(ERROR) << "IPC free shm=" << shm->name << " failed, errno=" << errno;
-        return SHM_ERR;
+        LOG(INFO) << "IPC free shm=" << shm->name << " already deleted.";
+        rc = SHM_ERR_NOT_FOUND;
     }
-    return UBRING_OK;
+    shm->name[0] = '\0';
+    if (shm->addr == nullptr) {
+        shm->len = 0;
+    }
+    return rc;
 }
 
 RETURN_CODE IpcShmLocalFree(SHM* shm) {

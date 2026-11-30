@@ -21,8 +21,11 @@
 #include <ctime>
 #include <limits>
 #include "bthread/bthread.h"
+#include "bthread/unstable.h"
+#include "butil/errno.h"
 #include "butil/logging.h"
 #include "butil/scoped_lock.h"
+#include "butil/time.h"
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
@@ -342,9 +345,20 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
         {0, 0}, {delay_s, delay_s == 0 ? MSEC_TO_NSEC : 0}
     };
     if (TimerStart(&time_spec, UbrAsynClearCallback, trx,
-                   &trx->clear_timer_fd) < 0) {
-        LOG(ERROR) << "Start ubr close timer failed, trx name="
-                   << trx->local_shm.name;
+                   &trx->clear_timer_fd) >= 0) {
+        return UBRING_OK;
+    }
+
+    // The shared bthread timer can schedule cleanup without another fd.
+    const timespec deadline = delay_s == 0 ? butil::milliseconds_from_now(1)
+                                          : butil::seconds_from_now(delay_s);
+    bthread_timer_t timer;
+    const int rc = bthread_timer_add(&timer, deadline, [](void* arg) {
+        UbrAsynClearCallback(arg);
+    }, trx);
+    if (rc != 0) {
+        LOG(ERROR) << "Start UBRing cleanup timer failed for "
+                   << trx->local_shm.name << ": " << berror(rc);
         return UBRING_ERR;
     }
     return UBRING_OK;
@@ -368,15 +382,12 @@ void *UBRing::UbrAsynClearCallback(void *args)
 }
 
 void UBRing::FinishTrxCleanup(UbrTrx* trx) {
-    while (UbrTrxFreeShm(trx) != UBRING_OK) {
+    if (UbrTrxFreeShm(trx) != UBRING_OK) {
         LOG_EVERY_SECOND(ERROR) << "Trx close, retry cleanup for "
                                << trx->local_shm.name;
         trx->clear_timer_fd = -1;
-        if (UbrAddAsynClearTimer(trx) == UBRING_OK) {
-            return;
-        }
-        bthread_usleep(static_cast<uint64_t>(FLAGS_ub_flying_io_timeout_s) *
-                       SEC_TO_NSEC / USEC_TO_NSEC);
+        UbrAddAsynClearTimer(trx);
+        return;
     }
 
     if (UNLIKELY(UBRingManager::ReleaseUbrTrxFromMgr(trx) != UBRING_OK)) {
@@ -1368,7 +1379,6 @@ RETURN_CODE UBRing::ApplyAndMapLocalShm(SHM *local_trx_shm, const char *local_na
         CLIENT_SHM_NAME_SUFFIX);
     if (UNLIKELY(result < 0 || result >= SHM_MAX_NAME_BUFF_LEN)) {
         LOG(ERROR) << "Copy client localTrx shared memory name failed, local_name=" << local_name << ", ret=" << result;
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
         return UBRING_ERR;
     }
 
@@ -1490,20 +1500,7 @@ RETURN_CODE UBRing::ClearTrxResource(UbrTrx* trx, UbrCloseType close_type)
     if (close_type == UBR_SEND_CLOSE) {
         UnlinkLocalShm(trx);
     }
-    rc = UbrAddAsynClearTimer(trx);
-    if (rc != UBRING_OK) {
-        LOG(WARNING) << "Trx close, clean up " << trx->local_shm.name
-                     << " synchronously after timer creation failed.";
-        const uint64_t deadline = GetCurNanoSeconds() +
-            static_cast<uint64_t>(FLAGS_ub_flying_io_timeout_s) * SEC_TO_NSEC;
-        for (uint64_t now = GetCurNanoSeconds(); now < deadline;
-             now = GetCurNanoSeconds()) {
-            bthread_usleep((deadline - now) / USEC_TO_NSEC + 1);
-        }
-        UbrAsynClearCallback(trx);
-    }
-
-    return UBRING_OK;
+    return UbrAddAsynClearTimer(trx);
 }
 
 RETURN_CODE UBRing::UbrTrxCloseCheck(UbrTrx *trx)
