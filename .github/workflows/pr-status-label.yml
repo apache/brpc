@@ -75,6 +75,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      checks: read
+      statuses: read
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -83,6 +85,7 @@ jobs:
     concurrency:
       group: pr-status-label-${{ matrix.number }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7.0.1
         with:
