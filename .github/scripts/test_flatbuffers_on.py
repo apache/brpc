@@ -261,6 +261,22 @@ class GateTest(unittest.TestCase):
         runner.prefixes = [self.root / "unrelated", prefix]
         self.assertIn("-DOPENSSL_ROOT_DIR=" + str(prefix), runner.common_cmake())
 
+    def test_cmake_google_crc32c_is_opt_in(self):
+        runner = self.runner()
+        runner.args.protoc = None
+        runner.gtest = self.root / "gtest"
+        runner.fb = self.root / "flatbuffers"
+        runner.flatc = runner.fb / "bin/flatc"
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                runner.args.with_google_crc32c = enabled
+                with mock.patch.object(runner, "step", side_effect=InterruptedError) as step:
+                    with self.assertRaises(InterruptedError):
+                        runner.run_cmake()
+                name, command = step.call_args[0]
+                self.assertEqual("configure", name)
+                self.assertEqual(enabled, "-DWITH_GOOGLE_CRC32C=ON" in command)
+
     def test_make_builds_supplied_gtest_in_private_prefix(self):
         runner = self.runner()
         prefix = self.root / "provided-fb"
