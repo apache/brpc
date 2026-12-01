@@ -34,6 +34,8 @@
 #include <thread>
 #include <vector>
 #include <google/protobuf/descriptor.h>
+#include "bthread/bthread.h"
+#include "bthread/butex.h"
 #include "butil/atomicops.h"
 #include "butil/endpoint.h"
 #include "butil/fd_guard.h"
@@ -74,6 +76,7 @@ using namespace brpc::rdma_test;
 
 namespace brpc {
 
+extern SocketVarsCollector* g_vars;
 DECLARE_int64(socket_max_unwritten_bytes);
 DECLARE_bool(log_idle_connection_close);
 DECLARE_int32(connect_timeout_as_unreachable);
@@ -90,6 +93,7 @@ void TranslateHello(const RdmaHello& msg, ParsedHello* out);
 // brpc/rdma/rdma_handshake_constants.h (shared wire constants).
 
 DECLARE_bool(rdma_trace_verbose);
+DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_client_handshake_version);
 DECLARE_bool(rdma_ece);
@@ -4246,6 +4250,222 @@ TEST_F(RdmaRpcTest, try_memory_pool_empty) {
     }
 
     StopServer();
+}
+
+class RdmaWritableTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        _saved_skip_rdma_init = rdma::g_skip_rdma_init;
+        _saved_recv_zerocopy = rdma::FLAGS_rdma_recv_zerocopy;
+
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_RDMA;
+        SocketId sid;
+        ASSERT_EQ(0, Socket::Create(options, &sid));
+        ASSERT_EQ(0, Socket::Address(sid, &_socket));
+        _ep = RdmaTransportOf(_socket)->_rdma_ep;
+        _connection = std::make_shared<rdma::RqConnection>(_socket.get());
+        _ep->_connection = _connection;
+        _connection->_sq_size = 128;
+        _connection->_rq_size = 128;
+        _connection->_local_window_capacity = 125;
+        _connection->_sbuf.resize(125);
+        _connection->_rbuf.resize(128);
+        _connection->_rbuf_data.resize(128, nullptr);
+
+        // Exercise the real completion handlers without an RDMA device.
+        // ACK-only completions do not read buffers; only reposting is stubbed.
+        _context.ops.post_recv = PostRecv;
+        _qp.context = &_context;
+        _resource.qp = &_qp;
+        _connection->_resource = &_resource;
+        rdma::FLAGS_rdma_recv_zerocopy = false;
+        rdma::g_skip_rdma_init = false;
+    }
+
+    void TearDown() override {
+        // Detach the fake verbs resources before the connection is recycled.
+        if (_connection != nullptr) {
+            _connection->_resource = nullptr;
+        }
+        _resource.qp = nullptr;
+        if (_socket) {
+            _socket->SetFailed();
+            _socket.reset();
+        }
+        _connection.reset();
+        rdma::g_skip_rdma_init = _saved_skip_rdma_init;
+        rdma::FLAGS_rdma_recv_zerocopy = _saved_recv_zerocopy;
+    }
+
+    static int PostRecv(ibv_qp*, ibv_recv_wr*, ibv_recv_wr**) {
+        return 0;
+    }
+
+    ssize_t CompleteSend(uint16_t credits) {
+        ibv_wc wc = {};
+        wc.opcode = IBV_WC_SEND;
+        wc.wr_id = credits;
+        return _connection->HandleCompletion(wc);
+    }
+
+    ssize_t CompleteAck(uint16_t credits) {
+        ibv_wc wc = {};
+        wc.opcode = IBV_WC_RECV;
+        wc.wc_flags = IBV_WC_WITH_IMM;
+        wc.imm_data = butil::HostToNet32(credits);
+        return _connection->HandleCompletion(wc);
+    }
+
+    void ExpectNotified(int before) {
+        ASSERT_TRUE(_ep->IsWritable());
+        ASSERT_NE(before, _socket->_epollout_butex->load(butil::memory_order_acquire));
+    }
+
+    SocketUniquePtr _socket;
+    rdma::RdmaEndpoint* _ep = nullptr;
+    std::shared_ptr<rdma::RqConnection> _connection;
+    ibv_context _context = {};
+    ibv_qp _qp = {};
+    rdma::RdmaResource _resource;
+    bool _saved_skip_rdma_init = false;
+    bool _saved_recv_zerocopy = false;
+};
+
+TEST_F(RdmaWritableTest, send_completion_with_one_remote_credit) {
+    _connection->_remote_rq_window_size.store(1, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    ASSERT_EQ(0, CompleteSend(31));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, small_ack_with_available_sq) {
+    _connection->_sq_window_size.store(31, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    ASSERT_EQ(0, CompleteAck(1));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, small_acks_cross_old_wakeup_threshold) {
+    _connection->_sq_window_size.store(31, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    // Neither ACK reaches the old 125 / 8 threshold on its own.
+    ASSERT_EQ(0, CompleteAck(14));
+    ASSERT_EQ(0, CompleteAck(1));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, both_windows_recover_in_either_order) {
+    for (bool send_first : {false, true}) {
+        SCOPED_TRACE(send_first);
+        _connection->_remote_rq_window_size.store(0, butil::memory_order_relaxed);
+        _connection->_sq_window_size.store(0, butil::memory_order_relaxed);
+        const int expected =
+                _socket->_epollout_butex->load(butil::memory_order_acquire);
+        ASSERT_FALSE(_ep->IsWritable());
+
+        ASSERT_EQ(0, send_first ? CompleteSend(31) : CompleteAck(1));
+        ASSERT_FALSE(_ep->IsWritable());
+        ASSERT_EQ(expected,
+                  _socket->_epollout_butex->load(butil::memory_order_relaxed));
+
+        ASSERT_EQ(0, send_first ? CompleteAck(1) : CompleteSend(31));
+        ExpectNotified(expected);
+    }
+}
+
+TEST_F(RdmaWritableTest, more_credits_while_writable_do_not_notify_again) {
+    _connection->_remote_rq_window_size.store(1, butil::memory_order_relaxed);
+    const int before = _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+    ASSERT_EQ(0, CompleteSend(31));
+    ExpectNotified(before);
+
+    const int notified = _socket->_epollout_butex->load(butil::memory_order_relaxed);
+    ASSERT_EQ(0, CompleteAck(1));
+    ASSERT_EQ(0, CompleteSend(31));
+    EXPECT_TRUE(_ep->IsWritable());
+    EXPECT_EQ(notified, _socket->_epollout_butex->load(butil::memory_order_relaxed));
+}
+
+TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
+    struct WakeDuringCheck : rdma::RqConnection {
+        using RqConnection::RqConnection;
+        bool IsWritable() override {
+            if (writable) {
+                return true;
+            }
+            // The window reopens just after the writer observed it closed.
+            writable = true;
+            _socket->WakeAsEpollOut();
+            return false;
+        }
+        bool writable = false;
+    };
+    _ep->_connection = std::make_shared<WakeDuringCheck>(_socket.get());
+    auto* transport = RdmaTransportOf(_socket);
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+
+    auto* butex = _socket->_epollout_butex;
+    const int before = butex->load(butil::memory_order_relaxed);
+    const timespec deadline = butil::seconds_from_now(5);
+    ASSERT_EQ(0, transport->WaitEpollOut(butex, false, deadline));
+    EXPECT_LT(butil::gettimeofday_us(), butil::timespec_to_microseconds(deadline));
+    EXPECT_EQ(before + 1, butex->load(butil::memory_order_relaxed));
+}
+
+TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
+    auto* transport = RdmaTransportOf(_socket);
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    ASSERT_FALSE(_ep->IsWritable());
+    ASSERT_EQ(0, _socket->SetFailed());
+
+    const int64_t waits = g_vars->nwaitepollout.get_value();
+    EXPECT_EQ(1, transport->WaitEpollOut(_socket->_epollout_butex, false,
+                                         butil::milliseconds_from_now(0)));
+    EXPECT_EQ(waits, g_vars->nwaitepollout.get_value());
+}
+
+TEST_F(RdmaWritableTest, successful_wakeup_observes_failed_socket) {
+    auto* transport = RdmaTransportOf(_socket);
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    ASSERT_FALSE(_ep->IsWritable());
+
+    // Use a separate butex so SetFailed() cannot wake this writer. Once
+    // butex_wake() finds a queued normal-stack bthread, its wait returns 0.
+    auto* wait_butex = bthread::butex_create_checked<butil::atomic<int>>();
+    ASSERT_NE(nullptr, wait_butex);
+    BUTIL_SCOPE_EXIT { bthread::butex_destroy(wait_butex); };
+    wait_butex->store(0, butil::memory_order_relaxed);
+    const int64_t waits = g_vars->nwaitepollout.get_value();
+    struct Writer {
+        RdmaTransport* transport;
+        butil::atomic<int>* wait_butex;
+        int result;
+
+        static void* Run(void* arg) {
+            auto* self = static_cast<Writer*>(arg);
+            self->result = self->transport->WaitEpollOut(
+                    self->wait_butex, false, butil::seconds_from_now(10));
+            return nullptr;
+        }
+    } writer{transport, wait_butex, -1};
+    bthread_t tid;
+    ASSERT_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_NORMAL, Writer::Run, &writer));
+    EXPECT_TRUE(WaitUntil([&] { return g_vars->nwaitepollout.get_value() > waits; }));
+    EXPECT_EQ(0, _socket->SetFailed());
+    EXPECT_TRUE(WaitUntil([&] { return bthread::butex_wake(wait_butex) == 1; }));
+    ASSERT_EQ(0, bthread_join(tid, nullptr));
+    EXPECT_EQ(1, writer.result);
 }
 
 static const uint32_t MELLANOX = 0x02c9;
