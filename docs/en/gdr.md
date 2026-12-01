@@ -203,3 +203,14 @@ sh run_client.sh  # run the TCP/RDMA/GDR, 1/8-thread, echo, checksum, consume-on
 ```
 
 Note that machine-specific parameters in the scripts (`--rdma_device`, `--gpu_index`, the port, LD_LIBRARY_PATH) must be adapted to your environment. On non-GDR ends consider `--rdma_recv_block_type=huge` and enlarging `--rdma_memory_pool_max_regions` as needed (with large attachments the default 3 GB host pool limit may be exhausted, which disconnects the connections).
+
+# Upgrade ordering and SRQ compatibility
+
+A GDR-enabled server refuses SRQ (`--rdma_use_srq`) connections because it has no GDR receive path over a shared receive queue: during the handshake it answers `srq_protocol = 0` even when the client asked for SRQ. New (this version and later) clients treat that answer as "server wants private RQ" and transparently retry the handshake with a private RQ, so they keep using RDMA.
+
+Old (pre-upgrade) clients do not have that retry: they read the SRQ mismatch as "RDMA not available" and fall back to TCP for the whole connection. The connection still works, but RDMA is silently lost (an error-level `Fail to negotiate with server, fallback to tcp` log with `local_queue_mode` / `remote_srq_protocol` context is printed on the client).
+
+Therefore, when upgrading a deployment to a GDR-enabled server:
+
+- Upgrade the clients to this version **before** (or together with) the server; or
+- Turn off `--rdma_use_srq` on the old clients before upgrading the server.

@@ -232,3 +232,18 @@ sh run_client.sh  # 依次跑TCP/RDMA/GDR、1/8线程、回显、checksum、GPU�
 注意脚本中的机器相关参数（`--rdma_device`、`--gpu_index`、端口、LD_LIBRARY_PATH）需按实际环境修改；
 非GDR端建议配置`--rdma_recv_block_type=huge`并按需调大`--rdma_memory_pool_max_regions`（大attachment压测时
 host内存池默认上限3GB可能不足，耗尽会导致连接断开）。
+
+# 升级顺序与SRQ兼容性
+
+开启GDR的server会拒绝SRQ（`--rdma_use_srq`）连接，因为SRQ上没有GDR接收路径：握手时即使client请求SRQ，
+server也会回答`srq_protocol = 0`。新版本（本版本及之后）的client会把这个回答理解为"server想要私有RQ"，
+并以私有RQ透明重试握手，因此仍能继续使用RDMA。
+
+旧版本（升级前）的client没有这个重试逻辑：它把SRQ不匹配当作"RDMA不可用"，整条连接回退到TCP。
+连接仍可用，但静默失去了RDMA（client端会打印error级别的
+`Fail to negotiate with server, fallback to tcp`日志，带`local_queue_mode`/`remote_srq_protocol`上下文）。
+
+因此，将部署升级到开启GDR的server时：
+
+- 先（或同时）把client升级到本版本；或
+- 升级server前，先在旧client上关闭`--rdma_use_srq`。

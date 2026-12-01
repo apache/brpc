@@ -609,8 +609,16 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
 
     if (result != RemoteHelloResult::NEGOTIATED ||
         (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
-        LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
-                     << s->description();
+        // A GDR server refuses SRQ clients (it has no GDR receive path over
+        // SRQ), so an old SRQ-enabled client upgraded to this version falls
+        // back to TCP here. The whole connection keeps working, but silently
+        // losing RDMA deserves an error-level log with enough context to
+        // diagnose (peer SRQ flag vs local queue mode).
+        LOG(ERROR) << "Fail to negotiate with server, fallback to tcp:"
+                   << s->description()
+                   << " local_queue_mode="
+                   << (ep->_queue_mode == RdmaQueueMode::SHARED_RQ ? "srq" : "private_rq")
+                   << " remote_srq_protocol=" << remote.srq_protocol;
         rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
     } else {
         ep->_state.store(C_BRINGUP_QP, butil::memory_order_relaxed);
