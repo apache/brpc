@@ -214,7 +214,7 @@ public:
     BlockPoolAllocators() {}
     ~BlockPoolAllocators() {}
 
-    void init(int gpu_id, ibv_pd* pd);
+    void init(int gpu_id, ibv_pd* pd, size_t gpu_block_size);
 
     BlockPoolAllocator* get_gpu_allocator() {
         return _gpu_mem_alloc;

@@ -66,6 +66,14 @@ public:
     // Unlike GetRdmaEp() this treats a missing endpoint as a normal state, so
     // it is safe on the data path where the TCP fallback is expected.
     rdma::RdmaEndpoint* RdmaEpOrNull() const { return _rdma_ep; }
+
+    // True when the RDMA handshake has negotiated RDMA on this connection
+    // (RDMA_ON) and an endpoint exists. Device bytes (GDR) can only be sent
+    // in this state: before the handshake finishes (RDMA_UNKNOWN) or after a
+    // fallback (RDMA_OFF) the data path goes over TCP and cannot carry them.
+    bool RdmaNegotiated() const {
+        return _rdma_ep != nullptr && _rdma_state == RDMA_ON;
+    }
 #endif  // BRPC_WITH_GDR
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 private:

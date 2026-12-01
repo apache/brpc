@@ -93,21 +93,38 @@ BlockPoolAllocators* BlockPoolAllocators::GetInstance() {
                        LeakySingletonTraits<BlockPoolAllocators>>::get();
 }
 
-void BlockPoolAllocators::init(int gpu_id, ibv_pd* pd) {
+void BlockPoolAllocators::init(int gpu_id, ibv_pd* pd, size_t gpu_block_size) {
     LOG(INFO) << "set GPU BlockPoolAllocator for " << gpu_id;
     size_t region_size = 1024LL * 1024 * 1024;
-    size_t block_size = FLAGS_gdr_block_size_kb * 1024;
-    _gpu_mem_alloc = new BlockPoolAllocator(gpu_id, true, pd, block_size, region_size);
+    _gpu_mem_alloc = new BlockPoolAllocator(gpu_id, true, pd, gpu_block_size, region_size);
 
+    // The host-side pool hands out small fixed-size blocks for D2H copies.
     region_size = 32LL * 1024 * 1024;
-    block_size = 512;
-    _cpu_mem_alloc = new BlockPoolAllocator(gpu_id, false, pd, block_size, region_size);
+    const size_t cpu_block_size = 512;
+    _cpu_mem_alloc = new BlockPoolAllocator(gpu_id, false, pd, cpu_block_size, region_size);
 
     _gpu_stream_pool = new GPUStreamPool(gpu_id);
 }
 
 bool InitGPUBlockPool(int gpu_id, ibv_pd* pd) {
-    BlockPoolAllocators::GetInstance()->init(gpu_id, pd);
+    // Route the GPU block size through GetGdrBlockSize(): it validates
+    // FLAGS_gdr_block_size_kb (rejects <= 0 KB and byte sizes no larger than
+    // the 32-byte iobuf block header, with int64 math so a huge flag cannot
+    // overflow) and returns 0 on violation. Constructing BlockPoolAllocator
+    // with a zero block size would divide by zero in REGION_SIZE and with an
+    // undersized one would make the recv block size underflow, so treat 0 as
+    // a fatal configuration error here. (GlobalGdrInitializeOrDieImpl
+    // re-checks this before calling in, so the process normally exits before
+    // reaching this point; this guard keeps InitGPUBlockPool safe standalone.)
+    const size_t block_size = GetGdrBlockSize();
+    if (block_size == 0) {
+        LOG(ERROR) << "InitGPUBlockPool: invalid FLAGS_gdr_block_size_kb="
+                   << FLAGS_gdr_block_size_kb
+                   << "; refusing to initialize the GPU memory pool";
+        errno = EINVAL;
+        return false;
+    }
+    BlockPoolAllocators::GetInstance()->init(gpu_id, pd, block_size);
     return true;
 }
 
@@ -289,6 +306,17 @@ void* BlockPoolAllocator::AllocateRaw(size_t num_bytes) {
     void* addr = block->addr;
     get_bh_list()->Release(block);
 
+    // The free list is only fed by extendRegion (addresses inside its own
+    // region) and DeallocateRaw (validated there), so an address outside
+    // every region must mean pool corruption; refuse to hand it out.
+    if (GetRegion(addr) == nullptr) {
+        LOG(ERROR) << "AllocateRaw: free-list address " << addr
+                   << " does not belong to any region of the pool (gpu "
+                   << _gpu_id << ", on_gpu " << _on_gpu << ")";
+        errno = EFAULT;
+        return nullptr;
+    }
+
     _total_allocated++;
     _peak_usage = std::max(_peak_usage, _total_allocated - _total_deallocated);
 
@@ -308,6 +336,19 @@ void BlockPoolAllocator::DeallocateRaw(void* ptr) {
     if (!ptr) return;
 
     std::lock_guard<std::mutex> lock(_pool_mutex);
+
+    // Reject pointers that do not belong to this pool (mirrors the CPU-side
+    // DeallocBlock, which fails with ERANGE for addresses outside every
+    // region): a foreign pointer must not enter the free list, where it
+    // would later be handed out as a normal pool block.
+    if (GetRegion(ptr) == nullptr) {
+        LOG(ERROR) << "DeallocateRaw: ptr " << ptr
+                   << " does not belong to this memory pool (gpu "
+                   << _gpu_id << ", on_gpu " << _on_gpu
+                   << "); refusing to free it";
+        errno = ERANGE;
+        return;
+    }
 
     BlockHeader* block = get_bh_list()->New();
     block->addr = ptr;

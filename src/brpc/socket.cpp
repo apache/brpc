@@ -70,16 +70,22 @@ namespace brpc {
 // RdmaTransport::DoInit sets _socket_mode to SOCKET_MODE_TCP whenever the
 // endpoint is absent (non-RDMA mode, or RdmaEndpoint allocation failed and the
 // socket fell back to TCP), so _socket_mode alone decides whether casting the
-// transport to RdmaTransport is safe -- no RTTI needed. use_gdr() is still
-// checked because a socket may keep SOCKET_MODE_GDR while its endpoint did not
-// negotiate GDR.
+// transport to RdmaTransport is safe -- no RTTI needed. use_gdr() and a
+// negotiated RDMA state are both required: a socket may keep SOCKET_MODE_GDR
+// while the RDMA handshake failed and the connection fell back to TCP
+// (_rdma_state == RDMA_OFF). In that state the data path goes over TCP and
+// cannot carry device bytes, so accepting it here would let the write reach
+// RdmaTransport, which fails the whole write with ENOSYS and kills the socket
+// (SetFailed) instead of failing this request only.
 bool Socket::is_gdr() const {
     if (_socket_mode != SOCKET_MODE_GDR || _transport == nullptr) {
         return false;
     }
-    rdma::RdmaEndpoint* ep =
-            static_cast<RdmaTransport*>(_transport.get())->RdmaEpOrNull();
-    return ep != nullptr && ep->use_gdr();
+    auto* transport = static_cast<RdmaTransport*>(_transport.get());
+    if (!transport->RdmaNegotiated()) {
+        return false;
+    }
+    return transport->RdmaEpOrNull()->use_gdr();
 }
 #endif  // BRPC_WITH_GDR
 
