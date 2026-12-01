@@ -442,7 +442,7 @@ TEST_F(CudaDeviceGuardTest, restores_previous_device_on_exit) {
     ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
     EXPECT_EQ(other, CurrentDevice());
     {
-        ScopedCudaDevice guard(original_device);
+        gdr::ScopedCudaDevice guard(original_device);
         EXPECT_TRUE(guard.ok());
         // Inside the scope the thread is on the guarded device.
         EXPECT_EQ(original_device, CurrentDevice());
@@ -456,7 +456,7 @@ TEST_F(CudaDeviceGuardTest, is_a_no_op_on_the_same_device) {
     // has nothing to restore), which keeps the hot path free of CUDA calls
     // beyond the single cudaGetDevice probe.
     {
-        ScopedCudaDevice guard(original_device);
+        gdr::ScopedCudaDevice guard(original_device);
         EXPECT_TRUE(guard.ok());
         EXPECT_EQ(original_device, CurrentDevice());
     }
@@ -470,10 +470,10 @@ TEST_F(CudaDeviceGuardTest, nested_guards_restore_the_innermost_device) {
     }
     ASSERT_EQ(cudaSuccess, cudaSetDevice(other));
     {
-        ScopedCudaDevice outer(original_device);
+        gdr::ScopedCudaDevice outer(original_device);
         EXPECT_EQ(original_device, CurrentDevice());
         {
-            ScopedCudaDevice inner(other);
+            gdr::ScopedCudaDevice inner(other);
             EXPECT_EQ(other, CurrentDevice());
         }
         // The inner guard restores what the outer one installed...
@@ -501,7 +501,7 @@ class CudaDevicePoolTest : public CudaDeviceGuardTest {
 protected:
     void SetUp() override {
         CudaDeviceGuardTest::SetUp();
-        if (!brpc::IsRdmaAvailable()) {
+        if (!brpc::rdma::IsRdmaAvailable()) {
             GTEST_SKIP() << "RDMA is not available; skipping pool device test";
         }
     }
@@ -522,7 +522,7 @@ TEST_F(CudaDevicePoolTest, pool_operations_do_not_change_the_caller_device) {
         // Construction allocates and registers the first region on
         // original_device through extendRegion().
         gdr::BlockPoolAllocator pool(original_device, /*onGpu=*/true,
-                                     brpc::GetRdmaPd(), block_size, region_size);
+                                     brpc::rdma::GetRdmaPd(), block_size, region_size);
         EXPECT_EQ(other, CurrentDevice())
             << "constructing the pool changed the calling thread's device";
 
@@ -543,7 +543,7 @@ TEST_F(CudaDevicePoolTest, pool_operations_do_not_change_the_caller_device) {
     // device-dependent through the calling thread's current device.
     {
         gdr::BlockPoolAllocator host_pool(original_device, /*onGpu=*/false,
-                                          brpc::GetRdmaPd(), block_size,
+                                          brpc::rdma::GetRdmaPd(), block_size,
                                           region_size);
         EXPECT_EQ(other, CurrentDevice())
             << "constructing the host pool changed the calling thread's device";
