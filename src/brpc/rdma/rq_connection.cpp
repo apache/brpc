@@ -215,8 +215,14 @@ RqConnection::~RqConnection() {
 }
 
 void RqConnection::GetLocalInfo(RdmaLocalInfo* info) const {
-    *info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ,
-                                 LocalRecvBlockSize(UseGdr()));
+    // UseGdr() only exists with GDR; without it this connection never carries
+    // device bytes, so the plain receive block size is the right one.
+#if BRPC_WITH_GDR
+    const uint32_t recv_block_size = LocalRecvBlockSize(UseGdr());
+#else
+    const uint32_t recv_block_size = LocalRecvBlockSize(/*use_gdr=*/false);
+#endif
+    *info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ, recv_block_size);
     info->sq_size = _sq_size;
     info->rq_size = _rq_size;
     info->qp_num = _resource && _resource->qp ? _resource->qp->qp_num : 0;
