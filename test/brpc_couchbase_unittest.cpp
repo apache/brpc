@@ -155,7 +155,8 @@ TEST_F(CouchbaseUnitTest, CollectionResponseWithInconsistentBodyLength) {
 // total_body_length already counts the 12-byte extras (8-byte manifest id +
 // 4-byte collection id). popCollectionId must consume exactly one message on
 // success; popping total_body_length again after the extras would eat 12 bytes
-// of the next pipelined response and desync the connection.
+// of the next pipelined response and misalign the remaining responses in this
+// batch.
 TEST_F(CouchbaseUnitTest, CollectionIdSuccessConsumesExactBody) {
   const std::string next_response(64, 'A');
 
