@@ -44,8 +44,6 @@ DEFINE_int32(rdma_client_handshake_version, 3,
              "Clients always start with v3 and retry v2 once if the peer rejects v3.");
 DECLARE_bool(rdma_trace_verbose);
 
-extern const uint16_t MIN_QP_SIZE;
-extern const uint16_t MIN_BLOCK_SIZE;
 extern bool g_skip_rdma_init;
 
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);

@@ -38,6 +38,7 @@ namespace rdma {
 extern const size_t IOBUF_BLOCK_HEADER_LEN;
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MAX_QP_SIZE;
+extern const uint16_t MIN_BLOCK_SIZE;
 extern uint32_t g_rdma_recv_block_size;
 #if BRPC_WITH_GDR
 extern uint32_t g_gdr_recv_block_size;

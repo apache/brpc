@@ -548,39 +548,25 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
             ep->_state.store(C_HELLO_WAIT, butil::memory_order_relaxed);
             result = handshake->ReceiveAndParseRemoteHello(&remote);
         }
-        if (result != RemoteHelloResult::RETRY_V2) {
-            break;
+        if (result == RemoteHelloResult::RETRY_V2) {
+            LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+                << "Retry RDMA handshake with v2 on " << s->description();
+            if (ep->ReconnectForHandshake() != 0) {
+                result = RemoteHelloResult::ERROR;
+                break;
+            }
+            // A dedicated QP is still in RESET and can be reused. v2 needs a
+            // dedicated receive queue, so detach an SRQ QP before the next
+            // hello.
+            if (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) {
+                ep->DeallocateResources();
+            }
+            ep->_outgoing_ece.reset();
+            ep->_outgoing_mtu.reset();
+            handshake = std::make_unique<RdmaHandshakeClientV2>(ep);
+            continue;
         }
 
-        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
-            << "Retry RDMA handshake with v2 on " << s->description();
-        if (ep->ReconnectForHandshake() != 0) {
-            result = RemoteHelloResult::ERROR;
-            break;
-        }
-        // A dedicated QP is still in RESET and can be reused. v2 needs a
-        // dedicated receive queue, so detach an SRQ QP before the next hello.
-        if (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) {
-            ep->DeallocateResources();
-        }
-        ep->_outgoing_ece.reset();
-        ep->_outgoing_mtu.reset();
-        handshake = std::make_unique<RdmaHandshakeClientV2>(ep);
-    }
-    if (result == RemoteHelloResult::ERROR) {
-        error = errno != 0 ? errno : ERDMA;
-        PLOG(WARNING) << "Fail to exchange hello with server:"
-                      << s->description();
-        ep->_state.store(FAILED, butil::memory_order_relaxed);
-        return nullptr;
-    }
-
-    if (s->Failed()) {
-        return nullptr;
-    }
-
-    if (result != RemoteHelloResult::NEGOTIATED ||
-        (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
         // The peer may legitimately refuse the queue mode this side asked for
         // (a GDR server always does, since the shared receive queue has no
         // GpuBuf receive path). Retry once over a private receive queue
@@ -602,6 +588,22 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
                 continue;
             }
         }
+        break;
+    }
+    if (result == RemoteHelloResult::ERROR) {
+        error = errno != 0 ? errno : ERDMA;
+        PLOG(WARNING) << "Fail to exchange hello with server:"
+                      << s->description();
+        ep->_state.store(FAILED, butil::memory_order_relaxed);
+        return nullptr;
+    }
+
+    if (s->Failed()) {
+        return nullptr;
+    }
+
+    if (result != RemoteHelloResult::NEGOTIATED ||
+        (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
         LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
                      << s->description();
         rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
