@@ -35,8 +35,7 @@
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma_transport.h"
-#include "brpc/rdma/rdma_handshake.h"
-#include "brpc/rdma/rdma_handshake_constants.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
 
 
 DECLARE_int32(task_group_ntags);
@@ -933,7 +932,7 @@ void RqConnection::PollCq(Socket* m) {
     if (Socket::Address(c->_sid, &s) < 0) {
         return;
     }
-    auto* transport = static_cast<RdmaTransport*>(s->_transport.get());
+    auto* transport = RdmaTransport::Get(s);
     RdmaEndpoint* ep = transport->GetRdmaEp();
     if (m->id() != c->_cq_sid || !ep->OwnsConnection(c)) {
         return;
@@ -1192,7 +1191,7 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
             poller->init_fn();
         }
 
-        while (running->load(butil::memory_order_relaxed)) {
+        while (running->load(std::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == CqSidOp::ADD) {
                     cq_sids.emplace(op.sid);
@@ -1287,21 +1286,46 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
         return;
     }
     auto& group = _poller_groups[tag];
-    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
-    // Preserve the original creation error, including after final shutdown.
-    if (group.state == PollerGroup::FAILED ||
-        group.state == PollerGroup::RELEASED) {
+    std::unique_lock<bthread::Mutex> lock(group.lifecycle_mutex);
+    if (group.state == PollerGroup::FAILED) {
         return;
     }
     group.state = PollerGroup::RELEASED;
     group.error = ESHUTDOWN;
     group.running.store(false, butil::memory_order_relaxed);
-    for (auto& poller : group.pollers) {
+
+    // Callbacks can request shutdown. An external caller joins the group.
+    const bthread_t self = bthread_self();
+    bool has_pollers = false;
+    for (const auto& poller : group.pollers) {
         if (poller.tid != INVALID_BTHREAD) {
-            bthread_join(poller.tid, nullptr);
-            poller.tid = INVALID_BTHREAD;
+            if (poller.tid == self) {
+                return;
+            }
+            has_pollers = true;
         }
     }
+    if (group.joining) {
+        group.joined.wait(lock, [&group] { return !group.joining; });
+        return;
+    }
+    if (!has_pollers) {
+        return;
+    }
+
+    group.joining = true;
+    lock.unlock();
+    for (const auto& poller : group.pollers) {
+        if (poller.tid != INVALID_BTHREAD) {
+            bthread_join(poller.tid, nullptr);
+        }
+    }
+    lock.lock();
+    for (auto& poller : group.pollers) {
+        poller.tid = INVALID_BTHREAD;
+    }
+    group.joining = false;
+    group.joined.notify_all();
 }
 
 void RqConnection::PollerAddCqSid() {
