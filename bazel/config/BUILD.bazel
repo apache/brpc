@@ -98,6 +98,27 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+# Google CRC32C 1.1.2 has no RISC-V hardware backend. Keep butil's
+# Zbc/Zvbc support, and allow other targets to opt out explicitly.
+config_setting(
+    name = "riscv64",
+    constraint_values = ["@platforms//cpu:riscv64"],
+)
+
+config_setting(
+    name = "brpc_google_crc32c_disabled",
+    define_values = {"BRPC_WITH_GOOGLE_CRC32C": "false"},
+)
+
+selects.config_setting_group(
+    name = "brpc_with_builtin_crc32c",
+    match_any = [
+        ":brpc_google_crc32c_disabled",
+        ":riscv64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 config_setting(
     name = "darwin",
     constraint_values = ["@platforms//os:macos"],

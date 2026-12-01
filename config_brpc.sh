@@ -54,10 +54,11 @@ else
     LDD=ldd
 fi
 
-TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-flatbuffers,with-rdma,with-urma,with-urma-mock,without-urma-mock,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,with-riscv-zvbc,with-riscv-zbc,with-cpu-frequency,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
+TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-flatbuffers,with-google-crc32c,with-rdma,with-urma,with-urma-mock,without-urma-mock,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,with-riscv-zvbc,with-riscv-zbc,with-cpu-frequency,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
 WITH_GLOG=0
 WITH_THRIFT=0
 WITH_FLATBUFFERS=0
+WITH_GOOGLE_CRC32C=0
 WITH_RDMA=0
 WITH_URMA=0
 URMA_MOCK_MODE=auto
@@ -93,6 +94,7 @@ while true; do
         --with-glog ) WITH_GLOG=1; shift 1 ;;
         --with-thrift) WITH_THRIFT=1; shift 1 ;;
         --with-flatbuffers) WITH_FLATBUFFERS=1; shift 1 ;;
+        --with-google-crc32c) WITH_GOOGLE_CRC32C=1; shift 1 ;;
         --with-rdma) WITH_RDMA=1; shift 1 ;;
         --with-urma) WITH_URMA=1; shift 1 ;;
         --with-urma-mock) URMA_MOCK_MODE=on; shift 1 ;;
@@ -517,6 +519,15 @@ if [ $WITH_FLATBUFFERS != 0 ]; then
     FLATBUFFERS_HDR=$(find_dir_of_header_or_die flatbuffers/flatbuffers.h) || exit 1
     append_to_output_headers "$FLATBUFFERS_HDR"
     print_success "Found FlatBuffers headers: $FLATBUFFERS_HDR"
+fi
+
+if [ $WITH_GOOGLE_CRC32C != 0 ]; then
+    CRC32C_HDR=$(find_dir_of_header_or_die crc32c/crc32c.h) || exit 1
+    CRC32C_LIB=$(find_dir_of_lib_or_die crc32c) || exit 1
+    append_to_output_headers "$CRC32C_HDR"
+    append_to_output_linkings "$CRC32C_LIB" crc32c
+    CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_GOOGLE_CRC32C"
+    print_success "Found Google CRC32C: lib=$CRC32C_LIB, hdr=$CRC32C_HDR"
 fi
 
 if [ $WITH_THRIFT != 0 ]; then

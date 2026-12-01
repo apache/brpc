@@ -50,6 +50,30 @@ TEST_F(ChecksumAttachmentTest, verify_succeeds_when_body_only) {
     EXPECT_TRUE(brpc::policy::Crc32cVerify(verify_in));
 }
 
+TEST_F(ChecksumAttachmentTest, crc32c_wire_value_matches_known_vector) {
+    char first[] = "123";
+    char second[] = "456";
+    brpc::Controller cntl;
+    butil::IOBuf body;
+    butil::IOBuf attachment;
+    // Give each fragment its own backing block without taking ownership.
+    auto no_op_deleter = [](void*) {};
+    ASSERT_EQ(0, body.append_user_data(first, sizeof(first) - 1, no_op_deleter));
+    ASSERT_EQ(0, body.append_user_data(second, sizeof(second) - 1, no_op_deleter));
+    ASSERT_EQ(2u, body.backing_block_num());
+    ASSERT_EQ(0, attachment.append("789"));
+
+    // CRC32C("123456789") = 0xe3069283, masked and encoded in network order.
+    const std::string wire_value("\xc7\x8a\xb0\xe5", 4);
+    brpc::ChecksumIn in{&body, &cntl, &attachment};
+    brpc::ControllerPrivateAccessor accessor(&cntl);
+    brpc::policy::Crc32cCompute(in);
+    EXPECT_EQ(wire_value, accessor.checksum_value());
+
+    accessor.set_checksum_value(wire_value);
+    EXPECT_TRUE(brpc::policy::Crc32cVerify(in));
+}
+
 TEST_F(ChecksumAttachmentTest, verify_rejects_invalid_checksum_lengths) {
     brpc::Controller cntl;
     butil::IOBuf body;
