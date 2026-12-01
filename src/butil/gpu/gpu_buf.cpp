@@ -100,6 +100,13 @@ int GpuBuf::append(const void* data, size_t n) {
         return -1;
     }
 
+    // Snapshot the state so a mid-way failure can be rolled back: callers
+    // treat -1 as "nothing was appended", and a partially appended buf would
+    // otherwise make the announced device_attachment_size disagree with the
+    // bytes actually sent.
+    const size_t saved_nblocks = _blocks.size();
+    const size_t saved_size = _size;
+
     const char* src = static_cast<const char*>(data);
     size_t remaining = n;
     while (remaining > 0) {
@@ -109,7 +116,12 @@ int GpuBuf::append(const void* data, size_t n) {
         void* block = allocator->AllocateRaw(block_size);
         if (block == nullptr) {
             LOG(ERROR) << "GpuBuf::append: fail to allocate gpu pool block of "
-                       << block_size << " bytes";
+                       << block_size << " bytes, rolling back "
+                       << (_blocks.size() - saved_nblocks) << " appended block(s)";
+            // Destroying the new blocks returns them to the pool through the
+            // PoolBlockReleaser installed in b.alloc.
+            _blocks.resize(saved_nblocks);
+            _size = saved_size;
             return -1;
         }
         // fast_d2d copies the src segments into one continuous dst, so copy

@@ -301,21 +301,23 @@ void* BlockPoolAllocator::AllocateRaw(size_t num_bytes) {
     }
 
     BlockHeader* block = _free_list;
-    _free_list = _free_list->next;
-
-    void* addr = block->addr;
-    get_bh_list()->Release(block);
-
     // The free list is only fed by extendRegion (addresses inside its own
     // region) and DeallocateRaw (validated there), so an address outside
-    // every region must mean pool corruption; refuse to hand it out.
-    if (GetRegion(addr) == nullptr) {
-        LOG(ERROR) << "AllocateRaw: free-list address " << addr
+    // every region must mean pool corruption. Validate BEFORE unlinking: a
+    // failure after unlinking would drop the block from the free list with no
+    // owner, leaking that block permanently and shrinking the pool a bit more
+    // on every retry.
+    if (GetRegion(block->addr) == nullptr) {
+        LOG(ERROR) << "AllocateRaw: free-list address " << block->addr
                    << " does not belong to any region of the pool (gpu "
                    << _gpu_id << ", on_gpu " << _on_gpu << ")";
         errno = EFAULT;
         return nullptr;
     }
+    _free_list = _free_list->next;
+
+    void* addr = block->addr;
+    get_bh_list()->Release(block);
 
     _total_allocated++;
     _peak_usage = std::max(_peak_usage, _total_allocated - _total_deallocated);

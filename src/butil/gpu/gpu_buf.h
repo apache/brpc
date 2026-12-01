@@ -85,9 +85,9 @@ public:
     // may be any device buffer (registered or not). The result is a pool-
     // backed GpuBuf whose blocks carry the pool lkey and are reusable for
     // RDMA sends. Returns 0 on success, -1 otherwise (allocation failure,
-    // GPU stream pool unavailable, or copy error); on failure the bytes
-    // already appended stay in this GpuBuf (rollback is unnecessary: the
-    // blocks are returned to the pool when the GpuBuf is destroyed).
+    // GPU stream pool unavailable, or copy error). The call is atomic: on
+    // failure every block appended by this call is released back to the pool
+    // and the GpuBuf is left exactly as it was before the call.
     int append(const void* data, size_t n);
 
     // Cut n bytes from the front side and APPEND to `out' (zero copy: only
