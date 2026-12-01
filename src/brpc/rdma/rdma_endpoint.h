@@ -205,16 +205,6 @@ private:
     void SelectQueueMode(RdmaQueueMode mode);
     void GetLocalInfo(RdmaLocalInfo* info) const;
 
-    // Post a WR pointing to the gpu block to the local Recv Queue
-    // Arguments:
-    //     block: the gpu addr to receive data (ibv_sge.addr)
-    //     block_size: the maximum length can be received (ibv_sge.length)
-    //     lkey: the lkey of block
-    // Return:
-    //     0:   success
-    //     -1:  failed, errno set
-    int DoPostRecvGDR(void* block, size_t block_size, uint32_t lkey);
-
     // Read at most len bytes from fd in _socket to data
     // wait for _read_butex if encounter EAGAIN
     // return -1 if encounter other errno (including EOF)

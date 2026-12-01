@@ -183,7 +183,12 @@ cc_test(
         "//:bthread",
         "@nlohmann_json//:json",
         "@com_google_googletest//:gtest",
-    ],
+    ] + select({
+        # gpu_buf_unittest.cc calls brpc::rdma::GetRdmaPd()/IsRdmaAvailable()
+        # (skipped without GDR), which live in the brpc library.
+        "//bazel/config:brpc_with_gdr": ["//:brpc"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

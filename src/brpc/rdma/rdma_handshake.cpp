@@ -53,8 +53,6 @@ DEFINE_bool(rdma_ece, false, "Enable end-to-end ECE (Enhanced Connection Establi
                              "to no-ECE when the peer, the local libibverbs, or set_ece "
                              "does not support it. Acts as a kill switch (default off).");
 
-DECLARE_bool(rdma_trace_verbose);
-
 namespace v2_wire {
 
 void HelloMessage::Serialize(void* data) const {
