@@ -927,7 +927,8 @@ private:
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.
     int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int64_t> _reset_fd_real_us;      // Wall-clock us when _fd was reset.
+    butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
     butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
