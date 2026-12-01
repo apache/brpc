@@ -215,7 +215,8 @@ RqConnection::~RqConnection() {
 }
 
 void RqConnection::GetLocalInfo(RdmaLocalInfo* info) const {
-    *info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ);
+    *info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ,
+                                 LocalRecvBlockSize(UseGdr()));
     info->sq_size = _sq_size;
     info->rq_size = _rq_size;
     info->qp_num = _resource && _resource->qp ? _resource->qp->qp_num : 0;

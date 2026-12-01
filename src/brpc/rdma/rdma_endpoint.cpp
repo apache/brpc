@@ -64,7 +64,8 @@ RdmaEndpoint::RdmaEndpoint(Socket* s, bool use_gdr)
     , _state(UNINIT)
     , _handshake_version(0)
     , _use_gdr(use_gdr)
-    , _local_info(DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ)) {
+    , _local_info(DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ,
+                                       LocalRecvBlockSize(use_gdr))) {
     _read_butex = bthread::butex_create_checked<butil::atomic<int> >();
     _input_processor.Init(s, InputMessengerProcessor::STREAM_RDMA_QP);
 }
@@ -86,7 +87,7 @@ void RdmaEndpoint::Reset() {
 
 void RdmaEndpoint::SelectQueueMode(RdmaQueueMode mode) {
     _queue_mode = mode;
-    _local_info = DefaultRdmaLocalInfo(mode);
+    _local_info = DefaultRdmaLocalInfo(mode, LocalRecvBlockSize(_use_gdr));
 }
 
 void RdmaEndpoint::GetLocalInfo(RdmaLocalInfo* info) const {
@@ -94,7 +95,10 @@ void RdmaEndpoint::GetLocalInfo(RdmaLocalInfo* info) const {
         _connection->GetLocalInfo(info);
     } else {
         *info = _local_info;
-        info->block_size = g_rdma_recv_block_size;
+        // The snapshot is refreshed on every SelectQueueMode, but re-derive
+        // the block size here so the hello can never advertise a value the
+        // receive path does not post.
+        info->block_size = LocalRecvBlockSize(_use_gdr);
     }
 }
 
@@ -506,11 +510,16 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     std::unique_ptr<RdmaHandshake> handshake = std::make_unique<RdmaHandshakeClientV3>(ep);
     ParsedHello remote{};
     RemoteHelloResult result;
+    // Set once the peer has refused the shared receive queue. Keeps the
+    // retry on a private RQ from being undone by the SRQ default below.
+    bool retried_private_rq = false;
     for (;;) {
         ep->_handshake_version = handshake->ProtocolVersion();
         if (ep->_connection == nullptr) {
-            ep->SelectQueueMode(ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
-                                RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
+            ep->SelectQueueMode(
+                !retried_private_rq &&
+                ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
+                RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
 #if BRPC_WITH_GDR
             // Only the private-RQ backend carries device bytes. A GDR socket
             // must not be routed to the shared receive queue, which has no
@@ -572,6 +581,27 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
 
     if (result != RemoteHelloResult::NEGOTIATED ||
         (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
+        // The peer may legitimately refuse the queue mode this side asked for
+        // (a GDR server always does, since the shared receive queue has no
+        // GpuBuf receive path). Retry once over a private receive queue
+        // instead of dropping RDMA for the whole connection; the server
+        // advertised srq_protocol == 0, which is exactly PRIVATE_RQ.
+        if (result == RemoteHelloResult::NEGOTIATED &&
+            ep->_queue_mode == RdmaQueueMode::SHARED_RQ &&
+            remote.srq_protocol == 0 && !retried_private_rq) {
+            retried_private_rq = true;
+            LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+                << "Peer refused SRQ, retry handshake with a private RQ on "
+                << s->description();
+            if (ep->ReconnectForHandshake() == 0) {
+                ep->DeallocateResources();
+                ep->SelectQueueMode(RdmaQueueMode::PRIVATE_RQ);
+                ep->_outgoing_ece.reset();
+                ep->_outgoing_mtu.reset();
+                handshake = std::make_unique<RdmaHandshakeClientV3>(ep);
+                continue;
+            }
+        }
         LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
                      << s->description();
         rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
@@ -706,8 +736,21 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
         // Negotiate + allocate resources.
         bool negotiated = r == RemoteHelloResult::NEGOTIATED;
         if (negotiated && remote.srq_protocol == 1) {
-            negotiated = FLAGS_rdma_use_srq && ep->_handshake_version == 3;
-            if (negotiated) {
+            // `use_srq` decides the queue mode only. A GDR endpoint keeps the
+            // PRIVATE_RQ mode it was constructed with instead of failing the
+            // whole handshake: the shared receive queue has no GpuBuf receive
+            // path and its Send() rejects device bytes, so SRQ is unusable
+            // there -- but plain RDMA is not, and falling back to TCP would
+            // turn a queue-mode mismatch into a silent loss of RDMA.
+            bool use_srq = FLAGS_rdma_use_srq && ep->_handshake_version == 3;
+#if BRPC_WITH_GDR
+            if (use_srq && ep->use_gdr()) {
+                LOG(WARNING) << "Refuse SRQ for a GDR connection:"
+                             << s->description();
+                use_srq = false;
+            }
+#endif  // BRPC_WITH_GDR
+            if (use_srq) {
                 ep->SelectQueueMode(RdmaQueueMode::SHARED_RQ);
             }
         }

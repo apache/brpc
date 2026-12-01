@@ -46,19 +46,7 @@ DECLARE_bool(rdma_trace_verbose);
 
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MIN_BLOCK_SIZE;
-extern uint32_t g_rdma_recv_block_size;
-// GDR endpoints receive into GPU blocks of this size (rdma_endpoint.cpp);
-// the block size advertised in the handshake must match the actual receive
-// SGE length, otherwise the peer may send chunks larger than what we post.
-extern uint32_t g_gdr_recv_block_size;
 extern bool g_skip_rdma_init;
-
-// The local receive block size to advertise in the handshake: a GDR endpoint
-// receives into GPU memory blocks (g_gdr_recv_block_size), everything else
-// uses the CPU-side block size (g_rdma_recv_block_size).
-static inline uint32_t LocalRecvBlockSize(const RdmaEndpoint* ep) {
-    return ep->use_gdr() ? g_gdr_recv_block_size : g_rdma_recv_block_size;
-}
 
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);
 

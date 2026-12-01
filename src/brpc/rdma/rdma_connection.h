@@ -112,7 +112,18 @@ private:
     butil::atomic<bool> _detached{false};
 };
 
-RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode);
+// The length of one local receive WR payload, which the hello must advertise
+// so the peer sizes its sends to what this side can actually receive. GDR
+// endpoints receive into GPU pool blocks and use g_gdr_recv_block_size;
+// everything else uses g_rdma_recv_block_size.
+uint32_t LocalRecvBlockSize(bool use_gdr);
+
+// Builds the default hello snapshot for `mode'. `block_size' is the length of
+// one local receive WR payload, which differs between the host path
+// (g_rdma_recv_block_size) and the GDR path (g_gdr_recv_block_size); the caller
+// knows which backend it is describing, so it must pass the value it actually
+// posts. Advertising the wrong one makes the peer overrun this side's SGEs.
+RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode, uint32_t block_size);
 std::shared_ptr<RdmaConnection>
 CreateRdmaConnection(Socket* socket, RdmaQueueMode mode, bthread_tag_t tag);
 

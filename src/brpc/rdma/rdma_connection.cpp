@@ -49,9 +49,25 @@ static const uint8_t MAX_HOP_LIMIT = 16;
 static const uint8_t TIMEOUT = 14;
 static const uint8_t RETRY_CNT = 7;
 
-RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode) {
+// The length of one local receive WR payload. GDR endpoints post receive WRs
+// against GPU pool blocks, so they must advertise the GDR block size; every
+// other endpoint receives into host blocks. Both the advertised hello and the
+// posted SGEs have to agree on this, otherwise the peer sends more than this
+// side can receive and the QP dies with IBV_WC_LOC_LEN_ERR.
+uint32_t LocalRecvBlockSize(bool use_gdr) {
+#if BRPC_WITH_GDR
+    if (use_gdr) {
+        return g_gdr_recv_block_size;
+    }
+#else
+    (void)use_gdr;
+#endif  // BRPC_WITH_GDR
+    return g_rdma_recv_block_size;
+}
+
+RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode, uint32_t block_size) {
     RdmaLocalInfo info;
-    info.block_size = g_rdma_recv_block_size;
+    info.block_size = block_size;
     if (mode == RdmaQueueMode::SHARED_RQ) {
         info.sq_size = FLAGS_rdma_srq_sq_size;
         info.srq_protocol = 1;
