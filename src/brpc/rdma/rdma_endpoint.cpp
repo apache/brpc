@@ -567,13 +567,17 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
             continue;
         }
 
-        // The peer may legitimately refuse the queue mode this side asked for
-        // (a GDR server always does, since the shared receive queue has no
-        // GpuBuf receive path). Retry once over a private receive queue
-        // instead of dropping RDMA for the whole connection; the server
-        // advertised srq_protocol == 0, which is exactly PRIVATE_RQ.
+        // The peer may legitimately refuse the queue mode this side asked for:
+        // a GDR server always does, since the shared receive queue has no
+        // GpuBuf receive path. Retry once over a private receive queue instead
+        // of dropping RDMA for the whole connection; the server advertised
+        // srq_protocol == 0, which is exactly PRIVATE_RQ. Only a GDR client
+        // does this: a plain SRQ client whose peer omits the SRQ extension
+        // falls back to TCP, matching the upstream SRQ negotiation semantics.
+#if BRPC_WITH_GDR
         if (result == RemoteHelloResult::NEGOTIATED &&
             ep->_queue_mode == RdmaQueueMode::SHARED_RQ &&
+            ep->use_gdr() &&
             remote.srq_protocol == 0 && !retried_private_rq) {
             retried_private_rq = true;
             LOG_IF(INFO, FLAGS_rdma_trace_verbose)
@@ -588,6 +592,7 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
                 continue;
             }
         }
+#endif  // BRPC_WITH_GDR
         break;
     }
     if (result == RemoteHelloResult::ERROR) {

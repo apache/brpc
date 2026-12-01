@@ -128,36 +128,9 @@ extern uint32_t g_gdr_recv_block_size;
 } // namespace brpc
 #endif  // BRPC_WITH_GDR
 
-static std::string g_ip = "127.0.0.1";
-static butil::EndPoint g_ep;
-
-// Number of Echo requests the server has actually served. The churn tests below
-// cut the connection while requests are in flight, and from the client side
-// "the server never saw this request" is indistinguishable from "the server
-// answered it and the reply died with the connection" -- both just look like a
-// failed RPC. Only this counter tells the two apart, and it is the server having
-// real work in flight that makes the race those tests hunt reachable at all.
-static butil::atomic<int> g_echo_served(0);
-
-// The server side runs in its own threads, so the only thing a test can rely on
-// is that an expected transition happens *eventually*. Polling with a generous
-// upper bound keeps the common case as fast as the machine allows and does not
-// turn into a flake when CI is loaded, which a fixed sleep does.
-static const int64_t WAIT_TIMEOUT_US = 5000000;
-static const int64_t WAIT_INTERVAL_US = 1000;
-
-// Returns true if `pred` turned true before the timeout expired.
-static bool WaitUntil(const std::function<bool()>& pred,
-                      int64_t timeout_us = WAIT_TIMEOUT_US) {
-    const int64_t deadline = butil::gettimeofday_us() + timeout_us;
-    while (!pred()) {
-        if (butil::gettimeofday_us() >= deadline) {
-            return false;
-        }
-        usleep((useconds_t)WAIT_INTERVAL_US);
-    }
-    return true;
-}
+// g_ip, g_ep, g_echo_served, WAIT_TIMEOUT_US, WAIT_INTERVAL_US and WaitUntil()
+// come from rdma_test_helper.h, which is imported wholesale above; defining
+// them here too made every reference ambiguous.
 
 // write(2) may transfer less than asked for, so a test that cares about the
 // whole buffer reaching the peer has to loop.
@@ -249,10 +222,10 @@ static void AcceptV2Peer(int listener, butil::fd_guard* peer) {
     ASSERT_GE(*peer, 0);
 }
 
-// Connect a raw socket to the test server. Note that `sin_addr` is taken from
-// `g_ep`: a zeroed one means 0.0.0.0, which only happens to reach the local
-// server on some systems. The receive timeout keeps a missing server reply from
-// hanging the test forever.
+// Connect a raw socket to the test server. `g_ep` is the endpoint the fixture
+// recorded when it was constructed (and that StartServer() listened on), so the
+// address is a real one rather than the zeroed 0.0.0.0. The receive timeout
+// keeps a missing server reply from hanging the test forever.
 static void ConnectToServer(butil::fd_guard* sockfd) {
     sockaddr_in addr;
     bzero((char*)&addr, sizeof(addr));
@@ -4859,13 +4832,17 @@ TEST_F(RdmaTest, endpoint_alloc_fail_falls_back_to_tcp) {
 
         butil::fd_guard sockfd;
         ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
-        Socket* s = WaitForServerSocket();
+        SocketUniquePtr s = WaitForServerSocket();
         ASSERT_TRUE(s != nullptr);
         RdmaTransport* t = RdmaTransportOf(s);
         EXPECT_EQ(nullptr, t->_rdma_ep);
         EXPECT_EQ(RdmaTransport::RDMA_OFF, t->_rdma_state);
         EXPECT_EQ(SOCKET_MODE_TCP, s->socket_mode());
         sockfd.reset(-1);
+        // Drop our reference first: the server cannot recycle the connection
+        // while a SocketUniquePtr still holds it, so WaitForServerSocketGone()
+        // would never observe it going away.
+        s.reset();
         ASSERT_TRUE(WaitForServerSocketGone());
 
         StopServer();
