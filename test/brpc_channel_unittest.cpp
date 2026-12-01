@@ -2473,6 +2473,92 @@ TEST(ResponseSocketTest, baidu_response_requires_sending_socket) {
     EXPECT_EQ(0, cntl.ErrorCode());
 }
 
+// A peer that has a device attachment always announces it in
+// device_attachment_size, and the bytes travel inside body_size right after the
+// host attachment. A receiver that is not GDR-capable gets those bytes in host
+// memory like any other byte of the frame, so it must hand BOTH attachments to
+// the user as one host attachment instead of exposing them as device memory.
+TEST(ResponseSocketTest, non_gdr_receiver_folds_device_attachment_into_host) {
+    brpc::Controller cntl;
+    test::EchoResponse res;
+    cntl._response = &res;
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(
+                     cntl.call_id(), nullptr, 2));
+    ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+
+    brpc::SocketId sending_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &sending_id));
+    ASSERT_EQ(0, brpc::Socket::Address(
+                     sending_id, &cntl._current_call.sending_sock));
+
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(cntl.current_id().value);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(7);
+
+    auto make_response = [&meta, &cntl]() {
+        auto* msg = brpc::policy::MostCommonMessage::Get();
+        butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
+        EXPECT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
+        test::EchoResponse response;
+        response.set_message("matched");
+        butil::IOBufAsZeroCopyOutputStream payload_stream(&msg->payload);
+        EXPECT_TRUE(response.SerializeToZeroCopyStream(&payload_stream));
+        // Body is followed by the host attachment and then the device
+        // attachment; both are plain host bytes on this receive path.
+        msg->payload.append("host!");
+        msg->payload.append("device!");
+        cntl._current_call.sending_sock->ReAddress(&msg->_socket);
+        cntl._current_call.sending_sock->PostponeEOF();
+        return msg;
+    };
+
+    brpc::policy::ProcessRpcResponse(make_response());
+    EXPECT_EQ(0, cntl.ErrorCode()) << cntl.ErrorText();
+    EXPECT_EQ("matched", res.message());
+    // Both attachments are exposed as host bytes, in wire order.
+    EXPECT_EQ("host!device!", cntl.response_attachment().to_string());
+}
+
+// A device_attachment_size that does not fit the frame is a protocol
+// violation and must fail the RPC instead of producing a negative body size.
+TEST(ResponseSocketTest, non_gdr_receiver_rejects_oversized_device_attachment) {
+    brpc::Controller cntl;
+    test::EchoResponse res;
+    cntl._response = &res;
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(
+                     cntl.call_id(), nullptr, 2));
+    ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+
+    brpc::SocketId sending_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &sending_id));
+    ASSERT_EQ(0, brpc::Socket::Address(
+                     sending_id, &cntl._current_call.sending_sock));
+
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(cntl.current_id().value);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(1000);
+
+    auto* msg = brpc::policy::MostCommonMessage::Get();
+    butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
+    ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
+    test::EchoResponse response;
+    response.set_message("matched");
+    butil::IOBufAsZeroCopyOutputStream payload_stream(&msg->payload);
+    ASSERT_TRUE(response.SerializeToZeroCopyStream(&payload_stream));
+    msg->payload.append("host!");
+    cntl._current_call.sending_sock->ReAddress(&msg->_socket);
+    cntl._current_call.sending_sock->PostponeEOF();
+
+    brpc::policy::ProcessRpcResponse(msg);
+    EXPECT_EQ(brpc::ERESPONSE, cntl.ErrorCode());
+    EXPECT_TRUE(res.message().empty());
+    EXPECT_TRUE(cntl.response_attachment().empty());
+}
+
 TEST(ResponseSocketTest, real_rpc_responses_match_sending_socket) {
     class EchoService : public test::EchoService {
         void Echo(google::protobuf::RpcController*,
@@ -2647,6 +2733,52 @@ TEST(BaiduAttachmentSizeTest, negative_request_attachment_size_is_rejected) {
     }
     server.Stop(0);
     server.Join();
+}
+
+// The payload size handed to the split helper is the frame length narrowed
+// from size_t to int. A frame larger than INT_MAX (allowed by a large
+// --max_body_size) wraps negative; every "attachment fits the payload"
+// comparison would then fail and the RPC would be rejected as
+// "Invalid attachment_size" even though the frame is well formed. The helper
+// must report the real cause and never derive a body size from it.
+TEST(BaiduAttachmentSizeTest, oversized_payload_size_is_rejected) {
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(1);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(5);
+    meta.set_device_attachment_size(7);
+
+    int body_size = 0;
+    size_t host_attachment_size = 0;
+    size_t device_attachment_size = 0;
+    const char* err_text = nullptr;
+
+    // A negative payload must be reported as an oversized payload, not as an
+    // invalid attachment (which is what the attachment checks would say).
+    EXPECT_FALSE(brpc::policy::SplitPayloadSizesForTest(
+                     meta, -1, &body_size, &host_attachment_size,
+                     &device_attachment_size, &err_text));
+    ASSERT_NE(nullptr, err_text);
+    EXPECT_STREQ("Payload size exceeds INT_MAX", err_text);
+
+    // INT_MIN is the extreme truncation result; the guard must not overflow
+    // while computing the body size.
+    err_text = nullptr;
+    EXPECT_FALSE(brpc::policy::SplitPayloadSizesForTest(
+                     meta, INT32_MIN, &body_size, &host_attachment_size,
+                     &device_attachment_size, &err_text));
+    ASSERT_NE(nullptr, err_text);
+    EXPECT_STREQ("Payload size exceeds INT_MAX", err_text);
+
+    // The same meta with a valid payload still splits correctly, so the new
+    // guard does not reject well-formed frames.
+    err_text = nullptr;
+    ASSERT_TRUE(brpc::policy::SplitPayloadSizesForTest(
+                    meta, 100, &body_size, &host_attachment_size,
+                    &device_attachment_size, &err_text));
+    EXPECT_EQ(88, body_size);
+    EXPECT_EQ(5u, host_attachment_size);
+    EXPECT_EQ(7u, device_attachment_size);
 }
 
 TEST_F(ChannelTest, intrusive_ptr_sanity) {

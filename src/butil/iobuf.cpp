@@ -768,6 +768,7 @@ size_t IOBuf::cutn(IOBuf* out, size_t n) {
     return saved_n;
 }
 
+
 size_t IOBuf::cutn(void* out, size_t n) {
     const size_t len = length();
     if (n > len) {
@@ -1190,6 +1191,7 @@ int IOBuf::append_user_data_with_meta(void* data,
     return 0;
 }
 
+
 uint64_t IOBuf::get_first_data_meta() {
     if (_ref_num() == 0) {
         return 0;
@@ -1200,6 +1202,15 @@ uint64_t IOBuf::get_first_data_meta() {
     }
     return r.block->u.data_meta;
 }
+
+void* IOBuf::get_first_data_ptr() {
+    if (_ref_num() == 0) {
+        return nullptr;
+    }
+    IOBuf::BlockRef const& r = _ref_at(0);
+    return r.block->data;
+}
+
 
 int IOBuf::resize(size_t n, char c) {
     const size_t saved_len = length();
@@ -1363,6 +1374,7 @@ size_t IOBuf::copy_to(void* d, size_t n, size_t pos) const {
     return n - m;
 }
 
+
 size_t IOBuf::copy_to(std::string* s, size_t n, size_t pos) const {
     const size_t len = length();
     if (len <= pos) {
@@ -1508,6 +1520,7 @@ bool IOBuf::equals(const butil::IOBuf& other) const {
     } while (true);
     return true;
 }
+
 
 ////////////////////////////// IOPortal //////////////////
 IOPortal::~IOPortal() { return_cached_blocks(); }

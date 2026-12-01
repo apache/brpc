@@ -233,11 +233,33 @@ static bool SerializeResponse(const google::protobuf::Message& res,
     CompressType compress_type = cntl.response_compress_type();
     ChecksumType checksum_type = cntl.response_checksum_type();
     const butil::IOBuf* checksum_attachment = nullptr;
+    // With checksum_with_attachment the checksum covers the body plus the
+    // host attachment and then the device attachment (in this order); see the
+    // same comment in SerializeRpcRequest().
+    butil::IOBuf device_checksum_part;
     if (cntl.response_checksum_attachment()) {
         // See the same check in SerializeRpcRequest() for the rationale;
         // baidu_std never sets this flag itself but we defend anyway.
         if (!cntl.is_response_read_progressively()) {
             checksum_attachment = &cntl.response_attachment();
+#if BRPC_WITH_GDR
+            if (!cntl.response_device_attachment().empty()) {
+                // Checksum order: host attachment first, device attachment
+                // second (same order the receiver folds them).
+                device_checksum_part.append(cntl.response_attachment());
+                if (!policy::CopyGpuBufToIOBuf(
+                        &cntl.response_device_attachment(),
+                        &device_checksum_part)) {
+                    cntl.SetFailed(
+                        ERESPONSE,
+                        "Fail to D2H copy the response device attachment "
+                        "(size=%zu) for checksum",
+                        cntl.response_device_attachment().size());
+                    return false;
+                }
+                checksum_attachment = &device_checksum_part;
+            }
+#endif  // BRPC_WITH_GDR
         }
     }
     if (!SerializeRpcMessage(res, cntl, content_type, compress_type,
@@ -282,6 +304,61 @@ static bool IsBaiduMasterService(const Server* server,
                                  const butil::EndPoint& local_side) {
     return nullptr != server->options().baidu_master_service &&
            !IsInternalPort(*server, local_side);
+}
+
+namespace {
+
+// Split the payload region of a baidu_std frame into its three parts:
+//   [protobuf body][host attachment][device attachment]
+// `device_attachment_size' is set by any peer that has a device attachment to
+// send, and the receiver may or may not be GDR-capable, so the field has to be
+// validated against the frame on both receive paths. Returns false (and sets
+// `*err_text') when the announced sizes do not fit in `payload_size'.
+//
+// `payload_size' is the size_t frame length narrowed to int by the caller, so
+// it is checked here as well: a frame larger than INT_MAX wraps to a negative
+// value, and every comparison below would then fail with a misleading
+// "Invalid attachment_size" even for a well-formed frame (max_body_size can be
+// configured above 2GB).
+bool SplitPayloadSizes(const RpcMeta& meta, int payload_size,
+                       int* body_size, size_t* host_attachment_size,
+                       size_t* device_attachment_size, const char** err_text) {
+    if (payload_size < 0) {
+        *err_text = "Payload size exceeds INT_MAX";
+        return false;
+    }
+    if (meta.has_attachment_size() &&
+        (meta.attachment_size() < 0 || meta.attachment_size() > payload_size)) {
+        *err_text = "Invalid attachment_size";
+        return false;
+    }
+    if (meta.has_device_attachment_size() &&
+        (meta.device_attachment_size() < 0 ||
+         meta.device_attachment_size() >
+             payload_size - meta.attachment_size())) {
+        *err_text = "Invalid device_attachment_size";
+        return false;
+    }
+    *host_attachment_size = meta.has_attachment_size()
+            ? static_cast<size_t>(meta.attachment_size()) : 0;
+    *device_attachment_size = meta.has_device_attachment_size()
+            ? static_cast<size_t>(meta.device_attachment_size()) : 0;
+    *body_size = payload_size - static_cast<int>(*host_attachment_size)
+            - static_cast<int>(*device_attachment_size);
+    return true;
+}
+
+}  // namespace
+
+// Thin wrapper over the file-local SplitPayloadSizes() so unit tests can
+// exercise the size validation directly. Used by UT, can't be static.
+bool SplitPayloadSizesForTest(const RpcMeta& meta, int payload_size,
+                              int* body_size, size_t* host_attachment_size,
+                              size_t* device_attachment_size,
+                              const char** err_text) {
+    return SplitPayloadSizes(meta, payload_size, body_size,
+                             host_attachment_size, device_attachment_size,
+                             err_text);
 }
 
 // Used by UT, can't be static.
@@ -370,6 +447,23 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     if (attached_size > 0) {
         meta.set_attachment_size(attached_size);
     }
+#if BRPC_WITH_GDR
+    // The device attachment is sent after the host attachment, so it is part
+    // of the same body_size accounting (device_attachment_size counts bytes
+    // inside body_size, after attachment_size host bytes).
+    //
+    // The field is announced unconditionally: the peer is told how many bytes
+    // the frame carries, and Socket::Write() below rejects the whole write
+    // (ENOSYS) when the connection cannot carry device bytes, so a peer never
+    // observes a frame whose meta promises bytes that were not sent. A
+    // non-GDR receiver therefore only ever sees this field on a frame it
+    // actually receives in full, and treats the device part as host
+    // attachment bytes (see ProcessRpcRequest/ProcessRpcResponse).
+    const size_t device_attached_size = cntl->response_device_attachment().size();
+    if (device_attached_size) {
+        meta.set_device_attachment_size(device_attached_size);
+    }
+#endif  // BRPC_WITH_GDR
     StreamId response_stream_id = INVALID_STREAM_ID;
     StreamUniquePtr stream_ptr;
     if (!response_stream_ids.empty()) {
@@ -405,7 +499,12 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     }
 
     butil::IOBuf res_buf;
+#if BRPC_WITH_GDR
+    SerializeRpcHeaderAndMeta(&res_buf, meta,
+                              res_size + attached_size + device_attached_size);
+#else
     SerializeRpcHeaderAndMeta(&res_buf, meta, res_size + attached_size);
+#endif  // BRPC_WITH_GDR
     if (append_body) {
         res_buf.append(res_body.movable());
         if (attached_size > 0) {
@@ -472,6 +571,22 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
             wopt.id_wait = response_id;
             wopt.notify_on_success = true;
         }
+#if BRPC_WITH_GDR
+        // The device attachment travels outside `res_buf'; the socket layer
+        // takes a shallow copy of its GpuBuf on success and fails the
+        // response with ENOSYS when the connection cannot send device bytes.
+        if (!cntl->response_device_attachment().empty()) {
+            if (sock->Write(&res_buf,
+                            &cntl->response_device_attachment(),
+                            &wopt) != 0) {
+                const int errcode = errno;
+                PLOG_IF(WARNING, errcode != EPIPE) << "Fail to write into " << *sock;
+                cntl->SetFailed(errcode, "Fail to write into %s",
+                                sock->description().c_str());
+                return;
+            }
+        } else
+#endif  // BRPC_WITH_GDR
         if (sock->Write(&res_buf, &wopt) != 0) {
             const int errcode = errno;
             PLOG_IF(WARNING, errcode != EPIPE) << "Fail to write into " << *sock;
@@ -614,6 +729,19 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
     const RpcRequestMeta &request_meta = meta.request();
 
     SampledRequest* sample = AskToBeSampled();
+#if BRPC_WITH_GDR
+    // TODO: GDR is not supported by rpc_dump yet. `msg->payload' holds GPU
+    // blocks that RpcDumpContext would later serialize with regular writev,
+    // which cannot dereference device memory. Until GDR + rpc_dump is
+    // implemented and tested, skip sampling GPU-resident requests instead
+    // of submitting a sample that fails to dump.
+    if (sample && !msg->device_payload.empty()) {
+        LOG(WARNING) << "rpc_dump is not supported on GDR connections; "
+                        "skip sampling this gpu-resident request";
+        delete sample;
+        sample = nullptr;
+    }
+#endif  // BRPC_WITH_GDR
     if (sample) {
         sample->meta.set_service_name(request_meta.service_name());
         sample->meta.set_method_name(request_meta.method_name());
@@ -707,15 +835,39 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             break;
         }
 
+        // GDR: the payload region (body + attachments) lives in
+        // msg->device_payload (GpuBuf), not in msg->payload (IOBuf).
+#if BRPC_WITH_GDR
+        const int req_size = static_cast<int>(
+                msg->device_payload.empty() ? msg->payload.size()
+                                            : msg->device_payload.size());
+#else
         const int req_size = static_cast<int>(msg->payload.size());
-        if (meta.has_attachment_size()) {
-            if (meta.attachment_size() < 0 ||
-                req_size < meta.attachment_size()) {
-                cntl->SetFailed(EREQUEST,
-                    "Invalid attachment_size=%d (request_size=%d)",
-                    meta.attachment_size(), req_size);
-                break;
-            }
+#endif  // BRPC_WITH_GDR
+        // A peer that has a device attachment always announces it in
+        // device_attachment_size, even when this end is not GDR-capable (the
+        // field is negotiated by the frame, not by the connection). Validate
+        // both attachment sizes here so that neither path can compute a
+        // negative body size.
+        //
+        // Only body_without_attachment_size is used below on the non-GDR
+        // path: there the device attachment is indistinguishable from the
+        // host attachment on the wire, so cutting the body leaves exactly
+        // [host attachment][device attachment] behind and both are handed to
+        // the user as one host attachment. The two sizes are consumed
+        // separately only by the GDR path (MoveAndChecksumAttachmentsGpu).
+        int body_without_attachment_size = 0;
+        size_t host_attachment_size = 0;
+        size_t device_attachment_size = 0;
+        const char* split_err = nullptr;
+        if (!SplitPayloadSizes(meta, req_size, &body_without_attachment_size,
+                               &host_attachment_size, &device_attachment_size,
+                               &split_err)) {
+            cntl->SetFailed(EREQUEST, "%s (request_size=%d attachment_size=%d"
+                            " device_attachment_size=%d)",
+                            split_err, req_size, meta.attachment_size(),
+                            meta.device_attachment_size());
+            break;
         }
 
         google::protobuf::Service* svc = nullptr;
@@ -749,9 +901,31 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             }
 
             messages = BaiduProxyPBMessages::Get();
+#if BRPC_WITH_GDR
+            // GDR is not supported on servers with a baidu_master_service:
+            // the master service forwards the raw SerializedRequest to a
+            // backend chosen by GetChannel() without running any user code,
+            // and that backend is usually not GDR-capable, so forwarding
+            // GPU-resident blocks would make writev() send from device
+            // addresses (EFAULT). Reject the request explicitly instead of
+            // copying everything down to host memory (which would silently
+            // negate the zero-copy purpose of GDR). See docs/cn/gdr.md.
+            if (!msg->device_payload.empty()) {
+                cntl->SetFailed(
+                    EREQUEST,
+                    "baidu_master_service is not supported with GDR "
+                    "(GPU Direct RDMA); do not enable GDR on a proxy "
+                    "server with baidu_master_service");
+                break;
+            }
+#endif  // BRPC_WITH_GDR
             msg->payload.cutn(&((SerializedRequest*)messages->Request())->serialized_data(),
-                              req_size - meta.attachment_size());
+                              body_without_attachment_size);
             if (!msg->payload.empty()) {
+                // Both the host and the device attachment bytes are handed to
+                // the backend as one host attachment: a non-GDR receiver has
+                // them in host memory already (plain RDMA / TCP), so no copy
+                // is needed, only the right split above.
                 cntl->request_attachment().swap(msg->payload);
             }
         } else {
@@ -822,10 +996,51 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
             }
 
             butil::IOBuf req_buf;
-            int body_without_attachment_size = req_size - meta.attachment_size();
-            msg->payload.cutn(&req_buf, body_without_attachment_size);
-            if (meta.attachment_size() > 0) {
-                cntl->request_attachment().swap(msg->payload);
+            // With checksum_with_attachment the checksum covers the body plus
+            // BOTH attachments (host part first, device part second). On the
+            // GDR receive path the attachments are in device memory, so they
+            // are D2H-copied into this IOBuf and used as the checksum input;
+            // on the non-GDR path all attachment bytes are already in host
+            // memory inside msg->payload and feed the checksum directly.
+            butil::IOBuf device_checksum_part;
+#if BRPC_WITH_GDR
+            if (!msg->device_payload.empty()) {
+                // GDR receive path: the whole payload region is in device
+                // memory, so the protobuf body is D2H-copied and BOTH
+                // attachments (host part first, then device part) are moved
+                // into request_device_attachment() as one region (zero copy);
+                // with checksum_with_attachment they are additionally D2H-
+                // copied into device_checksum_part for the checksum below.
+                if (!FillReqBufGpu(&req_buf, msg.get(), body_without_attachment_size)) {
+                    // GPU -> host copy failed; fail this request instead of
+                    // feeding a corrupt/empty buffer to the service.
+                    cntl->SetFailed(EREQUEST,
+                                    "Fail to copy request from gpu memory");
+                    break;
+                }
+                if (MoveAndChecksumAttachmentsGpu(
+                        msg.get(), host_attachment_size, device_attachment_size,
+                        meta.checksum_with_attachment(),
+                        &cntl->request_device_attachment(),
+                        &device_checksum_part, cntl.get(), EREQUEST,
+                        "request") != 0) {
+                    break;
+                }
+            } else
+#endif  // BRPC_WITH_GDR
+            {
+                // Non-GDR receive path (plain RDMA or TCP): every byte of the
+                // payload is already in host memory, including the device
+                // attachment a GDR peer may have sent. Cut the protobuf body
+                // out and hand BOTH attachments to the user as one host
+                // attachment -- never expose device addresses as host bytes.
+                // With checksum_with_attachment the checksum covers them all:
+                // request_attachment() below therefore feeds the checksum
+                // with exactly the same byte range the sender covered.
+                msg->payload.cutn(&req_buf, body_without_attachment_size);
+                if (!msg->payload.empty()) {
+                    cntl->request_attachment().swap(msg->payload);
+                }
             }
 
             ContentType content_type = meta.content_type();
@@ -835,12 +1050,16 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                 static_cast<ChecksumType>(meta.checksum_type());
             messages =
                 server->options().rpc_pb_message_factory->Get(*svc, *method);
-            // request_attachment() has already been filled in above (swapped
-            // out of msg->payload) before we get here, so it's safe to fold
-            // it into the checksum now when the client asked us to.
+            // request_attachment() (non-GDR path) or device_checksum_part
+            // (GDR path) has already been filled in above, so it's safe to
+            // fold it into the checksum now when the client asked us to.
+            // Both cover exactly [host attachment][device attachment] in
+            // this order, matching the sender's checksum input.
             const butil::IOBuf* checksum_attachment =
                 cntl->request_checksum_attachment() ?
-                &cntl->request_attachment() : nullptr;
+                (device_checksum_part.empty() ?
+                 &cntl->request_attachment() : &device_checksum_part)
+                : nullptr;
             if (!DeserializeRpcMessage(req_buf, *cntl, content_type,
                                        compress_type, checksum_type,
                                        messages->Request(),
@@ -1016,20 +1235,79 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         } 
         // Parse response message iff error code from meta is 0
         butil::IOBuf res_buf;
-        const int res_size = msg->payload.length();
+        // GDR: the payload region (body + attachments) lives in
+        // msg->device_payload (GpuBuf), not in msg->payload (IOBuf).
+        const int res_size = static_cast<int>(
+#if BRPC_WITH_GDR
+                msg->device_payload.empty() ? msg->payload.length()
+                                            : msg->device_payload.size());
+#else
+                msg->payload.length());
+#endif  // BRPC_WITH_GDR
         butil::IOBuf* res_buf_ptr = &msg->payload;
-        if (meta.has_attachment_size()) {
-            if (meta.attachment_size() < 0 ||
-                meta.attachment_size() > res_size) {
-                cntl->SetFailed(
-                    ERESPONSE, "Invalid attachment_size=%d (response_size=%d)",
-                    meta.attachment_size(), res_size);
+        // With checksum_with_attachment the checksum covers the body plus
+        // BOTH attachments (host part first, device part second). On the GDR
+        // receive path the attachments are in device memory, so they are
+        // D2H-copied into this IOBuf and used as the checksum input; on the
+        // non-GDR path all attachment bytes are already in host memory inside
+        // msg->payload and feed the checksum directly.
+        butil::IOBuf device_checksum_part;
+#if BRPC_WITH_GDR
+        if (!msg->device_payload.empty()) {
+            if (!FillResBufGpu(&res_buf, msg.get(), meta, &res_buf_ptr, cntl)) {
                 break;
             }
-            int body_without_attachment_size = res_size - meta.attachment_size();
-            msg->payload.cutn(&res_buf, body_without_attachment_size);
-            res_buf_ptr = &res_buf;
-            cntl->response_attachment().swap(msg->payload);
+            // Move ALL remaining bytes (host attachment first, then the
+            // device attachment) into response_device_attachment(): on the
+            // GDR receive path both parts are still in device memory, so
+            // nothing is split out and response_attachment() stays empty
+            // (zero copy); with checksum_with_attachment they are
+            // additionally D2H-copied into device_checksum_part for the
+            // checksum below. A size mismatch is a frame boundary violation.
+            const size_t host_att = meta.has_attachment_size()
+                    ? (size_t)meta.attachment_size() : 0;
+            const size_t dev_att = meta.has_device_attachment_size()
+                    ? (size_t)meta.device_attachment_size() : 0;
+            if (MoveAndChecksumAttachmentsGpu(
+                    msg.get(), host_att, dev_att,
+                    meta.checksum_with_attachment(),
+                    &cntl->response_device_attachment(),
+                    &device_checksum_part, cntl, ERESPONSE,
+                    "response") != 0) {
+                break;
+            }
+        } else
+#endif  // BRPC_WITH_GDR
+        {
+            // A peer that has a device attachment always announces it in
+            // device_attachment_size, even when this end is not GDR-capable.
+            // Validate both sizes and hand BOTH attachments to the user as
+            // one host attachment: on a non-GDR connection (plain RDMA or
+            // TCP) the device bytes are already in host memory, so no copy is
+            // needed -- but they must never be exposed as a device address.
+            int body_without_attachment_size = 0;
+            size_t host_attachment_size = 0;
+            size_t device_attachment_size = 0;
+            const char* split_err = nullptr;
+            if (!SplitPayloadSizes(meta, res_size, &body_without_attachment_size,
+                                   &host_attachment_size,
+                                   &device_attachment_size, &split_err)) {
+                cntl->SetFailed(ERESPONSE,
+                                "%s (response_size=%d attachment_size=%d"
+                                " device_attachment_size=%d)",
+                                split_err, res_size, meta.attachment_size(),
+                                meta.device_attachment_size());
+                break;
+            }
+            if (host_attachment_size + device_attachment_size > 0) {
+                msg->payload.cutn(&res_buf, body_without_attachment_size);
+                res_buf_ptr = &res_buf;
+                // With checksum_with_attachment the checksum covers the host
+                // part and the device part (in this order); both are already
+                // in host memory here, so response_attachment() below feeds
+                // the checksum with exactly the sender's byte range.
+                cntl->response_attachment().swap(msg->payload);
+            }
         }
 
         ContentType content_type = meta.content_type();
@@ -1041,12 +1319,16 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         cntl->set_response_checksum_attachment(meta.checksum_with_attachment());
         accessor.set_checksum_value(meta.checksum_value());
         if (cntl->response()) {
-            // response_attachment() has already been filled in above (swapped
-            // out of msg->payload) before we get here, so it's safe to fold
-            // it into the checksum now when the server told us to.
+            // response_attachment() (non-GDR path) or device_checksum_part
+            // (GDR path) has already been filled in above, so it's safe to
+            // fold it into the checksum now when the server told us to.
+            // Both cover exactly [host attachment][device attachment] in
+            // this order, matching the sender's checksum input.
             const butil::IOBuf* checksum_attachment =
                 cntl->response_checksum_attachment() ?
-                &cntl->response_attachment() : nullptr;
+                (device_checksum_part.empty() ?
+                 &cntl->response_attachment() : &device_checksum_part)
+                : nullptr;
             if (cntl->response()->GetDescriptor() == SerializedResponse::descriptor()) {
                 // res_buf_ptr is not used afterwards; transfer its BlockRefs directly.
                 ((SerializedResponse*)cntl->response())->
@@ -1091,6 +1373,12 @@ void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
     CompressType compress_type = cntl->request_compress_type();
     ChecksumType checksum_type = cntl->request_checksum_type();
     const butil::IOBuf* checksum_attachment = nullptr;
+    // With checksum_with_attachment the checksum covers the body plus the
+    // host attachment and then the device attachment (in this order), so the
+    // device bytes must be D2H-copied here and folded into the checksum
+    // input. The copy exists only for the checksum; the frame still sends the
+    // device attachment zero-copy from device memory.
+    butil::IOBuf device_checksum_part;
     if (cntl->request_checksum_attachment()) {
         // Progressive reading (HTTP-only feature) hands the attachment to
         // the user piece by piece as it arrives, so there's no single,
@@ -1099,6 +1387,23 @@ void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
         // against a Controller that's reused/misconfigured across protocols.
         if (!cntl->is_response_read_progressively()) {
             checksum_attachment = &cntl->request_attachment();
+#if BRPC_WITH_GDR
+            if (!cntl->request_device_attachment().empty()) {
+                // Checksum order: host attachment first, device attachment
+                // second (same order the receiver folds them).
+                device_checksum_part.append(cntl->request_attachment());
+                if (!policy::CopyGpuBufToIOBuf(
+                        &cntl->request_device_attachment(),
+                        &device_checksum_part)) {
+                    return cntl->SetFailed(
+                        EREQUEST,
+                        "Fail to D2H copy the request device attachment "
+                        "(size=%zu) for checksum",
+                        cntl->request_device_attachment().size());
+                }
+                checksum_attachment = &device_checksum_part;
+            }
+#endif  // BRPC_WITH_GDR
         }
     }
     if (!SerializeRpcMessage(*request, *cntl, content_type, compress_type,
@@ -1180,11 +1485,21 @@ void PackRpcRequest(butil::IOBuf* req_buf,
     }
 
     // Don't use res->ByteSize() since it may be compressed
-    const size_t req_size = request_body.length(); 
-    const size_t attached_size = cntl->request_attachment().length();
+    const size_t req_size = request_body.length();
+    size_t attached_size = cntl->request_attachment().length();
     if (attached_size) {
         meta.set_attachment_size(attached_size);
     }
+#if BRPC_WITH_GDR
+    // The device attachment is sent after the host attachment, so it is part
+    // of the same body_size accounting (device_attachment_size counts bytes
+    // inside body_size, after attachment_size host bytes).
+    const size_t device_attached_size =
+            cntl->request_device_attachment().size();
+    if (device_attached_size) {
+        meta.set_device_attachment_size(device_attached_size);
+    }
+#endif  // BRPC_WITH_GDR
 
     if (FLAGS_baidu_std_protocol_deliver_timeout_ms) {
         if (accessor.real_timeout_ms() > 0) {
@@ -1199,7 +1514,12 @@ void PackRpcRequest(butil::IOBuf* req_buf,
         request_meta->set_parent_span_id(span->parent_span_id());
     }
 
+#if BRPC_WITH_GDR
+    SerializeRpcHeaderAndMeta(req_buf, meta,
+                              req_size + attached_size + device_attached_size);
+#else
     SerializeRpcHeaderAndMeta(req_buf, meta, req_size + attached_size);
+#endif  // BRPC_WITH_GDR
     req_buf->append(request_body);
     if (attached_size) {
         req_buf->append(cntl->request_attachment());

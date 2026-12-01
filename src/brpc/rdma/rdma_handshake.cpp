@@ -44,9 +44,6 @@ DEFINE_int32(rdma_client_handshake_version, 3,
              "Clients always start with v3 and retry v2 once if the peer rejects v3.");
 DECLARE_bool(rdma_trace_verbose);
 
-extern const uint16_t MIN_QP_SIZE;
-extern const uint16_t MIN_BLOCK_SIZE;
-extern uint32_t g_rdma_recv_block_size;
 extern bool g_skip_rdma_init;
 
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);
@@ -55,8 +52,6 @@ DEFINE_bool(rdma_ece, false, "Enable end-to-end ECE (Enhanced Connection Establi
                              "negotiation in the RDMA v3 handshake. Automatically degrades "
                              "to no-ECE when the peer, the local libibverbs, or set_ece "
                              "does not support it. Acts as a kill switch (default off).");
-
-DECLARE_bool(rdma_trace_verbose);
 
 namespace v2_wire {
 

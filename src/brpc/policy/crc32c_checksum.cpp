@@ -29,39 +29,60 @@ namespace policy {
 
 namespace {
 
-// Extends `crc' over every block of `buf'. Shared by Crc32cCompute and
+// Extends `*crc' over every block of `buf'. Shared by Crc32cCompute and
 // Crc32cVerify to keep the byte range/order (`buf' then `attachment', see
 // ChecksumIn::attachment) identical on both call sites.
-uint32_t ExtendCrc32c(uint32_t crc, const butil::IOBuf& buf) {
+static bool ExtendCrc32c(uint32_t* crc, const butil::IOBuf& buf) {
+    if (buf.size() == 0) {
+        return true;
+    }
     butil::IOBufAsZeroCopyInputStream wrapper(buf);
     const void* data;
     int size;
     while (wrapper.Next(&data, &size)) {
-        crc = butil::crc32c::Extend(crc, static_cast<const char*>(data), size);
+        *crc = butil::crc32c::Extend(*crc, static_cast<const char*>(data), size);
     }
-    return crc;
+    return true;
 }
 
 // Computes the crc32c over `in.buf', and over `in.attachment' as well when
 // the caller opted in (ChecksumIn::attachment != nullptr).
-uint32_t ComputeCrc32c(const ChecksumIn& in) {
-    uint32_t crc = ExtendCrc32c(0, *in.buf);
-    if (in.attachment != nullptr) {
-        crc = ExtendCrc32c(crc, *in.attachment);
+// Returns false when any range cannot be checksummed (GPU read failure);
+// `*crc' is unspecified in that case and must not be used.
+static bool ComputeCrc32c(const ChecksumIn& in, uint32_t* crc) {
+    *crc = 0;
+    if (!ExtendCrc32c(crc, *in.buf)) {
+        return false;
     }
-    return crc;
+    if (in.attachment != nullptr) {
+        if (!ExtendCrc32c(crc, *in.attachment)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
 
+// Returns void for API compatibility. When the crc cannot be computed (GPU
+// memory read failure with GDR), the controller is failed and no checksum
+// value is set, so the caller aborts the RPC instead of sending unchecked
+// data (see ChecksumHandler::Compute).
 void Crc32cCompute(const ChecksumIn& in) {
-    uint32_t crc = ComputeCrc32c(in);
+    uint32_t crc;
+    if (!ComputeCrc32c(in, &crc)) {
+        in.cntl->SetFailed(EREQUEST,
+                           "Fail to compute crc32c checksum: cannot read the "
+                           "data to checksum");
+        return;
+    }
     RPC_VLOG << "Crc32cCompute crc=" << crc;
     crc = butil::HostToNet32(butil::crc32c::Mask(crc));
     ControllerPrivateAccessor(in.cntl).set_checksum_value(
         reinterpret_cast<char*>(&crc), sizeof(crc));
 }
 
+// Returns false on mismatch or when the crc could not be computed.
 bool Crc32cVerify(const ChecksumIn& in) {
     auto& val = ControllerPrivateAccessor(const_cast<Controller*>(in.cntl))
                     .checksum_value();
@@ -71,7 +92,10 @@ bool Crc32cVerify(const ChecksumIn& in) {
     }
     std::memcpy(&expected, val.data(), sizeof(expected));
     expected = butil::crc32c::Unmask(butil::NetToHost32(expected));
-    const uint32_t crc = ComputeCrc32c(in);
+    uint32_t crc;
+    if (!ComputeCrc32c(in, &crc)) {
+        return false;
+    }
     RPC_VLOG << "Crc32cVerify crc=" << crc << " expected=" << expected;
     return crc == expected;
 }

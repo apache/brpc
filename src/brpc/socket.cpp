@@ -51,6 +51,10 @@
 #include "brpc/periodic_task.h"
 #include "brpc/details/health_check.h"
 #include "brpc/transport_factory.h"
+#if BRPC_WITH_GDR
+#include "brpc/rdma_transport.h"    // RdmaTransport (GDR endpoint access)
+#include "brpc/rdma/rdma_endpoint.h"  // rdma::RdmaEndpoint (use_gdr)
+#endif
 #if defined(OS_MACOSX)
 #include <sys/event.h>
 #endif
@@ -61,6 +65,29 @@ size_t BAIDU_WEAK get_sizes(const bthread_id_list_t* list, size_t* cnt, size_t n
 
 
 namespace brpc {
+
+#if BRPC_WITH_GDR
+// RdmaTransport::DoInit sets _socket_mode to SOCKET_MODE_TCP whenever the
+// endpoint is absent (non-RDMA mode, or RdmaEndpoint allocation failed and the
+// socket fell back to TCP), so _socket_mode alone decides whether casting the
+// transport to RdmaTransport is safe -- no RTTI needed. use_gdr() and a
+// negotiated RDMA state are both required: a socket may keep SOCKET_MODE_GDR
+// while the RDMA handshake failed and the connection fell back to TCP
+// (_rdma_state == RDMA_OFF). In that state the data path goes over TCP and
+// cannot carry device bytes, so accepting it here would let the write reach
+// RdmaTransport, which fails the whole write with ENOSYS and kills the socket
+// (SetFailed) instead of failing this request only.
+bool Socket::is_gdr() const {
+    if (_socket_mode != SOCKET_MODE_GDR || _transport == nullptr) {
+        return false;
+    }
+    auto* transport = static_cast<RdmaTransport*>(_transport.get());
+    if (!transport->RdmaNegotiated()) {
+        return false;
+    }
+    return transport->RdmaEpOrNull()->use_gdr();
+}
+#endif  // BRPC_WITH_GDR
 
 // NOTE: This flag was true by default before r31206. Connected to somewhere
 // is not an important event now, we can check the connection in /connections
@@ -311,6 +338,17 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     static WriteRequest* const UNCONNECTED;
 
     butil::IOBuf data;
+#if BRPC_WITH_GDR
+    // Device bytes of this message (the device attachment), kept outside
+    // `data' so IOBuf keeps its host-memory contract. Empty (no device
+    // attachment) on the vast majority of requests. Written before the
+    // request is published to the write queue and only read by the single
+    // writer afterwards; cleared by DoWrite/IsWriteComplete bookkeeping
+    // paths exactly where `data' is cleared. Requires a GDR connection:
+    // DoWrite fails the request (not the socket) when the transport cannot
+    // send device bytes.
+    butil::GpuBuf gpu_data;
+#endif  // BRPC_WITH_GDR
     butil::atomic<WriteRequest*> next;
     bthread_id_t id_wait;
 
@@ -337,7 +375,7 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     Socket* get_socket() const {
         return _socket_and_control_bits.get();
     }
-    
+
     uint32_t pipelined_count() const {
         return _pc_and_udmsg.extra() & 0x3FFF;
     }
@@ -506,6 +544,12 @@ Socket::~Socket() {
 
 void Socket::ReturnSuccessfulWriteRequest(Socket::WriteRequest* p) {
     DCHECK(p->data.empty());
+#if BRPC_WITH_GDR
+    // All device bytes were either sent (moved into the endpoint's in-flight
+    // GpuBuf) or the request failed (cleared by ReturnFailedWriteRequest).
+    DCHECK(p->gpu_data.empty());
+    p->gpu_data.clear();  // MUST, before returning to the object pool
+#endif  // BRPC_WITH_GDR
     AddOutputMessages(1);
     const bthread_id_t id_wait = p->id_wait;
     bool is_notify_on_success = p->is_notify_on_success();
@@ -526,6 +570,11 @@ void Socket::ReturnFailedWriteRequest(Socket::WriteRequest* p, int error_code,
         CancelUnwrittenBytes(p->data.size());
     }
     p->data.clear();  // data is probably not written.
+#if BRPC_WITH_GDR
+    // Release unsent device bytes (caller-registered ranges run their
+    // deleters) before returning the request to the object pool.
+    p->gpu_data.clear();
+#endif  // BRPC_WITH_GDR
     const bthread_id_t id_wait = p->id_wait;
     butil::return_object(p);
     if (id_wait != INVALID_BTHREAD_ID) {
@@ -1208,7 +1257,14 @@ bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
     WriteRequest* new_head = old_head;
     WriteRequest* desired = nullptr;
     bool return_when_no_more = true;
-    if (!old_head->data.empty() || !singular_node) {
+    if (!old_head->data.empty() || !singular_node
+#if BRPC_WITH_GDR
+        // Device bytes count too: a request whose host part was fully cut
+        // into WQEs but whose device attachment still has pending bytes is
+        // NOT complete (returning it would silently drop the bytes).
+        || !old_head->gpu_data.empty()
+#endif  // BRPC_WITH_GDR
+    ) {
         desired = old_head;
         // Write is obviously not complete if old_head is not fully written.
         return_when_no_more = false;
@@ -1701,6 +1757,64 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
     return StartWrite(req, opt);
 }
 
+#if BRPC_WITH_GDR
+int Socket::Write(butil::IOBuf* data, butil::GpuBuf* gpu_data,
+                  const WriteOptions* options_in) {
+    WriteOptions opt;
+    if (options_in) {
+        opt = *options_in;
+    }
+    if (data->empty() && gpu_data->empty() && !opt.auth_flags) {
+        return SetError(opt.id_wait, EINVAL);
+    }
+    if (opt.pipelined_count > MAX_PIPELINED_COUNT) {
+        LOG(ERROR) << "pipelined_count=" << opt.pipelined_count
+                   << " is too large";
+        return SetError(opt.id_wait, EOVERFLOW);
+    }
+    if (Failed()) {
+        const int rc = ConductError(opt.id_wait);
+        if (rc <= 0) {
+            return rc;
+        }
+    }
+    if (!opt.ignore_eovercrowded && is_overcrowded()) {
+        return SetError(opt.id_wait, EOVERCROWDED);
+    }
+    // Device bytes need a GDR-capable transport; check before allocating the
+    // request so the failure path leaves `gpu_data' untouched.
+    if (!gpu_data->empty() && !is_gdr()) {
+        return SetError(opt.id_wait, ENOSYS);
+    }
+
+    WriteRequest* req = butil::get_object<WriteRequest>();
+    if (!req) {
+        return SetError(opt.id_wait, ENOMEM);
+    }
+
+    req->data.swap(*data);
+    // Shallow-copy the GpuBuf instead of moving it: the copy shares the
+    // underlying blocks at almost no cost, and the caller keeps its device
+    // attachment so a retry (e.g. across the RDMA handshake window or after
+    // ENOSYS/EOVERCROWDED) can resend the device bytes. Moving would silently
+    // drop them and produce a short frame whose meta still announces them.
+    //
+    // Ownership: `req->gpu_data' holds its own shared_ptr references to the
+    // blocks, so they stay alive for as long as this WriteRequest exists --
+    // not beyond. The caller must not release its own reference (or assume the
+    // endpoint took one) while the request is still in flight.
+    req->gpu_data = *gpu_data;
+    // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
+    // wait until it points to a valid WriteRequest or nullptr.
+    req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
+    req->id_wait = opt.id_wait;
+    req->clear_and_set_control_bits(opt.notify_on_success, opt.shutdown_write);
+    req->set_pipelined_count_and_user_message(
+        opt.pipelined_count, DUMMY_USER_MESSAGE, opt.auth_flags);
+    return StartWrite(req, opt);
+}
+#endif  // BRPC_WITH_GDR
+
 int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
     WriteOptions opt;
     if (options_in) {
@@ -1796,9 +1910,27 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // continue it in KeepWrite thread.
     if (_conn) {
         butil::IOBuf* data_arr[1] = { &req->data };
+#if BRPC_WITH_GDR
+        if (!req->gpu_data.empty()) {
+            // The host bytes are all this call could ever write; the device
+            // bytes must be cut by the RDMA path (see DoWrite). Keep the
+            // request for KeepWrite instead of completing it without the
+            // device bytes.
+            goto KEEPWRITE_IN_BACKGROUND;
+        }
+#endif  // BRPC_WITH_GDR
         nw = _conn->CutMessageIntoFileDescriptor(fd(), data_arr, 1);
     } else {
-        nw = _transport->CutFromIOBuf(&req->data);
+#if BRPC_WITH_GDR
+        if (!req->gpu_data.empty()) {
+            butil::IOBuf* data_arr[1] = { &req->data };
+            butil::GpuBuf* gpu_arr[1] = { &req->gpu_data };
+            nw = _transport->CutFromIOBufList(data_arr, 1, gpu_arr);
+        } else
+#endif  // BRPC_WITH_GDR
+        {
+            nw = _transport->CutFromIOBuf(&req->data);
+        }
     }
     if (nw < 0) {
         // RTMP may return EOVERCROWDED
@@ -1852,7 +1984,13 @@ void* Socket::KeepWrite(void* void_arg) {
         // req was written, skip it.
         bool need_shutdown = false;
         if (req->next.load(butil::memory_order_relaxed) != nullptr &&
-            req->data.empty()) {
+            req->data.empty()
+#if BRPC_WITH_GDR
+            // Device bytes are tracked outside `data' and are only cut by the
+            // RDMA path; releasing the request early would drop them.
+            && req->gpu_data.empty()
+#endif  // BRPC_WITH_GDR
+            ) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
             req = req->next.load(butil::memory_order_relaxed);
@@ -1877,7 +2015,14 @@ void* Socket::KeepWrite(void* void_arg) {
         }
         // Release WriteRequest until non-empty data, last request or shutdown write.
         while (req->next.load(butil::memory_order_relaxed) != nullptr &&
-               req->data.empty()) {
+               req->data.empty()
+#if BRPC_WITH_GDR
+               // Device bytes count too: a request whose host bytes were all
+               // cut but whose device attachment is still pending must not be
+               // returned as successful (that would drop the device bytes).
+               && req->gpu_data.empty()
+#endif  // BRPC_WITH_GDR
+               ) {
             WriteRequest* const saved_req = req;
             need_shutdown = req->need_shutdown_write();
             req = req->next.load(butil::memory_order_relaxed);
@@ -1932,9 +2077,20 @@ ssize_t Socket::DoWrite(WriteRequest* req) {
     // Group butil::IOBuf in the list into a batch array.
     butil::IOBuf* data_list[DATA_LIST_MAX];
     size_t ndata = 0;
+#if BRPC_WITH_GDR
+    // Parallel to data_list: the device bytes of each request (empty when
+    // none). Only passed down when at least one request carries device bytes.
+    butil::GpuBuf* gpu_list[DATA_LIST_MAX];
+    bool has_gpu_data = false;
+#endif  // BRPC_WITH_GDR
     for (WriteRequest* p = req; p != nullptr && ndata < DATA_LIST_MAX;
          p = p->next.load(butil::memory_order_relaxed)) {
-        data_list[ndata++] = &p->data;
+        data_list[ndata] = &p->data;
+#if BRPC_WITH_GDR
+        gpu_list[ndata] = &p->gpu_data;
+        has_gpu_data = has_gpu_data || !p->gpu_data.empty();
+#endif  // BRPC_WITH_GDR
+        ++ndata;
         if (p->need_shutdown_write()) {
             // Write WriteRequest until shutdown write.
             _is_write_shutdown = true;
@@ -1945,12 +2101,38 @@ ssize_t Socket::DoWrite(WriteRequest* req) {
     if (ssl_state() == SSL_OFF) {
         // Write IOBuf in the batch array into the fd.
         if (_conn) {
+#if BRPC_WITH_GDR
+            if (has_gpu_data) {
+                // SSL/SocketConnection paths cannot dereference device
+                // memory. Fail this request instead of the socket.
+                errno = ENOSYS;
+                return -1;
+            }
+#endif  // BRPC_WITH_GDR
             return _conn->CutMessageIntoFileDescriptor(fd(), data_list, ndata);
         } else {
+#if BRPC_WITH_GDR
+            // When any request carries device bytes, pass the parallel
+            // GpuBuf list down; the RDMA endpoint appends the device blocks
+            // (with their lkey) into the sge lists right after the host
+            // bytes of the same message. A non-GDR transport fails with
+            // ENOSYS via the shared CutFromIOBufList entry (device bytes
+            // never silently fall back to a host-only path).
+            if (has_gpu_data) {
+                return _transport->CutFromIOBufList(data_list, ndata, gpu_list);
+            }
+#endif  // BRPC_WITH_GDR
             return _transport->CutFromIOBufList(data_list, ndata);
         }
     }
 
+#if BRPC_WITH_GDR
+    if (has_gpu_data) {
+        // SSL cannot carry device bytes.
+        errno = ENOSYS;
+        return -1;
+    }
+#endif  // BRPC_WITH_GDR
     CHECK_EQ(SSL_CONNECTED, ssl_state());
     if (_conn) {
         // TODO: Separate SSL stuff from SocketConnection
@@ -3008,7 +3190,10 @@ int Socket::PeekAgentSocket(SocketUniquePtr* out) const {
 
 void Socket::GetStat(SocketStat* s) const {
     BAIDU_CASSERT(offsetof(Socket, _preferred_index) >= 64, different_cacheline);
-    BAIDU_CASSERT(sizeof(WriteRequest) == 64, sizeof_write_request_is_64);
+    // The WriteRequest is cacheline aligned; with GDR it carries an extra
+    // GpuBuf (the device attachment) and may occupy two cachelines.
+    BAIDU_CASSERT(sizeof(WriteRequest) % 64 == 0, sizeof_write_request_is_cacheline_aligned);
+    BAIDU_CASSERT(sizeof(WriteRequest) <= 128, sizeof_write_request_fits_two_cachelines);
 
     SharedPart* sp = GetSharedPart();
     if (sp != nullptr && sp->extended_stat != nullptr) {

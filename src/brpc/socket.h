@@ -26,6 +26,9 @@
 #include "butil/containers/optional.h"          // butil::optional
 #include "bthread/types.h"                      // bthread_id_t
 #include "butil/iobuf.h"                        // butil::IOBuf, IOPortal
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                  // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "butil/macros.h"                       // DISALLOW_COPY_AND_ASSIGN
 #include "butil/endpoint.h"                     // butil::EndPoint
 #include "butil/resource_pool.h"                // butil::ResourceId
@@ -460,6 +463,28 @@ public:
     bool IsWriteShutdown() const { return _is_write_shutdown; }
 
     int Write(butil::IOBuf *msg, const WriteOptions* options = nullptr);
+
+#if BRPC_WITH_GDR
+    // Write a message whose device bytes (the device attachment) are kept in
+    // `gpu_msg' outside of `msg'. `msg' holds the host bytes (header/meta/
+    // body/host attachment). `gpu_msg' is moved out (emptied) when Write()
+    // returns 0; it stays untouched otherwise. Requires a GDR connection:
+    // when the transport cannot send device bytes (non-GDR endpoint, TCP
+    // fallback, handshake in progress) the request is failed with ENOSYS
+    // without touching `msg'. Otherwise behaves like Write(IOBuf*).
+    int Write(butil::IOBuf* msg, butil::GpuBuf* gpu_msg,
+              const WriteOptions* options = nullptr);
+#endif  // BRPC_WITH_GDR
+
+#if BRPC_WITH_GDR
+    // Whether this socket receives into GPU memory (GDR). False for TCP, plain
+    // RDMA and for sockets whose RDMA endpoint was never created (TCP
+    // fallback). Used by Write() to reject device bytes on non-GDR
+    // connections. The received device bytes themselves are owned by the
+    // InputMessengerProcessor draining the stream and are handed to the GDR
+    // parser there, so Socket does not expose them.
+    bool is_gdr() const;
+#endif  // BRPC_WITH_GDR
 
     // Write an user-defined message. `msg' is released when Write() is
     // successful and *may* remain unchanged otherwise.

@@ -21,6 +21,9 @@
 
 #include "butil/object_pool.h"
 #include "brpc/input_messenger.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"
+#endif
 
 
 namespace brpc {
@@ -33,6 +36,12 @@ namespace policy {
 struct BAIDU_CACHELINE_ALIGNMENT MostCommonMessage : public InputMessageBase {
     butil::IOBuf meta;
     butil::IOBuf payload;
+#if BRPC_WITH_GDR
+    // GDR path: device bytes that bypass parsing (the device attachment of
+    // this request/response). A borrowed view over the endpoint's GDR pool
+    // blocks; valid until the message is destroyed (i.e. until Done()).
+    butil::GpuBuf device_payload;
+#endif
     PipelinedInfo pi;
 
     inline static MostCommonMessage* Get() {
@@ -43,6 +52,9 @@ struct BAIDU_CACHELINE_ALIGNMENT MostCommonMessage : public InputMessageBase {
     void DestroyImpl() {
         meta.clear();
         payload.clear();
+#if BRPC_WITH_GDR
+        device_payload.clear();
+#endif
         pi.reset();
         butil::return_object(this);
     }

@@ -27,11 +27,13 @@
 #include "butil/atomicops.h"
 #include "butil/iobuf.h"
 #include "butil/macros.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                    // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "butil/containers/optional.h"
 #include "brpc/socket.h"
 #include "brpc/rdma/rdma_handshake_server.h"
 #include "brpc/rdma/rdma_connection.h"
-
 
 namespace brpc {
 class Socket;
@@ -85,16 +87,22 @@ friend void v3_wire::FillLocalRdmaHello(const RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::ReadAndParseV3Hello(RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::WriteV3Hello(RdmaEndpoint*, const RdmaHello&);
 public:
-    explicit RdmaEndpoint(Socket* s);
+    explicit RdmaEndpoint(Socket* s, bool use_gdr = false);
     DISALLOW_COPY_AND_ASSIGN(RdmaEndpoint);
 
     ~RdmaEndpoint();
 
-    // Global initialization
+    // Global Rdma initialization
     // Return 0 if success, -1 if failed and errno set
     static int GlobalInitialize();
 
+    // Global Gdr initialization
+    // Return 0 if success, -1 if failed and errno set
+    static int GlobalGdrInitialize();
+
     static void GlobalRelease();
+
+    bool use_gdr() const { return _use_gdr; }
 
     // Reset the endpoint for next use. The caller must have exclusive access
     // to this Socket generation, after in-flight Socket references drain.
@@ -102,10 +110,24 @@ public:
 
     // Cut data from the given IOBuf list and use RDMA to send
     // Return bytes cut if success, -1 if failed and errno set
-    ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
+    // `gfrom' (#if BRPC_WITH_GDR, may be null): when non-null it is parallel
+    // to `from' and carries the device bytes (the device attachment) of each
+    // message, sent right after the host bytes of the same message so the
+    // receiver sees the frame boundaries intact. Null (or all-empty entries)
+    // degenerates to the plain host-only path; the extra branches compile
+    // out at runtime via the null checks.
+    ssize_t CutFromIOBufList(butil::IOBuf** from, size_t ndata
+#if BRPC_WITH_GDR
+                             , butil::GpuBuf** gfrom = nullptr
+#endif  // BRPC_WITH_GDR
+                             );
 
     // Whether the endpoint can send more data
     bool IsWritable() const;
+
+    // The RPC parser shared by both RDMA receive backends. A GDR connection
+    // appends the received device bytes to its gpu_read_buf().
+    InputMessengerProcessor& input_processor() { return _input_processor; }
 
     // For debug
     void DebugInfo(std::ostream& os,
@@ -241,6 +263,9 @@ private:
     //   Server: the minimum of the local and peer active MTUs
     //           (filled in BringUpQp).
     butil::optional<uint32_t> _outgoing_mtu{};
+
+    // whether open gpu direct rdma
+    bool _use_gdr;
 
     // Selected backend. Completion tasks may retain it after Reset detaches it.
     std::shared_ptr<RdmaConnection> _connection;

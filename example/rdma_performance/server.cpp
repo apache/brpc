@@ -16,6 +16,12 @@
 // under the License.
 
 
+#ifdef BRPC_WITH_GDR
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <memory>
+#endif
+
 #include <gflags/gflags.h>
 #include "butil/atomicops.h"
 #include "butil/logging.h"
@@ -28,6 +34,15 @@
 
 DEFINE_int32(port, 8002, "TCP Port of this server");
 DEFINE_bool(use_rdma, true, "Use RDMA or not");
+DEFINE_bool(use_gdr, false, "Use GDR or not");
+#ifdef BRPC_WITH_GDR
+DEFINE_bool(consume_on_gpu, false,
+            "Demonstrate how the app consumes the received device attachment"
+            " when GDR is enabled: copy ALL received bytes (host attachment"
+            " first, then the device attachment) into ONE contiguous"
+            " app-owned GPU buffer (D2D) and use them on the GPU (only"
+            " meaningful with --use_gdr)");
+#endif
 
 butil::atomic<uint64_t> g_last_time(0);
 
@@ -56,7 +71,60 @@ public:
         if (request->echo_attachment()) {
             brpc::Controller* cntl =
                 static_cast<brpc::Controller*>(cntl_base);
-            cntl->response_attachment().append(cntl->request_attachment());
+#ifdef BRPC_WITH_GDR
+            if (!cntl->request_device_attachment().empty()) {
+                // GDR path: the received device attachment is a borrowed
+                // view over brpc's GDR pool blocks (valid until done_guard
+                // runs). With GDR enabled on the server, ALL attachment
+                // bytes land here: the host attachment first (if any), then
+                // the device attachment. --consume_on_gpu demonstrates how
+                // the app consumes them: copy the WHOLE device attachment
+                // into ONE contiguous app-owned GPU buffer (D2D gather of
+                // the non-contiguous blocks) and use them on the GPU (e.g.
+                // feed a CUDA kernel); a receiver that needs the host part
+                // on CPU copies the needed prefix back itself
+                // (GpuBuf::copy_from_gpu with to_gpu=false).
+                if (FLAGS_consume_on_gpu) {
+                    const butil::GpuBuf& att =
+                            cntl->request_device_attachment();
+                    const size_t size = att.size();
+                    if (size > 0) {
+                        void* gpu_addr = nullptr;
+                        if (cudaMalloc(&gpu_addr, size) != cudaSuccess) {
+                            cntl->SetFailed(ENOMEM,
+                                            "Fail to alloc gpu memory for attachment");
+                            return;
+                        }
+                        if (att.copy_from_gpu(gpu_addr, size, 0,
+                                              /*to_gpu=*/true) != size) {
+                            cudaFree(gpu_addr);
+                            cntl->SetFailed(EIO,
+                                            "Fail to copy attachment to gpu memory");
+                            return;
+                        }
+                        // gpu_addr now holds ALL attachment bytes in one
+                        // contiguous app-owned GPU buffer; the app consumes
+                        // it directly (e.g. feeds a CUDA kernel) and
+                        // releases it when done.
+                        cudaFree(gpu_addr);
+                    }
+                }
+                if (request->echo_attachment()) {
+                    // Echo the device bytes back as the response's device
+                    // attachment. The blocks are borrowed from brpc's GDR
+                    // pool: sending moves them into the endpoint's in-flight
+                    // GpuBuf, which keeps them alive until send completion.
+                    // (Cannot be combined with --consume_on_gpu: the
+                    // borrowed view is single-use.)
+                    cntl->response_device_attachment() =
+                            cntl->request_device_attachment();
+                }
+            } else
+#endif
+            if (request->echo_attachment())
+            {
+                cntl->response_attachment().append(cntl->request_attachment());
+            }
         }
     }
 };
@@ -64,6 +132,11 @@ public:
 
 int main(int argc, char* argv[]) {
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+
+    if (FLAGS_use_gdr && !FLAGS_use_rdma) {
+        LOG(ERROR) << "--use_gdr requires --use_rdma to be enabled";
+        return -1;
+    }
 
     brpc::Server server;
     test::PerfTestServiceImpl perf_test_service_impl;
@@ -77,6 +150,12 @@ int main(int argc, char* argv[]) {
 
     brpc::ServerOptions options;
     options.socket_mode = FLAGS_use_rdma? brpc::SOCKET_MODE_RDMA : brpc::SOCKET_MODE_TCP;
+#ifdef BRPC_WITH_GDR
+    if (FLAGS_use_gdr) {
+        options.socket_mode = brpc::SOCKET_MODE_GDR;
+    }
+#endif
+
     if (server.Start(FLAGS_port, &options) != 0) {
         LOG(ERROR) << "Fail to start EchoServer";
         return -1;

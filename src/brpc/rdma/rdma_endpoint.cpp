@@ -24,6 +24,9 @@
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"
 #include "butil/memory/scope_guard.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_block_pool.h"
+#endif
 #include "butil/logging.h"                   // CHECK, LOG
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
 #include "bthread/bthread.h"
@@ -56,11 +59,13 @@ DEFINE_bool(rdma_trace_verbose, false, "Print log message verbosely");
 BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
 DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
 
-RdmaEndpoint::RdmaEndpoint(Socket* s)
+RdmaEndpoint::RdmaEndpoint(Socket* s, bool use_gdr)
     : _socket(s)
     , _state(UNINIT)
     , _handshake_version(0)
-    , _local_info(DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ)) {
+    , _use_gdr(use_gdr)
+    , _local_info(DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ,
+                                       LocalRecvBlockSize(use_gdr))) {
     _read_butex = bthread::butex_create_checked<butil::atomic<int> >();
     _input_processor.Init(s, InputMessengerProcessor::STREAM_RDMA_QP);
 }
@@ -82,7 +87,7 @@ void RdmaEndpoint::Reset() {
 
 void RdmaEndpoint::SelectQueueMode(RdmaQueueMode mode) {
     _queue_mode = mode;
-    _local_info = DefaultRdmaLocalInfo(mode);
+    _local_info = DefaultRdmaLocalInfo(mode, LocalRecvBlockSize(_use_gdr));
 }
 
 void RdmaEndpoint::GetLocalInfo(RdmaLocalInfo* info) const {
@@ -90,7 +95,10 @@ void RdmaEndpoint::GetLocalInfo(RdmaLocalInfo* info) const {
         _connection->GetLocalInfo(info);
     } else {
         *info = _local_info;
-        info->block_size = g_rdma_recv_block_size;
+        // The snapshot is refreshed on every SelectQueueMode, but re-derive
+        // the block size here so the hello can never advertise a value the
+        // receive path does not post.
+        info->block_size = LocalRecvBlockSize(_use_gdr);
     }
 }
 
@@ -502,11 +510,24 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     std::unique_ptr<RdmaHandshake> handshake = std::make_unique<RdmaHandshakeClientV3>(ep);
     ParsedHello remote{};
     RemoteHelloResult result;
+    // Set once the peer has refused the shared receive queue. Keeps the
+    // retry on a private RQ from being undone by the SRQ default below.
+    bool retried_private_rq = false;
     for (;;) {
         ep->_handshake_version = handshake->ProtocolVersion();
         if (ep->_connection == nullptr) {
-            ep->SelectQueueMode(ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
-                                RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
+            ep->SelectQueueMode(
+                !retried_private_rq &&
+                ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
+                RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
+#if BRPC_WITH_GDR
+            // Only the private-RQ backend carries device bytes. A GDR socket
+            // must not be routed to the shared receive queue, which has no
+            // GpuBuf receive path.
+            if (ep->use_gdr()) {
+                ep->SelectQueueMode(RdmaQueueMode::PRIVATE_RQ);
+            }
+#endif  // BRPC_WITH_GDR
             ep->_state.store(C_ALLOC_QPCQ, butil::memory_order_relaxed);
             if (ep->AllocateResources() < 0) {
                 PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
@@ -527,24 +548,52 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
             ep->_state.store(C_HELLO_WAIT, butil::memory_order_relaxed);
             result = handshake->ReceiveAndParseRemoteHello(&remote);
         }
-        if (result != RemoteHelloResult::RETRY_V2) {
-            break;
+        if (result == RemoteHelloResult::RETRY_V2) {
+            LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+                << "Retry RDMA handshake with v2 on " << s->description();
+            if (ep->ReconnectForHandshake() != 0) {
+                result = RemoteHelloResult::ERROR;
+                break;
+            }
+            // A dedicated QP is still in RESET and can be reused. v2 needs a
+            // dedicated receive queue, so detach an SRQ QP before the next
+            // hello.
+            if (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) {
+                ep->DeallocateResources();
+            }
+            ep->_outgoing_ece.reset();
+            ep->_outgoing_mtu.reset();
+            handshake = std::make_unique<RdmaHandshakeClientV2>(ep);
+            continue;
         }
 
-        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
-            << "Retry RDMA handshake with v2 on " << s->description();
-        if (ep->ReconnectForHandshake() != 0) {
-            result = RemoteHelloResult::ERROR;
-            break;
+        // The peer may legitimately refuse the queue mode this side asked for:
+        // a GDR server always does, since the shared receive queue has no
+        // GpuBuf receive path. Retry once over a private receive queue instead
+        // of dropping RDMA for the whole connection; the server advertised
+        // srq_protocol == 0, which is exactly PRIVATE_RQ. Only a GDR client
+        // does this: a plain SRQ client whose peer omits the SRQ extension
+        // falls back to TCP, matching the upstream SRQ negotiation semantics.
+#if BRPC_WITH_GDR
+        if (result == RemoteHelloResult::NEGOTIATED &&
+            ep->_queue_mode == RdmaQueueMode::SHARED_RQ &&
+            ep->use_gdr() &&
+            remote.srq_protocol == 0 && !retried_private_rq) {
+            retried_private_rq = true;
+            LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+                << "Peer refused SRQ, retry handshake with a private RQ on "
+                << s->description();
+            if (ep->ReconnectForHandshake() == 0) {
+                ep->DeallocateResources();
+                ep->SelectQueueMode(RdmaQueueMode::PRIVATE_RQ);
+                ep->_outgoing_ece.reset();
+                ep->_outgoing_mtu.reset();
+                handshake = std::make_unique<RdmaHandshakeClientV3>(ep);
+                continue;
+            }
         }
-        // A dedicated QP is still in RESET and can be reused. v2 needs a
-        // dedicated receive queue, so detach an SRQ QP before the next hello.
-        if (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) {
-            ep->DeallocateResources();
-        }
-        ep->_outgoing_ece.reset();
-        ep->_outgoing_mtu.reset();
-        handshake = std::make_unique<RdmaHandshakeClientV2>(ep);
+#endif  // BRPC_WITH_GDR
+        break;
     }
     if (result == RemoteHelloResult::ERROR) {
         error = errno != 0 ? errno : ERDMA;
@@ -560,8 +609,16 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
 
     if (result != RemoteHelloResult::NEGOTIATED ||
         (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
-        LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
-                     << s->description();
+        // A GDR server refuses SRQ clients (it has no GDR receive path over
+        // SRQ), so an old SRQ-enabled client upgraded to this version falls
+        // back to TCP here. The whole connection keeps working, but silently
+        // losing RDMA deserves an error-level log with enough context to
+        // diagnose (peer SRQ flag vs local queue mode).
+        LOG(ERROR) << "Fail to negotiate with server, fallback to tcp:"
+                   << s->description()
+                   << " local_queue_mode="
+                   << (ep->_queue_mode == RdmaQueueMode::SHARED_RQ ? "srq" : "private_rq")
+                   << " remote_srq_protocol=" << remote.srq_protocol;
         rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
     } else {
         ep->_state.store(C_BRINGUP_QP, butil::memory_order_relaxed);
@@ -694,8 +751,21 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
         // Negotiate + allocate resources.
         bool negotiated = r == RemoteHelloResult::NEGOTIATED;
         if (negotiated && remote.srq_protocol == 1) {
-            negotiated = FLAGS_rdma_use_srq && ep->_handshake_version == 3;
-            if (negotiated) {
+            // `use_srq` decides the queue mode only. A GDR endpoint keeps the
+            // PRIVATE_RQ mode it was constructed with instead of failing the
+            // whole handshake: the shared receive queue has no GpuBuf receive
+            // path and its Send() rejects device bytes, so SRQ is unusable
+            // there -- but plain RDMA is not, and falling back to TCP would
+            // turn a queue-mode mismatch into a silent loss of RDMA.
+            bool use_srq = FLAGS_rdma_use_srq && ep->_handshake_version == 3;
+#if BRPC_WITH_GDR
+            if (use_srq && ep->use_gdr()) {
+                LOG(WARNING) << "Refuse SRQ for a GDR connection:"
+                             << s->description();
+                use_srq = false;
+            }
+#endif  // BRPC_WITH_GDR
+            if (use_srq) {
                 ep->SelectQueueMode(RdmaQueueMode::SHARED_RQ);
             }
         }
@@ -800,11 +870,31 @@ bool RdmaEndpoint::IsWritable() const {
     return _connection && _connection->IsWritable();
 }
 
-ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count) {
+ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count
+#if BRPC_WITH_GDR
+                                       , butil::GpuBuf** gpu
+#endif  // BRPC_WITH_GDR
+                                       ) {
     if (!_connection) {
         errno = g_skip_rdma_init ? EAGAIN : ENOTCONN;
         return -1;
     }
+#if BRPC_WITH_GDR
+    if (gpu != nullptr) {
+        if (!_use_gdr) {
+            for (size_t i = 0; i < count; ++i) {
+                if (gpu[i] != nullptr && !gpu[i]->empty()) {
+                    // Device bytes require a negotiated GDR connection.
+                    errno = ENOSYS;
+                    return -1;
+                }
+            }
+            // No device bytes at all; use the host-only path.
+            return _connection->Send(data, count);
+        }
+        return _connection->Send(data, count, gpu);
+    }
+#endif  // BRPC_WITH_GDR
     return _connection->Send(data, count);
 }
 
@@ -912,6 +1002,44 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
         os << connector;
         _connection->Debug(os, connector);
     }
+}
+
+int RdmaEndpoint::GlobalGdrInitialize() {
+#if BRPC_WITH_GDR
+    // GetGdrBlockSize() returns 0 on an invalid FLAGS_gdr_block_size_kb;
+    // subtracting the header from it would underflow to a huge value.
+    const size_t gdr_block_size = butil::gdr::GetGdrBlockSize();
+    if (gdr_block_size <= IOBUF_BLOCK_HEADER_LEN) {
+        LOG(ERROR) << "Invalid gdr block size " << gdr_block_size
+                   << ": must be larger than the "
+                   << IOBUF_BLOCK_HEADER_LEN << "-byte iobuf block header";
+        errno = EINVAL;
+        return -1;
+    }
+    // The handshake advertises the receive SGE length (block size minus the
+    // iobuf block header), and both V2's ValidHelloMessage() and V3's
+    // ValidRdmaHello() reject block_size < MIN_BLOCK_SIZE (1024). A block
+    // size that is only marginally larger than the header (e.g.
+    // --gdr_block_size_kb=1 -> 992) would therefore pass initialization but
+    // make every GDR handshake fail and silently fall back to TCP. Reject
+    // it here, against the advertised length, so the misconfiguration
+    // surfaces at startup instead.
+    if (gdr_block_size - IOBUF_BLOCK_HEADER_LEN < MIN_BLOCK_SIZE) {
+        LOG(ERROR) << "Invalid gdr block size " << gdr_block_size
+                   << ": the advertised receive length after subtracting the "
+                   << IOBUF_BLOCK_HEADER_LEN << "-byte iobuf block header is "
+                   << (gdr_block_size - IOBUF_BLOCK_HEADER_LEN)
+                   << ", which is below the minimum block size "
+                   << MIN_BLOCK_SIZE << " required by the rdma handshake"
+                   << " (use --gdr_block_size_kb >= "
+                   << (MIN_BLOCK_SIZE + IOBUF_BLOCK_HEADER_LEN + 1023) / 1024 << ")";
+        errno = EINVAL;
+        return -1;
+    }
+    g_gdr_recv_block_size = gdr_block_size - IOBUF_BLOCK_HEADER_LEN;
+    LOG(INFO) << "g_gdr_recv_block_size: " << g_gdr_recv_block_size;
+#endif // BRPC_WITH_GDR
+    return 0;
 }
 
 int RdmaEndpoint::GlobalInitialize() {

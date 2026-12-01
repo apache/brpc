@@ -434,6 +434,14 @@ void Controller::ResetNonPods() {
     delete _response_user_fields;
     _request_attachment.clear();
     _response_attachment.clear();
+#if BRPC_WITH_GDR
+    // Drop the device attachments as well. A request's GpuBuf is normally
+    // moved out by Socket::Write() (which consumes it), but a failed write
+    // leaves it in place; the response's GpuBuf is a borrowed view over brpc
+    // pool blocks that must not outlive Done().
+    _request_device_attachment.clear();
+    _response_device_attachment.clear();
+#endif  // BRPC_WITH_GDR
     if (_wpa) {
         _wpa->MarkRPCAsDone(Failed());
         _wpa.reset(nullptr);
@@ -1528,8 +1536,23 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         }
         rc = _current_call.sending_sock->Write(user_packet_guard, &wopt);
     } else {
-        packet_size = packet.size();
-        rc = _current_call.sending_sock->Write(&packet, &wopt);
+#if BRPC_WITH_GDR
+        // The device attachment (if any) travels outside `packet' so IOBuf
+        // keeps its host-memory contract. The socket/transport fails the
+        // request with ENOSYS when the connection cannot send device bytes
+        // (non-GDR endpoint, TCP fallback); on such a failure `packet' (and
+        // the device attachment) are left untouched and the request is
+        // failed below via HandleSendFailed/FailedInline.
+        if (!_request_device_attachment.empty()) {
+            packet_size = packet.size() + _request_device_attachment.size();
+            rc = _current_call.sending_sock->Write(
+                    &packet, &_request_device_attachment, &wopt);
+        } else
+#endif  // BRPC_WITH_GDR
+        {
+            packet_size = packet.size();
+            rc = _current_call.sending_sock->Write(&packet, &wopt);
+        }
     }
     if (_span) {
         if (_current_call.nretry == 0) {

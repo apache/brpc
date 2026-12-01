@@ -26,6 +26,9 @@
 #include "butil/atomicops.h"
 #include "butil/containers/optional.h"
 #include "butil/iobuf.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "bthread/types.h"
 
 namespace brpc {
@@ -35,7 +38,11 @@ namespace rdma {
 extern const size_t IOBUF_BLOCK_HEADER_LEN;
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MAX_QP_SIZE;
+extern const uint16_t MIN_BLOCK_SIZE;
 extern uint32_t g_rdma_recv_block_size;
+#if BRPC_WITH_GDR
+extern uint32_t g_gdr_recv_block_size;
+#endif  // BRPC_WITH_GDR
 
 struct ParsedHello;
 
@@ -69,6 +76,22 @@ public:
     // Enable parser delivery only after the TCP handshake parser has exited.
     virtual int EnableReceive() = 0;
     virtual ssize_t Send(butil::IOBuf** data, size_t count) = 0;
+#if BRPC_WITH_GDR
+    // GDR send: `gpu' is parallel to `data' and carries the device bytes
+    // (the device attachment) of each message; null entries mean no device
+    // bytes for that message. The default implementation refuses device bytes
+    // so a backend that cannot send them never silently drops them.
+    virtual ssize_t Send(butil::IOBuf** data, size_t count,
+                         butil::GpuBuf** gpu) {
+        for (size_t i = 0; i < count; ++i) {
+            if (gpu != nullptr && gpu[i] != nullptr && !gpu[i]->empty()) {
+                errno = ENOSYS;
+                return -1;
+            }
+        }
+        return Send(data, count);
+    }
+#endif  // BRPC_WITH_GDR
     virtual bool IsWritable() = 0;
     // Idempotent. Stops new work. Final DMA retirement may be asynchronous.
     virtual void Close(int error = 0) = 0;
@@ -90,7 +113,18 @@ private:
     butil::atomic<bool> _detached{false};
 };
 
-RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode);
+// The length of one local receive WR payload, which the hello must advertise
+// so the peer sizes its sends to what this side can actually receive. GDR
+// endpoints receive into GPU pool blocks and use g_gdr_recv_block_size;
+// everything else uses g_rdma_recv_block_size.
+uint32_t LocalRecvBlockSize(bool use_gdr);
+
+// Builds the default hello snapshot for `mode'. `block_size' is the length of
+// one local receive WR payload, which differs between the host path
+// (g_rdma_recv_block_size) and the GDR path (g_gdr_recv_block_size); the caller
+// knows which backend it is describing, so it must pass the value it actually
+// posts. Advertising the wrong one makes the peer overrun this side's SGEs.
+RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode, uint32_t block_size);
 std::shared_ptr<RdmaConnection>
 CreateRdmaConnection(Socket* socket, RdmaQueueMode mode, bthread_tag_t tag);
 

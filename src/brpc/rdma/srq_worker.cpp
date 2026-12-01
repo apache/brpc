@@ -1754,7 +1754,10 @@ ibv_qp* SrqConnection::qp() const { return _qp; }
 
 void SrqConnection::GetLocalInfo(RdmaLocalInfo* info) const {
     PostLock lock(this);
-    *info = DefaultRdmaLocalInfo(RdmaQueueMode::SHARED_RQ);
+    // SRQ carries no device bytes, so the host block size is always the
+    // right one to advertise here.
+    *info = DefaultRdmaLocalInfo(RdmaQueueMode::SHARED_RQ,
+                                 LocalRecvBlockSize(/*use_gdr=*/false));
     info->sq_size = _sq_size;
     info->qp_num = _closing.load() ? 0 : _qpn;
 }
