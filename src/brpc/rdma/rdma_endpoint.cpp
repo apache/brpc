@@ -81,10 +81,6 @@ void RdmaEndpoint::Reset() {
     _handshake_version = 0;
     _outgoing_ece.reset();
     _outgoing_mtu.reset();
-#if BRPC_WITH_GDR
-    _gdr_sbuf.clear();
-    _gdr_rbuf.clear();
-#endif  // BRPC_WITH_GDR
     _input_processor.Reset();
 }
 
@@ -515,6 +511,14 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         if (ep->_connection == nullptr) {
             ep->SelectQueueMode(ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
                                 RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
+#if BRPC_WITH_GDR
+            // Only the private-RQ backend carries device bytes. A GDR socket
+            // must not be routed to the shared receive queue, which has no
+            // GpuBuf receive path.
+            if (ep->use_gdr()) {
+                ep->SelectQueueMode(RdmaQueueMode::PRIVATE_RQ);
+            }
+#endif  // BRPC_WITH_GDR
             ep->_state.store(C_ALLOC_QPCQ, butil::memory_order_relaxed);
             if (ep->AllocateResources() < 0) {
                 PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
@@ -808,11 +812,31 @@ bool RdmaEndpoint::IsWritable() const {
     return _connection && _connection->IsWritable();
 }
 
-ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count) {
+ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count
+#if BRPC_WITH_GDR
+                                       , butil::GpuBuf** gpu
+#endif  // BRPC_WITH_GDR
+                                       ) {
     if (!_connection) {
         errno = g_skip_rdma_init ? EAGAIN : ENOTCONN;
         return -1;
     }
+#if BRPC_WITH_GDR
+    if (gpu != nullptr) {
+        if (!_use_gdr) {
+            for (size_t i = 0; i < count; ++i) {
+                if (gpu[i] != nullptr && !gpu[i]->empty()) {
+                    // Device bytes require a negotiated GDR connection.
+                    errno = ENOSYS;
+                    return -1;
+                }
+            }
+            // No device bytes at all; use the host-only path.
+            return _connection->Send(data, count);
+        }
+        return _connection->Send(data, count, gpu);
+    }
+#endif  // BRPC_WITH_GDR
     return _connection->Send(data, count);
 }
 
@@ -827,16 +851,7 @@ int RdmaEndpoint::AllocateResources() {
     }
     _connection = CreateRdmaConnection(
         _socket, _queue_mode, _socket->_io_event.bthread_tag());
-    if (!_connection) {
-        return -1;
-    }
-#if BRPC_WITH_GDR
-    // The GDR data path lives on the endpoint, so its per-WQE buffers are
-    // sized here. The connection owns the host-side buffers.
-    _gdr_sbuf.resize(_local_info.sq_size);
-    _gdr_rbuf.resize(_local_info.rq_size);
-#endif  // BRPC_WITH_GDR
-    return 0;
+    return _connection ? 0 : -1;
 }
 
 void RdmaEndpoint::DeallocateResources() {

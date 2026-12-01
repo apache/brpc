@@ -125,6 +125,10 @@ public:
     // Whether the endpoint can send more data
     bool IsWritable() const;
 
+    // The RPC parser shared by both RDMA receive backends. A GDR connection
+    // appends the received device bytes to its gpu_read_buf().
+    InputMessengerProcessor& input_processor() { return _input_processor; }
+
     // For debug
     void DebugInfo(std::ostream& os,
                    butil::StringPiece connector = "\n") const;
@@ -281,19 +285,6 @@ private:
     RdmaLocalInfo _local_info;
     // Shared RPC parser for either RDMA receive backend.
     InputMessengerProcessor _input_processor;
-
-#if BRPC_WITH_GDR
-    // GDR send path: device bytes of in-flight WQEs, indexed like the host
-    // send buffers of the connection (same rotation via _sq_current/_sq_sent).
-    // Device blocks cut out of the caller's GpuBufs are held here so they stay
-    // alive until the send completion clears the slot.
-    std::vector<butil::GpuBuf> _gdr_sbuf;
-    // GDR receive buffers: one GpuBuf per RQ slot, holding the posted GPU pool
-    // block (with its lkey). On the GDR path PostRecv appends the fresh pool
-    // block here instead of into a host IOBuf, so device bytes never enter
-    // IOBuf. Non-GDR slots stay empty.
-    std::vector<butil::GpuBuf> _gdr_rbuf;
-#endif  // BRPC_WITH_GDR
 
     // butex for inform read events on TCP fd during handshake
     butil::atomic<int> *_read_butex;

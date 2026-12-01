@@ -39,6 +39,12 @@ extern const uint16_t MIN_QP_SIZE = 16;
 extern const uint16_t MAX_QP_SIZE = 4096;
 extern const uint16_t MIN_BLOCK_SIZE = 1024;
 uint32_t g_rdma_recv_block_size = 0;
+#if BRPC_WITH_GDR
+// The local recv block size for GDR, set during GlobalGdrInitialize. GDR
+// endpoints post receive WRs against GPU pool blocks of this size, so the
+// handshake advertises it instead of g_rdma_recv_block_size.
+uint32_t g_gdr_recv_block_size = 0;
+#endif  // BRPC_WITH_GDR
 static const uint8_t MAX_HOP_LIMIT = 16;
 static const uint8_t TIMEOUT = 14;
 static const uint8_t RETRY_CNT = 7;

@@ -157,6 +157,14 @@ att.copy_from_gpu(host_buf, host_attachment_size, 0, /*to_gpu=*/false);
 cntl->response_device_attachment() = cntl->request_device_attachment();
 ```
 
+**Lifetime of the borrowed view (same contract as the IOBuf attachments)**: the
+**reference** returned by the accessor is valid only until Done() (it dies with
+the Controller's Reset/destruction); do not store the reference beyond Done().
+To use the data later, **copy** the GpuBuf (as safe as copying an IOBuf): the
+copy shares the underlying blocks via shared_ptr and keeps them allocated, so
+the blocks are never returned to the GPU pool for reuse and their bytes stay
+unchanged until the copy goes away.
+
 # Main GpuBuf APIs
 
 * `append_user_gpu_data_with_meta(data, size, lkey, deleter)`: attach a caller-registered device range (send side); `lkey` is the local key of that MR (queried by the caller at registration). Returns 0 on success;

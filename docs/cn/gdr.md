@@ -180,6 +180,12 @@ att.copy_from_gpu(host_buf, host_attachment_size, 0, /*to_gpu=*/false);
 cntl->response_device_attachment() = cntl->request_device_attachment();
 ```
 
+**借用视图的生命周期（与IOBuf attachment的契约一致）**：访问器返回的**引用**
+仅在Done()之前有效（Controller被Reset或析构即失效），不要把引用存到Done()之外。
+需要延后使用时请**拷贝**GpuBuf（与拷贝IOBuf同样安全）：拷贝通过shared_ptr共享底层
+block并保持其处于已分配状态，因此block不会被显存池复用、字节不会被改写，直到
+该拷贝析构为止。
+
 # GpuBuf主要接口
 
 * `append_user_gpu_data_with_meta(data, size, lkey, deleter)`：挂caller注册的显存区间（发送侧），

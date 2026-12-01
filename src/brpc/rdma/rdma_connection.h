@@ -26,6 +26,9 @@
 #include "butil/atomicops.h"
 #include "butil/containers/optional.h"
 #include "butil/iobuf.h"
+#if BRPC_WITH_GDR
+#include "butil/gpu/gpu_buf.h"                // butil::GpuBuf
+#endif  // BRPC_WITH_GDR
 #include "bthread/types.h"
 
 namespace brpc {
@@ -36,6 +39,9 @@ extern const size_t IOBUF_BLOCK_HEADER_LEN;
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MAX_QP_SIZE;
 extern uint32_t g_rdma_recv_block_size;
+#if BRPC_WITH_GDR
+extern uint32_t g_gdr_recv_block_size;
+#endif  // BRPC_WITH_GDR
 
 struct ParsedHello;
 
@@ -69,6 +75,22 @@ public:
     // Enable parser delivery only after the TCP handshake parser has exited.
     virtual int EnableReceive() = 0;
     virtual ssize_t Send(butil::IOBuf** data, size_t count) = 0;
+#if BRPC_WITH_GDR
+    // GDR send: `gpu' is parallel to `data' and carries the device bytes
+    // (the device attachment) of each message; null entries mean no device
+    // bytes for that message. The default implementation refuses device bytes
+    // so a backend that cannot send them never silently drops them.
+    virtual ssize_t Send(butil::IOBuf** data, size_t count,
+                         butil::GpuBuf** gpu) {
+        for (size_t i = 0; i < count; ++i) {
+            if (gpu != nullptr && gpu[i] != nullptr && !gpu[i]->empty()) {
+                errno = ENOSYS;
+                return -1;
+            }
+        }
+        return Send(data, count);
+    }
+#endif  // BRPC_WITH_GDR
     virtual bool IsWritable() = 0;
     // Idempotent. Stops new work. Final DMA retirement may be asynchronous.
     virtual void Close(int error = 0) = 0;

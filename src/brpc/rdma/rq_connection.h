@@ -72,6 +72,10 @@ public:
                  butil::optional<ibv_ece>* outgoing_ece) override;
     int EnableReceive() override;
     ssize_t Send(butil::IOBuf** from, size_t count) override;
+#if BRPC_WITH_GDR
+    ssize_t Send(butil::IOBuf** from, size_t count,
+                 butil::GpuBuf** gfrom) override;
+#endif  // BRPC_WITH_GDR
     bool IsWritable() override;
     void Close(int error = 0) override;
     void Debug(std::ostream& out,
@@ -136,6 +140,25 @@ private:
     //     -1:  failed, errno set
     int DoPostRecv(void* block, size_t block_size);
 
+    // Shared body of both Send() overloads. `gfrom' (#if BRPC_WITH_GDR, may be
+    // null) is parallel to `from' and carries the device bytes of each message.
+    ssize_t SendImpl(butil::IOBuf** from, size_t ndata
+#if BRPC_WITH_GDR
+                     , butil::GpuBuf** gfrom
+#endif  // BRPC_WITH_GDR
+                     );
+
+#if BRPC_WITH_GDR
+    // Post a WR whose lkey belongs to a device block (GDR receive path).
+    int DoPostRecvGDR(void* block, size_t block_size, uint32_t lkey);
+    // True when this connection carries GDR traffic, i.e. the owning endpoint
+    // negotiated a GDR connection. Queried lazily because the endpoint owns
+    // the decision.
+    bool UseGdr() const;
+    // The GpuBuf receive/parse buffer of the owning endpoint's input processor.
+    butil::GpuBuf* GpuReadBuf() const;
+#endif  // BRPC_WITH_GDR
+
     // Get event from comp channel and ack the events
     int GetAndAckEvents(SocketUniquePtr& s);
 
@@ -183,6 +206,18 @@ private:
     std::vector<butil::IOBuf> _rbuf;
     // Data address of _rbuf
     std::vector<void*> _rbuf_data;
+#if BRPC_WITH_GDR
+    // GDR send path: device bytes of in-flight WQEs, parallel to `_sbuf' (same
+    // size, same rotation via _sq_current/_sq_sent). Device blocks cut out of
+    // the caller's GpuBufs are held here so they stay alive until the send
+    // completion clears the slot, which releases caller-registered ranges.
+    std::vector<butil::GpuBuf> _gdr_sbuf;
+    // GDR receive buffers: one GpuBuf per RQ slot, holding the posted GPU pool
+    // block (with its lkey). On the GDR path PostRecv appends the fresh pool
+    // block here instead of into `_rbuf', so device bytes never enter IOBuf.
+    // Non-GDR slots stay empty.
+    std::vector<butil::GpuBuf> _gdr_rbuf;
+#endif  // BRPC_WITH_GDR
     // Remote block size for receiving
     uint32_t _remote_recv_block_size;
 
