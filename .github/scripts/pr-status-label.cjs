@@ -82,9 +82,11 @@ function buildThreadReviewLookup(threadReplies, authorLogin) {
   };
 }
 
-function hasUnansweredRequest(requests, allAuthorReplies, manualCutoff) {
+const replyKey = reply => `${reply.thread ? 't' : reply.submitted_at ? 'r' : 'c'}:${reply.id ?? reply.created_at}`;
+
+function hasUnansweredRequest(requests, allAuthorReplies, manualCutoff, racingReplies) {
   const replies = allAuthorReplies
-    .filter(reply => !manualCutoff || reply.created_at > manualCutoff)
+    .filter(reply => !manualCutoff || reply.created_at > manualCutoff || racingReplies?.has(replyKey(reply)))
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || (a.id || 0) - (b.id || 0));
   const answered = new Set();
   for (const reply of replies) {
@@ -179,14 +181,19 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   const cutoff = now - days * 86400000;
   const prs = await github.paginate(github.rest.pulls.list,
     { owner, repo, state: 'open', per_page: 100 });
-  // Include a bounded sample of recently updated closed PRs that still carry
-  // workflow labels (e.g. conflicted PRs whose pull_request signal did not run).
-  const closedResp = await github.rest.pulls.list({
-    owner, repo, state: 'closed', sort: 'updated', direction: 'desc', per_page: 30,
-  });
-  const closed = (closedResp?.data || [])
-    .filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name)))
-    .map(pr => pr.number).sort((a, b) => a - b).slice(0, 5);
+  // Query closed/merged PRs directly filtered by workflow labels so cleanup
+  // drains every stale closed PR regardless of how many others closed recently.
+  const closedData = await github.graphql(`
+    query($owner:String!, $repo:String!, $labels:[String!]) {
+      repository(owner:$owner, name:$repo) {
+        pullRequests(states:[CLOSED, MERGED], labels:$labels, first:5,
+          orderBy:{field:UPDATED_AT, direction:DESC}) {
+          nodes { number }
+        }
+      }
+    }`, { owner, repo, labels: STATUS });
+  const closed = (closedData?.repository?.pullRequests?.nodes || [])
+    .map(pr => pr.number).sort((a, b) => a - b);
   // Keep enrolled PRs even when idle. Events and explicit requests above always
   // bypass this batch-only filter; an old PR can resume through new activity.
   const numbers = prs.filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name))
@@ -317,15 +324,11 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
 }
 
 function decideNextStatus({
-  state, automatedHandoff, superseded, needsMaintainer, fresh, activeCurrentReviews,
+  state, superseded, needsMaintainer, fresh, activeCurrentReviews,
   unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
 }) {
-  const missedActivity = automatedHandoff && (
-    (state === REVIEWABLE && activeCurrentReviews.length > 0)
-    || (state === MAINTAINER && unanswered)
-  );
   if (state && !superseded && !needsMaintainer && !fresh.length
-      && !missedActivity && !approvalWithdrawal && !dismissalWithdrawal
+      && !approvalWithdrawal && !dismissalWithdrawal
       && !(state === AUTHOR && replyNeedsVerification)) return null;
   if (unanswered) return AUTHOR;
   if (superseded) return activeCurrentReviews.length ? MAINTAINER : REVIEWABLE;
@@ -341,7 +344,10 @@ function decideNextStatus({
   return !state ? REVIEWABLE : null;
 }
 
-async function sync({ github, context, core, number, now = Date.now() }) {
+async function sync({
+  github, context, core, number, now = Date.now(),
+  _rechecked = false, _racingReviews = null, _racingReplies = null,
+}) {
   if (!numberOf(number)) throw new Error('Invalid PR number');
   const { owner, repo } = context.repo;
   const args = { owner, repo, issue_number: number };
@@ -457,24 +463,25 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   if (state === BLOCKED) return; // Only its owner can interpret the unblock condition.
   const handoff = await latestLabel(state);
   const setStatus = async next => {
-    if (state === next || !unchanged(pr, await readPr())) return;
-    if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return;
+    if (state === next || !unchanged(pr, await readPr())) return false;
+    if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return false;
     for (const name of current) await remove(name);
     if (state === READY) await deleteMarkers(TRACKER);
     if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
     const latest = await readPr();
-    if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return;
+    if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return false;
     await github.rest.issues.addLabels({ ...args, labels: [next] });
     const landed = await readPr();
     if (!active(landed) || landed.head.sha !== pr.head.sha
         || statusOf(landed).some(name => name !== next)) {
       await remove(next);
-      return;
+      return false;
     }
-    if (!statusOf(landed).includes(next)) return;
+    if (!statusOf(landed).includes(next)) return false;
     core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
+    return true;
   };
 
   let boundary = handoff?.created_at || '';
@@ -519,7 +526,8 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   // Without a recorded handoff, do not reinterpret historical reviews over an
   // explicit state. Unlabeled PRs can still be classified from current facts.
   if (state && !handoff && !needsMaintainer) return;
-  const fresh = activeCurrentReviews.filter(review => review.submitted_at > boundary);
+  const fresh = activeCurrentReviews.filter(review =>
+    review.submitted_at > boundary || _racingReviews?.has(review.id));
   const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];
   for (const review of opinions.values()) {
@@ -529,26 +537,26 @@ async function sync({ github, context, core, number, now = Date.now() }) {
     if (await canDecide(review.user.login)) requests.push(review);
   }
 
-  let allAuthorReplies = [];
-  if (state === AUTHOR || requests.length) {
+  const readAuthorReplies = async reviewList => {
     const threadReplies = await github.paginate(github.rest.pulls.listReviewComments,
       { owner, repo, pull_number: number, per_page: 100 });
     const reviewIdsOf = buildThreadReviewLookup(threadReplies, pr.user?.login);
     // Review bodies authored by the PR author are responses, not independent
     // review completions. Empty self-annotations cannot advance the workflow.
-    allAuthorReplies = [...await comments(),
+    return [...await comments(),
       ...threadReplies.map(reply => ({ ...reply, thread: true, reviewIds: reviewIdsOf(reply) })),
-      ...allReviews.filter(review => review.state === 'COMMENTED').map(review =>
+      ...reviewList.filter(review => review.state === 'COMMENTED').map(review =>
         ({ ...review, created_at: review.submitted_at }))].filter(reply =>
       reply.user?.login && reply.user.login === pr.user?.login && reply.body?.trim()
       && !reply.body.trim().startsWith('/') && reply.created_at);
-  }
-  const automatedHandoff = handoff?.actor?.login === BOT;
-  const automatedAuthorHandoff = state === AUTHOR && automatedHandoff;
+  };
+  const allAuthorReplies = (state === AUTHOR || requests.length)
+    ? await readAuthorReplies(allReviews) : [];
+  const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   const manualCutoff = state === AUTHOR && !automatedAuthorHandoff ? boundary : '';
-  const unanswered = hasUnansweredRequest(requests, allAuthorReplies, manualCutoff);
-  const replyNeedsVerification = allAuthorReplies.some(reply => reply.created_at > boundary)
-    || (automatedAuthorHandoff && requests.length > 0 && !unanswered);
+  const unanswered = hasUnansweredRequest(requests, allAuthorReplies, manualCutoff, _racingReplies);
+  const replyNeedsVerification = allAuthorReplies.some(reply =>
+    reply.created_at > boundary || _racingReplies?.has(replyKey(reply)));
 
   const priorOpinions = latestFormalOpinions(
     reviews.filter(review => review.submitted_at <= boundary), pr.head.sha);
@@ -575,10 +583,33 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   }
 
   const next = decideNextStatus({
-    state, automatedHandoff, superseded, needsMaintainer, fresh, activeCurrentReviews,
+    state, superseded, needsMaintainer, fresh, activeCurrentReviews,
     unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
   });
-  if (next) await setStatus(next);
+  if (!next || !await setStatus(next) || _rechecked) return;
+  // Re-check once for reviews or author replies that arrived after our history
+  // read and before addLabels(), without replaying older history on future runs.
+  if (next === REVIEWABLE || next === MAINTAINER) {
+    const seenReviews = new Set(allReviews.map(review => review.id));
+    const latestReviews = await github.paginate(github.rest.pulls.listReviews,
+      { owner, repo, pull_number: number, per_page: 100 });
+    const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
+      && review.user?.login && review.user.login !== pr.user?.login
+      && review.commit_id === pr.head.sha && review.submitted_at
+      && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
+    if (racingReviews.size) {
+      await sync({ github, context, core, number, now, _rechecked: true, _racingReviews: racingReviews });
+    }
+  } else if (next === AUTHOR) {
+    const seenReplies = new Set(allAuthorReplies.map(replyKey));
+    const latestReviews = await github.paginate(github.rest.pulls.listReviews,
+      { owner, repo, pull_number: number, per_page: 100 });
+    const latestReplies = await readAuthorReplies(latestReviews);
+    const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
+    if (racingReplies.size) {
+      await sync({ github, context, core, number, now, _rechecked: true, _racingReplies: racingReplies });
+    }
+  }
 }
 
 module.exports = { collect, sync };

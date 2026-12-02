@@ -42,6 +42,12 @@ function fixture(options = {}) {
     user: Object.hasOwn(options, 'author') ? options.author : { login: 'author' },
     labels: (options.labels || []).map(name => ({ name })) };
   const comments = structuredClone(options.comments || []);
+  const reviews = structuredClone(options.reviews || []);
+  const timeline = options.timeline || (options.labels || [])
+    .filter(name => name.startsWith('status/')).map((name, i) => ({
+      id: i + 1, event: 'labeled', label: { name }, actor: { login: name === AUTHOR ? 'github-actions[bot]' : 'labeler' },
+      created_at: name === AUTHOR ? '2026-11-28T02:30:00Z' : '2026-11-28T01:00:00Z',
+    }));
   const writes = [];
   let reads = 0;
   let checkPages = 0;
@@ -77,8 +83,14 @@ function fixture(options = {}) {
     },
     async addLabels({ labels }) {
       writes.push(['add', ...labels]);
-      for (const name of labels) pr.labels.push({ name });
-      options.onAdd?.(pr);
+      for (const name of labels) {
+        pr.labels.push({ name });
+        if (name.startsWith('status/')) {
+          timeline.push({ id: timeline.length + 10, event: 'labeled', label: { name },
+            actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T06:00:00Z' });
+        }
+      }
+      options.onAdd?.(pr, { reviews, comments, timeline });
     },
     async createComment({ body }) {
       writes.push(['comment', body]);
@@ -134,15 +146,11 @@ function fixture(options = {}) {
     rest: { pulls, issues, repos, ...(search ? { search } : {}) },
     async paginate(method, params = {}) {
       if (method === issues.listComments) return structuredClone(comments);
-      if (method === issues.listEventsForTimeline) return options.timeline || (options.labels || [])
-        .filter(name => name.startsWith('status/')).map((name, i) => ({
-          id: i + 1, event: 'labeled', label: { name }, actor: { login: name === AUTHOR ? 'github-actions[bot]' : 'labeler' },
-          created_at: name === AUTHOR ? '2026-11-28T02:30:00Z' : '2026-11-28T01:00:00Z',
-        }));
+      if (method === issues.listEventsForTimeline) return timeline;
       if (method === pulls.listReviewComments) return options.threadReplies || [];
       if (method === repos.getBranchRules) return options.rules || [];
       if (method === repos.listPullRequestsAssociatedWithCommit) return options.associatedPrs || [];
-      if (method === pulls.listReviews) return structuredClone(options.reviews || []);
+      if (method === pulls.listReviews) return structuredClone(reviews);
       if (method === pulls.list) {
         if (params.head) return options.pullsByHead?.[params.head] || [];
         return options.openPrs || [];
@@ -150,6 +158,13 @@ function fixture(options = {}) {
       throw new Error('Unexpected API pagination');
     },
     async graphql(query, variables) {
+      if (query.includes('pullRequests(states:')) {
+        const nodes = (options.closedPrs || [])
+          .filter(item => (item.labels || []).some(label => variables.labels.includes(label.name)))
+          .slice(0, 5)
+          .map(item => ({ number: item.number }));
+        return { repository: { pullRequests: { nodes } } };
+      }
       if (!query.includes('object(oid:')) return { repository: { pullRequest: {
         headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
       } } };
@@ -945,13 +960,14 @@ test('an approval on an older head cannot override a current-head changes reques
   assert.deepEqual(await staying.run(), [AUTHOR]);
 });
 
-test('batch recovery scan includes recently closed PRs with stale workflow labels', async () => {
+test('batch recovery scan directly filters closed PRs carrying workflow labels beyond page one', async () => {
+  const closedPrs = [
+    ...Array.from({ length: 35 }, (_, i) => ({ number: 100 + i, state: 'closed', labels: [{ name: 'area/http' }] })),
+    { number: 3, state: 'closed', labels: [{ name: READY }] },
+  ];
   const f = fixture({ eventName: 'schedule', payload: { pull_request: undefined },
     openPrs: [{ number: 10, updated_at: '2026-11-28T00:00:00Z', labels: [] }],
-    closedPrs: [
-      { number: 3, state: 'closed', labels: [{ name: READY }] },
-      { number: 4, state: 'closed', labels: [{ name: 'area/http' }] },
-    ] });
+    closedPrs });
   assert.deepEqual(await collect({ ...f, now: Date.parse('2026-11-29T00:00:00Z') }), [3, 10]);
 });
 
@@ -970,22 +986,34 @@ test('a reapplied label on the same head is not removed using a stale cached han
   assert.equal(f.writes.length, 0);
 });
 
-test('automatic handoffs recover activity that raced the label write without overriding manual handoffs', async () => {
-  const missedReview = fixture({ eventName: 'schedule', labels: [REVIEWABLE],
+test('an automated ready-for-review request on the same head is not overwritten by an earlier review', async () => {
+  const f = fixture({ eventName: 'schedule', labels: [REVIEWABLE],
     timeline: [labelEvent(REVIEWABLE, '03:00', { actor: { login: 'github-actions[bot]' } })],
-    reviews: [review('COMMENTED', { submitted_at: '2026-11-28T02:59:59Z' })] });
+    reviews: [review('APPROVED', { submitted_at: '2026-11-28T01:00:00Z' })] });
+  assert.deepEqual(await f.run(), [REVIEWABLE]);
+  assert.equal(f.writes.length, 0);
+});
+
+test('post-write recheck recovers activity that raced an automatic label write without overriding manual handoffs', async () => {
+  const missedReview = fixture({ onAdd(_pr, { reviews }) {
+    if (!reviews.length) reviews.push(review('COMMENTED', { id: 21, submitted_at: '2026-11-28T05:59:59Z' }));
+  } });
   assert.deepEqual(await missedReview.run(), [MAINTAINER]);
 
-  const missedRequest = fixture({ eventName: 'schedule', labels: [MAINTAINER],
-    timeline: [labelEvent(MAINTAINER, '03:00', { actor: { login: 'github-actions[bot]' } })],
-    reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:59:59Z' })] });
+  const missedRequest = fixture(signalOptions([review('COMMENTED')], { onAdd(_pr, { reviews }) {
+    if (reviews.length === 1) {
+      reviews.push(review('CHANGES_REQUESTED', { id: 22, user: { login: 'other' },
+        submitted_at: '2026-11-28T05:59:59Z' }));
+    }
+  } }));
   assert.deepEqual(await missedRequest.run(), [AUTHOR]);
 
-  const missedReply = fixture({ eventName: 'schedule', labels: [AUTHOR],
-    timeline: [labelEvent(AUTHOR, '03:00', { actor: { login: 'github-actions[bot]' } })],
-    reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:00:00Z' })],
-    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed before label write.',
-      created_at: '2026-11-28T02:59:59Z' }] });
+  const missedReply = fixture(signalOptions([review('CHANGES_REQUESTED')], { onAdd(_pr, { comments }) {
+    if (!comments.length) {
+      comments.push({ id: 50, user: { login: 'author' }, body: 'Fixed before label write.',
+        created_at: '2026-11-28T05:59:59Z' });
+    }
+  } }));
   assert.deepEqual(await missedReply.run(), [MAINTAINER]);
 
   const manualCutoff = fixture({ eventName: 'schedule', labels: [AUTHOR],

@@ -212,10 +212,11 @@ human judgment about which head is being reviewed; the Action does not guess.
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
 - Every half hour, and on manual dispatch, a rotating batch of at most 20 PRs
-  (including a bounded check of recently updated closed PRs that still carry
-  workflow labels) is checked for lifecycle cleanup, missing/conflicting states,
-  stale readiness and activity newer than the current handoff. This recovers
-  missed notifications without replaying older work over an explicit handoff.
+  (including a label-filtered batch of up to 5 closed or merged PRs that still
+  carry workflow labels) is checked for lifecycle cleanup, missing/conflicting
+  states, stale readiness and activity newer than the current handoff. This
+  recovers missed notifications without replaying older work over an explicit
+  handoff.
   Unchanged PRs receive no comment. Batch scans skip PRs without workflow labels
   last updated over 90 days ago. Set the
   repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
