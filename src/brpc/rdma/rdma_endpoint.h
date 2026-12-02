@@ -154,8 +154,20 @@ private:
     // Process handshake at the client
     static void* ProcessHandshakeAtClient(void* arg);
 
-    // Replace the TCP connection before retrying the client hello. The QP
-    // is still in RESET and no application data has been sent yet.
+    // Negotiate a queue profile before publishing the data path to the Socket.
+    // Returns ESTABLISHED, FALLBACK_TCP, or FAILED (with errno set).
+    State NegotiateAtClient();
+
+    // Publish a completed negotiation and start its data path. Returns the
+    // error code to pass to the pending connect callback.
+    int FinishClientHandshake(State outcome);
+
+    // Return C_HELLO_SEND with a prepared QP, FALLBACK_TCP on resource
+    // failure, or FAILED if the connection was cancelled or timed out.
+    State AllocateClientQueue(RdmaQueueMode mode);
+
+    // Replace the TCP connection before retrying the client hello. No
+    // application data has been sent on either connection.
     int ReconnectForHandshake();
 
     // Take ownership of fd and install it for the next hello. Roll back the

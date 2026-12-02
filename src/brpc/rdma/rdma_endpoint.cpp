@@ -21,6 +21,7 @@
 #include <gflags/gflags.h>
 
 #include <memory>
+#include <string>
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"
 #include "butil/memory/scope_guard.h"
@@ -48,12 +49,16 @@ namespace rdma {
 
 extern bool g_skip_rdma_init;
 // Fault injection for hardware-free handshake tests.
-bool g_fail_resource_alloc_for_test = false;
+butil::atomic<bool> g_fail_resource_alloc_for_test{false};
+butil::atomic<bool> g_fail_srq_bringup_for_test{false};
 
 DEFINE_bool(rdma_recv_zerocopy, true, "Enable zerocopy for receive side");
 DEFINE_int32(rdma_zerocopy_min_size, 512, "The minimal size for receive zerocopy");
 DEFINE_bool(rdma_trace_verbose, false, "Print log message verbosely");
 BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
+DEFINE_bool(rdma_connect_srq, false, "Prefer shared receive queues on outgoing v3 RDMA handshakes");
+DEFINE_bool(rdma_accept_srq, true, "Accept shared receive queues on incoming RDMA handshakes");
+BRPC_VALIDATE_GFLAG(rdma_accept_srq, brpc::PassValidate);
 DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
 
 RdmaEndpoint::RdmaEndpoint(Socket* s)
@@ -455,24 +460,149 @@ int RdmaEndpoint::ReplaceHandshakeFd(int fd) {
     return 0;
 }
 
-// Client-side handshake entry: the state machine.
+RdmaEndpoint::State RdmaEndpoint::AllocateClientQueue(RdmaQueueMode mode) {
+    DeallocateResources();
+    SelectQueueMode(mode);
+    _state.store(C_ALLOC_QPCQ, butil::memory_order_relaxed);
+    timespec duetime;
+    if (GetHandshakeWaitTime(_socket, _socket->_connect_deadline_us, &duetime) != 0) {
+        return FAILED;
+    }
+    if (AllocateResources() < 0) {
+        PLOG_EVERY_SECOND(WARNING) << "Fail to allocate "
+                                   << (mode == RdmaQueueMode::SHARED_RQ ? "shared" : "private")
+                                   << " RQ on " << _socket->description();
+        // Allocation may have outlasted the connect deadline. Only a live
+        // handshake can try another queue or continue on the TCP stream.
+        return GetHandshakeWaitTime(_socket, _socket->_connect_deadline_us, &duetime) == 0
+                   ? FALLBACK_TCP : FAILED;
+    }
+    return C_HELLO_SEND;
+}
+
+// The client sends its first hello on TCP connection A and may open B for one retry.
 //
-//   C_ALLOC_QPCQ
-//     |
-//     v
-//   C_HELLO_SEND  (hs->SendLocalHello)
-//     |
-//     v
-//   C_HELLO_WAIT  (hs->ReceiveAndParseRemoteHello)
-//     |
-//     v
-//   [negotiation + C_BRINGUP_QP]
-//     |
-//     v
-//   C_ACK_SEND
-//     |
-//     v
-//   ESTABLISHED / FALLBACK_TCP
+//   Prepare the first QP on A (try a private RQ if the preferred SRQ is unavailable)
+//     |-- no QP available -> FALLBACK_TCP on A
+//     `-- QP ready -> send v3 hello on A
+//           |-- matching reply and QP activated -> ACK=1 -> ESTABLISHED
+//           |-- RETRY_V2 -> reconnect to B -> reuse or allocate a private QP
+//           |                                  |-- unavailable -> FALLBACK_TCP on B
+//           |                                  `-- ready -> send v2 private hello on B
+//           |-- SRQ declined, private reply to SRQ, or SRQ activation failed
+//           |     `-- ACK=0 on A -> allocate a private QP
+//           |                         |-- unavailable -> FALLBACK_TCP on A
+//           |                         `-- ready -> reconnect to B -> send v3 private hello
+//           `-- other complete reply with no active QP -> ACK=0 -> FALLBACK_TCP on A
+//
+//   Either private hello on B
+//     |-- matching reply and QP activated -> ACK=1 -> ESTABLISHED
+//     |-- RETRY_V2 from the v3 hello -> FAILED (retry already used)
+//     `-- complete reply with no active QP -> ACK=0 -> FALLBACK_TCP on B
+//
+// Both rounds share the original connect deadline. Cancellation, timeout, failed
+// reconnect or a fatal I/O or framing error returns FAILED.
+RdmaEndpoint::State RdmaEndpoint::NegotiateAtClient() {
+    std::unique_ptr<RdmaHandshake> handshake = std::make_unique<RdmaHandshakeClientV3>(this);
+    _handshake_version = handshake->ProtocolVersion();
+    auto first_mode = FLAGS_rdma_connect_srq && IsSrqAvailable()
+                          ? RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ;
+    State next = AllocateClientQueue(first_mode);
+    if (next == FALLBACK_TCP && first_mode == RdmaQueueMode::SHARED_RQ) {
+        // No hello has been sent, so a private QP can use the original fd.
+        next = AllocateClientQueue(RdmaQueueMode::PRIVATE_RQ);
+    }
+    if (next != C_HELLO_SEND) {
+        return next;
+    }
+
+    // After the first hello, retry at most once on a fresh fd: v2/private
+    // for an unrecognized version, or v3/private for an SRQ refusal.
+    bool first_hello = true;
+    for (;;) {
+        ParsedHello remote{};
+        _outgoing_ece.reset();
+        _outgoing_mtu.reset();
+        _state.store(C_HELLO_SEND, butil::memory_order_relaxed);
+        RemoteHelloResult result;
+        if (handshake->SendLocalHello() < 0) {
+            result = RemoteHelloResult::ERROR;
+            if (_handshake_version == 3 && (errno == EPIPE || errno == ECONNRESET)) {
+                result = RemoteHelloResult::RETRY_V2;
+            }
+        } else {
+            _state.store(C_HELLO_WAIT, butil::memory_order_relaxed);
+            result = handshake->ReceiveAndParseRemoteHello(&remote);
+        }
+        bool shared = _queue_mode == RdmaQueueMode::SHARED_RQ;
+        if (result == RemoteHelloResult::RETRY_V2 && first_hello) {
+            LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+                << "Retry RDMA handshake with v2 on " << _socket->description();
+            if (ReconnectForHandshake() != 0) {
+                return FAILED;
+            }
+            handshake = std::make_unique<RdmaHandshakeClientV2>(this);
+            _handshake_version = handshake->ProtocolVersion();
+            // A private QP is still in RESET and can be reused.
+            if (shared) {
+                next = AllocateClientQueue(RdmaQueueMode::PRIVATE_RQ);
+                if (next != C_HELLO_SEND) {
+                    return next;
+                }
+            }
+            first_hello = false;
+            continue;
+        }
+        if (result == RemoteHelloResult::ERROR || result == RemoteHelloResult::RETRY_V2) {
+            return FAILED;
+        }
+        if (_socket->Failed()) {
+            errno = ECANCELED;
+            return FAILED;
+        }
+
+        bool rdma_on = false;
+        if (result == RemoteHelloResult::NEGOTIATED && shared == (remote.srq_protocol == 1)) {
+            _state.store(C_BRINGUP_QP, butil::memory_order_relaxed);
+            rdma_on = BringUpQp(remote, /*is_server=*/false) == 0;
+            if (!rdma_on) {
+                PLOG(WARNING) << "Fail to bring up QP on " << _socket->description();
+            }
+        }
+        _state.store(C_ACK_SEND, butil::memory_order_relaxed);
+        uint32_t flags_be = butil::HostToNet32(rdma_on ? HELLO_ACK_RDMA_OK : 0);
+        if (WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
+            return FAILED;
+        }
+        if (rdma_on) {
+            return ESTABLISHED;
+        }
+        // ACK=0 finished this exchange. The current fd can carry TCP RPCs.
+        //   Private RQ       -> use TCP. The dedicated queue was already tried.
+        //   SRQ + FALLBACK   -> use TCP. The peer sent invalid RDMA parameters.
+        //   SRQ + DECLINED   -> retry v3 with a private RQ after a known refusal.
+        //   SRQ + NEGOTIATED -> retry v3 with a private RQ. The peer returned
+        //                       private RQ parameters or the local SRQ QP failed to activate.
+        if (!shared || (result != RemoteHelloResult::DECLINED &&
+                        result != RemoteHelloResult::NEGOTIATED)) {
+            return FALLBACK_TCP;
+        }
+
+        // Allocate the private QP before reconnecting so allocation failure
+        // can still fall back to TCP on the current fd.
+        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+            << "Retry RDMA handshake with a private RQ on " << _socket->description();
+        next = AllocateClientQueue(RdmaQueueMode::PRIVATE_RQ);
+        if (next != C_HELLO_SEND) {
+            return next;
+        }
+        if (ReconnectForHandshake() != 0) {
+            return FAILED;
+        }
+        first_hello = false;
+    }
+}
+
 void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     std::unique_ptr<ClientHandshakeTask> task(static_cast<ClientHandshakeTask*>(arg));
     Socket* s = task->socket.get();
@@ -482,10 +612,10 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     auto complete = butil::MakeScopeGuard([&] {
         // Report the error to AfterAppConnected so it can apply the connect
         // timeout policy before failing the Socket and releasing the WriteRequest.
-        if (s->Failed()) {
-            if (error == 0) {
-                error = EFAILEDSOCKET;
-            }
+        if (s->Failed() && error == 0) {
+            error = EFAILEDSOCKET;
+        }
+        if (error != 0) {
             ep->_state.store(FAILED, butil::memory_order_release);
         }
         task->done(error, task->data);
@@ -498,119 +628,51 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     LOG_IF(INFO, FLAGS_rdma_trace_verbose)
         << "Start handshake on " << s->description();
 
-    // Each new connection starts with v3 and retries v2 if the peer rejects it.
-    std::unique_ptr<RdmaHandshake> handshake = std::make_unique<RdmaHandshakeClientV3>(ep);
-    ParsedHello remote{};
-    RemoteHelloResult result;
-    for (;;) {
-        ep->_handshake_version = handshake->ProtocolVersion();
-        if (ep->_connection == nullptr) {
-            ep->SelectQueueMode(ep->_handshake_version == 3 && FLAGS_rdma_use_srq ?
-                                RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
-            ep->_state.store(C_ALLOC_QPCQ, butil::memory_order_relaxed);
-            if (ep->AllocateResources() < 0) {
-                PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
-                              << s->description();
-                rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
-                ep->_state.store(FALLBACK_TCP, butil::memory_order_release);
-                return nullptr;
-            }
-        }
-        ep->_state.store(C_HELLO_SEND, butil::memory_order_relaxed);
-        if (handshake->SendLocalHello() < 0) {
-            result = RemoteHelloResult::ERROR;
-            if (handshake->ProtocolVersion() == 3 &&
-                (errno == EPIPE || errno == ECONNRESET)) {
-                result = RemoteHelloResult::RETRY_V2;
-            }
-        } else {
-            ep->_state.store(C_HELLO_WAIT, butil::memory_order_relaxed);
-            result = handshake->ReceiveAndParseRemoteHello(&remote);
-        }
-        if (result != RemoteHelloResult::RETRY_V2) {
-            break;
-        }
-
-        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
-            << "Retry RDMA handshake with v2 on " << s->description();
-        if (ep->ReconnectForHandshake() != 0) {
-            result = RemoteHelloResult::ERROR;
-            break;
-        }
-        // A dedicated QP is still in RESET and can be reused. v2 needs a
-        // dedicated receive queue, so detach an SRQ QP before the next hello.
-        if (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) {
-            ep->DeallocateResources();
-        }
-        ep->_outgoing_ece.reset();
-        ep->_outgoing_mtu.reset();
-        handshake = std::make_unique<RdmaHandshakeClientV2>(ep);
-    }
-    if (result == RemoteHelloResult::ERROR) {
-        error = errno != 0 ? errno : ERDMA;
-        PLOG(WARNING) << "Fail to exchange hello with server:"
-                      << s->description();
-        ep->_state.store(FAILED, butil::memory_order_relaxed);
-        return nullptr;
-    }
-
-    if (s->Failed()) {
-        return nullptr;
-    }
-
-    if (result != RemoteHelloResult::NEGOTIATED ||
-        (ep->_queue_mode == RdmaQueueMode::SHARED_RQ) != (remote.srq_protocol == 1)) {
-        LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
-                     << s->description();
-        rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
-    } else {
-        ep->_state.store(C_BRINGUP_QP, butil::memory_order_relaxed);
-        if (ep->BringUpQp(remote, /*is_server=*/false) < 0) {
-            LOG(WARNING) << "Fail to bringup QP, fallback to tcp:"
-                         << s->description();
-            rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
-        } else {
-            rdma_transport->_rdma_state = RdmaTransport::RDMA_ON;
-        }
-    }
-
-    // Send ACK message to server
-    ep->_state.store(C_ACK_SEND, butil::memory_order_relaxed);
-    bool rdma_on = rdma_transport->_rdma_state == RdmaTransport::RDMA_ON;
-    uint32_t flags = rdma_on ? HELLO_ACK_RDMA_OK : 0;
-    uint32_t flags_be = butil::HostToNet32(flags);
-    if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
-        error = errno != 0 ? errno : ERDMA;
-        PLOG(WARNING) << "Fail to send Ack Message to server:"
-                      << s->description();
-        ep->_state.store(FAILED, butil::memory_order_relaxed);
-        return nullptr;
-    }
-
-    if (s->Failed()) {
-        return nullptr;
-    }
-
-    if (rdma_transport->_rdma_state == RdmaTransport::RDMA_ON) {
-        ep->_state.store(ESTABLISHED, butil::memory_order_release);
-        // The handshake is over, so the QP stream may start parsing now.
-        if (ep->StartCqEvents() < 0) {
-            error = errno != 0 ? errno : ERDMA;
-            PLOG(WARNING) << "Fail to start cq events on " << s->description();
-            ep->_state.store(FAILED, butil::memory_order_relaxed);
-            return nullptr;
-        }
-        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
-            << "Client handshake ends (use rdma v" << ep->_handshake_version
-            << ") on " << s->description();
-    } else {
-        ep->DeallocateResources();
-        ep->_state.store(FALLBACK_TCP, butil::memory_order_release);
-        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
-            << "Client handshake ends (use tcp) on " << s->description();
-    }
-
+    State outcome = ep->NegotiateAtClient();
+    error = ep->FinishClientHandshake(outcome);
     return nullptr;
+}
+
+int RdmaEndpoint::FinishClientHandshake(State outcome) {
+    if (outcome == FAILED) {
+        int error = errno != 0 ? errno : ERDMA;
+        PLOG(WARNING) << "Fail to complete RDMA handshake on " << _socket->description();
+        return error;
+    }
+    // A terminal ACK commits the negotiated protocol. Scheduling before
+    // publication may take us past the deadline, but cancellation still wins.
+    if (_socket->Failed()) {
+        return ECANCELED;
+    }
+
+    auto* rdma_transport = static_cast<RdmaTransport*>(_socket->_transport.get());
+    if (outcome == ESTABLISHED) {
+        rdma_transport->_rdma_state = RdmaTransport::RDMA_ON;
+        _state.store(ESTABLISHED, butil::memory_order_release);
+        // The handshake is over, so the QP stream may start parsing now.
+        if (StartCqEvents() < 0) {
+            int error = errno != 0 ? errno : ERDMA;
+            PLOG(WARNING) << "Fail to start cq events on " << _socket->description();
+            return error;
+        }
+        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+            << "Client handshake ends (use rdma v" << _handshake_version
+            << ") on " << _socket->description();
+    } else {
+        DeallocateResources();
+        rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
+        _state.store(FALLBACK_TCP, butil::memory_order_release);
+        LOG_IF(INFO, FLAGS_rdma_trace_verbose)
+            << "Client handshake ends (use tcp) on " << _socket->description();
+    }
+    return 0;
+}
+
+static bool ServerAcceptsSrq() {
+    // Read through gflags so a concurrent /flags update is synchronized.
+    std::string value;
+    return GFLAGS_NAMESPACE::GetCommandLineOption("rdma_accept_srq", &value) &&
+           value == "true" && IsSrqAvailable();
 }
 
 // Server-side handshake entry: the state machine.
@@ -692,24 +754,22 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
         }
 
         // Negotiate + allocate resources.
-        bool negotiated = r == RemoteHelloResult::NEGOTIATED;
-        if (negotiated && remote.srq_protocol == 1) {
-            negotiated = FLAGS_rdma_use_srq && ep->_handshake_version == 3;
-            if (negotiated) {
-                ep->SelectQueueMode(RdmaQueueMode::SHARED_RQ);
-            }
-        }
+        bool shared = remote.srq_protocol == 1;
+        bool negotiated = r == RemoteHelloResult::NEGOTIATED && (!shared || ServerAcceptsSrq());
         if (negotiated) {
+            // The validated client hello identifies its QP and flow-control
+            // protocol. v2 always translates to a private RQ.
+            ep->SelectQueueMode(shared ? RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ);
             ep->_state.store(S_ALLOC_QPCQ, butil::memory_order_relaxed);
             if (ep->AllocateResources() < 0) {
-                PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
-                              << s->description();
+                PLOG_EVERY_SECOND(WARNING) << "Fail to allocate requested RDMA resources on "
+                                           << s->description();
                 negotiated = false;
             } else {
                 ep->_state.store(S_BRINGUP_QP, butil::memory_order_relaxed);
                 if (ep->BringUpQp(remote, /*is_server=*/true) < 0) {
-                    LOG(WARNING) << "Fail to bringup QP, fallback to tcp:"
-                                 << s->description();
+                    LOG_EVERY_SECOND(WARNING) << "Fail to bring up requested RDMA QP on "
+                                              << s->description();
                     negotiated = false;
                 }
             }
@@ -858,6 +918,10 @@ int RdmaEndpoint::BringUpQp(const ParsedHello& remote, bool is_server) {
     }
 
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
+        if (_queue_mode == RdmaQueueMode::SHARED_RQ && g_fail_srq_bringup_for_test) {
+            errno = ERDMA;
+            return -1;
+        }
         return 0;
     }
     return _connection->Activate(remote, is_server, &_outgoing_ece);
@@ -915,10 +979,6 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
 }
 
 int RdmaEndpoint::GlobalInitialize() {
-    if (!ValidateSrqOptions()) {
-        errno = EINVAL;
-        return -1;
-    }
     g_rdma_recv_block_size = GetRdmaBlockSize() - IOBUF_BLOCK_HEADER_LEN;
     if (g_rdma_recv_block_size <= 0) {
         LOG(ERROR) << "rdma_recv_block_type incorrect "

@@ -91,6 +91,7 @@ static uint16_t g_lid;
 static uint32_t g_active_mtu = IBV_MTU_1024;
 static int g_max_sge = 0;
 static uint32_t g_vendor_id = 0;
+static bool g_srq_available = false;
 static uint8_t g_port_num = 1;
 
 static butil::atomic<uint32_t> g_comp_vector_index(0);
@@ -102,6 +103,7 @@ DEFINE_string(rdma_device, "", "The name of the HCA device used "
                                "(Empty means using the first active device)");
 DEFINE_int32(rdma_port, 1, "The port number to use. For RoCE, it is always 1.");
 DEFINE_int32(rdma_gid_index, -1, "The GID index to use. -1 means using the last one.");
+DECLARE_bool(rdma_connect_srq);
 
 static ibv_device** g_devices = nullptr;
 static ibv_context* g_context = nullptr;
@@ -520,6 +522,11 @@ static void GlobalRdmaInitializeOrDieImpl() {
         g_max_sge = attr.max_sge;
     }
     g_vendor_id = attr.vendor_id;
+    g_srq_available = ValidateSrqOptions() && ValidateSrqDevice(attr);
+    if (FLAGS_rdma_connect_srq && FLAGS_rdma_use_polling) {
+        LOG(WARNING) << "rdma_connect_srq is enabled in polling mode. "
+                        "Outgoing RDMA connections will request a dedicated RQ.";
+    }
 
     // Initialize RDMA memory pool (block_pool)
     butil::SetDefaultBlockSize(GetRdmaBlockSize());
@@ -664,6 +671,11 @@ uint8_t GetRdmaPortNum() {
 
 bool IsRdmaAvailable() {
     return g_rdma_available.load(butil::memory_order_acquire);
+}
+
+bool IsSrqAvailable() {
+    // Hardware-free handshake tests set the startup flags per test case.
+    return BAIDU_UNLIKELY(g_skip_rdma_init) ? ValidateSrqOptions() : g_srq_available;
 }
 
 void GlobalDisableRdma() {

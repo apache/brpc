@@ -89,6 +89,9 @@ int GetCompVector();
 // If the RDMA environment is available
 bool IsRdmaAvailable();
 
+// Whether the startup configuration and the selected device support SRQ.
+bool IsSrqAvailable();
+
 // Disable RDMA in the remaining lifetime of the process
 void GlobalDisableRdma();
 

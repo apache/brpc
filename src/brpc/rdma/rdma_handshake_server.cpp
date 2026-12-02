@@ -56,6 +56,17 @@ static constexpr uint16_t V2_HELLO_VERSION_INVALID = std::numeric_limits<uint16_
 // compile-switch-independent file stays free of <infiniband/verbs.h>.
 static constexpr size_t V3_GID_LEN = 16;
 
+void FillDeclinedV3Hello(RdmaHello* hello) {
+    hello->Clear();
+    hello->set_declined(true);
+    hello->set_block_size(0);
+    hello->set_sq_size(0);
+    hello->set_rq_size(0);
+    hello->set_lid(0);
+    hello->set_gid(std::string(V3_GID_LEN, '\0'));
+    hello->set_qp_num(0);
+}
+
 // Consume one complete v2 client hello ("RDMA" + 2B msg_len + body) from
 // `source` without interpreting its content (fallback does not negotiate).
 // Returns 1 (consumed), 0 (not enough data yet, nothing consumed) or -1 (error).
@@ -109,8 +120,7 @@ static int DrainClientHelloV3(butil::IOBuf* source) {
     return 1;
 }
 
-// Reply an un-negotiable hello so the client downgrades to TCP. All body fields
-// are zero/invalid so the client's validity check rejects it.
+// Decline RDMA so the client can use TCP on this connection.
 // Returns 0 on success, -1 otherwise.
 static int SendUnnegotiableHello(Socket* socket, int version) {
     butil::IOBuf packet;
@@ -125,15 +135,8 @@ static int SendUnnegotiableHello(Socket* socket, int version) {
                                .pack16(V2_HELLO_VERSION_INVALID);
         packet.append(reply, sizeof(reply));
     } else {
-        // "RDM3" + pb_size + RdmaHello with block_size==0 & qp_num==0 so the
-        // client's ValidRdmaHello() returns false.
         RdmaHello reply_msg;
-        reply_msg.set_block_size(0);
-        reply_msg.set_sq_size(0);
-        reply_msg.set_rq_size(0);
-        reply_msg.set_lid(0);
-        reply_msg.set_gid(std::string(V3_GID_LEN, '\0'));
-        reply_msg.set_qp_num(0);
+        FillDeclinedV3Hello(&reply_msg);
         packet.append(HELLO_MAGIC_V3, HELLO_MAGIC_LEN);
         uint32_t pb_size_be =
             butil::HostToNet32(static_cast<uint32_t>(reply_msg.ByteSizeLong()));
