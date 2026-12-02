@@ -346,7 +346,7 @@ function decideNextStatus({
 
 async function sync({
   github, context, core, number, now = Date.now(),
-  _rechecked = false, _racingReviews = null, _racingReplies = null,
+  _expected = null, _racingReviews = null, _racingReplies = null,
 }) {
   if (!numberOf(number)) throw new Error('Invalid PR number');
   const { owner, repo } = context.repo;
@@ -437,19 +437,21 @@ async function sync({
         || (name === READY && !await canDecide(label.actor.login))) return null;
     return { label, sha: snapshot[3] };
   };
-  for (const [name, pattern, kind] of [
-    [READY, TRACKER, 'ready-to-merge'],
-    [PROGRESS, PROGRESS_RECORD, 'review-in-progress'],
-  ]) {
-    const applied = await latestApplication(name);
-    if (applied && unchanged(pr, await readPr())) {
-      await upsertMarker(pattern, kind, applied.sha, applied.label.id);
+  if (!_expected) {
+    for (const [name, pattern, kind] of [
+      [READY, TRACKER, 'ready-to-merge'],
+      [PROGRESS, PROGRESS_RECORD, 'review-in-progress'],
+    ]) {
+      const applied = await latestApplication(name);
+      if (applied && unchanged(pr, await readPr())) {
+        await upsertMarker(pattern, kind, applied.sha, applied.label.id);
+      }
     }
   }
 
   const current = statusOf(pr);
   if (current.length > 1) {
-    if (!unchanged(pr, await readPr())) return;
+    if (_expected || !unchanged(pr, await readPr())) return;
     if (!(await comments()).some(comment => comment.user?.login === BOT
         && comment.body.startsWith(WARNING))) {
       await github.rest.issues.createComment({ ...args, body: `${WARNING}\n`
@@ -462,26 +464,30 @@ async function sync({
   const state = current[0];
   if (state === BLOCKED) return; // Only its owner can interpret the unblock condition.
   const handoff = await latestLabel(state);
+  if (_expected && (pr.head.sha !== _expected.headSha
+      || state !== _expected.state || handoff?.id !== _expected.handoffId)) return;
   const setStatus = async next => {
-    if (state === next || !unchanged(pr, await readPr())) return false;
-    if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return false;
+    if (state === next || !unchanged(pr, await readPr())) return null;
+    if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
     for (const name of current) await remove(name);
     if (state === READY) await deleteMarkers(TRACKER);
     if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
     const latest = await readPr();
-    if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return false;
+    if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return null;
     await github.rest.issues.addLabels({ ...args, labels: [next] });
     const landed = await readPr();
     if (!active(landed) || landed.head.sha !== pr.head.sha
         || statusOf(landed).some(name => name !== next)) {
       await remove(next);
-      return false;
+      return null;
     }
-    if (!statusOf(landed).includes(next)) return false;
+    if (!statusOf(landed).includes(next)) return null;
     core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
-    return true;
+    const applied = await latestLabel(next, true);
+    return applied?.actor?.login === BOT && applied.id
+      ? { headSha: pr.head.sha, state: next, handoffId: applied.id } : null;
   };
 
   let boundary = handoff?.created_at || '';
@@ -586,9 +592,10 @@ async function sync({
     state, superseded, needsMaintainer, fresh, activeCurrentReviews,
     unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
   });
-  if (!next || !await setStatus(next) || _rechecked) return;
+  const written = next ? await setStatus(next) : null;
+  if (!written || _expected) return;
   // Re-check once for reviews or author replies that arrived after our history
-  // read and before addLabels(), without replaying older history on future runs.
+  // read and before addLabels(), bound strictly to this written handoff.
   if (next === REVIEWABLE || next === MAINTAINER) {
     const seenReviews = new Set(allReviews.map(review => review.id));
     const latestReviews = await github.paginate(github.rest.pulls.listReviews,
@@ -598,7 +605,7 @@ async function sync({
       && review.commit_id === pr.head.sha && review.submitted_at
       && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
     if (racingReviews.size) {
-      await sync({ github, context, core, number, now, _rechecked: true, _racingReviews: racingReviews });
+      await sync({ github, context, core, number, now, _expected: written, _racingReviews: racingReviews });
     }
   } else if (next === AUTHOR) {
     const seenReplies = new Set(allAuthorReplies.map(replyKey));
@@ -607,7 +614,7 @@ async function sync({
     const latestReplies = await readAuthorReplies(latestReviews);
     const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
     if (racingReplies.size) {
-      await sync({ github, context, core, number, now, _rechecked: true, _racingReplies: racingReplies });
+      await sync({ github, context, core, number, now, _expected: written, _racingReplies: racingReplies });
     }
   }
 }

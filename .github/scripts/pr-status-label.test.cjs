@@ -1024,6 +1024,29 @@ test('post-write recheck recovers activity that raced an automatic label write w
   assert.deepEqual(await manualCutoff.run(), [AUTHOR]);
 });
 
+test('post-write recheck aborts when a newer manual handoff replaces the written state or event ID', async () => {
+  for (const [nextLabel, expected] of [[PROGRESS, PROGRESS], [MAINTAINER, MAINTAINER]]) {
+    const timeline = [labelEvent(PROGRESS, '01:00', { id: 1 })];
+    const f = fixture(signalOptions([review('COMMENTED')], {
+      timeline,
+      onAdd(_pr, { reviews }) {
+        if (reviews.length === 1) {
+          reviews.push(review('CHANGES_REQUESTED', { id: 22, user: { login: 'other' },
+            submitted_at: '2026-11-28T05:59:59Z' }));
+        }
+      },
+      onRead(pr, count) {
+        if (count === 5) {
+          pr.labels = [{ name: nextLabel }];
+          timeline.push(labelEvent(nextLabel, '06:01', { id: 99, actor: { login: 'maintainer' } }));
+        }
+      },
+    }));
+    assert.deepEqual(await f.run(), [expected]);
+    assert.deepEqual(f.writes.filter(write => write[0] === 'add'), [['add', MAINTAINER]]);
+  }
+});
+
 test('a thread reply matches renewed changes requests added to the same thread before the reply', async () => {
   const f = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
     review('CHANGES_REQUESTED', { id: 10, submitted_at: '2026-11-28T02:00:00Z' }),
