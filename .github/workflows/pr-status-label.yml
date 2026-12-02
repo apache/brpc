@@ -19,13 +19,12 @@
 name: PR status label
 
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, closed]
   issue_comment:
     types: [created, edited]
   workflow_run:
     workflows:
-      - PR review signal
+      - PR label signal
+      - PR activity signal
       - Build and Test on Linux
       - Build on Macos
       - FlatBuffers ON
@@ -41,12 +40,14 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   collect:
+    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.name == 'PR label signal' || github.event.workflow_run.name == 'PR activity signal')) }}
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

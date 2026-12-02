@@ -18,9 +18,11 @@
 # Fork review events have a read-only token. This only wakes reconciliation;
 # PR associations and review activity are re-read from GitHub API history.
 # No artifact, PR content, or PR code is trusted.
-name: PR review signal
+name: PR activity signal
 
 on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, unlabeled, closed]
   pull_request_review:
     types: [submitted, dismissed]
   pull_request_review_comment:
@@ -30,6 +32,7 @@ permissions: {}
 
 jobs:
   notify:
+    if: github.event_name != 'pull_request' || github.event.action != 'unlabeled' || startsWith(github.event.label.name, 'status/')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
