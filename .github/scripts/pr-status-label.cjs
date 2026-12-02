@@ -59,6 +59,17 @@ function reviewOfThread(reply, byId) {
   return root.pull_request_review_id;
 }
 
+function latestFormalOpinions(reviews, headSha) {
+  const opinions = new Map();
+  for (const review of reviews) {
+    if (!FORMAL_STATES.includes(review.state)) continue;
+    const prev = opinions.get(review.user.login);
+    if (prev?.commit_id === headSha && review.commit_id !== headSha) continue;
+    opinions.set(review.user.login, review);
+  }
+  return opinions;
+}
+
 async function resolveWorkflowRunPrs({ github, context }) {
   const { owner, repo } = context.repo;
   const event = context.payload;
@@ -175,13 +186,13 @@ async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBra
   };
   const content = readFileSync(join(__dirname, '../workflows/pr-label-signal.yml'));
   const expected = createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
-  const headBlob = await blobSha(run.head_sha);
-  if (headBlob === expected) return true;
-  if (headBlob === undefined) return false;
   const baseRef = pr.base?.ref || defaultBranch;
   if (!baseRef) return false;
   if ((!defaultBranch || baseRef !== defaultBranch)
       && await blobSha(pr.base?.sha || baseRef) !== expected) return false;
+  const headBlob = await blobSha(run.head_sha);
+  if (headBlob === expected) return true;
+  if (headBlob === undefined) return false;
   let mergeBase;
   try {
     const { data } = await github.rest.repos.compareCommitsWithBasehead({
@@ -443,10 +454,7 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   // explicit state. Unlabeled PRs can still be classified from current facts.
   if (state && !handoff && !needsMaintainer) return;
   const fresh = activeCurrentReviews.filter(review => review.submitted_at > boundary);
-  const opinions = new Map();
-  for (const review of reviews) {
-    if (FORMAL_STATES.includes(review.state)) opinions.set(review.user.login, review);
-  }
+  const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
@@ -475,14 +483,14 @@ async function sync({ github, context, core, number, now = Date.now() }) {
     && (reply.thread ? reply.reviewId === review.id : requests.length === 1)
     && (state !== AUTHOR || reply.created_at > boundary)));
 
-  const priorOpinion = username => reviews.filter(review => review.user.login === username
-    && FORMAL_STATES.includes(review.state) && review.submitted_at <= boundary).at(-1);
+  const priorOpinions = latestFormalOpinions(
+    reviews.filter(review => review.submitted_at <= boundary), pr.head.sha);
   const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
     for (const review of fresh) {
       if (review.state === 'APPROVED'
-          && priorOpinion(review.user.login)?.state === 'CHANGES_REQUESTED'
+          && priorOpinions.get(review.user.login)?.state === 'CHANGES_REQUESTED'
           && await canDecide(review.user.login)) approvalWithdrawal = true;
     }
   }
@@ -494,7 +502,7 @@ async function sync({ github, context, core, number, now = Date.now() }) {
     // REST preserves the dismissed review's original submission time. An
     // unrelated approval dismissal cannot withdraw the active blocking request.
     if (dismissed && dismissed.submitted_at <= boundary
-        && priorOpinion(dismissed.user.login)?.id === dismissed.id
+        && priorOpinions.get(dismissed.user.login)?.id === dismissed.id
         && await canDecide(dismissed.user.login)) {
       dismissalWithdrawal = true;
     }

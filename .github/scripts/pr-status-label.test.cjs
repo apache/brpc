@@ -829,6 +829,8 @@ test('a modified or deleted signal definition cannot authenticate even an otherw
     { contentError: 404 },
     { base: { ref: 'release-1.0', sha: '1'.repeat(40) },
       contentByRef: { [HEAD]: 'old-blob', ['1'.repeat(40)]: 'old-blob', ['0'.repeat(40)]: 'old-blob' } },
+    { base: { ref: 'release-1.0', sha: '1'.repeat(40) },
+      contentByRef: { [HEAD]: signalBlob, ['1'.repeat(40)]: 'modified-base-blob', ['0'.repeat(40)]: signalBlob } },
   ]) {
     const f = fixture({ ...options, labels: [READY], action: 'labeled', eventLabel: READY });
     assert.deepEqual(await f.run(), [MAINTAINER]);
@@ -923,6 +925,19 @@ test('dismissed-only reviews on a superseded head requeue and deleted PR authors
       { user: null, body: 'Orphaned comment', created_at: '2026-11-28T04:00:00Z' }],
     reviews: [review('DISMISSED')] });
   assert.deepEqual(await f.run(), [REVIEWABLE]);
+});
+
+test('an approval on an older head cannot override a current-head changes request', async () => {
+  const reviews = [
+    review('CHANGES_REQUESTED', { id: 10, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+  ];
+  assert.deepEqual(await fixture(signalOptions(reviews)).run(), [AUTHOR]);
+  const staying = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+    ...reviews,
+    review('COMMENTED', { id: 12, user: { login: 'other' }, submitted_at: '2026-11-28T04:00:00Z' }),
+  ] });
+  assert.deepEqual(await staying.run(), [AUTHOR]);
 });
 
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
