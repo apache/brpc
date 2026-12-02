@@ -18,6 +18,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { collect, sync } = require('./pr-status-label.cjs');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { createHash } = require('node:crypto');
+const definition = readFileSync(join(__dirname, '../workflows/pr-label-signal.yml'));
+const signalBlob = createHash('sha1').update(`blob ${definition.length}\0`).update(definition).digest('hex');
 
 const HEAD = 'b'.repeat(40);
 const OLD = 'a'.repeat(40);
@@ -27,27 +32,43 @@ const MAINTAINER = 'status/awaiting-maintainer';
 const AUTHOR = 'status/awaiting-author';
 const PROGRESS = 'status/review-in-progress';
 const BLOCKED = 'status/blocked';
-const marker = sha => `<!-- pr-status-label:ready-to-merge sha=${sha} -->`;
+const marker = (sha, id = 1) => `<!-- pr-status-label:ready-to-merge sha=${sha} label=${id} -->`;
 const review = (state, overrides = {}) => ({ id: 10, state, commit_id: HEAD,
   user: { login: 'reviewer' }, submitted_at: '2026-11-28T02:00:00Z', ...overrides });
 
 function fixture(options = {}) {
   const pr = { number: 1, state: options.state || 'open', draft: options.draft || false,
-    head: { sha: HEAD }, user: { login: 'author' },
+    head: { sha: HEAD }, base: options.base || { ref: 'master', sha: '0'.repeat(40) },
+    user: Object.hasOwn(options, 'author') ? options.author : { login: 'author' },
     labels: (options.labels || []).map(name => ({ name })) };
   const comments = structuredClone(options.comments || []);
   const writes = [];
   let reads = 0;
   let checkPages = 0;
+  const checkShas = [];
   const context = { repo: { owner: 'apache', repo: 'brpc' },
-    eventName: options.eventName || 'pull_request_target',
+    eventName: options.eventName || 'workflow_run',
     payload: { action: options.action || 'opened', pull_request: {
       number: 1, head: { sha: options.eventHead || HEAD },
       updated_at: options.eventAt || options.timeline?.filter(item => item.event === 'labeled'
         && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z' },
       label: { name: options.eventLabel },
       sender: { login: 'labeler' },
-      repository: { default_branch: 'master' }, ...options.payload } };
+      repository: { id: 1, default_branch: 'master' }, workflow_run: {
+        name: 'PR label signal', event: 'pull_request',
+        path: '.github/workflows/pr-label-signal.yml',
+        head_sha: options.eventHead || HEAD,
+        display_title: `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
+          || options.timeline?.filter(item => item.event === 'labeled'
+            && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z'}`,
+        actor: options.payload && Object.hasOwn(options.payload, 'sender')
+          ? options.payload.sender : { login: 'labeler' },
+        created_at: options.action === 'labeled' ? options.eventAt
+          || options.timeline?.filter(item => item.event === 'labeled'
+            && item.label?.name === options.eventLabel).at(-1)?.created_at
+          || '2026-11-28T01:00:00Z' : '2026-11-28T00:00:00Z',
+        pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }],
+      }, ...options.payload } };
   const issues = {
     listComments() {}, listEventsForTimeline() {},
     async removeLabel({ name }) {
@@ -57,6 +78,7 @@ function fixture(options = {}) {
     async addLabels({ labels }) {
       writes.push(['add', ...labels]);
       for (const name of labels) pr.labels.push({ name });
+      options.onAdd?.(pr);
     },
     async createComment({ body }) {
       writes.push(['comment', body]);
@@ -77,14 +99,35 @@ function fixture(options = {}) {
     return { data: structuredClone(pr) };
   } };
   const repos = { listPullRequestsAssociatedWithCommit() {}, getBranchRules() {},
-    async getCollaboratorPermissionLevel() {
+    async compareCommitsWithBasehead() {
+      if (options.compareError) throw Object.assign(new Error('Compare failed'), { status: options.compareError });
+      return { data: { merge_base_commit: { sha: options.mergeBaseSha || '0'.repeat(40) } } };
+    },
+    async getContent({ ref }) {
+      if (options.contentByRef && Object.hasOwn(options.contentByRef, ref)) {
+        const entry = options.contentByRef[ref];
+        if (entry === 404) throw Object.assign(new Error('Not found'), { status: 404 });
+        return { data: { type: 'file', sha: entry } };
+      }
+      if (options.contentError && ref === (options.eventHead || HEAD)) {
+        throw Object.assign(new Error('Content lookup failed'), { status: options.contentError });
+      }
+      return { data: { type: 'file',
+        sha: options.tamperedSignal && ref === (options.eventHead || HEAD) ? 'modified' : signalBlob } };
+    },
+    async getCollaboratorPermissionLevel({ username }) {
       if (options.permissionError) throw Object.assign(new Error('Permission lookup failed'),
         { status: options.permissionError });
-      return { data: { permission: options.permission || 'write' } };
+      return { data: { permission: options.permissionByUser?.[username] || options.permission || 'write' } };
     } };
+  const search = options.searchItems ? {
+    async issuesAndPullRequests() {
+      return { data: { items: options.searchItems } };
+    },
+  } : undefined;
   const github = {
-    rest: { pulls, issues, repos },
-    async paginate(method) {
+    rest: { pulls, issues, repos, ...(search ? { search } : {}) },
+    async paginate(method, params = {}) {
       if (method === issues.listComments) return structuredClone(comments);
       if (method === issues.listEventsForTimeline) return options.timeline || (options.labels || [])
         .filter(name => name.startsWith('status/')).map((name, i) => ({
@@ -95,17 +138,26 @@ function fixture(options = {}) {
       if (method === repos.getBranchRules) return options.rules || [];
       if (method === repos.listPullRequestsAssociatedWithCommit) return options.associatedPrs || [];
       if (method === pulls.listReviews) return structuredClone(options.reviews || []);
-      if (method === pulls.list) return options.openPrs || [];
+      if (method === pulls.list) {
+        if (params.head) return options.pullsByHead?.[params.head] || [];
+        return options.openPrs || [];
+      }
       throw new Error('Unexpected API pagination');
     },
-    async graphql() { return { repository: { pullRequest: { headRefOid: HEAD,
-      reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
-      commits: { nodes: [{ commit: { statusCheckRollup: { contexts:
-        options.checkPages?.[checkPages++] || { nodes: options.checks || [],
-          pageInfo: { hasNextPage: false } } } } }] },
-    } } }; },
+    async graphql(query, variables) {
+      if (!query.includes('object(oid:')) return { repository: { pullRequest: {
+        headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
+      } } };
+      checkShas.push(variables.sha);
+      return { repository: { object: { statusCheckRollup: { contexts:
+        options.checkPages?.[checkPages++] || {
+          nodes: options.checksBySha?.[variables.sha] || options.checks || [],
+          pageInfo: { hasNextPage: false },
+        },
+      } } } };
+    },
   };
-  return { pr, github, context, comments, writes,
+  return { pr, github, context, comments, writes, checkShas,
     async run() {
       await sync({ github, context, core: { info() {} }, number: 1, now: options.now });
       return pr.labels.map(label => label.name).sort();
@@ -114,7 +166,7 @@ function fixture(options = {}) {
 
 function signalOptions(reviews, extra = {}) {
   return { labels: [PROGRESS], reviews, eventName: 'workflow_run',
-    payload: { workflow_run: { name: 'PR review signal',
+    payload: { workflow_run: { name: 'PR activity signal',
       event: 'pull_request_review', head_sha: HEAD,
       pull_requests: [{ number: 1, head: { sha: HEAD }, base: { repo: { full_name: 'apache/brpc' } } }],
       display_title: `PR review signal #1 review #${reviews[reviews.length - 1].id}` } }, ...extra };
@@ -179,7 +231,8 @@ test('new head invalidates readiness without using commit timestamps', async () 
 });
 
 test('stale push event does not invalidate a newer handoff', async () => {
-  const f = fixture({ labels: [READY], action: 'synchronize', eventHead: OLD });
+  const f = fixture({ labels: [READY], action: 'synchronize', eventHead: OLD,
+    comments: [botRecord(marker(HEAD))] });
   assert.deepEqual(await f.run(), [READY]);
   assert.equal(f.writes.length, 0);
 });
@@ -415,7 +468,7 @@ test('collection ignores issues and accepts PR comments without slash commands',
 
 test('relay collection ignores titles and uses only GitHub PR associations', async () => {
   const f = fixture({ eventName: 'workflow_run', payload: { pull_request: undefined,
-    workflow_run: { name: 'PR review signal', event: 'pull_request_review', head_sha: HEAD,
+    workflow_run: { name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD,
       display_title: 'PR review signal #999 review #10',
       pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }] } } });
   assert.deepEqual(await collect(f), [1]);
@@ -428,7 +481,7 @@ test('relay collection ignores titles and uses only GitHub PR associations', asy
     { number: 2, base: { repo: { full_name: 'apache/brpc' } } },
     { number: 3, base: { repo: { full_name: 'other/brpc' } } },
   ], payload: { pull_request: undefined, workflow_run: {
-    name: 'PR review signal', event: 'pull_request_review', head_sha: HEAD } } });
+    name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD } } });
   assert.deepEqual(await collect(fallback), [2]);
   f.context.payload.repository.id = 123;
   f.context.payload.workflow_run.pull_requests = [
@@ -488,7 +541,7 @@ test('a new relay cannot replay an edited review over a later handoff', async ()
     const f = fixture(signalOptions([review('COMMENTED')], { labels: [state],
       timeline: [labelEvent(state, '03:00')],
       comments: state === READY ? [botRecord(marker(HEAD))] : [],
-      payload: { workflow_run: { name: 'PR review signal',
+      payload: { workflow_run: { name: 'PR activity signal',
         display_title: 'PR review signal #1 review #10', created_at: '2026-11-28T05:00:00Z' } },
     }));
     assert.deepEqual(await f.run(), [state]);
@@ -521,6 +574,7 @@ test('a fresh review-thread reply asks for verification and an old one does not'
   for (const [at, expected] of [['01:00', AUTHOR], ['04:00', MAINTAINER]]) {
     const f = fixture({ eventName: 'schedule', labels: [AUTHOR],
       reviews: [review('CHANGES_REQUESTED')], threadReplies: [
+        { id: 123, user: { login: 'reviewer' }, pull_request_review_id: 10, body: 'Change this.' },
         { user: { login: 'author' }, body: 'Addressed here.', in_reply_to_id: 123,
           created_at: `2026-11-28T${at}:00Z` },
       ] });
@@ -543,35 +597,33 @@ test('readiness records survive either order of a maintainer label swap', async 
   assert.equal(f.writes.length, 0); // The exact-head recording job is still pending.
   f.context.payload.action = 'labeled';
   f.context.payload.label.name = READY;
-  f.context.payload.pull_request.updated_at = '2026-11-28T04:00:00Z';
+  f.context.payload.workflow_run.display_title = `PR label #1 ${READY} sha=${HEAD} at=2026-11-28T04:00:00Z`;
   assert.deepEqual(await f.run(), [READY]);
   assert.equal(f.comments[0].body, marker(HEAD));
 
   const swapped = fixture({ labels: [MAINTAINER, READY], action: 'labeled', eventLabel: READY });
   await swapped.run();
-  assert.ok(swapped.comments.some(comment => comment.body === marker(HEAD)));
+  assert.ok(swapped.comments.some(comment => comment.body === marker(HEAD, 2)));
   swapped.pr.labels = [{ name: READY }];
   swapped.context.payload.action = 'unlabeled';
   swapped.context.payload.label.name = MAINTAINER;
   assert.deepEqual(await swapped.run(), [READY]);
 });
 
-test('missing readiness confirmation expires and a push cannot borrow the grace period', async () => {
-  for (const [action, now] of [
-    ['opened', '2026-11-28T04:11:00Z'], ['synchronize', '2026-11-28T04:01:00Z'],
-  ]) {
-    const f = fixture({ labels: [READY], action, now: Date.parse(now),
-      timeline: [labelEvent(READY, '04:00')] });
-    assert.deepEqual(await f.run(), [MAINTAINER]);
-    assert.equal(f.comments.length, 0);
-  }
+test('missing readiness confirmation expires and a recorded old head has no grace', async () => {
+  const expired = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:11:00Z'),
+    timeline: [labelEvent(READY, '04:00')] });
+  assert.deepEqual(await expired.run(), [MAINTAINER]);
+  const superseded = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+    comments: [botRecord(marker(OLD))], timeline: [labelEvent(READY, '04:00')] });
+  assert.deepEqual(await superseded.run(), [REVIEWABLE]);
 });
 
 test('accepted review head is recorded and only its superseded handoff is requeued', async () => {
   const accepted = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS });
   assert.deepEqual(await accepted.run(), [PROGRESS]);
   assert.equal(accepted.comments[0].body, progressMarker(HEAD));
-  for (const eventName of ['pull_request_target', 'schedule', 'workflow_run']) {
+  for (const eventName of ['issue_comment', 'schedule', 'workflow_run']) {
     const f = fixture({ labels: [PROGRESS], eventName, action: 'synchronize',
       comments: [botRecord(progressMarker(OLD))] });
     assert.deepEqual(await f.run(), [REVIEWABLE]);
@@ -639,7 +691,244 @@ test('a delayed unauthorized label application cannot undo a newer authorized re
   const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
     eventAt: '2026-11-28T01:00:00Z', comments: [botRecord(marker(HEAD))],
     timeline: [labelEvent(READY, '03:00', { actor: { login: 'maintainer' } })],
-    permission: 'triage' });
+    permission: 'triage', permissionByUser: { maintainer: 'write' } });
   assert.deepEqual(await f.run(), [READY]);
   assert.equal(f.writes.length, 0);
+});
+
+
+test('ASF activity signals collect closed PRs and execute cleanup', async () => {
+  const f = fixture({ state: 'closed', labels: [READY], comments: [botRecord(marker(HEAD))],
+    associatedPrs: [{ number: 1, state: 'closed', base: { repo: { full_name: 'apache/brpc' } } }],
+    payload: { workflow_run: { name: 'PR activity signal', event: 'pull_request',
+      path: '.github/workflows/pr-review-signal.yml', head_sha: HEAD, pull_requests: [] } } });
+  assert.deepEqual(await collect(f), [1]);
+  assert.deepEqual(await f.run(), []);
+  assert.equal(f.comments.length, 0);
+  f.context.payload.workflow_run.event = 'push';
+  assert.deepEqual(await collect(f), []);
+});
+
+test('readiness confirmation is bound to its label application, including during conflicts', async () => {
+  for (const labels of [[READY], [READY, MAINTAINER]]) {
+    const f = fixture({ labels, eventName: 'schedule', permission: 'triage',
+      comments: [botRecord(marker(HEAD, 1))], timeline: [
+        labelEvent(READY, '01:00', { id: 1, actor: { login: 'old-maintainer' } }),
+        labelEvent(READY, '03:00', { id: 2, actor: { login: 'triager' } }),
+      ] });
+    if (labels.length > 1) {
+      await f.run();
+      f.pr.labels = [{ name: READY }];
+    }
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+  }
+  const legacy = fixture({ labels: [READY], eventName: 'schedule', comments: [
+    botRecord(`<!-- pr-status-label:ready-to-merge sha=${HEAD} -->`),
+  ] });
+  assert.deepEqual(await legacy.run(), [MAINTAINER]);
+});
+
+test('superseded head classification consumes existing reviews before writing a queue label', async () => {
+  for (const oldState of [PROGRESS, READY]) {
+    for (const [state, expected] of [
+      ['CHANGES_REQUESTED', AUTHOR], ['COMMENTED', MAINTAINER], ['APPROVED', MAINTAINER],
+    ]) {
+      const f = fixture({ labels: [oldState], eventName: 'schedule',
+        comments: [botRecord(oldState === READY ? marker(OLD) : progressMarker(OLD))],
+        reviews: [review(state)] });
+      assert.deepEqual(await f.run(), [expected]);
+      assert.ok(!f.writes.some(write => write[0] === 'add' && write[1] === REVIEWABLE));
+    }
+  }
+});
+
+test('new formal changes requests take precedence over a failing merge-readiness decision', async () => {
+  const f = fixture({ labels: [READY], comments: [botRecord(marker(HEAD))],
+    reviews: [review('CHANGES_REQUESTED')],
+    merge: { reviewDecision: 'CHANGES_REQUESTED', mergeStateStatus: 'BLOCKED' } });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+  assert.deepEqual(f.writes.filter(write => write[0] === 'add'), [['add', AUTHOR]]);
+});
+
+test('a thread reply can answer only the review owning its parent thread', async () => {
+  const requests = [review('CHANGES_REQUESTED'), review('CHANGES_REQUESTED',
+    { id: 11, user: { login: 'second-reviewer' } })];
+  const roots = [
+    { id: 101, pull_request_review_id: 10, user: { login: 'reviewer' }, body: 'First request.' },
+    { id: 102, pull_request_review_id: 11, user: { login: 'second-reviewer' }, body: 'Second request.' },
+  ];
+  for (const [parents, expected] of [[[101], AUTHOR], [[101, 102], MAINTAINER]]) {
+    const f = fixture({ labels: [AUTHOR], reviews: requests, threadReplies: [...roots,
+      ...parents.map((id, i) => ({ id: 200 + i, in_reply_to_id: id,
+        user: { login: 'author' }, body: 'Please verify.', created_at: '2026-11-28T04:00:00Z' })),
+    ] });
+    assert.deepEqual(await f.run(), [expected]);
+  }
+  const general = fixture({ labels: [AUTHOR], reviews: requests, comments: [
+    { user: { login: 'author' }, body: 'Please verify.', created_at: '2026-11-28T04:00:00Z' },
+  ] });
+  assert.deepEqual(await general.run(), [AUTHOR]);
+});
+
+test('a delayed lifecycle signal records its original accepted head before classifying the new one', async () => {
+  const f = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS,
+    eventHead: OLD, reviews: [review('CHANGES_REQUESTED')] });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+  assert.ok(f.writes.some(write => write[0] === 'comment' && write[1] === progressMarker(OLD)));
+  assert.equal(f.comments.length, 0);
+});
+
+test('lifecycle confirmation rejects wrong actors, unrelated PR associations and stale runs', async () => {
+  for (const alter of [
+    run => { run.actor = { login: 'other' }; },
+    run => { run.display_title = `PR label #1 ${READY} sha=${HEAD} at=2026-11-28T01:02:00Z`; },
+    run => { run.pull_requests[0].number = 2; },
+    run => { run.path = '.github/workflows/other.yml'; },
+  ]) {
+    const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY });
+    alter(f.context.payload.workflow_run);
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+    assert.equal(f.comments.length, 0);
+  }
+});
+
+test('required checks prefer a populated test-merge rollup and otherwise use the head', async () => {
+  const mergeSha = 'c'.repeat(40);
+  for (const [count, headState, mergeState, expected, checked] of [
+    [1, 'FAILURE', 'SUCCESS', READY, mergeSha],
+    [1, 'SUCCESS', 'FAILURE', MAINTAINER, mergeSha],
+    [0, 'FAILURE', 'SUCCESS', MAINTAINER, HEAD],
+  ]) {
+    const f = fixture({ labels: [READY], comments: [botRecord(marker(HEAD))],
+      merge: { potentialMergeCommit: { oid: mergeSha,
+        statusCheckRollup: { contexts: { totalCount: count } } } },
+      checksBySha: {
+        [HEAD]: [{ isRequired: true, state: headState }],
+        [mergeSha]: [{ isRequired: true, state: mergeState }],
+      } });
+    assert.deepEqual(await f.run(), [expected]);
+    assert.deepEqual(f.checkShas, [checked]);
+  }
+});
+
+test('missing review identities cannot crash grouping of historical opinions', async () => {
+  const f = fixture({ labels: [PROGRESS], reviews: [review('APPROVED', { user: null }),
+    review('COMMENTED', { id: 11 })] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('post-write reconciliation removes its own label while preserving a concurrent manual handoff', async () => {
+  const f = fixture({ onAdd(pr) { pr.labels.push({ name: BLOCKED }); } });
+  assert.deepEqual(await f.run(), [BLOCKED]);
+  assert.ok(f.writes.some(write => write[0] === 'remove' && write[1] === REVIEWABLE));
+});
+
+test('a modified or deleted signal definition cannot authenticate even an otherwise valid title', async () => {
+  for (const options of [
+    { tamperedSignal: true },
+    { contentError: 404 },
+    { base: { ref: 'release-1.0', sha: '1'.repeat(40) },
+      contentByRef: { [HEAD]: 'old-blob', ['1'.repeat(40)]: 'old-blob', ['0'.repeat(40)]: 'old-blob' } },
+  ]) {
+    const f = fixture({ ...options, labels: [READY], action: 'labeled', eventLabel: READY });
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+    assert.equal(f.comments.length, 0);
+  }
+});
+
+test('un-rebased PRs that did not modify the signal workflow still confirm labels', async () => {
+  const mergeBaseSha = 'd'.repeat(40);
+  for (const blob of [404, 'older-default-blob']) {
+    const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY, mergeBaseSha,
+      contentByRef: { [HEAD]: blob, [mergeBaseSha]: blob } });
+    assert.deepEqual(await f.run(), [READY]);
+    assert.equal(f.comments[0].body, marker(HEAD));
+  }
+});
+
+test('triage reviewers record review-in-progress head while ready-to-merge still needs write permission', async () => {
+  const f = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS,
+    eventHead: OLD, permission: 'triage' });
+  assert.deepEqual(await f.run(), [REVIEWABLE]);
+  assert.ok(f.writes.some(write => write[0] === 'comment' && write[1] === progressMarker(OLD)));
+});
+
+test('label confirmation tolerates small PR updated_at drift without accepting stale runs', async () => {
+  const ok = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T01:00:02Z' });
+  assert.deepEqual(await ok.run(), [READY]);
+  assert.equal(ok.comments[0].body, marker(HEAD));
+  const stale = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T00:59:59Z' });
+  assert.deepEqual(await stale.run(), [MAINTAINER]);
+  assert.equal(stale.comments.length, 0);
+});
+
+test('fork workflow_run collection resolves open, pushed, closed and reviewed PRs without trusting search for labels', async () => {
+  const forkLabel = fixture({ eventName: 'workflow_run', pullsByHead: {
+    'contrib:fix': [
+      { number: 10, state: 'closed', head: { sha: 'c'.repeat(40) } },
+      { number: 20, state: 'open', head: { sha: HEAD } },
+    ],
+  }, payload: { pull_request: undefined, workflow_run: {
+    name: 'PR label signal', event: 'pull_request', path: '.github/workflows/pr-label-signal.yml',
+    head_sha: OLD, head_branch: 'fix', head_repository: { owner: { login: 'contrib' } },
+    pull_requests: [],
+  } } });
+  assert.deepEqual(await collect(forkLabel), [20]);
+
+  const forkClosed = fixture({ eventName: 'workflow_run', pullsByHead: {
+    'contrib:done': [{ number: 30, state: 'closed', head: { sha: HEAD } }],
+  }, payload: { pull_request: undefined, workflow_run: {
+    name: 'PR activity signal', event: 'pull_request',
+    head_sha: HEAD, head_branch: 'done', head_repository: { full_name: 'contrib/brpc' },
+    pull_requests: [],
+  } } });
+  assert.deepEqual(await collect(forkClosed), [30]);
+
+  const forkReview = fixture({ eventName: 'workflow_run', openPrs: [
+    { number: 40, state: 'open', head: { sha: HEAD } },
+    { number: 41, state: 'open', head: { sha: OLD } },
+  ], payload: { pull_request: undefined, workflow_run: {
+    name: 'PR activity signal', event: 'pull_request_review',
+    head_sha: HEAD, head_branch: 'fix', head_repository: { owner: { login: 'apache' } },
+    pull_requests: [],
+  } } });
+  assert.deepEqual(await collect(forkReview), [40]);
+
+  const searchActivity = fixture({ eventName: 'workflow_run', searchItems: [{ number: 50 }],
+    payload: { pull_request: undefined, workflow_run: {
+      name: 'PR activity signal', event: 'pull_request_review',
+      head_sha: OLD, pull_requests: [],
+    } } });
+  assert.deepEqual(await collect(searchActivity), [50]);
+
+  const searchLabel = fixture({ eventName: 'workflow_run', searchItems: [{ number: 50 }],
+    payload: { pull_request: undefined, workflow_run: {
+      name: 'PR label signal', event: 'pull_request', path: '.github/workflows/pr-label-signal.yml',
+      head_sha: OLD, pull_requests: [],
+    } } });
+  assert.deepEqual(await collect(searchLabel), []);
+
+  const skipped = fixture({ eventName: 'workflow_run', payload: { pull_request: undefined,
+    workflow_run: { name: 'PR label signal', event: 'pull_request', conclusion: 'skipped',
+      path: '.github/workflows/pr-label-signal.yml', head_sha: HEAD,
+      pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }] } } });
+  assert.deepEqual(await collect(skipped), []);
+});
+
+test('dismissed-only reviews on a superseded head requeue and deleted PR authors do not crash', async () => {
+  const f = fixture({ labels: [PROGRESS], eventName: 'schedule', author: null,
+    comments: [botRecord(progressMarker(OLD)),
+      { user: null, body: 'Orphaned comment', created_at: '2026-11-28T04:00:00Z' }],
+    reviews: [review('DISMISSED')] });
+  assert.deepEqual(await f.run(), [REVIEWABLE]);
+});
+
+test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
+  const f = fixture({ labels: [PROGRESS], comments: [botRecord(progressMarker(OLD))] });
+  f.context.payload.workflow_run.name = 'PR activity signal';
+  f.context.payload.workflow_run.display_title = `PR label #1 ${PROGRESS} sha=${HEAD} at=2026-11-28T01:00:00Z`;
+  assert.deepEqual(await f.run(), [REVIEWABLE]);
+  assert.ok(!f.writes.some(write => write[0] === 'comment'));
 });

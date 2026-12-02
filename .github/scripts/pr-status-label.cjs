@@ -17,16 +17,27 @@
 
 // Deterministic PR handoffs. All decisions use GitHub API facts, never prose
 // interpretation, PR code, workflow artifacts, or a personal credential.
-const STATUS = [
-  'status/ready-for-review', 'status/review-in-progress',
-  'status/awaiting-author', 'status/awaiting-maintainer',
-  'status/ready-to-merge', 'status/blocked',
-];
-const READY = 'status/ready-to-merge';
-const TRACKER = /^<!-- pr-status-label:ready-to-merge sha=([0-9a-f]{40}) -->$/;
-const WARNING = '<!-- pr-status-label -->';
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { createHash } = require('node:crypto');
+
+const BOT = 'github-actions[bot]';
+const LABEL_WORKFLOW = '.github/workflows/pr-label-signal.yml';
+const LABEL_SIGNAL = /^PR label #(\d+) (status\/(?:ready-to-merge|review-in-progress)) sha=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/;
+const REVIEWABLE = 'status/ready-for-review';
 const PROGRESS = 'status/review-in-progress';
+const AUTHOR = 'status/awaiting-author';
+const MAINTAINER = 'status/awaiting-maintainer';
+const READY = 'status/ready-to-merge';
+const BLOCKED = 'status/blocked';
+const STATUS = [REVIEWABLE, PROGRESS, AUTHOR, MAINTAINER, READY, BLOCKED];
+const TRACKER = /^<!-- pr-status-label:ready-to-merge sha=([0-9a-f]{40})(?: label=(\d+))? -->$/;
 const PROGRESS_RECORD = /^<!-- pr-status-label:review-in-progress sha=([0-9a-f]{40}) label=(\d+) -->$/;
+const WARNING = '<!-- pr-status-label -->';
+const SIGNAL_EVENTS = ['pull_request', 'pull_request_review', 'pull_request_review_comment'];
+const REVIEW_STATES = ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
+const FORMAL_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
+
 const statusOf = pr => pr.labels.map(label => label.name)
   .filter(name => STATUS.includes(name)).sort();
 const active = pr => pr.state === 'open' && !pr.draft;
@@ -35,28 +46,70 @@ const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
+function reviewOfThread(reply, byId) {
+  if (!reply.in_reply_to_id) return null;
+  const visited = new Set([reply.id]);
+  let root = reply;
+  while (root.in_reply_to_id) {
+    if (visited.has(root.in_reply_to_id)) return null;
+    visited.add(root.in_reply_to_id);
+    root = byId.get(root.in_reply_to_id);
+    if (!root) return null;
+  }
+  return root.pull_request_review_id;
+}
+
+async function resolveWorkflowRunPrs({ github, context }) {
+  const { owner, repo } = context.repo;
+  const event = context.payload;
+  const run = event.workflow_run;
+  // Relay code and titles can be changed by a fork. Only GitHub-owned run
+  // associations select PRs; the receiver reconciles API history, not a title.
+  if (run.conclusion === 'skipped'
+      && ['PR label signal', 'PR activity signal'].includes(run.name)) return [];
+  if (!SIGNAL_EVENTS.includes(run.event)) return [];
+  if (run.name === 'PR label signal'
+      && (run.event !== 'pull_request' || run.path !== LABEL_WORKFLOW)) return [];
+  const sameRepo = pr => pr.base?.repo?.full_name
+    ? pr.base.repo.full_name === `${owner}/${repo}`
+    : pr.base?.repo?.id && pr.base.repo.id === event.repository?.id;
+  let prs = run.pull_requests?.length ? run.pull_requests.filter(sameRepo) : [];
+  if (!prs.length && run.head_sha) {
+    prs = (await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+      owner, repo, commit_sha: run.head_sha, per_page: 100,
+    })).filter(sameRepo);
+  }
+  const headOwner = run.head_repository?.owner?.login
+    || run.head_repository?.full_name?.split('/')[0];
+  if (!prs.length && headOwner && run.head_branch) {
+    prs = (await github.paginate(github.rest.pulls.list, {
+      owner, repo, state: 'all', head: `${headOwner}:${run.head_branch}`, per_page: 100,
+    })).filter(pr => pr.head?.sha === run.head_sha || pr.state === 'open');
+  }
+  if (!prs.length && run.head_sha) {
+    prs = (await github.paginate(github.rest.pulls.list, {
+      owner, repo, state: 'open', per_page: 100,
+    })).filter(pr => pr.head?.sha === run.head_sha);
+  }
+  if (!prs.length && run.head_sha && run.name !== 'PR label signal'
+      && github.rest.search?.issuesAndPullRequests) {
+    const { data } = await github.rest.search.issuesAndPullRequests({
+      q: `repo:${owner}/${repo} is:pr ${run.head_sha}`, per_page: 20,
+    });
+    prs = data.items || [];
+  }
+  return [...new Set(prs.map(pr => pr.number))];
+}
+
 async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   const event = context.payload;
   if (context.eventName === 'issue_comment') {
     return event.issue.pull_request ? [event.issue.number] : [];
   }
-  if (event.pull_request) return [event.pull_request.number];
-  const { owner, repo } = context.repo;
   if (context.eventName === 'workflow_run') {
-    const run = event.workflow_run;
-    // Relay code and titles can be changed by a fork. Only GitHub-owned run
-    // associations select PRs; the receiver reconciles API history, not a title.
-    if (run.name === 'PR review signal'
-        && !['pull_request_review', 'pull_request_review_comment'].includes(run.event)) return [];
-    const prs = run.pull_requests?.length ? run.pull_requests
-      : await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
-        owner, repo, commit_sha: run.head_sha, per_page: 100,
-      });
-    return [...new Set(prs.filter(pr => pr.base?.repo?.full_name
-      ? pr.base.repo.full_name === `${owner}/${repo}`
-      : pr.base?.repo?.id && pr.base.repo.id === event.repository?.id)
-      .map(pr => pr.number))];
+    return resolveWorkflowRunPrs({ github, context });
   }
+  if (event.pull_request) return [event.pull_request.number];
   const requested = event.inputs?.pr_number;
   if (requested) {
     const number = numberOf(requested);
@@ -67,6 +120,7 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   if (!Number.isSafeInteger(days) || days <= 0) {
     throw new Error('PR_WORKFLOW_IDLE_DAYS must be a positive integer');
   }
+  const { owner, repo } = context.repo;
   const cutoff = now - days * 86400000;
   const prs = await github.paginate(github.rest.pulls.list,
     { owner, repo, state: 'open', per_page: 100 });
@@ -82,30 +136,146 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   return [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, 20);
 }
 
-async function sync({ github, context, core, number, now = Date.now() }) {
-  if (!numberOf(number)) throw new Error('Invalid PR number');
-  const { owner, repo } = context.repo;
-  const args = { owner, repo, issue_number: number };
-  const event = context.payload;
-  const permissions = new Map();
-  const canDecide = async username => {
+function createPermissionChecker(github, owner, repo) {
+  const cache = new Map();
+  return async username => {
     if (!username) return false;
-    if (permissions.has(username)) return permissions.get(username);
+    if (cache.has(username)) return cache.get(username);
     try {
       const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
         owner, repo, username,
       });
       const allowed = ['write', 'maintain', 'admin'].includes(data.permission);
-      permissions.set(username, allowed);
+      cache.set(username, allowed);
       return allowed;
     } catch (error) {
       if (error.status === 404) {
-        permissions.set(username, false);
+        cache.set(username, false);
         return false;
       }
       throw error;
     }
   };
+}
+
+// Label snapshots may be consumed only if GitHub executed this trusted
+// default-branch signal definition. Either the triggering head already carries
+// the exact blob, or the PR did not alter the workflow relative to its merge
+// base with a base branch carrying it. No PR code or artifact is executed.
+async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBranch }) {
+  const blobSha = async ref => {
+    try {
+      const { data } = await github.rest.repos.getContent({ owner, repo,
+        path: LABEL_WORKFLOW, ref });
+      return data.type === 'file' ? data.sha : undefined;
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      return null;
+    }
+  };
+  const content = readFileSync(join(__dirname, '../workflows/pr-label-signal.yml'));
+  const expected = createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+  const headBlob = await blobSha(run.head_sha);
+  if (headBlob === expected) return true;
+  if (headBlob === undefined) return false;
+  const baseRef = pr.base?.ref || defaultBranch;
+  if (!baseRef) return false;
+  if ((!defaultBranch || baseRef !== defaultBranch)
+      && await blobSha(pr.base?.sha || baseRef) !== expected) return false;
+  let mergeBase;
+  try {
+    const { data } = await github.rest.repos.compareCommitsWithBasehead({
+      owner, repo, basehead: `${baseRef}...${run.head_sha}`, per_page: 1,
+    });
+    mergeBase = data.merge_base_commit?.sha;
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    return false;
+  }
+  return Boolean(mergeBase) && (await blobSha(mergeBase)) === headBlob;
+}
+
+// Read conditions without writing labels: review classification and merge
+// constraints must produce one decision, with unanswered feedback first.
+async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
+  const { repository: { pullRequest: merge } } = await github.graphql(`
+    query($owner:String!, $repo:String!, $number:Int!) {
+      repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+        headRefOid reviewDecision mergeStateStatus
+        baseRef { name branchProtectionRule { requiresStrictStatusChecks } }
+        potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
+      } }
+    }`, { owner, repo, number });
+  if (merge.headRefOid !== headSha) return null;
+  // GitHub evaluates test-merge checks when that commit has any statuses;
+  // otherwise the head is the source of required checks.
+  const checkSha = merge.potentialMergeCommit?.statusCheckRollup?.contexts?.totalCount > 0
+    ? merge.potentialMergeCommit.oid : headSha;
+  let cursor = null;
+  let notPassing = false;
+  do {
+    const data = await github.graphql(`
+      query($owner:String!, $repo:String!, $number:Int!, $sha:GitObjectID!, $cursor:String) {
+        repository(owner:$owner,name:$repo) { object(oid:$sha) { ... on Commit {
+          statusCheckRollup { contexts(first:100,after:$cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun { isRequired(pullRequestNumber:$number) status conclusion }
+              ... on StatusContext { isRequired(pullRequestNumber:$number) state }
+            }
+          } }
+        } } }
+      }`, { owner, repo, number, sha: checkSha, cursor });
+    if (!data.repository.object) return false;
+    const checks = data.repository.object.statusCheckRollup?.contexts;
+    notPassing ||= checks?.nodes.some(check => check.isRequired &&
+      (check.status ? check.status !== 'COMPLETED'
+        || !['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion)
+        : check.state !== 'SUCCESS'));
+    cursor = checks?.pageInfo.hasNextPage ? checks.pageInfo.endCursor : null;
+  } while (cursor);
+  let behindRequired = false;
+  if (merge.mergeStateStatus === 'BEHIND') {
+    behindRequired = merge.baseRef?.branchProtectionRule?.requiresStrictStatusChecks === true;
+    if (!behindRequired && merge.baseRef) {
+      const rules = await github.paginate(github.rest.repos.getBranchRules,
+        { owner, repo, branch: merge.baseRef.name, per_page: 100 });
+      behindRequired = rules.some(rule => rule.type === 'required_status_checks'
+        && rule.parameters?.strict_required_status_checks_policy === true);
+    }
+  }
+  return !(behindRequired || notPassing
+    || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
+    || ['BLOCKED', 'DIRTY'].includes(merge.mergeStateStatus));
+}
+
+function decideNextStatus({
+  state, superseded, needsMaintainer, fresh, activeCurrentReviews,
+  unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
+}) {
+  if (state && !superseded && !needsMaintainer && !fresh.length
+      && !approvalWithdrawal && !dismissalWithdrawal
+      && !(state === AUTHOR && replyNeedsVerification)) return null;
+  if (unanswered) return AUTHOR;
+  if (superseded) return activeCurrentReviews.length ? MAINTAINER : REVIEWABLE;
+  if (state === READY) {
+    return needsMaintainer || fresh.some(review => ['COMMENTED', 'CHANGES_REQUESTED'].includes(review.state))
+      ? MAINTAINER : null;
+  }
+  if (state === AUTHOR) {
+    return replyNeedsVerification || approvalWithdrawal || dismissalWithdrawal
+      ? MAINTAINER : null;
+  }
+  if (activeCurrentReviews.length) return MAINTAINER;
+  return !state ? REVIEWABLE : null;
+}
+
+async function sync({ github, context, core, number, now = Date.now() }) {
+  if (!numberOf(number)) throw new Error('Invalid PR number');
+  const { owner, repo } = context.repo;
+  const args = { owner, repo, issue_number: number };
+  const event = context.payload;
+  const canDecide = createPermissionChecker(github, owner, repo);
   const readPr = async () => (await github.rest.pulls.get({
     owner, repo, pull_number: number,
   })).data;
@@ -117,28 +287,21 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   const latestLabel = async name => (await timeline()).filter(item =>
     item.event === 'labeled' && item.label?.name === name).sort((a, b) =>
     (b.created_at || '').localeCompare(a.created_at || '') || b.id - a.id)[0];
-  const progressRecords = async () => (await comments()).filter(comment =>
-    comment.user?.login === 'github-actions[bot]' && PROGRESS_RECORD.test(comment.body.trim()));
-  const dropProgress = async () => {
-    for (const comment of await progressRecords()) {
+  const markerComments = async pattern => (await comments()).filter(comment =>
+    comment.user?.login === BOT && pattern.test(comment.body.trim()));
+  const deleteMarkers = async pattern => {
+    for (const comment of await markerComments(pattern)) {
       await github.rest.issues.deleteComment({ owner, repo, comment_id: comment.id });
     }
   };
-  const trackers = async () => (await comments()).filter(comment =>
-    comment.user?.login === 'github-actions[bot]' && TRACKER.test(comment.body.trim()));
-  const dropTracker = async () => {
-    for (const comment of await trackers()) {
-      await github.rest.issues.deleteComment({ owner, repo, comment_id: comment.id });
-    }
-  };
-  const recordTracker = async sha => {
+  const upsertMarker = async (pattern, kind, sha, labelId) => {
     if (!/^[0-9a-f]{40}$/.test(sha || '')) throw new Error('Invalid head SHA');
-    const existing = await trackers();
-    const body = `<!-- pr-status-label:ready-to-merge sha=${sha} -->`;
-    if (existing[0]?.body.trim() === body) return;
+    if (!numberOf(labelId)) throw new Error('Invalid label event ID');
+    const existing = await markerComments(pattern);
+    const body = `<!-- pr-status-label:${kind} sha=${sha} label=${labelId} -->`;
+    if (existing.length === 1 && existing[0].body.trim() === body) return;
     if (existing.length) {
-      await github.rest.issues.updateComment({ owner, repo,
-        comment_id: existing[0].id, body });
+      await github.rest.issues.updateComment({ owner, repo, comment_id: existing[0].id, body });
     } else {
       await github.rest.issues.createComment({ ...args, body });
     }
@@ -153,6 +316,7 @@ async function sync({ github, context, core, number, now = Date.now() }) {
       if (error.status !== 404) throw error;
     }
   };
+
   const pr = await readPr();
   if (!active(pr)) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -160,148 +324,109 @@ async function sync({ github, context, core, number, now = Date.now() }) {
       if (active(latest)) return;
       const labels = statusOf(latest);
       if (!labels.length) {
-        await dropTracker();
-        await dropProgress();
+        await deleteMarkers(TRACKER);
+        await deleteMarkers(PROGRESS_RECORD);
         return;
       }
       for (const name of labels) await remove(name);
     }
     return;
   }
-  // Record exact event heads even during two-step label swaps. Ignore queued
-  // label applications superseded by another application on the same head.
+
+  const run = context.eventName === 'workflow_run' ? event.workflow_run : null;
+  let verifiedDefinition;
   const latestApplication = async name => {
-    if (context.eventName !== 'pull_request_target' || event.action !== 'labeled'
-        || event.label?.name !== name || event.pull_request.head.sha !== pr.head.sha
-        || !statusOf(pr).includes(name)) return null;
+    if (run?.name !== 'PR label signal' || run.event !== 'pull_request'
+        || run.path !== LABEL_WORKFLOW || !statusOf(pr).includes(name)) return null;
+    const snapshot = LABEL_SIGNAL.exec(run.display_title || '');
+    if (!snapshot || Number(snapshot[1]) !== number || snapshot[2] !== name
+        || snapshot[3] !== run.head_sha
+        || !(await collect({ github, context })).includes(number)) return null;
+    if (verifiedDefinition === undefined) {
+      verifiedDefinition = await verifySignalDefinition({
+        github, owner, repo, pr, run, defaultBranch: event.repository?.default_branch,
+      });
+    }
+    if (!verifiedDefinition) return null;
     const label = await latestLabel(name);
-    return label && label.actor?.login === event.sender?.login
-      && label.created_at <= event.pull_request.updated_at ? label : null;
+    const lag = Date.parse(snapshot[4]) - Date.parse(label?.created_at);
+    if (!label?.actor?.login || label.actor.login !== run.actor?.login
+        || !(lag >= 0 && lag <= 5000)
+        || (name === READY && !await canDecide(label.actor.login))) return null;
+    return { label, sha: snapshot[3] };
   };
-  const readyApplication = await latestApplication(READY);
-  const authorizedReady = readyApplication && await canDecide(event.sender?.login);
-  if (authorizedReady && unchanged(pr, await readPr())) await recordTracker(pr.head.sha);
-  const accepted = await latestApplication(PROGRESS);
-  if (accepted && unchanged(pr, await readPr())) {
-    await dropProgress();
-    await github.rest.issues.createComment({ ...args,
-      body: `<!-- pr-status-label:review-in-progress sha=${pr.head.sha} label=${accepted.id} -->` });
+  for (const [name, pattern, kind] of [
+    [READY, TRACKER, 'ready-to-merge'],
+    [PROGRESS, PROGRESS_RECORD, 'review-in-progress'],
+  ]) {
+    const applied = await latestApplication(name);
+    if (applied && unchanged(pr, await readPr())) {
+      await upsertMarker(pattern, kind, applied.sha, applied.label.id);
+    }
   }
+
   const current = statusOf(pr);
   if (current.length > 1) {
     if (!unchanged(pr, await readPr())) return;
-    if (!(await comments()).some(comment => comment.user?.login === 'github-actions[bot]'
-      && comment.body.startsWith(WARNING))) {
+    if (!(await comments()).some(comment => comment.user?.login === BOT
+        && comment.body.startsWith(WARNING))) {
       await github.rest.issues.createComment({ ...args, body: `${WARNING}\n`
         + 'Multiple workflow states are set. A maintainer should retain the one '
         + `pending action: ${current.join(', ')}.` });
     }
     return;
   }
+
   const state = current[0];
-  if (context.eventName === 'pull_request_target' && event.action === 'synchronize'
-      && event.pull_request.head.sha !== pr.head.sha) return;
+  if (state === BLOCKED) return; // Only its owner can interpret the unblock condition.
   const setStatus = async next => {
     if (state === next || !unchanged(pr, await readPr())) return;
     for (const name of current) await remove(name);
-    if (state === READY) await dropTracker();
-    if (state === PROGRESS) await dropProgress();
+    if (state === READY) await deleteMarkers(TRACKER);
+    if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
     const latest = await readPr();
     if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return;
     await github.rest.issues.addLabels({ ...args, labels: [next] });
     const landed = await readPr();
-    if (!active(landed)) await remove(next);
+    if (!active(landed) || landed.head.sha !== pr.head.sha
+        || statusOf(landed).some(name => name !== next)) {
+      await remove(next);
+      return;
+    }
+    if (!statusOf(landed).includes(next)) return;
     core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
   };
 
-  const checkReadiness = async () => {
-    // Only the server's merge requirements can invalidate a manually granted
-    // readiness state. A passing optional review/check never grants readiness.
-    let cursor = null;
-    do {
-      const data = await github.graphql(`query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
-        repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-          headRefOid reviewDecision mergeStateStatus
-          baseRef { name branchProtectionRule { requiresStrictStatusChecks } }
-          commits(last:1) { nodes { commit { statusCheckRollup {
-            contexts(first:100,after:$cursor) {
-              pageInfo { hasNextPage endCursor }
-              nodes {
-                ... on CheckRun { isRequired(pullRequestNumber:$number) status conclusion }
-                ... on StatusContext { isRequired(pullRequestNumber:$number) state }
-              }
-            }
-          } } } }
-        } }
-      }`, { owner, repo, number, cursor });
-      const merge = data.repository.pullRequest;
-      if (merge.headRefOid !== pr.head.sha) return;
-      const checks = merge.commits?.nodes[0]?.commit.statusCheckRollup?.contexts;
-      const notPassing = checks?.nodes.some(check => check.isRequired &&
-        (check.status ? check.status !== 'COMPLETED'
-          || !['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion)
-          : check.state !== 'SUCCESS'));
-      let behindRequired = false;
-      if (merge.mergeStateStatus === 'BEHIND') {
-        behindRequired = merge.baseRef?.branchProtectionRule?.requiresStrictStatusChecks === true;
-        if (!behindRequired && merge.baseRef) {
-          const rules = await github.paginate(github.rest.repos.getBranchRules,
-            { owner, repo, branch: merge.baseRef.name, per_page: 100 });
-          behindRequired = rules.some(rule => rule.type === 'required_status_checks'
-            && rule.parameters?.strict_required_status_checks_policy === true);
-        }
-      }
-      if (behindRequired || notPassing
-          || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
-          || ['BLOCKED', 'DIRTY'].includes(merge.mergeStateStatus)) {
-        await setStatus('status/awaiting-maintainer');
-        return;
-      }
-      cursor = checks?.pageInfo.hasNextPage ? checks.pageInfo.endCursor : null;
-    } while (cursor);
-  };
-
-  // A delayed unlabeled event must not delete a newer readiness record.
-  if (context.eventName === 'pull_request_target' && event.action === 'unlabeled'
-      && event.label?.name === READY && state !== READY) await dropTracker();
-  if (state === 'status/blocked') return; // Only its owner can interpret the unblock condition.
   const handoff = await latestLabel(state);
-  const boundary = handoff?.created_at || '';
+  let boundary = handoff?.created_at || '';
+  let superseded = false;
+  let needsMaintainer = false;
   if (state === READY) {
-    if (readyApplication && !authorizedReady) {
-      await setStatus('status/awaiting-maintainer');
-      return;
+    const records = await markerComments(TRACKER);
+    const matching = records.find(comment => Number(TRACKER.exec(comment.body.trim())[2]) === handoff?.id);
+    const authorized = Boolean(handoff?.actor?.login === BOT && matching)
+      || await canDecide(handoff?.actor?.login);
+    superseded = !!matching && TRACKER.exec(matching.body.trim())[1] !== pr.head.sha;
+    const pending = !matching && authorized && now - Date.parse(boundary) < 10 * 60 * 1000;
+    needsMaintainer = !authorized || !matching && !pending;
+    if (!superseded && !needsMaintainer) {
+      const passing = await checkMergeReadiness({
+        github, owner, repo, number, headSha: pr.head.sha,
+      });
+      if (passing === null) return;
+      needsMaintainer = !passing;
     }
-    const records = await trackers();
-    if (!records.some(comment => TRACKER.exec(comment.body.trim())[1] === pr.head.sha)) {
-      // Allow the authorized labeled job to record its exact event head when a
-      // label swap's other job wins the queue. Never invent that accepted head
-      // from the current head or from commit creation timestamps.
-      const pending = !records.length && handoff && await canDecide(handoff.actor?.login)
-        && now - Date.parse(boundary) < 10 * 60 * 1000;
-      if (pending && !(context.eventName === 'pull_request_target'
-          && event.action === 'synchronize')) {
-        await checkReadiness();
-        return;
-      }
-      await setStatus(records.length ? 'status/ready-for-review' : 'status/awaiting-maintainer');
-      return;
-    }
-    await checkReadiness();
-    if (!unchanged(pr, await readPr())) return;
-  }
-  if (state === PROGRESS) {
-    const records = await progressRecords();
-    if (records.some(comment => {
+  } else if (state === PROGRESS) {
+    superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
       const [, sha, id] = PROGRESS_RECORD.exec(comment.body.trim());
       return Number(id) === handoff?.id && sha !== pr.head.sha;
-    })) {
-      await setStatus('status/ready-for-review');
-      return;
-    }
+    });
   }
+  // Classify existing reviews on the new head before applying a new queue
+  // label; otherwise that label's timestamp would hide a completed review.
+  if (superseded) boundary = '';
 
   // Every notification is only a wake-up. Durable API timestamps, bounded by
   // the current handoff, prevent replay and let scheduled scans recover work.
@@ -309,49 +434,50 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   const allReviews = await github.paginate(github.rest.pulls.listReviews,
     { owner, repo, pull_number: number, per_page: 100 });
   const reviews = allReviews.filter(review =>
-    review.user?.login !== pr.user.login && review.submitted_at
-    && ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state))
+    review.user?.login && review.user.login !== pr.user?.login && review.submitted_at
+    && REVIEW_STATES.includes(review.state))
     .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at) || a.id - b.id);
-  const currentReviews = reviews.filter(review => review.commit_id === pr.head.sha);
+  const activeCurrentReviews = reviews.filter(review =>
+    review.commit_id === pr.head.sha && review.state !== 'DISMISSED');
   // Without a recorded handoff, do not reinterpret historical reviews over an
   // explicit state. Unlabeled PRs can still be classified from current facts.
-  if (state && !handoff) return;
-  const fresh = currentReviews.filter(review => review.state !== 'DISMISSED'
-    && review.submitted_at > boundary);
+  if (state && !handoff && !needsMaintainer) return;
+  const fresh = activeCurrentReviews.filter(review => review.submitted_at > boundary);
   const opinions = new Map();
   for (const review of reviews) {
-    if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
-      opinions.set(review.user.login, review);
-    }
+    if (FORMAL_STATES.includes(review.state)) opinions.set(review.user.login, review);
   }
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (state !== 'status/awaiting-author' && review.commit_id !== pr.head.sha) continue;
-    if (state === READY && review.submitted_at <= boundary) continue;
+    if (state !== AUTHOR && review.commit_id !== pr.head.sha) continue;
+    if (state === READY && !superseded && review.submitted_at <= boundary) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
+
   let allAuthorReplies = [];
-  if (state === 'status/awaiting-author' || requests.length) {
+  if (state === AUTHOR || requests.length) {
     const threadReplies = await github.paginate(github.rest.pulls.listReviewComments,
       { owner, repo, pull_number: number, per_page: 100 });
+    const byId = new Map(threadReplies.map(reply => [reply.id, reply]));
     // Review bodies authored by the PR author are responses, not independent
     // review completions. Empty self-annotations cannot advance the workflow.
-    allAuthorReplies = [...await comments(), ...threadReplies,
+    allAuthorReplies = [...await comments(),
+      ...threadReplies.map(reply => ({ ...reply, thread: true, reviewId: reviewOfThread(reply, byId) })),
       ...allReviews.filter(review => review.state === 'COMMENTED').map(review =>
         ({ ...review, created_at: review.submitted_at }))].filter(reply =>
-      reply.user?.login === pr.user.login && reply.body?.trim()
+      reply.user?.login && reply.user.login === pr.user?.login && reply.body?.trim()
       && !reply.body.trim().startsWith('/') && reply.created_at);
   }
-  const authorReplies = allAuthorReplies.filter(reply => reply.created_at > boundary);
+  const replyNeedsVerification = allAuthorReplies.some(reply => reply.created_at > boundary);
   const unanswered = requests.some(review => !allAuthorReplies.some(reply =>
     reply.created_at > review.submitted_at
-    && (state !== 'status/awaiting-author' || reply.created_at > boundary)));
+    && (reply.thread ? reply.reviewId === review.id : requests.length === 1)
+    && (state !== AUTHOR || reply.created_at > boundary)));
+
   const priorOpinion = username => reviews.filter(review => review.user.login === username
-    && ['APPROVED', 'CHANGES_REQUESTED'].includes(review.state)
-    && review.submitted_at <= boundary).at(-1);
-  const automatedAuthorHandoff = state === 'status/awaiting-author'
-    && handoff?.actor?.login === 'github-actions[bot]';
+    && FORMAL_STATES.includes(review.state) && review.submitted_at <= boundary).at(-1);
+  const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
     for (const review of fresh) {
@@ -367,32 +493,18 @@ async function sync({ github, context, core, number, now = Date.now() }) {
     const dismissed = reviews.find(review => review.id === item.dismissed_review.review_id);
     // REST preserves the dismissed review's original submission time. An
     // unrelated approval dismissal cannot withdraw the active blocking request.
-    if (!dismissed || dismissed.submitted_at > boundary) continue;
-    const previous = reviews.filter(review => review.user.login === dismissed.user.login
-      && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)
-      && review.submitted_at <= boundary).at(-1);
-    if (previous?.id === dismissed.id && await canDecide(dismissed.user.login)) {
+    if (dismissed && dismissed.submitted_at <= boundary
+        && priorOpinion(dismissed.user.login)?.id === dismissed.id
+        && await canDecide(dismissed.user.login)) {
       dismissalWithdrawal = true;
     }
   }
-  const replyNeedsVerification = authorReplies.length > 0;
-  if (state && !fresh.length && !approvalWithdrawal && !dismissalWithdrawal
-      && !(state === 'status/awaiting-author' && replyNeedsVerification)) return;
-  if (unanswered) {
-    await setStatus('status/awaiting-author');
-  } else if (state === READY) {
-    if (fresh.some(review => ['COMMENTED', 'CHANGES_REQUESTED'].includes(review.state))) {
-      await setStatus('status/awaiting-maintainer');
-    }
-  } else if (state === 'status/awaiting-author') {
-    if (replyNeedsVerification || approvalWithdrawal || dismissalWithdrawal) {
-      await setStatus('status/awaiting-maintainer');
-    }
-  } else if (currentReviews.length) {
-    await setStatus('status/awaiting-maintainer');
-  } else if (!state) {
-    await setStatus('status/ready-for-review');
-  }
+
+  const next = decideNextStatus({
+    state, superseded, needsMaintainer, fresh, activeCurrentReviews,
+    unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
+  });
+  if (next) await setStatus(next);
 }
 
 module.exports = { collect, sync };
