@@ -94,10 +94,15 @@ function fixture(options = {}) {
       if (index >= 0) comments.splice(index, 1);
     },
   };
-  const pulls = { list() {}, listReviews() {}, listReviewComments() {}, async get() {
-    options.onRead?.(pr, ++reads);
-    return { data: structuredClone(pr) };
-  } };
+  const pulls = {
+    async list(params) {
+      return { data: params?.state === 'closed' ? (options.closedPrs || []) : (options.openPrs || []) };
+    },
+    listReviews() {}, listReviewComments() {}, async get() {
+      options.onRead?.(pr, ++reads);
+      return { data: structuredClone(pr) };
+    },
+  };
   const repos = { listPullRequestsAssociatedWithCommit() {}, getBranchRules() {},
     async compareCommitsWithBasehead() {
       if (options.compareError) throw Object.assign(new Error('Compare failed'), { status: options.compareError });
@@ -938,6 +943,96 @@ test('an approval on an older head cannot override a current-head changes reques
     review('COMMENTED', { id: 12, user: { login: 'other' }, submitted_at: '2026-11-28T04:00:00Z' }),
   ] });
   assert.deepEqual(await staying.run(), [AUTHOR]);
+});
+
+test('batch recovery scan includes recently closed PRs with stale workflow labels', async () => {
+  const f = fixture({ eventName: 'schedule', payload: { pull_request: undefined },
+    openPrs: [{ number: 10, updated_at: '2026-11-28T00:00:00Z', labels: [] }],
+    closedPrs: [
+      { number: 3, state: 'closed', labels: [{ name: READY }] },
+      { number: 4, state: 'closed', labels: [{ name: 'area/http' }] },
+    ] });
+  assert.deepEqual(await collect({ ...f, now: Date.parse('2026-11-29T00:00:00Z') }), [3, 10]);
+});
+
+test('unknown mergeability does not preserve ready-to-merge', async () => {
+  const f = fixture({ labels: [READY], merge: { mergeStateStatus: 'UNKNOWN' },
+    comments: [botRecord(marker(HEAD))] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('a reapplied label on the same head is not removed using a stale cached handoff', async () => {
+  const timeline = [labelEvent(PROGRESS, '01:00', { id: 1 })];
+  const f = fixture(signalOptions([review('COMMENTED')], { timeline, onRead(_pr, count) {
+    if (count === 2) timeline.push(labelEvent(PROGRESS, '02:30', { id: 2 }));
+  } }));
+  assert.deepEqual(await f.run(), [PROGRESS]);
+  assert.equal(f.writes.length, 0);
+});
+
+test('automatic handoffs recover activity that raced the label write without overriding manual handoffs', async () => {
+  const missedReview = fixture({ eventName: 'schedule', labels: [REVIEWABLE],
+    timeline: [labelEvent(REVIEWABLE, '03:00', { actor: { login: 'github-actions[bot]' } })],
+    reviews: [review('COMMENTED', { submitted_at: '2026-11-28T02:59:59Z' })] });
+  assert.deepEqual(await missedReview.run(), [MAINTAINER]);
+
+  const missedRequest = fixture({ eventName: 'schedule', labels: [MAINTAINER],
+    timeline: [labelEvent(MAINTAINER, '03:00', { actor: { login: 'github-actions[bot]' } })],
+    reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:59:59Z' })] });
+  assert.deepEqual(await missedRequest.run(), [AUTHOR]);
+
+  const missedReply = fixture({ eventName: 'schedule', labels: [AUTHOR],
+    timeline: [labelEvent(AUTHOR, '03:00', { actor: { login: 'github-actions[bot]' } })],
+    reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:00:00Z' })],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed before label write.',
+      created_at: '2026-11-28T02:59:59Z' }] });
+  assert.deepEqual(await missedReply.run(), [MAINTAINER]);
+
+  const manualCutoff = fixture({ eventName: 'schedule', labels: [AUTHOR],
+    timeline: [labelEvent(AUTHOR, '03:00', { actor: { login: 'maintainer' } })],
+    reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:00:00Z' })],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Old reply before manual send-back.',
+      created_at: '2026-11-28T02:30:00Z' }] });
+  assert.deepEqual(await manualCutoff.run(), [AUTHOR]);
+});
+
+test('a thread reply matches renewed changes requests added to the same thread before the reply', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+    review('CHANGES_REQUESTED', { id: 10, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('CHANGES_REQUESTED', { id: 20, submitted_at: '2026-11-28T04:00:00Z' }),
+  ], timeline: [labelEvent(AUTHOR, '04:05', { actor: { login: 'github-actions[bot]' } })],
+  threadReplies: [
+    { id: 101, pull_request_review_id: 10, user: { login: 'reviewer' }, body: 'First issue.',
+      created_at: '2026-11-28T02:00:00Z' },
+    { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Tried fixing.',
+      created_at: '2026-11-28T03:00:00Z' },
+    { id: 103, in_reply_to_id: 101, pull_request_review_id: 20, user: { login: 'reviewer' },
+      body: 'Still broken here.', created_at: '2026-11-28T04:00:00Z' },
+    { id: 104, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed properly now.',
+      created_at: '2026-11-28T05:00:00Z' },
+  ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('earlier responses to reviewer A survive a later request from reviewer B across automatic handoffs', async () => {
+  const reviews = [
+    review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T04:00:00Z' }),
+  ];
+  const comments = [{ id: 50, user: { login: 'author' }, body: 'Answered A.',
+    created_at: '2026-11-28T03:00:00Z' }];
+  const timeline = [labelEvent(AUTHOR, '04:05', { actor: { login: 'github-actions[bot]' } })];
+  const waitingForB = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews, comments, timeline });
+  assert.deepEqual(await waitingForB.run(), [AUTHOR]);
+
+  const answeredBoth = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews, comments, timeline,
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Please change B.',
+        created_at: '2026-11-28T04:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Answered B.',
+        created_at: '2026-11-28T05:00:00Z' },
+    ] });
+  assert.deepEqual(await answeredBoth.run(), [MAINTAINER]);
 });
 
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {

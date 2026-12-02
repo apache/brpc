@@ -46,17 +46,61 @@ const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
-function reviewOfThread(reply, byId) {
-  if (!reply.in_reply_to_id) return null;
-  const visited = new Set([reply.id]);
-  let root = reply;
-  while (root.in_reply_to_id) {
-    if (visited.has(root.in_reply_to_id)) return null;
-    visited.add(root.in_reply_to_id);
-    root = byId.get(root.in_reply_to_id);
-    if (!root) return null;
+function buildThreadReviewLookup(threadReplies, authorLogin) {
+  const byId = new Map(threadReplies.map(comment => [comment.id, comment]));
+  const rootIdOf = comment => {
+    const visited = new Set([comment.id]);
+    let root = comment;
+    while (root.in_reply_to_id) {
+      if (visited.has(root.in_reply_to_id)) return null;
+      visited.add(root.in_reply_to_id);
+      root = byId.get(root.in_reply_to_id);
+      if (!root) return null;
+    }
+    return root.id;
+  };
+  const byRoot = new Map();
+  for (const comment of threadReplies) {
+    const rootId = rootIdOf(comment);
+    if (!rootId) continue;
+    if (!byRoot.has(rootId)) byRoot.set(rootId, []);
+    byRoot.get(rootId).push(comment);
   }
-  return root.pull_request_review_id;
+  return reply => {
+    const ids = new Set();
+    if (!reply.in_reply_to_id) return ids;
+    const rootId = rootIdOf(reply);
+    if (!rootId) return ids;
+    for (const comment of byRoot.get(rootId) || []) {
+      if (!comment.pull_request_review_id) continue;
+      if (authorLogin && comment.user?.login === authorLogin) continue;
+      if (!comment.created_at || !reply.created_at || comment.created_at <= reply.created_at) {
+        ids.add(comment.pull_request_review_id);
+      }
+    }
+    return ids;
+  };
+}
+
+function hasUnansweredRequest(requests, allAuthorReplies, manualCutoff) {
+  const replies = allAuthorReplies
+    .filter(reply => !manualCutoff || reply.created_at > manualCutoff)
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || (a.id || 0) - (b.id || 0));
+  const answered = new Set();
+  for (const reply of replies) {
+    if (reply.thread) {
+      for (const review of requests) {
+        if (reply.created_at > review.submitted_at && reply.reviewIds.has(review.id)) {
+          answered.add(review.id);
+        }
+      }
+    } else {
+      const pending = requests.filter(review =>
+        review.submitted_at < reply.created_at && !answered.has(review.id));
+      if (pending.length === 1) answered.add(pending[0].id);
+    }
+  }
+  return requests.some(review => !answered.has(review.id));
 }
 
 function latestFormalOpinions(reviews, headSha) {
@@ -135,6 +179,14 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   const cutoff = now - days * 86400000;
   const prs = await github.paginate(github.rest.pulls.list,
     { owner, repo, state: 'open', per_page: 100 });
+  // Include a bounded sample of recently updated closed PRs that still carry
+  // workflow labels (e.g. conflicted PRs whose pull_request signal did not run).
+  const closedResp = await github.rest.pulls.list({
+    owner, repo, state: 'closed', sort: 'updated', direction: 'desc', per_page: 30,
+  });
+  const closed = (closedResp?.data || [])
+    .filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name)))
+    .map(pr => pr.number).sort((a, b) => a - b).slice(0, 5);
   // Keep enrolled PRs even when idle. Events and explicit requests above always
   // bypass this batch-only filter; an old PR can resume through new activity.
   const numbers = prs.filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name))
@@ -142,9 +194,13 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
     .map(pr => pr.number).sort((a, b) => a - b);
   // Bound batch work, rotating through unchanged PRs rather than letting the
   // same first page monopolize every scan. Events still synchronize their PR.
-  if (numbers.length <= 20) return numbers;
-  const start = (Math.floor(now / 1800000) * 20) % numbers.length;
-  return [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, 20);
+  const openBudget = 20 - closed.length;
+  let openBatch = numbers;
+  if (numbers.length > openBudget) {
+    const start = (Math.floor(now / 1800000) * openBudget) % numbers.length;
+    openBatch = [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, openBudget);
+  }
+  return [...new Set([...closed, ...openBatch])];
 }
 
 function createPermissionChecker(github, owner, repo) {
@@ -257,15 +313,19 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
   }
   return !(behindRequired || notPassing
     || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
-    || ['BLOCKED', 'DIRTY'].includes(merge.mergeStateStatus));
+    || ['BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus));
 }
 
 function decideNextStatus({
-  state, superseded, needsMaintainer, fresh, activeCurrentReviews,
+  state, automatedHandoff, superseded, needsMaintainer, fresh, activeCurrentReviews,
   unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
 }) {
+  const missedActivity = automatedHandoff && (
+    (state === REVIEWABLE && activeCurrentReviews.length > 0)
+    || (state === MAINTAINER && unanswered)
+  );
   if (state && !superseded && !needsMaintainer && !fresh.length
-      && !approvalWithdrawal && !dismissalWithdrawal
+      && !missedActivity && !approvalWithdrawal && !dismissalWithdrawal
       && !(state === AUTHOR && replyNeedsVerification)) return null;
   if (unanswered) return AUTHOR;
   if (superseded) return activeCurrentReviews.length ? MAINTAINER : REVIEWABLE;
@@ -293,9 +353,14 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   const comments = () => github.paginate(github.rest.issues.listComments,
     { ...args, per_page: 100 });
   let history;
-  const timeline = () => history ||= github.paginate(github.rest.issues.listEventsForTimeline,
-    { ...args, per_page: 100 });
-  const latestLabel = async name => (await timeline()).filter(item =>
+  const timeline = (fresh = false) => {
+    if (fresh || !history) {
+      history = github.paginate(github.rest.issues.listEventsForTimeline,
+        { ...args, per_page: 100 });
+    }
+    return history;
+  };
+  const latestLabel = async (name, fresh = false) => (await timeline(fresh)).filter(item =>
     item.event === 'labeled' && item.label?.name === name).sort((a, b) =>
     (b.created_at || '').localeCompare(a.created_at || '') || b.id - a.id)[0];
   const markerComments = async pattern => (await comments()).filter(comment =>
@@ -390,8 +455,10 @@ async function sync({ github, context, core, number, now = Date.now() }) {
 
   const state = current[0];
   if (state === BLOCKED) return; // Only its owner can interpret the unblock condition.
+  const handoff = await latestLabel(state);
   const setStatus = async next => {
     if (state === next || !unchanged(pr, await readPr())) return;
+    if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return;
     for (const name of current) await remove(name);
     if (state === READY) await deleteMarkers(TRACKER);
     if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
@@ -410,7 +477,6 @@ async function sync({ github, context, core, number, now = Date.now() }) {
     core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
   };
 
-  const handoff = await latestLabel(state);
   let boundary = handoff?.created_at || '';
   let superseded = false;
   let needsMaintainer = false;
@@ -467,25 +533,25 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   if (state === AUTHOR || requests.length) {
     const threadReplies = await github.paginate(github.rest.pulls.listReviewComments,
       { owner, repo, pull_number: number, per_page: 100 });
-    const byId = new Map(threadReplies.map(reply => [reply.id, reply]));
+    const reviewIdsOf = buildThreadReviewLookup(threadReplies, pr.user?.login);
     // Review bodies authored by the PR author are responses, not independent
     // review completions. Empty self-annotations cannot advance the workflow.
     allAuthorReplies = [...await comments(),
-      ...threadReplies.map(reply => ({ ...reply, thread: true, reviewId: reviewOfThread(reply, byId) })),
+      ...threadReplies.map(reply => ({ ...reply, thread: true, reviewIds: reviewIdsOf(reply) })),
       ...allReviews.filter(review => review.state === 'COMMENTED').map(review =>
         ({ ...review, created_at: review.submitted_at }))].filter(reply =>
       reply.user?.login && reply.user.login === pr.user?.login && reply.body?.trim()
       && !reply.body.trim().startsWith('/') && reply.created_at);
   }
-  const replyNeedsVerification = allAuthorReplies.some(reply => reply.created_at > boundary);
-  const unanswered = requests.some(review => !allAuthorReplies.some(reply =>
-    reply.created_at > review.submitted_at
-    && (reply.thread ? reply.reviewId === review.id : requests.length === 1)
-    && (state !== AUTHOR || reply.created_at > boundary)));
+  const automatedHandoff = handoff?.actor?.login === BOT;
+  const automatedAuthorHandoff = state === AUTHOR && automatedHandoff;
+  const manualCutoff = state === AUTHOR && !automatedAuthorHandoff ? boundary : '';
+  const unanswered = hasUnansweredRequest(requests, allAuthorReplies, manualCutoff);
+  const replyNeedsVerification = allAuthorReplies.some(reply => reply.created_at > boundary)
+    || (automatedAuthorHandoff && requests.length > 0 && !unanswered);
 
   const priorOpinions = latestFormalOpinions(
     reviews.filter(review => review.submitted_at <= boundary), pr.head.sha);
-  const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
     for (const review of fresh) {
@@ -509,7 +575,7 @@ async function sync({ github, context, core, number, now = Date.now() }) {
   }
 
   const next = decideNextStatus({
-    state, superseded, needsMaintainer, fresh, activeCurrentReviews,
+    state, automatedHandoff, superseded, needsMaintainer, fresh, activeCurrentReviews,
     unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
   });
   if (next) await setStatus(next);

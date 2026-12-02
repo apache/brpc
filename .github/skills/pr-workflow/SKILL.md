@@ -190,26 +190,32 @@ human judgment about which head is being reviewed; the Action does not guess.
   review alone does not revoke it.
 - New author conversation replies, review-thread replies and nonempty self-review
   bodies while awaiting author route to maintainer for verification. Replies
-  predating the active handoff do not answer it. Author self-reviews never count
+  predating an explicit manual handoff do not answer it; for automatic handoffs,
+  per-request responses (including replies that raced the automatic label write)
+  are preserved based on the requests outstanding when each reply was posted.
+  Author self-reviews never count
   as an independent review completion. Neither prose nor a push is acceptance.
-  A thread reply is associated with its original review through `in_reply_to_id`;
-  it cannot answer another reviewer's request. With several outstanding formal
-  requests, a general conversation reply does not automatically answer all of
-  them. Maintainers can evaluate general responses and hand off explicitly.
+  A thread reply matches reviews that contributed to that thread before the
+  reply through `in_reply_to_id`; it cannot answer another reviewer's request.
+  With several outstanding formal requests at the time of a general conversation
+  reply, that single comment does not automatically answer all of them.
+  Maintainers can evaluate general responses and hand off explicitly.
 - A withdrawal can return an automated author handoff to maintainer when it
   removes the corresponding trusted blocking opinion. Dismissing an unrelated
   approval does not clear feedback; manual author questions still need a reply.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND revokes readiness only when branch
-  protection or a ruleset requires an up-to-date branch. Optional failures do
+  protection or a ruleset requires an up-to-date branch; UNKNOWN mergeability
+  does not confirm readiness. Optional failures do
   not become blocking findings. Required checks use the test merge commit when
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
-- Every half hour, and on manual dispatch, a rotating batch of at most 20 open
-  PRs is checked for lifecycle cleanup, missing/conflicting states and stale
-  readiness and activity newer than the current handoff. This recovers missed
-  notifications without replaying older work over an explicit handoff.
+- Every half hour, and on manual dispatch, a rotating batch of at most 20 PRs
+  (including a bounded check of recently updated closed PRs that still carry
+  workflow labels) is checked for lifecycle cleanup, missing/conflicting states,
+  stale readiness and activity newer than the current handoff. This recovers
+  missed notifications without replaying older work over an explicit handoff.
   Unchanged PRs receive no comment. Batch scans skip PRs without workflow labels
   last updated over 90 days ago. Set the
   repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
