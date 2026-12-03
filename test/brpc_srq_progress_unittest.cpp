@@ -601,6 +601,78 @@ TEST_F(RdmaSrqProgressTest, socket_failure_callbacks_progress_independently) {
     }
 }
 
+TEST_F(RdmaSrqProgressTest, stop_drains_commands_while_a_qp_event_is_publishing) {
+    auto connection = _connections[0];
+    auto qp_error = connection->PrepareAsyncEvent(IBV_EVENT_QP_FATAL);
+    connection->Close();
+    ASSERT_TRUE(WaitFor([&] {
+        rdma::SrqConnection::PostLock lock(connection.get());
+        return connection->qp() == nullptr && rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+
+    // Leave a command holding a connection reference for Stop to collect.
+    auto drained = std::make_shared<butil::atomic<bool>>(false);
+    rdma::ScheduleSrqWorkerForTest(_worker, [drained, connection] {
+        drained->store(connection->worker_retired(), butil::memory_order_release);
+    }, false);
+
+    // The captured event has no QP left to affect, but its publication can
+    // overlap the final drain.
+    PublishPause pause;
+    butil::MPSCQueueEnqueueHookForTest().store(PausePublication, butil::memory_order_release);
+    std::thread producer([&, qp_error = std::move(qp_error)] {
+        g_publish_pause = &pause;
+        qp_error();
+        g_publish_pause = nullptr;
+    });
+    std::thread stopper;
+    butil::atomic<bool> stopped{false};
+    BUTIL_SCOPE_EXIT {
+        pause.resume.store(true, butil::memory_order_release);
+        if (producer.joinable()) {
+            producer.join();
+        }
+        if (stopper.joinable()) {
+            stopper.join();
+        }
+        butil::MPSCQueueEnqueueHookForTest().store(nullptr, butil::memory_order_release);
+    };
+    ASSERT_TRUE(WaitFor([&] { return pause.entered.load(butil::memory_order_acquire); }));
+    stopper = std::thread([&] {
+        rdma::StopSrqWorkerForTest(_worker);
+        stopped.store(true, butil::memory_order_release);
+    });
+    ASSERT_TRUE(WaitFor([&] { return stopped.load(butil::memory_order_acquire); }));
+    ASSERT_TRUE(drained->load(butil::memory_order_acquire));
+    pause.resume.store(true, butil::memory_order_release);
+    producer.join();
+    std::weak_ptr<rdma::SrqConnection> connection_ref = connection;
+    std::weak_ptr<rdma::SrqWorker> worker_ref = _worker;
+    connection.reset();
+    _connections.clear();
+    _worker.reset();
+    EXPECT_TRUE(WaitFor([&] { return connection_ref.expired() && worker_ref.expired(); }));
+}
+
+TEST_F(RdmaSrqProgressTest, late_error_reaches_socket_after_qp_and_worker_retire) {
+    auto notified = std::make_shared<butil::atomic<bool>>(false);
+    ASSERT_NO_FATAL_FAILURE(NotifyOnFailure(_sockets[0].get(), [notified] {
+        notified->store(true, butil::memory_order_release);
+    }));
+    auto& connection = _connections[0];
+    connection->Close();
+    ASSERT_TRUE(WaitFor([&] {
+        rdma::SrqConnection::PostLock lock(connection.get());
+        return connection->qp() == nullptr;
+    }));
+    rdma::StopSrqWorkerForTest(_worker);
+    ASSERT_FALSE(_sockets[0]->Failed());
+
+    connection->Close(ECONNRESET);
+    ASSERT_TRUE(WaitFor([&] { return notified->load(butil::memory_order_acquire); }));
+    EXPECT_EQ(ECONNRESET, _sockets[0]->non_zero_error_code());
+}
+
 TEST_F(RdmaSrqProgressTest, event_and_notification_start_failures_run_inline) {
     auto released = std::make_shared<butil::atomic<int>>(0);
     {
