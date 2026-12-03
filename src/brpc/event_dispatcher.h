@@ -45,6 +45,7 @@ struct PollingCallbacks {
     // Return 0 on success or a positive errno value on failure.
     std::function<int(PollingContext&)> init_fn;
     // Called inline after each event batch, including batches with no events.
+    // Can run before registration returns; see RegisterPollingCallbacksWithTag.
     std::function<void(PollingContext&)> poll_fn;
     // Also called after failed initialization to clean up partial resources.
     std::function<void(PollingContext&)> release_fn;
@@ -67,22 +68,30 @@ private:
 // Requires event_dispatcher_use_polling to be set before dispatchers start.
 // Register one callback set on all dispatchers of the tag, even if they have
 // already started. Success requires initialization on every dispatcher.
-// A dispatcher can call poll_fn after its own init_fn succeeds (or once the
-// callbacks are installed if init_fn is absent), before other dispatchers
-// finish initializing and before this function returns.
+// A dispatcher can call poll_fn at the end of the same event-loop iteration
+// in which its own init_fn succeeds (or its callbacks are installed if init_fn
+// is absent). It does not wait for the other dispatchers to initialize or for
+// this function to return.
 //
-// On failure, callbacks installed by this attempt are stopped and their
-// contexts are released before returning, but events already consumed by
-// poll_fn and other side effects are not rolled back. To prevent consumption
-// on a failed attempt, gate it in poll_fn with a synchronized flag that starts
-// disabled and is enabled only after this function returns 0. Otherwise,
-// account for any events already consumed before retrying.
+// For example, dispatcher 0 can consume events from an external queue before
+// dispatcher 1 fails initialization and this function returns -1. Rollback
+// stops the callbacks installed by this attempt and releases their contexts
+// before returning; it does not undo consumed events or other side effects.
+// To defer consumption until registration succeeds, have poll_fn check a
+// per-attempt atomic flag before touching the queue. Initialize the flag to
+// false and set it to true only after this function returns 0. Otherwise,
+// account for any events already processed before retrying.
+//
+// A successful token means each dispatcher acknowledged installation. An
+// acknowledged dispatcher may stop and release its callbacks before another
+// acknowledges. Callers that require all dispatchers to be available at the
+// same time must coordinate with Stop() separately.
 //
 // Callbacks are serial per dispatcher, but concurrent across dispatchers. They
 // must not block, throw, or synchronously register/unregister callbacks (EDEADLK).
 // poll_fn must be non-null. Returns 0 on success, -1 with errno on failure.
-// Duplicate registration fails with EEXIST. A polling dispatcher that did not
-// start or cannot accept an install command causes ESHUTDOWN.
+// Duplicate registration fails with EEXIST. Registration fails with ESHUTDOWN
+// if shutdown prevents a dispatcher from acknowledging successful installation.
 int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
                                    const PollingCallbacks& callbacks,
                                    PollingRegistration* registration);

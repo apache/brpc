@@ -15,13 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <stdlib.h>                                  // `atexit`
+#include <stdlib.h>                                  // `abort`, `atexit`
 #include <memory>
 #include <mutex>
 #include <gflags/gflags.h>                            // DEFINE_int32
 #include "butil/compat.h"
 #include "butil/fd_utility.h"                         // make_close_on_exec
 #include "butil/logging.h"                            // LOG
+#include "butil/scoped_lock.h"                        // BAIDU_SCOPED_LOCK
 #include "butil/third_party/murmurhash3/murmurhash3.h"// fmix32
 #include "bvar/latency_recorder.h"                    // bvar::LatencyRecorder
 #include "bthread/bthread.h"                          // bthread_start_background
@@ -54,11 +55,11 @@ static int g_edisp_ntags = 0;
 static int g_edisp_num = 0;
 
 struct EventDispatcherPollingState {
-    EventDispatcherPollingState(const PollingCallbacks& cb,
-                                 uint64_t generation)
-        : callbacks(cb), id(generation) {}
+    explicit EventDispatcherPollingState(const PollingCallbacks& cb)
+        : callbacks(cb) {}
     const PollingCallbacks callbacks;
-    const uint64_t id;
+    // Assigned under the group lock before installing the callbacks.
+    uint64_t id = 0;
 };
 
 struct EventDispatcherPollingCommand {
@@ -87,8 +88,8 @@ int EventDispatcher::SetPollingCallbacks(EventDispatcherPollingState* state) {
     EventDispatcherPollingCommand command(state);
     {
         BAIDU_SCOPED_LOCK(_polling_command_mutex);
-        // A dispatcher that failed to start has no thread to acknowledge a
-        // command and will never reach FinishPolling().
+        // There is no dispatcher thread to acknowledge commands after it
+        // finishes or is joined.
         if (_polling_finished ||
             _tid.load(std::memory_order_acquire) == INVALID_BTHREAD) {
             return state ? ESHUTDOWN : 0;
@@ -214,7 +215,12 @@ void InitializeGlobalDispatchers() {
                 FLAGS_usercode_in_pthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
             attr.tag = (BTHREAD_TAG_DEFAULT + i) % g_edisp_ntags;
             g_edisp[i * g_edisp_num + j].set_priority_index(j);
-            CHECK_EQ(0, g_edisp[i * g_edisp_num + j].Start(&attr));
+            if (g_edisp[i * g_edisp_num + j].Start(&attr) != 0) {
+                // Do not let pthread_once complete with an unusable fd shard.
+                LOG(FATAL) << "Fail to start global event dispatcher, tag="
+                           << attr.tag << ", index=" << j;
+                abort();  // FATAL logging may be configured not to terminate.
+            }
         }
     }
     // This atexit is will be run before g_task_control.stop() because above
@@ -258,6 +264,8 @@ int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
         return -1;
     }
     EventDispatcherPollingGroup& group = g_polling_groups[tag];
+    // If registration unwinds, release the lock before destroying callbacks.
+    std::unique_ptr<EventDispatcherPollingState> state;
     std::unique_lock<bthread::Mutex> lock(group.mutex);
     if (group.state) {
         errno = EEXIST;
@@ -268,8 +276,18 @@ int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
         errno = EPERM;
         return -1;
     }
-    std::unique_ptr<EventDispatcherPollingState> state(
-        new EventDispatcherPollingState(callbacks, ++group.next_id));
+    // Copying a callable may reenter registration or unregistration.
+    lock.unlock();
+    state.reset(new EventDispatcherPollingState(callbacks));
+    lock.lock();
+    // Another registration (including a reentrant one) may have won the tag.
+    if (group.state) {
+        lock.unlock();
+        state.reset();
+        errno = EEXIST;
+        return -1;
+    }
+    state->id = ++group.next_id;
     for (int i = 0; i < g_edisp_num; ++i) {
         const int rc = dispatchers[i].SetPollingCallbacks(state.get());
         if (rc != 0) {
