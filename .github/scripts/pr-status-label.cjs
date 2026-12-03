@@ -23,6 +23,7 @@ const { createHash } = require('node:crypto');
 
 const BOT = 'github-actions[bot]';
 const LABEL_WORKFLOW = '.github/workflows/pr-label-signal.yml';
+const ACTIVITY_WORKFLOW = '.github/workflows/pr-review-signal.yml';
 const LABEL_SIGNAL = /^PR label #(\d+) (status\/(?:ready-to-merge|review-in-progress)) sha=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/;
 const REVIEWABLE = 'status/ready-for-review';
 const PROGRESS = 'status/review-in-progress';
@@ -122,11 +123,13 @@ async function resolveWorkflowRunPrs({ github, context }) {
   const run = event.workflow_run;
   // Relay code and titles can be changed by a fork. Only GitHub-owned run
   // associations select PRs; the receiver reconciles API history, not a title.
+  // Note: GitHub overwrites workflow_run.name with evaluated run-name, so
+  // identify signal workflows by their GitHub-owned workflow_run.path.
+  const isLabelSignal = run.path === LABEL_WORKFLOW;
   if (run.conclusion === 'skipped'
-      && ['PR label signal', 'PR activity signal'].includes(run.name)) return [];
+      && [LABEL_WORKFLOW, ACTIVITY_WORKFLOW].includes(run.path)) return [];
   if (!SIGNAL_EVENTS.includes(run.event)) return [];
-  if (run.name === 'PR label signal'
-      && (run.event !== 'pull_request' || run.path !== LABEL_WORKFLOW)) return [];
+  if (isLabelSignal && run.event !== 'pull_request') return [];
   const sameRepo = pr => pr.base?.repo?.full_name
     ? pr.base.repo.full_name === `${owner}/${repo}`
     : pr.base?.repo?.id && pr.base.repo.id === event.repository?.id;
@@ -169,7 +172,7 @@ async function resolveWorkflowRunPrs({ github, context }) {
       owner, repo, state: 'open', per_page: 100,
     })).filter(pr => pr.head?.sha === run.head_sha);
   }
-  if (!prs.length && run.head_sha && run.name !== 'PR label signal'
+  if (!prs.length && run.head_sha && !isLabelSignal
       && github.rest.search?.issuesAndPullRequests) {
     const { data } = await github.rest.search.issuesAndPullRequests({
       q: `repo:${owner}/${repo} is:pr ${run.head_sha}`, per_page: 5,
@@ -443,9 +446,9 @@ async function sync({
   const run = context.eventName === 'workflow_run' ? event.workflow_run : null;
   let verifiedDefinition;
   const latestApplication = async name => {
-    if (run?.name !== 'PR label signal' || run.event !== 'pull_request'
-        || run.path !== LABEL_WORKFLOW || !statusOf(pr).includes(name)) return null;
-    const snapshot = LABEL_SIGNAL.exec(run.display_title || '');
+    if (run?.path !== LABEL_WORKFLOW || run.event !== 'pull_request'
+        || !statusOf(pr).includes(name)) return null;
+    const snapshot = LABEL_SIGNAL.exec(run.display_title || run.name || '');
     if (!snapshot || Number(snapshot[1]) !== number || snapshot[2] !== name
         || snapshot[3] !== run.head_sha
         || !(await collect({ github, context })).includes(number)) return null;

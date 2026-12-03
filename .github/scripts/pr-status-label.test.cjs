@@ -52,6 +52,9 @@ function fixture(options = {}) {
   let reads = 0;
   let checkPages = 0;
   const checkShas = [];
+  const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
+    || options.timeline?.filter(item => item.event === 'labeled'
+      && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z'}`;
   const context = { repo: { owner: 'apache', repo: 'brpc' },
     eventName: options.eventName || 'workflow_run',
     payload: { action: options.action || 'opened', pull_request: {
@@ -61,12 +64,11 @@ function fixture(options = {}) {
       label: { name: options.eventLabel },
       sender: { login: 'labeler' },
       repository: { id: 1, default_branch: 'master' }, workflow_run: {
-        name: 'PR label signal', event: 'pull_request',
+        // GitHub sets workflow_run.name to the evaluated run-name when defined.
+        name: labelRunName, event: 'pull_request',
         path: '.github/workflows/pr-label-signal.yml',
         head_sha: options.eventHead || HEAD,
-        display_title: `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
-          || options.timeline?.filter(item => item.event === 'labeled'
-            && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z'}`,
+        display_title: labelRunName,
         actor: options.payload && Object.hasOwn(options.payload, 'sender')
           ? options.payload.sender : { login: 'labeler' },
         created_at: options.action === 'labeled' ? options.eventAt
@@ -1171,6 +1173,7 @@ test('standalone author root inline diff notes do not advance manual awaiting-au
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
   const f = fixture({ labels: [PROGRESS], comments: [botRecord(progressMarker(OLD))] });
   f.context.payload.workflow_run.name = 'PR activity signal';
+  f.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
   f.context.payload.workflow_run.display_title = `PR label #1 ${PROGRESS} sha=${HEAD} at=2026-11-28T01:00:00Z`;
   assert.deepEqual(await f.run(), [REVIEWABLE]);
   assert.ok(!f.writes.some(write => write[0] === 'comment'));

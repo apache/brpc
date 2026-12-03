@@ -44,7 +44,7 @@ permissions: {}
 
 jobs:
   collect:
-    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.name == 'PR label signal' || github.event.workflow_run.name == 'PR activity signal')) }}
+    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
     permissions:
       contents: read
       pull-requests: read
