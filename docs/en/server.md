@@ -603,10 +603,12 @@ NOTE: ServerOptions.num_threads is just a **hint**.
 
 Don't think that Server uses exactly so many workers because all servers and channels in one process share worker pthreads. The configured normal concurrency is the maximum of all ServerOptions.num_threads and bthread_concurrency.  For example, a program has 2 servers with num_threads=24 and 36 respectively, and bthread_concurrency is 16. Then the configured normal concurrency is max (24, 36, 16) = 36, which is different from other RPC implementations which do summations generally.
 
-NOTE: the event dispatchers (-event_dispatcher_num of them per tag) and bthread's internal epoll thread run an event loop that never returns: they wait in epoll_wait/kevent when idle and dispatch the events in place otherwise. As bthreads are not preemptible, in neither state does the worker pthread carrying them get to run another bthread, so it is effectively dedicated to them. Each of them therefore reserves one **extra** worker which is not part of the maximum above. There are three concurrency counts:
+NOTE: Each tag has `-event_dispatcher_num` global event dispatchers. By default, they block in `epoll_wait` or `kevent` when idle. Set `-event_dispatcher_use_polling=true` before the first initialization to make all global event dispatchers busy-poll instead. This flag is read once during global initialization and does not affect bthread's internal epoll thread.
+
+Whether it blocks or busy-polls, an event loop occupies its worker pthread. Each global event dispatcher and bthread's internal epoll thread therefore reserves one **extra** worker that is not part of the maximum above. There are three concurrency counts:
 
 - **Normal concurrency**: workers available to normal bthreads, configured by `num_threads` / `-bthread_concurrency`.
-- **Reserved concurrency**: extra workers created for blocking loops such as event dispatchers and internal epoll threads.
+- **Reserved concurrency**: extra workers created for event loops such as global event dispatchers and internal epoll threads.
 - **Total concurrency**: normal concurrency plus reserved concurrency. The bvar `bthread_worker_count` reports the total number of running workers.
 
 With the default eager worker creation, total concurrency is `max(all num_threads, -bthread_concurrency) + reserved concurrency`. When `-bthread_min_concurrency` enables lazy growth, the current normal concurrency may be lower than its configured value. Reserved workers are still created eagerly.
