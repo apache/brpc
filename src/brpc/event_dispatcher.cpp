@@ -15,18 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <stdlib.h>                                  // `atexit`
+#include <stdlib.h>                                  // `abort`, `atexit`
 #include <memory>
 #include <mutex>
-#include <gflags/gflags.h>                            // DEFINE_int32
+#include <gflags/gflags.h>
 #include "butil/compat.h"
 #include "butil/fd_utility.h"                         // make_close_on_exec
 #include "butil/logging.h"                            // LOG
+#include "butil/scoped_lock.h"                        // BAIDU_SCOPED_LOCK
 #include "butil/third_party/murmurhash3/murmurhash3.h"// fmix32
 #include "bvar/latency_recorder.h"                    // bvar::LatencyRecorder
 #include "bthread/bthread.h"                          // bthread_start_background
 #include "bthread/countdown_event.h"
-#include "bthread/mutex.h"
+#include "bthread/task_control.h"
 #include "bthread/task_group.h"                        // TaskGroup::address_meta
 #include "brpc/event_dispatcher.h"
 
@@ -38,8 +39,8 @@ namespace brpc {
 DEFINE_bool(event_dispatcher_edisp_unsched, false,
             "Enqueue transport input processing without an urgent bthread switch");
 DEFINE_bool(event_dispatcher_use_polling, false,
-            "Busy poll epoll/kqueue without sleeping. Set before dispatchers "
-            "start; urgent/background input scheduling remains independent.");
+            "Busy poll epoll/kqueue in global event dispatchers. Startup only; "
+            "urgent/background input scheduling remains independent.");
 
 DEFINE_bool(usercode_in_pthread, false, 
             "Call user's callback in pthreads, use bthreads otherwise");
@@ -49,16 +50,19 @@ DEFINE_bool(usercode_in_coroutine, false,
 static EventDispatcher* g_edisp = nullptr;
 static bvar::LatencyRecorder* g_edisp_read_lantency = nullptr;
 static bvar::LatencyRecorder* g_edisp_write_lantency = nullptr;
+static pthread_once_t g_edisp_metrics_once = PTHREAD_ONCE_INIT;
 static pthread_once_t g_edisp_once = PTHREAD_ONCE_INIT;
+static std::atomic<bool> g_edisp_initialized{false};
 static int g_edisp_ntags = 0;
 static int g_edisp_num = 0;
+static bool g_edisp_use_polling = false;
 
 struct EventDispatcherPollingState {
-    EventDispatcherPollingState(const PollingCallbacks& cb,
-                                 uint64_t generation)
-        : callbacks(cb), id(generation) {}
+    explicit EventDispatcherPollingState(const PollingCallbacks& cb)
+        : callbacks(cb) {}
     const PollingCallbacks callbacks;
-    const uint64_t id;
+    // Assigned under the group lock before installing the callbacks.
+    uint64_t id = 0;
 };
 
 struct EventDispatcherPollingCommand {
@@ -78,6 +82,90 @@ struct EventDispatcherPollingGroup {
 };
 static EventDispatcherPollingGroup* g_polling_groups = nullptr;
 
+static void InitializeDispatcherMetrics() {
+    g_edisp_read_lantency = new bvar::LatencyRecorder("event_dispatcher_read");
+    g_edisp_write_lantency = new bvar::LatencyRecorder("event_dispatcher_write");
+}
+
+int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
+    std::lock_guard<bthread::Mutex> lock(_startup_mutex);
+    const bthread_t running_tid = _tid.load(std::memory_order_relaxed);
+    if (running_tid != INVALID_BTHREAD) {
+        LOG(FATAL) << "Already started this dispatcher(" << this
+                   << ") in bthread=" << running_tid;
+        return -1;
+    }
+    if (_event_dispatcher_fd < 0) {
+        LOG(FATAL) << "EventDispatcher fd setup failed";
+        return -1;
+    }
+
+    // A standalone dispatcher may receive FD events without ever initializing
+    // the global dispatchers. Both kinds report to the same process metrics.
+    pthread_once(&g_edisp_metrics_once, InitializeDispatcherMetrics);
+    if (thread_attr) {
+        _thread_attr = *thread_attr;
+    }
+    // NEVER_QUIT and GLOBAL_PRIORITY belong to the dispatcher, not to the
+    // bthreads spawned to process its events. Keep the caller's stack type.
+    bthread_attr_t dispatcher_attr =
+        _thread_attr | BTHREAD_NEVER_QUIT | BTHREAD_GLOBAL_PRIORITY;
+    bthread_attr_set_name(&dispatcher_attr, "EventDispatcher::RunThis");
+    bthread_t tid;
+    const int rc = bthread_start_background(&tid, &dispatcher_attr, RunThis, this);
+    if (rc != 0) {
+        LOG(FATAL) << "Fail to create event dispatcher bthread: " << berror(rc);
+        return -1;
+    }
+    _tid.store(tid, std::memory_order_release);
+    return 0;
+}
+
+void* EventDispatcher::RunThis(void* arg) {
+    auto* dispatcher = static_cast<EventDispatcher*>(arg);
+    {
+        // The new bthread can run before bthread_start_background returns.
+        // Do not deliver events (which may trigger Join) until Start publishes
+        // the tid. A bthread mutex lets a stackful dispatcher wait off-worker.
+        std::lock_guard<bthread::Mutex> lock(dispatcher->_startup_mutex);
+    }
+#if defined(OS_LINUX)
+    if (dispatcher->_priority_index >= 0) {
+        bthread::TaskMeta* meta =
+            bthread::TaskGroup::address_meta(bthread_self());
+        meta->priority_index = dispatcher->_priority_index;
+    }
+#endif
+    dispatcher->Run();
+    return nullptr;
+}
+
+bool EventDispatcher::Running() const {
+    return !_stop.load(std::memory_order_relaxed) &&
+           _event_dispatcher_fd >= 0 &&
+           _tid.load(std::memory_order_acquire) != INVALID_BTHREAD;
+}
+
+void EventDispatcher::Join() {
+    bthread_t tid;
+    {
+        std::lock_guard<bthread::Mutex> lock(_startup_mutex);
+        tid = _tid.load(std::memory_order_acquire);
+    }
+    if (tid == INVALID_BTHREAD) {
+        return;
+    }
+    const int rc = bthread_join(tid, nullptr);
+    if (rc != 0) {
+        // In particular, bthread_join rejects a self-join. The dispatcher has
+        // not exited, and unregister must still wait for its acknowledgement.
+        LOG(ERROR) << "Fail to join event dispatcher bthread=" << tid
+                   << ": " << berror(rc);
+        return;
+    }
+    _tid.compare_exchange_strong(tid, INVALID_BTHREAD);
+}
+
 bool EventDispatcher::IsDispatcherThread() const {
     const bthread_t tid = _tid.load(std::memory_order_acquire);
     return tid != INVALID_BTHREAD && bthread_self() == tid;
@@ -87,8 +175,11 @@ int EventDispatcher::SetPollingCallbacks(EventDispatcherPollingState* state) {
     EventDispatcherPollingCommand command(state);
     {
         BAIDU_SCOPED_LOCK(_polling_command_mutex);
-        // A dispatcher that failed to start has no thread to acknowledge a
-        // command and will never reach FinishPolling().
+        if (!_use_polling) {
+            return state ? EPERM : 0;
+        }
+        // There is no dispatcher thread to acknowledge commands after it
+        // finishes or is joined.
         if (_polling_finished ||
             _tid.load(std::memory_order_acquire) == INVALID_BTHREAD) {
             return state ? ESHUTDOWN : 0;
@@ -184,12 +275,16 @@ static void StopAndJoinGlobalDispatchers() {
     }
 }
 
-void InitializeGlobalDispatchers() {
-    // These options define array sizes and fd ownership and are startup-only.
+void EventDispatcher::InitializeGlobalDispatchers() {
+    // All global shards share the same startup-only configuration.
     g_edisp_ntags = FLAGS_task_group_ntags;
     g_edisp_num = FLAGS_event_dispatcher_num;
-    CHECK_GT(g_edisp_ntags, 0);
-    CHECK_GT(g_edisp_num, 0);
+    g_edisp_use_polling = FLAGS_event_dispatcher_use_polling;
+    if (g_edisp_ntags <= 0 || g_edisp_num <= 0) {
+        LOG(FATAL) << "Invalid dispatcher configuration: tags=" << g_edisp_ntags
+                   << ", dispatchers per tag=" << g_edisp_num;
+        abort();
+    }
     // A dispatcher may switch bthreads through `bthread_start_urgent()`
     // while handling events. Waiting in `epoll_wait`/`kevent` blocks its worker
     // pthread. Busy polling also occupies a worker. Reserve one extra worker
@@ -199,13 +294,14 @@ void InitializeGlobalDispatchers() {
     // all workers blocked in dispatcher waits, preventing other work.
     for (int i = 0; i < g_edisp_ntags; ++i) {
         bthread_tag_t tag = (BTHREAD_TAG_DEFAULT + i) % g_edisp_ntags;
-        int rc = bthread_add_reserved_concurrency_by_tag(g_edisp_num, tag);
-        CHECK_EQ(0, rc) << "Fail to reserve " << g_edisp_num
-                        << " workers for event dispatchers of tag=" << tag
-                        << ": " << berror(rc);
+        const int rc = bthread_add_reserved_concurrency_by_tag(g_edisp_num, tag);
+        if (rc != 0) {
+            LOG(FATAL) << "Fail to reserve " << g_edisp_num
+                       << " workers for event dispatchers of tag=" << tag
+                       << ": " << berror(rc);
+            abort();  // Starting without the reserved capacity can deadlock.
+        }
     }
-    g_edisp_read_lantency = new bvar::LatencyRecorder("event_dispatcher_read");
-    g_edisp_write_lantency = new bvar::LatencyRecorder("event_dispatcher_write");
     g_edisp = new EventDispatcher[g_edisp_ntags * g_edisp_num];
     g_polling_groups = new EventDispatcherPollingGroup[g_edisp_ntags];
     for (int i = 0; i < g_edisp_ntags; ++i) {
@@ -213,17 +309,38 @@ void InitializeGlobalDispatchers() {
             bthread_attr_t attr =
                 FLAGS_usercode_in_pthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
             attr.tag = (BTHREAD_TAG_DEFAULT + i) % g_edisp_ntags;
-            g_edisp[i * g_edisp_num + j].set_priority_index(j);
-            CHECK_EQ(0, g_edisp[i * g_edisp_num + j].Start(&attr));
+            EventDispatcher& dispatcher = g_edisp[i * g_edisp_num + j];
+            dispatcher._use_polling = g_edisp_use_polling;
+            dispatcher.set_priority_index(j);
+            if (dispatcher.Start(&attr) != 0) {
+                // Do not let pthread_once complete with an unusable fd shard.
+                LOG(FATAL) << "Fail to start global event dispatcher, tag="
+                           << attr.tag << ", index=" << j;
+                abort();  // FATAL logging may be configured not to terminate.
+            }
         }
     }
-    // This atexit is will be run before g_task_control.stop() because above
-    // Start() initializes g_task_control by creating bthread (to run epoll/kqueue).
-    CHECK_EQ(0, atexit(StopAndJoinGlobalDispatchers));
+    RELEASE_ASSERT_VERBOSE(atexit(StopAndJoinGlobalDispatchers) == 0,
+                           "Fail to register global event dispatcher cleanup");
+    // Publish the dispatcher and polling groups only after all starts succeed.
+    // Keep this set during shutdown so existing registrations can be removed.
+    g_edisp_initialized.store(true, std::memory_order_release);
+}
+
+void StartGlobalEventDispatchers() {
+    if (g_edisp_initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    // The initializer may be waiting for this hook to return before it can
+    // complete, so a startup hook must not enter pthread_once here.
+    RELEASE_ASSERT_VERBOSE(
+        !bthread::IsInWorkerStartHook(),
+        "Cannot initialize global event dispatchers from a worker startup hook");
+    pthread_once(&g_edisp_once, EventDispatcher::InitializeGlobalDispatchers);
 }
 
 EventDispatcher& GetGlobalEventDispatcher(int fd, bthread_tag_t tag) {
-    pthread_once(&g_edisp_once, InitializeGlobalDispatchers);
+    StartGlobalEventDispatchers();
     if (g_edisp_ntags == 1 && g_edisp_num == 1) {
         return g_edisp[0];
     }
@@ -240,17 +357,33 @@ static bool IsGlobalDispatcherThread() {
     return false;
 }
 
+static bool CheckPollingCallbackCaller() {
+    // A worker in its startup hook cannot run dispatcher bthreads yet, even
+    // when global startup has already submitted all of them.
+    if (bthread::IsInWorkerStartHook()) {
+        errno = EDEADLK;
+        return false;
+    }
+    // Do not start dispatchers or wait for initialization here.
+    if (!g_edisp_initialized.load(std::memory_order_acquire)) {
+        errno = EAGAIN;
+        return false;
+    }
+    if (IsGlobalDispatcherThread()) {
+        errno = EDEADLK;
+        return false;
+    }
+    return true;
+}
+
 int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
                                    const PollingCallbacks& callbacks,
                                    PollingRegistration* registration) {
-    if (!registration || !callbacks.poll_fn || tag < 0 ||
-        tag >= FLAGS_task_group_ntags) {
+    if (!registration || !callbacks.poll_fn || tag < 0) {
         errno = EINVAL;
         return -1;
     }
-    pthread_once(&g_edisp_once, InitializeGlobalDispatchers);
-    if (IsGlobalDispatcherThread()) {
-        errno = EDEADLK;
+    if (!CheckPollingCallbackCaller()) {
         return -1;
     }
     if (tag >= g_edisp_ntags) {
@@ -258,18 +391,30 @@ int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
         return -1;
     }
     EventDispatcherPollingGroup& group = g_polling_groups[tag];
+    // If registration unwinds, release the lock before destroying callbacks.
+    std::unique_ptr<EventDispatcherPollingState> state;
     std::unique_lock<bthread::Mutex> lock(group.mutex);
     if (group.state) {
         errno = EEXIST;
         return -1;
     }
-    EventDispatcher* dispatchers = g_edisp + tag * g_edisp_num;
-    if (!dispatchers[0].use_polling()) {
+    if (!g_edisp_use_polling) {
         errno = EPERM;
         return -1;
     }
-    std::unique_ptr<EventDispatcherPollingState> state(
-        new EventDispatcherPollingState(callbacks, ++group.next_id));
+    // Copying a callable may reenter registration or unregistration.
+    lock.unlock();
+    state.reset(new EventDispatcherPollingState(callbacks));
+    lock.lock();
+    // Another registration (including a reentrant one) may have won the tag.
+    if (group.state) {
+        lock.unlock();
+        state.reset();
+        errno = EEXIST;
+        return -1;
+    }
+    state->id = ++group.next_id;
+    EventDispatcher* dispatchers = g_edisp + tag * g_edisp_num;
     for (int i = 0; i < g_edisp_num; ++i) {
         const int rc = dispatchers[i].SetPollingCallbacks(state.get());
         if (rc != 0) {
@@ -294,9 +439,7 @@ int UnregisterPollingCallbacks(PollingRegistration registration) {
         errno = EINVAL;
         return -1;
     }
-    pthread_once(&g_edisp_once, InitializeGlobalDispatchers);
-    if (IsGlobalDispatcherThread()) {
-        errno = EDEADLK;
+    if (!CheckPollingCallbackCaller()) {
         return -1;
     }
     if (registration._tag >= g_edisp_ntags) {
