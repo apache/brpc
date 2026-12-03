@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number; leave empty for a rotating batch of up to 20 open PRs'
+        description: 'PR number; leave empty for a batch of up to 20 PRs (including stale closed PRs)'
         required: false
         type: string
 

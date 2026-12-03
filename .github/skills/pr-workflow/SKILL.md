@@ -204,9 +204,10 @@ human judgment about which head is being reviewed; the Action does not guess.
   removes the corresponding trusted blocking opinion. Dismissing an unrelated
   approval does not clear feedback; manual author questions still need a reply.
 - CI completion checks whether an existing ready-to-merge state still satisfies
-  GitHub's merge requirements. BEHIND revokes readiness only when branch
-  protection or a ruleset requires an up-to-date branch; UNKNOWN mergeability
-  does not confirm readiness. Optional failures do
+  GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
+  readiness (GitHub reports BEHIND only when branch protection or a ruleset
+  requires an up-to-date branch; non-strict out-of-date PRs report CLEAN or
+  UNSTABLE). Optional failures do
   not become blocking findings. Required checks use the test merge commit when
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority

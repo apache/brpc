@@ -110,7 +110,10 @@ function fixture(options = {}) {
     async list(params) {
       return { data: params?.state === 'closed' ? (options.closedPrs || []) : (options.openPrs || []) };
     },
-    listReviews() {}, listReviewComments() {}, async get() {
+    listCommits() {}, listReviews() {}, listReviewComments() {}, async get({ pull_number } = {}) {
+      if (options.pullsByNumber && pull_number && Object.hasOwn(options.pullsByNumber, pull_number)) {
+        return { data: structuredClone(options.pullsByNumber[pull_number]) };
+      }
       options.onRead?.(pr, ++reads);
       return { data: structuredClone(pr) };
     },
@@ -148,8 +151,14 @@ function fixture(options = {}) {
       if (method === issues.listComments) return structuredClone(comments);
       if (method === issues.listEventsForTimeline) return timeline;
       if (method === pulls.listReviewComments) return options.threadReplies || [];
+      if (method === pulls.listCommits) return options.commitsByPr?.[params.pull_number] || [];
       if (method === repos.getBranchRules) return options.rules || [];
-      if (method === repos.listPullRequestsAssociatedWithCommit) return options.associatedPrs || [];
+      if (method === repos.listPullRequestsAssociatedWithCommit) {
+        if (options.associatedPrError) {
+          throw Object.assign(new Error('Commit lookup failed'), { status: options.associatedPrError });
+        }
+        return options.associatedPrs || [];
+      }
       if (method === pulls.listReviews) return structuredClone(reviews);
       if (method === pulls.list) {
         if (params.head) return options.pullsByHead?.[params.head] || [];
@@ -676,16 +685,14 @@ test('unrelated dismissals and manual author questions cannot be cleared by with
   assert.deepEqual(await manual.run(), [AUTHOR]);
 });
 
-test('BEHIND blocks readiness only when legacy protection or rulesets require an up-to-date branch', async () => {
-  for (const [protection, rules, expected] of [
-    [true, [], MAINTAINER],
-    [false, [{ type: 'required_status_checks', parameters: {
-      strict_required_status_checks_policy: true } }], MAINTAINER],
-    [false, [], READY],
+test('BEHIND revokes readiness while CLEAN and UNSTABLE preserve it', async () => {
+  for (const [mergeStateStatus, expected] of [
+    ['BEHIND', MAINTAINER],
+    ['CLEAN', READY],
+    ['UNSTABLE', READY],
   ]) {
     const f = fixture({ labels: [READY], comments: [botRecord(marker(HEAD))],
-      merge: { mergeStateStatus: 'BEHIND', baseRef: { name: 'master',
-        branchProtectionRule: { requiresStrictStatusChecks: protection } } }, rules });
+      merge: { mergeStateStatus } });
     assert.deepEqual(await f.run(), [expected]);
   }
 });
@@ -886,12 +893,16 @@ test('label confirmation tolerates small PR updated_at drift without accepting s
   assert.equal(stale.comments.length, 0);
 });
 
-test('fork workflow_run collection resolves open, pushed, closed and reviewed PRs without trusting search for labels', async () => {
-  const forkLabel = fixture({ eventName: 'workflow_run', pullsByHead: {
+test('fork workflow_run collection verifies commit associations and search candidates', async () => {
+  const forkLabel = fixture({ eventName: 'workflow_run', associatedPrError: 422, pullsByHead: {
     'contrib:fix': [
       { number: 10, state: 'closed', head: { sha: 'c'.repeat(40) } },
       { number: 20, state: 'open', head: { sha: HEAD } },
+      { number: 21, state: 'open', head: { sha: 'd'.repeat(40) } },
     ],
+  }, commitsByPr: {
+    20: [{ sha: OLD }, { sha: HEAD }],
+    21: [{ sha: 'd'.repeat(40) }],
   }, payload: { pull_request: undefined, workflow_run: {
     name: 'PR label signal', event: 'pull_request', path: '.github/workflows/pr-label-signal.yml',
     head_sha: OLD, head_branch: 'fix', head_repository: { owner: { login: 'contrib' } },
@@ -899,7 +910,7 @@ test('fork workflow_run collection resolves open, pushed, closed and reviewed PR
   } } });
   assert.deepEqual(await collect(forkLabel), [20]);
 
-  const forkClosed = fixture({ eventName: 'workflow_run', pullsByHead: {
+  const forkClosed = fixture({ eventName: 'workflow_run', associatedPrError: 404, pullsByHead: {
     'contrib:done': [{ number: 30, state: 'closed', head: { sha: HEAD } }],
   }, payload: { pull_request: undefined, workflow_run: {
     name: 'PR activity signal', event: 'pull_request',
@@ -918,7 +929,14 @@ test('fork workflow_run collection resolves open, pushed, closed and reviewed PR
   } } });
   assert.deepEqual(await collect(forkReview), [40]);
 
-  const searchActivity = fixture({ eventName: 'workflow_run', searchItems: [{ number: 50 }],
+  const searchActivity = fixture({ eventName: 'workflow_run',
+    searchItems: [{ number: 50 }, { number: 51 }, { number: 52 }],
+    pullsByNumber: {
+      50: { number: 50, head: { sha: OLD }, base: { repo: { full_name: 'apache/brpc' } } },
+      51: { number: 51, head: { sha: HEAD }, base: { repo: { full_name: 'apache/brpc' } } },
+      52: { number: 52, head: { sha: OLD }, base: { repo: { full_name: 'other/brpc' } } },
+    },
+    commitsByPr: { 51: [{ sha: HEAD }] },
     payload: { pull_request: undefined, workflow_run: {
       name: 'PR activity signal', event: 'pull_request_review',
       head_sha: OLD, pull_requests: [],
@@ -926,6 +944,9 @@ test('fork workflow_run collection resolves open, pushed, closed and reviewed PR
   assert.deepEqual(await collect(searchActivity), [50]);
 
   const searchLabel = fixture({ eventName: 'workflow_run', searchItems: [{ number: 50 }],
+    pullsByNumber: {
+      50: { number: 50, head: { sha: OLD }, base: { repo: { full_name: 'apache/brpc' } } },
+    },
     payload: { pull_request: undefined, workflow_run: {
       name: 'PR label signal', event: 'pull_request', path: '.github/workflows/pr-label-signal.yml',
       head_sha: OLD, pull_requests: [],
@@ -1084,6 +1105,67 @@ test('earlier responses to reviewer A survive a later request from reviewer B ac
         created_at: '2026-11-28T05:00:00Z' },
     ] });
   assert.deepEqual(await answeredBoth.run(), [MAINTAINER]);
+});
+
+test('pre-handoff changes requests do not replay over explicit maintainer or review handoffs', async () => {
+  for (const state of [MAINTAINER, PROGRESS, REVIEWABLE]) {
+    const f = fixture({ labels: [state], eventName: 'schedule',
+      timeline: [labelEvent(state, '03:00')],
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+        review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:05:00Z' }),
+        review('COMMENTED', { id: 12, user: { login: 'rev-c' }, submitted_at: '2026-11-28T04:00:00Z' }),
+      ],
+      comments: [{ id: 50, user: { login: 'author' }, body: 'Answered both.', created_at: '2026-11-28T02:30:00Z' }] });
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+  }
+});
+
+test('manual awaiting-author handoff preserves earlier answers to pre-existing formal requests', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:00', { actor: { login: 'maintainer' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('COMMENTED', { id: 20, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T01:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T01:10:00Z' },
+      { id: 201, pull_request_review_id: 20, user: { login: 'rev-b' }, body: 'Question B?', created_at: '2026-11-28T02:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Answer B.', created_at: '2026-11-28T02:10:00Z' },
+    ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('post-write recheck after awaiting-author recovers racing approval and dismissal withdrawals', async () => {
+  const approvedRace = fixture(signalOptions([review('CHANGES_REQUESTED')], {
+    onAdd(_pr, { reviews }) {
+      if (reviews.length === 1) {
+        reviews.push(review('APPROVED', { id: 11, submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    },
+  }));
+  assert.deepEqual(await approvedRace.run(), [MAINTAINER]);
+
+  const dismissedRace = fixture(signalOptions([review('CHANGES_REQUESTED')], {
+    onAdd(_pr, { reviews, timeline }) {
+      if (reviews[0].state === 'CHANGES_REQUESTED') {
+        reviews[0].state = 'DISMISSED';
+        timeline.push({ id: 88, event: 'review_dismissed', created_at: '2026-11-28T05:59:59Z',
+          dismissed_review: { review_id: 10, state: 'changes_requested' } });
+      }
+    },
+  }));
+  assert.deepEqual(await dismissedRace.run(), [MAINTAINER]);
+});
+
+test('standalone author root inline diff notes do not advance manual awaiting-author', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:00', { actor: { login: 'maintainer' } })],
+    threadReplies: [
+      { id: 301, user: { login: 'author' }, body: 'Self note on diff.', created_at: '2026-11-28T03:00:00Z' },
+    ] });
+  assert.deepEqual(await f.run(), [AUTHOR]);
 });
 
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
