@@ -376,9 +376,10 @@ int UrmaEndpoint::WaitWritable(butil::atomic<int>* butex, int expected,
 }
 
 UrmaConnectionHandle UrmaEndpoint::PinConnection() const {
-    // An acquire load makes the immutable owner visible. Normal RX/TX uses
-    // BorrowConnection to avoid touching the shared reference count.
-    return BorrowConnection() ? _connection : UrmaConnectionHandle();
+    // Synchronize copying _connection with Reset() under _dispatch_mutex.
+    // Normal RX/TX uses BorrowConnection to avoid touching the refcount.
+    BAIDU_SCOPED_LOCK(_dispatch_mutex);
+    return _connection;
 }
 
 bool UrmaEndpoint::AppendReceivedBytes(SocketUniquePtr& socket,
@@ -457,8 +458,16 @@ void UrmaEndpoint::OnConnectionError(
         return;
     }
     auto* ep = static_cast<UrmaTransport*>(socket->_transport.get())->_urma_ep;
-    if (ep && expected_connection &&
-        expected_connection.get() == ep->BorrowConnection()) {
+    bool should_fail = false;
+    if (ep && expected_connection) {
+        BAIDU_SCOPED_LOCK(ep->_dispatch_mutex);
+        const State state = ep->_state.load(butil::memory_order_acquire);
+        should_fail = !ep->_connection_closed &&
+                      state != FALLBACK_TCP &&
+                      state != FAILED &&
+                      expected_connection.get() == ep->BorrowConnection();
+    }
+    if (should_fail) {
         socket->SetFailed(error, "URMA connection failure");
     }
 }

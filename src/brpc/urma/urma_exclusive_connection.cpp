@@ -161,7 +161,8 @@ private:
     int DoPostRecv(void* data, size_t size);
     int SendImm(uint32_t imm);
     int SendAck(int count);
-    ssize_t HandleCompletion(const urma_cr_t& cr, butil::IOBuf* received);
+    ssize_t HandleCompletion(const urma_cr_t& cr, butil::IOBuf* received,
+                             Socket* socket);
     int WaitCqEvent(urma_jfc_t** event);
     int ReqNotifyCq();
     void PollerAddCqSid();
@@ -361,33 +362,39 @@ int UrmaExclusiveConnection::AllocateResources() {
         if (ReqNotifyCq() != 0) {
             return -1;
         }
-        SocketOptions options;
-        std::unique_ptr<Carrier> carrier(new Carrier);
-        carrier->connection = shared_from_this();
-        options.user = carrier.get();
-        options.keytable_pool = _options.keytable_pool;
-        options.bthread_tag = _options.tag;
-        options.fd = _resources->jfce->fd;
-        options.on_edge_triggered_events = PollJfc;
-        if (Socket::Create(options, &_cq_sid) < 0) {
-            PLOG(ERROR) << "Fail to create CQ socket";
+    }
+    // Create the carrier socket before allocating/attaching Carrier so a
+    // Socket::Create failure can never double-delete Carrier via BeforeRecycle.
+    SocketOptions options;
+    options.keytable_pool = _options.keytable_pool;
+    options.bthread_tag = _options.tag;
+    options.on_edge_triggered_events = PollJfc;
+    if (Socket::Create(options, &_cq_sid) < 0) {
+        PLOG(ERROR) << "Fail to create CQ socket"
+                    << (FLAGS_urma_use_polling ? " (polling)" : "");
+        return -1;
+    }
+    SocketUniquePtr cq_socket;
+    if (Socket::Address(_cq_sid, &cq_socket) != 0) {
+        _cq_sid = INVALID_SOCKET_ID;
+        errno = EPIPE;
+        return -1;
+    }
+    std::unique_ptr<Carrier> carrier(new Carrier);
+    carrier->connection = shared_from_this();
+    // Ownership transfers unconditionally to cq_socket; BeforeRecycle deletes
+    // Carrier exactly once when cq_socket is recycled.
+    cq_socket->_user = carrier.release();
+    if (!FLAGS_urma_use_polling) {
+        if (cq_socket->ResetFileDescriptor(_resources->jfce->fd) != 0) {
+            const int saved_errno = errno ? errno : EIO;
+            PLOG(ERROR) << "Fail to attach JFCE fd to CQ socket";
+            cq_socket->SetFailed(saved_errno, "Fail to attach JFCE fd");
+            _cq_sid = INVALID_SOCKET_ID;
+            errno = saved_errno;
             return -1;
         }
-        carrier.release();
     } else {
-        // Polling mode: synthetic carrier socket (no fd).
-        SocketOptions options;
-        std::unique_ptr<Carrier> carrier(new Carrier);
-        carrier->connection = shared_from_this();
-        options.user = carrier.get();
-        options.keytable_pool = _options.keytable_pool;
-        options.bthread_tag = _options.tag;
-        options.on_edge_triggered_events = PollJfc;
-        if (Socket::Create(options, &_cq_sid) < 0) {
-            PLOG(ERROR) << "Fail to create CQ socket (polling)";
-            return -1;
-        }
-        carrier.release();
         PollerAddCqSid();
     }
     return 0;
@@ -984,7 +991,8 @@ int UrmaExclusiveConnection::SendAck(int num) {
     return 0;
 }
 ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
-                                                  butil::IOBuf* received) {
+                                                  butil::IOBuf* received,
+                                                  Socket* socket) {
     bool zerocopy = FLAGS_urma_recv_zerocopy;
     if (cr.status != URMA_CR_SUCCESS) {
         LOG(WARNING) << "URMA completion failed, status=" << cr.status;
@@ -1026,7 +1034,9 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
         butil::subtle::MemoryBarrier();
         if (_remote_rq_window_size.load(butil::memory_order_relaxed) >=
             _local_window_capacity / 8) {
-            NotifyWritable();
+            if (socket) {
+                socket->WakeAsEpollOut();
+            }
         }
         return 0;
     }
@@ -1058,7 +1068,9 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
             }
         }
         if (_sq_window_size.load(butil::memory_order_relaxed) > 0) {
-            NotifyWritable();
+            if (socket) {
+                socket->WakeAsEpollOut();
+            }
         }
     } else if (cr.completion_len == 0) {
         LOG(WARNING) << "Zero-length URMA receive without immediate credit";
@@ -1101,6 +1113,10 @@ void UrmaExclusiveConnection::PollJfc(Socket* socket) {
 }
 
 void UrmaExclusiveConnection::DrainCq(Socket* m) {
+    SocketUniquePtr socket;
+    if (Socket::Address(_options.socket_id, &socket) != 0 || socket->Failed()) {
+        return;
+    }
     const bool event_mode = !FLAGS_urma_use_polling;
     int progress = Socket::PROGRESS_INIT;
     while (true) {
@@ -1132,10 +1148,12 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
                     return 0;
                 }
                 for (int i = 0; i < cnt; ++i) {
-                    if (_closed.load(butil::memory_order_acquire)) {
+                    if (_closed.load(butil::memory_order_acquire) ||
+                        socket->Failed()) {
                         return ECANCELED;
                     }
-                    const ssize_t nr = HandleCompletion(crs[i], &received);
+                    const ssize_t nr =
+                        HandleCompletion(crs[i], &received, socket.get());
                     if (nr < 0) {
                         return errno ? errno : EIO;
                     }
@@ -1171,12 +1189,9 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
             }
             return;
         }
-        if (!received.empty()) {
-            SocketUniquePtr socket;
-            if (Socket::Address(_options.socket_id, &socket) == 0 && !socket->Failed()) {
-                DeliverReceivedBytes(socket, received.movable(),
-                                     _provider_state->callbacks);
-            }
+        if (!received.empty() && !socket->Failed()) {
+            DeliverReceivedBytes(socket, received.movable(),
+                                 _provider_state->callbacks);
         }
         if (_closed.load(butil::memory_order_acquire))
             return;

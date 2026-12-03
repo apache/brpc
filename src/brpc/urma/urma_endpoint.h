@@ -231,7 +231,7 @@ private:
     butil::atomic<State> _state{UNINIT};
     int _handshake_version{0};  // 0 = unnegotiated; 2 = v2; 3 = v3
     butil::atomic<int64_t> _pending_received_bytes{0};
-    butil::Mutex _dispatch_mutex;
+    mutable butil::Mutex _dispatch_mutex;
 
     // Write once before release-publication; never detach on failure/fallback.
     // Socket references pin this owner. Only destruction or quiescent Reset

@@ -1127,6 +1127,39 @@ TEST_F(UrmaConnectionTest, tcp_fallback_notifies_the_existing_socket_reader) {
     socket->SetFailed();
 }
 
+TEST_F(UrmaConnectionTest, tcp_fallback_ignores_racing_connection_error) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    auto* transport = static_cast<UrmaTransport*>(socket->_transport.get());
+    auto* endpoint = transport->GetUrmaEp();
+
+    ASSERT_EQ(0, endpoint->AllocateResources(urma::UrmaConnectionRole::CLIENT));
+    auto connection = endpoint->PinConnection();
+    ASSERT_TRUE(connection);
+
+    // FallbackToTcp logically closes the URMA connection while retaining
+    // _published_connection for in-flight callbacks. A racing on_error must
+    // not tear down the now-healthy TCP socket.
+    endpoint->FallbackToTcp(transport, false);
+    EXPECT_EQ(connection.get(), endpoint->BorrowConnection());
+    urma::UrmaEndpoint::OnConnectionError(id, connection, EIO);
+    EXPECT_FALSE(socket->Failed());
+
+    // After Reset() clears the binding, PinConnection() returns empty and a
+    // freshly allocated active connection still reports errors normally.
+    endpoint->Reset();
+    EXPECT_FALSE(endpoint->PinConnection());
+    ASSERT_EQ(0, endpoint->AllocateResources(urma::UrmaConnectionRole::CLIENT));
+    auto active = endpoint->PinConnection();
+    ASSERT_TRUE(active);
+    urma::UrmaEndpoint::OnConnectionError(id, active, EIO);
+    EXPECT_TRUE(socket->Failed());
+}
+
 TEST_F(UrmaConnectionTest, endpoint_caches_early_rx_and_ignores_old_connection_callbacks) {
     SocketOptions options;
     options.socket_mode = SOCKET_MODE_URMA;
