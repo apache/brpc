@@ -607,10 +607,12 @@ server的验证是基于连接的。当server收到连接上的第一个请求�
 
 你不能认为Server就用了这么多线程，因为进程内的所有Server和Channel会共享线程资源，配置的普通并发数是所有ServerOptions.num_threads和-bthread_concurrency中的最大值。比如一个程序内有两个Server，num_threads分别为24和36，bthread_concurrency为16。那么配置的普通并发数为max(24, 36, 16) = 36。这不同于其他RPC实现中往往是加起来。
 
-注意: event dispatcher（-event_dispatcher_num个，每个tag一组）和bthread内部的epoll线程跑的是不会退出的事件循环：空闲时等在epoll_wait/kevent上，有事件时就地处理。由于bthread不可抢占，这两种状态下承载它们的worker pthread都轮不到别的bthread，相当于被独占了。所以它们各自**额外**预留一个worker，不占用上述的最大值。这里区分三个概念：
+注意：每个 tag 有 `-event_dispatcher_num` 个全局 event dispatcher。默认情况下，全局 event dispatcher 在空闲时阻塞在 `epoll_wait` 或 `kevent` 上；在首次初始化前设置 `-event_dispatcher_use_polling=true`，可以让所有全局 event dispatcher 改为忙轮询。该选项只在全局初始化时读取一次，不影响 bthread 内部的 epoll 线程。
+
+无论阻塞等待还是忙轮询，事件循环都会占用承载它的 worker pthread。因此，每个全局 event dispatcher 和 bthread 内部的 epoll 线程各自**额外**预留一个 worker，不占用上述的最大值。这里区分三个概念：
 
 - **普通并发数**：用于普通bthread的worker数，由`num_threads`/`-bthread_concurrency`配置。
-- **预留并发数**：为event dispatcher、内部epoll等阻塞循环额外增加的worker数。
+- **预留并发数**：为全局 event dispatcher 和内部 epoll 等事件循环额外增加的 worker 数。
 - **总并发数**：普通并发数与预留并发数之和；当前运行的worker总数可从bvar `bthread_worker_count`看到。
 
 默认立即创建worker时，总并发数为`max(所有num_threads, -bthread_concurrency) + 预留并发数`。启用`-bthread_min_concurrency`后，普通worker按需增长，当前普通并发数可以低于配置值；预留worker仍立即创建。
