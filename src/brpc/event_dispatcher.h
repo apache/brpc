@@ -81,8 +81,8 @@ private:
 // Callbacks are serial per dispatcher, but concurrent across dispatchers. They
 // must not block, throw, or synchronously register/unregister callbacks (EDEADLK).
 // poll_fn must be non-null. Returns 0 on success, -1 with errno on failure.
-// Duplicate registration fails with EEXIST. A polling dispatcher that did not
-// start or cannot accept an install command causes ESHUTDOWN.
+// Duplicate registration fails with EEXIST. A polling dispatcher that is
+// shutting down or has stopped causes ESHUTDOWN.
 int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
                                    const PollingCallbacks& callbacks,
                                    PollingRegistration* registration);

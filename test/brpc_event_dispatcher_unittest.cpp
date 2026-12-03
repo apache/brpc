@@ -21,9 +21,12 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -242,13 +245,13 @@ TEST(EventDispatcherDeathTest, polling_callbacks_on_idle_dispatchers) {
 }
 
 #if !BRPC_WITH_GLOG
-void check_polling_dispatcher_start_failure(int available_fds) {
-    configure_polling_test();
+void trigger_dispatcher_start_failure(int available_fds) {
+    alarm(20);
     FLAGS_task_group_ntags = 1;
+    FLAGS_event_dispatcher_num = 2;
+    brpc::FLAGS_event_dispatcher_use_polling = false;
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
                      "crash_on_fatal_log", "false").empty());
-    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
-                     "print_stack_on_check", "false").empty());
 
     // Initialize the bthread runtime before restricting fds: optional
     // components such as the task tracer also create file descriptors.
@@ -278,42 +281,16 @@ void check_polling_dispatcher_start_failure(int available_fds) {
         slot.reset(-1);
     }
 
-    int initialized[2] = {};
-    int released[2] = {};
-    brpc::PollingCallbacks callbacks;
-    callbacks.init_fn = [&](brpc::PollingContext& ctx) {
-        ++initialized[ctx.dispatcher_index];
-        return 0;
-    };
-    callbacks.poll_fn = [](brpc::PollingContext&) {};
-    callbacks.release_fn = [&](brpc::PollingContext& ctx) {
-        ++released[ctx.dispatcher_index];
-    };
-    brpc::PollingRegistration registration;
-    const int rc = brpc::RegisterPollingCallbacksWithTag(
-        BTHREAD_TAG_DEFAULT, callbacks, &registration);
-    const int error = errno;
-    if (rc == 0) {
-        EXPECT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
-    }
-    ASSERT_EQ(-1, rc);
-    EXPECT_EQ(ESHUTDOWN, error);
-    EXPECT_EQ(1, initialized[0]);
-    EXPECT_EQ(0, initialized[1]);
-    EXPECT_EQ(1, released[0]);
-    EXPECT_EQ(0, released[1]);
-    EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(registration));
-    EXPECT_EQ(EINVAL, errno);
+    brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT);
 }
 
-TEST(EventDispatcherDeathTest, polling_dispatcher_start_failure_rolls_back) {
+TEST(EventDispatcherDeathTest, global_dispatcher_start_failure_aborts) {
     set_threadsafe_death_test_style();
     for (int available_fds : {3, 4}) {
         SCOPED_TRACE(available_fds);
-        ASSERT_EXIT({
-            check_polling_dispatcher_start_failure(available_fds);
-            _exit(::testing::Test::HasFailure() ? 1 : 0);
-        }, ::testing::ExitedWithCode(0), "");
+        ASSERT_EXIT(trigger_dispatcher_start_failure(available_fds),
+                    ::testing::KilledBySignal(SIGABRT),
+                    "Fail to start global event dispatcher, tag=[0-9]+, index=1");
     }
 }
 #endif  // !BRPC_WITH_GLOG
@@ -352,6 +329,81 @@ TEST(EventDispatcherDeathTest, polling_capture_destructor_can_unregister) {
     set_threadsafe_death_test_style();
     ASSERT_EXIT({
         check_polling_capture_destruction_can_unregister();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+struct PollingCallbackWithCopyHook {
+    explicit PollingCallbackWithCopyHook(std::function<void()> hook)
+        : on_copy(std::move(hook)) {}
+    PollingCallbackWithCopyHook(const PollingCallbackWithCopyHook& other)
+        : on_copy(other.on_copy) {
+        on_copy();
+    }
+    PollingCallbackWithCopyHook(PollingCallbackWithCopyHook&&) = default;
+    void operator()(brpc::PollingContext&) const {}
+
+    std::function<void()> on_copy;
+};
+
+void check_polling_callback_copy_can_reenter(bool register_on_copy) {
+    configure_polling_test();
+    const bthread_tag_t tag = BTHREAD_TAG_DEFAULT;
+    brpc::PollingCallbacks plain_callbacks;
+    plain_callbacks.poll_fn = [](brpc::PollingContext&) {};
+    brpc::PollingRegistration stale;
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+        tag, plain_callbacks, &stale));
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(stale));
+
+    int copies = 0;
+    brpc::PollingRegistration nested;
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = PollingCallbackWithCopyHook([&] {
+        ++copies;
+        EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(stale));
+        EXPECT_EQ(ENOENT, errno);
+        if (register_on_copy) {
+            EXPECT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+                tag, plain_callbacks, &nested));
+        }
+    });
+    ASSERT_EQ(0, copies);  // Assigning the temporary moves the target.
+
+    brpc::PollingRegistration registration;
+    const int rc = brpc::RegisterPollingCallbacksWithTag(
+        tag, callbacks, &registration);
+    const int error = errno;
+    EXPECT_EQ(1, copies);
+    if (register_on_copy) {
+        EXPECT_EQ(-1, rc);
+        EXPECT_EQ(EEXIST, error);
+        EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(registration));
+        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(0, brpc::UnregisterPollingCallbacks(nested));
+    } else {
+        ASSERT_EQ(0, rc);
+        brpc::PollingRegistration duplicate;
+        EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(
+            tag, callbacks, &duplicate));
+        EXPECT_EQ(EEXIST, errno);
+        EXPECT_EQ(1, copies);  // An already occupied tag does not copy callbacks.
+        EXPECT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
+    }
+}
+
+TEST(EventDispatcherDeathTest, polling_callback_copy_can_unregister_stale_token) {
+    set_threadsafe_death_test_style();
+    ASSERT_EXIT({
+        check_polling_callback_copy_can_reenter(false);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(EventDispatcherDeathTest, polling_callback_copy_preserves_nested_registration) {
+    set_threadsafe_death_test_style();
+    ASSERT_EXIT({
+        check_polling_callback_copy_can_reenter(true);
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }
