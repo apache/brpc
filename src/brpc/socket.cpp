@@ -454,6 +454,7 @@ Socket::Socket(Forbidden f)
     , _fd(-1)
     , _tos(0)
     , _reset_fd_real_us(-1)
+    , _reset_fd_monotonic_us(-1)
     , _fd_version(0)
     , _on_edge_triggered_events(nullptr)
     , _need_on_edge_trigger(false)
@@ -577,7 +578,8 @@ int Socket::ResetFileDescriptor(int fd) {
     _fd_version.store(fd_version.fetch_add(1, butil::memory_order_relaxed),
                       butil::memory_order_relaxed);
     _fd.store(fd, butil::memory_order_release);
-    _reset_fd_real_us = butil::cpuwide_time_us();
+    _reset_fd_real_us.store(butil::gettimeofday_us(), butil::memory_order_relaxed);
+    _reset_fd_monotonic_us.store(butil::cpuwide_time_us(), butil::memory_order_relaxed);
     if (!ValidFileDescriptor(fd)) {
         return 0;
     }
@@ -2415,13 +2417,15 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
            << "\n}";
     }
     const int fd = ptr->_fd.load(butil::memory_order_relaxed);
+    const int64_t reset_fd_to_now_us = butil::cpuwide_time_us() -
+        ptr->_reset_fd_monotonic_us.load(butil::memory_order_relaxed);
     os << "\nnref=" << NRefOfVRef(vref) - 1
         //                                ^
         // minus the ref of current callsite(calling PrintSocket)
        << "\nnevent=" << ptr->_nevent.load(butil::memory_order_relaxed)
        << "\nfd=" << fd
        << "\ntos=" << ptr->_tos
-       << "\nreset_fd_to_now=" << butil::cpuwide_time_us() - ptr->_reset_fd_real_us << "us"
+       << "\nreset_fd_to_now=" << reset_fd_to_now_us << "us"
        << "\nremote_side=" << ptr->_remote_side
        << "\nlocal_side=" << ptr->_local_side
        << "\non_et_events=" << (void*)ptr->_on_edge_triggered_events

@@ -38,7 +38,6 @@ class Socket;
 
 namespace rdma {
 
-DECLARE_bool(rdma_use_srq);
 DECLARE_int32(rdma_srq_window);
 DECLARE_int32(rdma_srq_sq_size);
 
@@ -356,6 +355,7 @@ friend class SrqWorker;
 };
 
 bool ValidateSrqOptions();
+bool ValidateSrqDevice(const ibv_device_attr& attr);
 void StopAllSrqWorkers();
 size_t SrqLiveConnections();
 size_t SrqWorkerCount();

@@ -24,6 +24,7 @@
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include "butil/files/scoped_temp_dir.h"
+#include "butil/thread_local.h"
 #include "butil/time.h"
 #include "brpc/span.h"
 
@@ -33,6 +34,32 @@ bool has_span_db();
 }
 
 namespace {
+
+TEST(SpanThreadExitTest, native_thread_releases_parent_span_storage) {
+    for (bool clear_before_exit : {false, true}) {
+        bool slot_cleared = false;
+        std::thread([&] {
+            // Exit callbacks run in reverse order. Inspect the slot after
+            // the cleanup registered by the first AsParent().
+            ASSERT_EQ(0, butil::thread_atexit([](void* arg) {
+                *static_cast<bool*>(arg) =
+                    bthread::tls_bls().rpcz_parent_span == nullptr;
+            }, &slot_cleared));
+            auto span = brpc::Span::CreateServerSpan(1, 2, 0, 0);
+            ASSERT_TRUE(span);
+            span->AsParent();
+            ASSERT_EQ(span, brpc::GetTlsParentSpan());
+            brpc::ClearTlsParentSpan();
+            ASSERT_FALSE(brpc::HasTlsParentSpan());
+            span->AsParent();
+            ASSERT_EQ(span, brpc::GetTlsParentSpan());
+            if (clear_before_exit) {
+                brpc::ClearTlsParentSpan();
+            }
+        }).join();
+        EXPECT_TRUE(slot_cleared) << "clear_before_exit=" << clear_before_exit;
+    }
+}
 
 const char kDirectoryEnv[] = "BRPC_SPAN_SHUTDOWN_TEST_DIR";
 

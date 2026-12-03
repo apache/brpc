@@ -114,6 +114,10 @@ public:
         HandshakeProtocol*, bool, FrameResult, const std::string&) {
         return nullptr;
     }
+    // After a negative ACK, STEP_OK starts another round on a new connection.
+    virtual StepResult RetryAfterNegativeAck(StepResult /*hello_result*/) {
+        return STEP_FALLBACK;
+    }
     virtual StepResult PrepareResources() = 0;
     virtual StepResult NegotiateResources() = 0;
     virtual void OnEstablished() = 0;

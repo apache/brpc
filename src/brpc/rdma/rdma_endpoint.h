@@ -81,6 +81,7 @@ public:
     // Returns 0 on success, 1 when ECE query is unavailable, -1 on error.
     int QueryLocalEce(ibv_ece* ece) const;
     void SetOutgoingEce(const ibv_ece& ece);
+    int CheckConnectDeadline() const;
     int ReconnectForHandshake();
 
     // Initialize polling mode for this tag. Creation failures are permanent.

@@ -40,7 +40,7 @@ The dedicated RQ implementation precreates a batch of QPs and CQs for new connec
 
 bRPC uses RDMA RC mode, with one QP per `RdmaEndpoint`. Connection setup first exchanges parameters such as GID and QPN over TCP, then establishes the RDMA connection. This handshake reuses bRPC's AppConnect mechanism. After RDMA is established, the TCP connection remains in the EST state but no longer carries application data. Closing the TCP connection also fails the corresponding RDMA connection.
 
-Each new logical connection starts with handshake v3, with no version configuration required. If the server closes or resets the connection before returning v3 magic, or replies with v2 magic, the client reconnects and retries v2 once. TCP connection establishment, the handshake, and reconnection share the original connection deadline. Malformed replies identified as v3, handshake timeouts, and failed v2 retries fail the connection. A normal server request to fall back to TCP continues on the existing connection.
+Each new logical connection starts with handshake v3. If the server closes or resets the first connection before returning v3 magic, or replies with v2 magic, the client reconnects with v2 and a dedicated RQ. Each logical connection uses at most two hello exchanges, both under the original connection deadline. A truncated v3 frame, a parse error, or a handshake timeout fails the connection.
 
 `RqConnection` uses IOBuf to support zero-copy sends and receives. On send, `_sbuf` retains references to data blocks until completion is confirmed. On receive, `_rbuf` holds preallocated IOBuf blocks, which are submitted to the NIC through receive requests. Receive blocks have a fixed size, using 8 KiB blocks by default. A single send work request (WR) cannot exceed the usable capacity of the peer's receive block. Larger RPCs are split into fragments that fit this limit.
 
@@ -64,7 +64,7 @@ SRQ (Shared Receive Queue) lets multiple connections share a receive queue and p
 
 Each bthread tag has four workers by default, created on demand, and each connection is assigned to one worker. A worker manages one SRQ and processes its queues in a bthread when events arrive. It does not occupy a dedicated persistent thread.
 
-`RdmaEndpoint` selects `RqConnection` (dedicated RQ/CQ) or `SrqConnection` (shared SRQ/CQ) through the [RdmaConnection interface](../../src/brpc/rdma/rdma_connection.h). Both pass data to InputMessenger through `RdmaEndpoint::Deliver`. Enabling SRQ skips QP precreation for the dedicated RQ mode.
+`RdmaEndpoint` selects `RqConnection` (dedicated RQ/CQ) or `SrqConnection` (shared SRQ/CQ) through the [RdmaConnection interface](../../src/brpc/rdma/rdma_connection.h). Both pass data to InputMessenger through `RdmaEndpoint::Deliver`.
 
 ## Use Cases
 
@@ -81,12 +81,12 @@ For sustained high concurrency on a single connection, or a few continuously bus
 ## Limitations
 
 - **Contention between connections**: Connections on a worker share receive capacity, TX CQ credits, and CQ processing capacity. Concurrent bursts may wait for send credits or trigger RNR retries when the peer has no receive request available. TX CQ credit allocation does not currently guarantee strict fairness between connections. A fatal error in a shared CQ or SRQ affects every connection on that worker.
-- **Event mode and v3 handshake only**: `rdma_use_srq` and `rdma_use_polling` cannot both be enabled. The NIC and driver must support RC, SRQ, and the configured queue capacities. bRPC queries device capabilities through verbs and does not restrict device names.
-- **Handshake compatibility**: Upgrade servers before enabling v3 and SRQ on clients. An SRQ server still accepts dedicated RQ connections. If a peer supports v3 but has SRQ disabled, the connection falls back to TCP, not dedicated RQ. Fallback is not guaranteed with older servers that do not support v3.
+- **Local requirements.** SRQ requires the v3 handshake, event mode, and sufficient NIC and driver resources. In polling mode the client requests a dedicated RQ in its first hello, even when it prefers SRQ.
+- **Handshake fallback.** If the client cannot allocate an SRQ QP before its first hello, it tries a dedicated RQ on the original TCP connection. A v3 server sets `declined=true` only when refusing the handshake and zeroes the required fields for older clients. When the field is absent, the client recognizes a legacy refusal if the required fields are all zero or contain valid dedicated RQ parameters with `qp_num=0`. On a refusal, on a valid dedicated RQ reply, or when local SRQ activation fails, the client sends `ACK=0` to finish the exchange. It then allocates a dedicated QP and reconnects with v3. If allocation fails, the client uses TCP on the original connection. If the second exchange is declined, it uses TCP on the second connection. TCP-only servers send the same refusal, so clients that request SRQ may open one extra connection.
 
 ## Usage
 
-With RDMA enabled, set `rdma_use_srq=true` on both peers, set `rdma_client_handshake_version=3` on the client, and keep `rdma_use_polling=false`. See [SRQ Flags and Parameters](#srq-flags-and-parameters).
+With RDMA enabled, set `rdma_connect_srq=true` on the client to request SRQ first. Both peers use event mode (the default). The server accepts SRQ requests by default and creates or reuses a worker on demand. To decline new SRQ requests, set `rdma_accept_srq=false` on the server. See [SRQ Flags and Parameters](#srq-flags-and-parameters).
 
 ## Capacity Planning
 
@@ -107,12 +107,12 @@ When tuning these parameters:
 
 Configurable parameters:
 * `rdma_trace_verbose`: Log RDMA connection setup details. Default: `false`.
-* rdma_client_handshake_version: deprecated and ignored. Retained for compatibility with existing command-line arguments. Clients always start with v3 and reconnect to retry v2 once if the peer rejects v3.
+* `rdma_client_handshake_version` is deprecated and retained for command-line compatibility. Clients always start with v3.
 * `rdma_recv_zerocopy`: Enable zero-copy receives. Default: `true`.
 * `rdma_zerocopy_min_size`: Minimum fragment size for zero-copy receives. Default: 512 B.
 * `rdma_recv_block_type`: Receive buffer block type. Choices are `default` (8 KiB), `large` (64 KiB), and `huge` (2 MiB). Default: `default`.
 * `rdma_prepared_qp_size`: Queue size of precreated QPs. Default: 128.
-* `rdma_prepared_qp_cnt`: Number of precreated QPs. Default: 1024.
+* `rdma_prepared_qp_cnt` sets the number of dedicated QPs precreated **per process**. The default is 1024. In event mode each entry uses one QP, two CQs, and one completion-channel fd. At the default count, the pool therefore uses 1024 QPs, 2048 CQs, and 1024 fds. In polling mode each entry uses one QP and one CQ shared by send and receive, with zero completion-channel fds. To keep allocating dedicated QPs on demand when upgrading a deployment that previously skipped precreation by enabling SRQ, set this flag to 0.
 * `rdma_max_sge`: Maximum number of SGEs per send request. Default: 0, meaning the device's supported limit.
 * `rdma_sq_size`: SQ size. Default: 128.
 * `rdma_rq_size`: RQ size. Default: 128.
@@ -128,15 +128,15 @@ Configurable parameters:
 * `rdma_use_polling`: Enable RDMA polling mode. Default: `false`.
 * `rdma_poller_num`: Number of pollers. Default: 1.
 * `rdma_poller_yield`: Whether pollers voluntarily yield the CPU. Default: `false`.
-* `rdma_client_handshake_version`: Client RDMA handshake version. Default: 2. Set to 3 for SRQ. The server detects the version from the received message.
 * `event_dispatcher_edisp_unsched`: Control whether EventDispatcher is unschedulable. Default: `false`. Set to `true` to make it unschedulable.
 * `rdma_disable_bthread`: Disable bthread. Default: `false`.
 
 ## SRQ Flags and Parameters
 
-These settings are specific to SRQ and should be configured at process startup. Unless otherwise stated, capacities are **per worker**:
+Configure the SRQ settings at process startup. You can also change `rdma_accept_srq` at runtime. Unless otherwise stated, capacities are **per worker**.
 
-* `rdma_use_srq`: Enable SRQ. Default: `false`. Both peers must enable it and use the v3 handshake. Enabling this flag while keeping the default v2 handshake still uses dedicated RQ.
+* `rdma_connect_srq` selects the receive queue requested on outgoing connections. The default is `false` (dedicated RQ). Set it to `true` to prefer SRQ.
+* `rdma_accept_srq` controls SRQ admission for new incoming handshakes across the process. The default is `true`. Set it to `false` to silently reply with `declined=true` before allocating SRQ resources. The server continues to accept dedicated RQ requests over v2 and v3. Existing workers and receive pools remain available to established SRQ connections. The server reads this flag once per new incoming SRQ handshake and accepts runtime updates through `/flags` when `immutable_flags=false`.
 * `rdma_srq_workers`: Number of workers per bthread tag. Default: 4.
 * `rdma_srq_depth`: Target number of receive WRs posted to the SRQ. Also sets the requested RX CQ capacity. Default: 2048.
 * `rdma_srq_pool_blocks`: Maximum number of receive pool blocks, including blocks used for NIC receives, free blocks, and blocks held by the application. Default: 16384.

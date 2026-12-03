@@ -78,6 +78,7 @@ public:
     handshake::StepResult ParseHello(
         const std::string& payload) override;
     const ParsedHello& remote() const { return _remote; }
+    bool peer_declined() const { return _peer_declined; }
 
     const handshake::FrameSpec& HelloFrameSpec() const override {
         return RdmaHelloFrameSpec(_version);
@@ -92,6 +93,7 @@ protected:
     ParsedHello _remote;
 
 private:
+    bool _peer_declined = false;
     DISALLOW_COPY_AND_ASSIGN(RdmaHandshakeAdapter);
 };
 

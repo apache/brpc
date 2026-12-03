@@ -30,6 +30,24 @@
 #include "brpc/rdma_handshake.pb.h"
 #include "brpc/socket.h"
 
+namespace brpc {
+namespace rdma {
+namespace {
+
+void FillDeclinedV3Hello(RdmaHello* hello) {
+    hello->set_declined(true);
+    hello->set_block_size(0);
+    hello->set_sq_size(0);
+    hello->set_rq_size(0);
+    hello->set_lid(0);
+    hello->set_gid(std::string(16, '\0'));
+    hello->set_qp_num(0);
+}
+
+}  // namespace
+}  // namespace rdma
+}  // namespace brpc
+
 #if BRPC_WITH_RDMA
 
 #include <cstring>
@@ -47,6 +65,7 @@ DEFINE_int32(rdma_client_handshake_version, 3,
              "Deprecated and ignored. Retained for command-line compatibility. "
              "Clients always start with v3 and retry v2 once if the peer rejects v3.");
 DECLARE_bool(rdma_trace_verbose);
+DECLARE_bool(rdma_connect_srq);
 
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MIN_BLOCK_SIZE;
@@ -194,7 +213,7 @@ handshake::StepResult RdmaServerHandshakeAdapterV2::BuildHello(
 
 namespace v3_wire {
 
-bool ValidRdmaHello(const RdmaHello& msg) {
+static bool ValidHelloParameters(const RdmaHello& msg) {
     if (msg.gid().size() != sizeof(ibv_gid)) {
         return false;
     }
@@ -219,7 +238,26 @@ bool ValidRdmaHello(const RdmaHello& msg) {
         (msg.mtu() < IBV_MTU_256 || msg.mtu() > IBV_MTU_4096)) {
         return false;
     }
-    return msg.qp_num() != 0 || g_skip_rdma_init;
+    return true;
+}
+
+bool ValidRdmaHello(const RdmaHello& msg) {
+    return !msg.declined() && (msg.qp_num() != 0 || g_skip_rdma_init) &&
+           ValidHelloParameters(msg);
+}
+
+bool IsLegacyDeclinedHello(const RdmaHello& msg) {
+    if (msg.qp_num() != 0 || msg.has_ece() || msg.has_mtu() ||
+        msg.has_srq_protocol() || msg.has_fc_window()) {
+        return false;
+    }
+    // Older servers either sent private RQ parameters or zeroed the reply.
+    const ibv_gid zero_gid{};
+    return ValidHelloParameters(msg) ||
+           (msg.block_size() == 0 && msg.sq_size() == 0 &&
+            msg.rq_size() == 0 && msg.lid() == 0 &&
+            msg.gid().size() == sizeof(zero_gid) &&
+            memcmp(msg.gid().data(), zero_gid.raw, sizeof(zero_gid)) == 0);
 }
 
 static void FillLocalRdmaHello(const ParsedHello& local, RdmaHello* msg) {
@@ -277,26 +315,18 @@ static handshake::StepResult SerializePayload(
 }
 
 static handshake::StepResult ParsePayload(
-    const std::string& payload, ParsedHello* remote) {
+    const std::string& payload, ParsedHello* remote, bool* peer_declined) {
     RdmaHello msg;
     if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         errno = EPROTO;
         return handshake::STEP_ERROR;
     }
+    *peer_declined = msg.declined() || IsLegacyDeclinedHello(msg);
     if (!ValidRdmaHello(msg)) {
         return handshake::STEP_FALLBACK;
     }
     TranslateHello(msg, remote);
     return handshake::STEP_OK;
-}
-
-static void FillDisabledHello(RdmaHello* msg) {
-    msg->set_block_size(0);
-    msg->set_sq_size(0);
-    msg->set_rq_size(0);
-    msg->set_lid(0);
-    msg->set_gid(std::string(sizeof(ibv_gid), '\0'));
-    msg->set_qp_num(0);
 }
 
 }  // namespace v3_wire
@@ -321,15 +351,16 @@ handshake::StepResult RdmaServerHandshakeAdapterV3::BuildHello(
         FillLocalHello(&local);
         v3_wire::FillLocalRdmaHello(local, &msg);
     } else {
-        v3_wire::FillDisabledHello(&msg);
+        FillDeclinedV3Hello(&msg);
     }
     return v3_wire::SerializePayload(msg, payload);
 }
 
 handshake::StepResult RdmaHandshakeAdapter::ParseHello(
     const std::string& payload) {
+    _remote = ParsedHello{};
     return _version == 2 ? v2_wire::ParsePayload(payload, &_remote)
-                         : v3_wire::ParsePayload(payload, &_remote);
+                         : v3_wire::ParsePayload(payload, &_remote, &_peer_declined);
 }
 
 std::unique_ptr<RdmaHandshakeAdapter> CreateClientHandshakeAdapter(
@@ -373,7 +404,6 @@ private:
 
 static constexpr uint16_t V2_HELLO_VERSION_INVALID =
     std::numeric_limits<uint16_t>::max();
-static constexpr size_t V3_GID_LEN = 16;
 
 class RdmaFallbackProtocol : public FallbackHandshakeProtocol {
 public:
@@ -402,12 +432,7 @@ public:
         }
 
         rdma::RdmaHello reply;
-        reply.set_block_size(0);
-        reply.set_sq_size(0);
-        reply.set_rq_size(0);
-        reply.set_lid(0);
-        reply.set_gid(std::string(V3_GID_LEN, '\0'));
-        reply.set_qp_num(0);
+        rdma::FillDeclinedV3Hello(&reply);
         if (!reply.SerializeToString(payload)) {
             errno = EPROTO;
             return STEP_ERROR;
@@ -435,7 +460,7 @@ public:
     HandshakeProtocol* RetryClientHello(
         HandshakeProtocol* protocol, bool hello_sent,
         FrameResult frame, const std::string& magic) override {
-        if (protocol->ProtocolVersion() != 3) {
+        if (_retried || protocol->ProtocolVersion() != 3) {
             return nullptr;
         }
         const bool retry = hello_sent
@@ -453,20 +478,41 @@ public:
         if (ep->ReconnectForHandshake() != 0) {
             return nullptr;
         }
+        _retried = true;
         _retry_protocol = std::make_unique<rdma::RdmaClientHandshakeAdapterV2>(ep);
         return _retry_protocol.get();
     }
 
     StepResult PrepareResources() override {
-        const bool use_srq = _protocol->ProtocolVersion() == 3 &&
-                             rdma::FLAGS_rdma_use_srq;
-        const auto mode = use_srq ? rdma::RdmaQueueMode::SHARED_RQ
-                                  : rdma::RdmaQueueMode::PRIVATE_RQ;
-        if (_transport->PrepareUpgradeResources(mode) == 0) {
-            return STEP_OK;
+        if (!_retried && rdma::FLAGS_rdma_connect_srq &&
+            rdma::IsSrqAvailable()) {
+            const StepResult result = PrepareQueue(rdma::RdmaQueueMode::SHARED_RQ);
+            if (result != STEP_FALLBACK) {
+                _shared_rq = result == STEP_OK;
+                return result;
+            }
         }
-        errno = 0;
-        return STEP_FALLBACK;
+        _shared_rq = false;
+        return PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
+    }
+
+    StepResult RetryAfterNegativeAck(StepResult hello_result) override {
+        if (_retried || !_shared_rq ||
+            (hello_result != STEP_OK && !_protocol->peer_declined())) {
+            return STEP_FALLBACK;
+        }
+        LOG_IF(INFO, rdma::FLAGS_rdma_trace_verbose)
+            << "Retry RDMA handshake with a private RQ on " << _socket->description();
+        // Preserve the acknowledged TCP connection if allocation fails.
+        const StepResult result = PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
+        if (result != STEP_OK) {
+            return result;
+        }
+        if (_transport->GetRdmaEp()->ReconnectForHandshake() != 0) {
+            return STEP_ERROR;
+        }
+        _retried = true;
+        return STEP_OK;
     }
 
     StepResult NegotiateResources() override {
@@ -483,10 +529,23 @@ public:
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 
 private:
+    StepResult PrepareQueue(rdma::RdmaQueueMode mode) {
+        auto* endpoint = _transport->GetRdmaEp();
+        if (endpoint->CheckConnectDeadline() != 0) {
+            return STEP_ERROR;
+        }
+        if (_transport->PrepareUpgradeResources(mode) == 0) {
+            return STEP_OK;
+        }
+        return endpoint->CheckConnectDeadline() == 0 ? STEP_FALLBACK : STEP_ERROR;
+    }
+
     RdmaTransport* _transport;
     Socket* _socket;
     rdma::RdmaHandshakeAdapter* _protocol;
     std::unique_ptr<rdma::RdmaClientHandshakeAdapterV2> _retry_protocol;
+    bool _retried = false;
+    bool _shared_rq = false;
 };
 
 int RunRdmaClientHandshake(Transport* high_speed, Socket* socket,
@@ -562,7 +621,11 @@ public:
 
     StepResult PrepareResources() override {
         const bool use_srq = _protocol->remote().srq_protocol == 1;
-        if (use_srq && !rdma::FLAGS_rdma_use_srq) {
+        std::string accept_srq;
+        if (use_srq && (!rdma::IsSrqAvailable() ||
+                        !GFLAGS_NAMESPACE::GetCommandLineOption(
+                            "rdma_accept_srq", &accept_srq) ||
+                        accept_srq != "true")) {
             _transport->DeactivateUpgrade();
             return STEP_FALLBACK;
         }

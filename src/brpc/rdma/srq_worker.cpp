@@ -48,7 +48,6 @@
 namespace brpc {
 namespace rdma {
 
-extern int (*IbvQueryDevice)(ibv_context*, ibv_device_attr*);
 extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
 extern int (*IbvDestroyCq)(ibv_cq*);
 extern ibv_srq* (*IbvCreateSrq)(ibv_pd*, ibv_srq_init_attr*);
@@ -91,8 +90,6 @@ DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_int32(rdma_srq_pool_grow_blocks);
 DECLARE_int32(rdma_srq_pool_growth_retry_ms);
 
-DEFINE_bool(rdma_use_srq, false,
-            "Enable event-driven shared receive queues with v3 handshake");
 DEFINE_int32(rdma_srq_workers, 4, "SRQ workers per bthread tag in event mode");
 DEFINE_int32(rdma_srq_window, 512, "Initial and restored virtual SRQ credit window");
 DEFINE_int32(rdma_srq_sq_size, 128, "Per-connection SQ depth in SRQ mode");
@@ -624,17 +621,14 @@ std::shared_ptr<SrqWorker> GetWorker(bthread_tag_t tag, int index) {
 }  // namespace
 
 bool ValidateSrqOptions() {
-    if (!FLAGS_rdma_use_srq) {
-        return true;
-    }
     if (FLAGS_rdma_use_polling) {
-        LOG(ERROR) << "rdma_use_srq requires event mode (rdma_use_polling=false)";
         return false;
     }
     auto check = [](bool valid, const char* name, int value,
                     const std::string& range) {
         if (!valid) {
-            LOG(ERROR) << name << '=' << value << " is invalid; expected " << range;
+            LOG(WARNING) << "SRQ unavailable: " << name << '=' << value
+                         << " is invalid; expected " << range;
         }
         return valid;
     };
@@ -666,32 +660,24 @@ bool ValidateSrqOptions() {
                  "> rdma_srq_control_reserve=" + std::to_string(FLAGS_rdma_srq_control_reserve));
 }
 
-// Check reported capabilities independently of vendor and device name.
-// Actual CQ/SRQ/RC QP creation remains the final
-// resource-availability check.
-bool ValidateSrqDevice(ibv_context* context) {
-    ibv_device_attr attr = {};
-    const int rc = IbvQueryDevice(context, &attr);
-    if (rc != 0) {
-        errno = rc;
-        PLOG(ERROR) << "Fail to query RDMA device for SRQ";
-        return false;
-    }
-
+// Device capabilities are stable. Resource allocation can still fail transiently.
+bool ValidateSrqDevice(const ibv_device_attr& attr) {
     if (attr.max_srq <= 0 || attr.max_srq_sge < 1) {
-        LOG(ERROR) << "RDMA device does not support SRQ receives: max_srq="
-                   << attr.max_srq << ", max_srq_sge=" << attr.max_srq_sge;
+        LOG(WARNING) << "RDMA device does not support SRQ receives: max_srq="
+                     << attr.max_srq << ", max_srq_sge=" << attr.max_srq_sge;
         errno = ENOTSUP;
         return false;
     }
 
-    if (FLAGS_rdma_srq_depth > attr.max_srq_wr ||
+    if (FLAGS_rdma_srq_sq_size > attr.max_qp_wr ||
+        FLAGS_rdma_srq_depth > attr.max_srq_wr ||
         FLAGS_rdma_srq_depth > attr.max_cqe ||
         FLAGS_rdma_srq_tx_cq_size > attr.max_cqe) {
-        LOG(ERROR) << "SRQ configuration exceeds RDMA device capacity: depth="
-                   << FLAGS_rdma_srq_depth << ", tx_cq_size="
-                   << FLAGS_rdma_srq_tx_cq_size << ", max_srq_wr="
-                   << attr.max_srq_wr << ", max_cqe=" << attr.max_cqe;
+        LOG(WARNING) << "SRQ configuration exceeds RDMA device capacity: sq_size="
+                     << FLAGS_rdma_srq_sq_size << ", depth=" << FLAGS_rdma_srq_depth
+                     << ", tx_cq_size=" << FLAGS_rdma_srq_tx_cq_size
+                     << ", max_qp_wr=" << attr.max_qp_wr
+                     << ", max_srq_wr=" << attr.max_srq_wr << ", max_cqe=" << attr.max_cqe;
         errno = EINVAL;
         return false;
     }
@@ -700,14 +686,11 @@ bool ValidateSrqDevice(ibv_context* context) {
 
 bool SrqWorker::Initialize() {
     std::lock_guard<bthread::Mutex> owner(_progress_mutex);
-    if (!ValidateSrqDevice(GetRdmaContext())) {
-        return false;
-    }
 
     _kick_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (_kick_fd < 0) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create kick eventfd for SRQ worker=" << this;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create kick eventfd for SRQ worker=" << this;
         errno = error;
         return false;
     }
@@ -716,7 +699,8 @@ bool SrqWorker::Initialize() {
     if (_channel == nullptr || butil::make_non_blocking(_channel->fd) < 0 ||
         butil::make_close_on_exec(_channel->fd) < 0) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create or configure completion channel for SRQ worker";
+        PLOG_EVERY_SECOND(ERROR)
+            << "Fail to create or configure completion channel for SRQ worker";
         errno = error;
         return false;
     }
@@ -726,8 +710,8 @@ bool SrqWorker::Initialize() {
                          context, _channel, GetRdmaCompVector());
     if (_tx_cq == nullptr) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create TX CQ for SRQ worker=" << this
-                    << ", capacity=" << FLAGS_rdma_srq_tx_cq_size;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create TX CQ for SRQ worker=" << this
+                                 << ", capacity=" << FLAGS_rdma_srq_tx_cq_size;
         errno = error;
         return false;
     }
@@ -737,8 +721,8 @@ bool SrqWorker::Initialize() {
                          context, _channel, GetRdmaCompVector());
     if (_rx_cq == nullptr) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create RX CQ for SRQ worker=" << this
-                    << ", capacity=" << FLAGS_rdma_srq_depth;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create RX CQ for SRQ worker=" << this
+                                 << ", capacity=" << FLAGS_rdma_srq_depth;
         errno = error;
         return false;
     }
@@ -752,8 +736,8 @@ bool SrqWorker::Initialize() {
     _srq = IbvCreateSrq(GetRdmaPd(), &attr);
     if (!_srq) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create SRQ for worker=" << this
-                    << ", depth=" << FLAGS_rdma_srq_depth;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create SRQ for worker=" << this
+                                 << ", depth=" << FLAGS_rdma_srq_depth;
         errno = error;
         return false;
     }
@@ -774,8 +758,8 @@ bool SrqWorker::Initialize() {
                                    grow_blocks, _rx_capacity + spare);
     if (_pool == nullptr) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create receive pool for SRQ worker=" << this
-                    << ", initial_blocks=" << _rx_capacity + spare;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create receive pool for SRQ worker=" << this
+                                 << ", initial_blocks=" << _rx_capacity + spare;
         errno = error;
         return false;
     }
@@ -793,7 +777,7 @@ bool SrqWorker::Initialize() {
 
     if (SrqEventSource::Create(&_event_source, shared_from_this(), _tag) != 0) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create event source for SRQ worker=" << this;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create event source for SRQ worker=" << this;
         errno = error;
         return false;
     }
@@ -803,7 +787,7 @@ bool SrqWorker::Initialize() {
     if (source->Add(_channel->fd) != 0 || source->Add(_kick_fd) != 0 ||
         source->Add(_pool->growth_fd()) != 0) {
         int error = errno;
-        PLOG(ERROR) << "Fail to register event fds for SRQ worker=" << this;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to register event fds for SRQ worker=" << this;
         errno = error;
         return false;
     }
@@ -818,9 +802,9 @@ bool SrqWorker::Initialize() {
         rc = IbvReqNotifySrqCq(cq, 0);
     }
     if (rc != 0) {
-        LOG(ERROR) << "Fail to arm " << (cq == _tx_cq ? "TX" : "RX")
-                   << " CQ for SRQ worker=" << this << ", rc=" << rc
-                   << ": " << berror(rc);
+        LOG_EVERY_SECOND(ERROR) << "Fail to arm " << (cq == _tx_cq ? "TX" : "RX")
+                                << " CQ for SRQ worker=" << this << ", rc=" << rc
+                                << ": " << berror(rc);
         errno = rc;
         return false;
     }
@@ -914,8 +898,8 @@ bool SrqWorker::Add(const ConnectionPtr& connection, uint32_t sq_size) {
     }
     if (connection->_qp == nullptr) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create QP for SRQ worker=" << this
-                    << ", socket_id=" << connection->_sid << ", sq_size=" << sq_size;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create QP for SRQ worker=" << this
+                                 << ", socket_id=" << connection->_sid << ", sq_size=" << sq_size;
         errno = error;
         return false;
     }
@@ -1733,8 +1717,12 @@ SrqConnection::PostLock::~PostLock() {
 
 std::shared_ptr<SrqConnection>
 SrqConnection::Create(Socket* socket, bthread_tag_t tag, uint32_t sq_size) {
-    const int count = FLAGS_rdma_srq_workers;
-    if (!ValidateSrqOptions() || count <= 0) {
+    if (!IsSrqAvailable()) {
+        errno = ENOTSUP;
+        return {};
+    }
+    int count = FLAGS_rdma_srq_workers;
+    if (count <= 0) {
         errno = EINVAL;
         return {};
     }

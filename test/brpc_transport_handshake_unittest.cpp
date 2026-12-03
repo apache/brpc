@@ -1089,6 +1089,27 @@ TEST_F(HandshakeSessionTest, client_exchanges_extension_before_ack) {
     EXPECT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
 }
 
+TEST_F(HandshakeSessionTest, client_retries_after_sending_negative_ack) {
+    class RetryTransport : public TestHandshakeTransport {
+    public:
+        explicit RetryTransport(const MemoryHandshakeIO& io) : _io(io) {
+            negotiate_result = STEP_FALLBACK;
+        }
+        StepResult RetryAfterNegativeAck(StepResult hello_result) override {
+            EXPECT_EQ(STEP_OK, hello_result);
+            EXPECT_EQ("HSLO0", _io.output());
+            negotiate_result = STEP_OK;
+            return STEP_OK;
+        }
+    private:
+        const MemoryHandshakeIO& _io;
+    } retry(io);
+    io = MemoryHandshakeIO("HSOKHSOK");
+    EXPECT_EQ(STEP_OK, session.RunClient(io, &protocol, &retry));
+    EXPECT_EQ("HSLO0HSLO1", io.output());
+    EXPECT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
+}
+
 TEST_F(HandshakeSessionTest, server_resumes_fragmented_extension_then_ack) {
     source.append("HSOK", 4);
     protocol.EnableExtension(2);

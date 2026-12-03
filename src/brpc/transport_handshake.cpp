@@ -227,88 +227,95 @@ StepResult HandshakeSession::RunClient(
     HandshakeTransport* transport) {
     CHECK(protocol != nullptr);
     CHECK(transport != nullptr);
-    transport->OnProtocolSelected(protocol);
     // A client handshake runs once on a potentially reused bthread. Do not
     // let an errno left by earlier work override this handshake's result.
     errno = 0;
 
-    StepResult result;
     for (;;) {
+        transport->OnProtocolSelected(protocol);
         set_protocol_version(protocol->ProtocolVersion());
         set_phase(PREPARING);
-        result = transport->PrepareResources();
+        StepResult result = transport->PrepareResources();
         if (result == STEP_FALLBACK) {
             return FinishWithFallback(this, transport);
         }
         if (result != STEP_OK) {
             return FinishWithFailure(this, transport);
         }
+
         set_phase(HELLO_SEND);
         const bool hello_sent = SendHello(io, protocol, true) == STEP_OK;
         FrameResult frame = FRAME_IO_ERROR;
+        std::string payload;
         std::string magic;
         if (hello_sent) {
             set_phase(HELLO_WAIT);
-            std::string payload;
             frame = FrameCodec::ReadFrame(
                 &io, protocol->HelloFrameSpec(), false, &payload, &magic);
-            if (frame == FRAME_OK) {
-                result = protocol->ParseHello(payload);
-                break;
-            }
-            if (frame == FRAME_NOT_MINE || frame == FRAME_NEED_MORE ||
-                frame == FRAME_PROTOCOL_ERROR) {
+        }
+        if (frame != FRAME_OK) {
+            if (frame != FRAME_IO_ERROR) {
                 errno = EPROTO;
             }
+            protocol = transport->RetryClientHello(protocol, hello_sent, frame, magic);
+            if (protocol == nullptr) {
+                return FinishWithFailure(this, transport);
+            }
+            errno = 0;
+            continue;
         }
-        protocol = transport->RetryClientHello(protocol, hello_sent, frame, magic);
-        if (protocol == nullptr) {
+
+        const StepResult hello_result = protocol->ParseHello(payload);
+        result = hello_result;
+        if (result == STEP_NOT_MINE || result == STEP_NEED_MORE) {
+            errno = EPROTO;
+        }
+        if (result != STEP_OK && result != STEP_FALLBACK) {
             return FinishWithFailure(this, transport);
         }
-        transport->OnProtocolSelected(protocol);
+        bool enabled = result == STEP_OK;
+
+        if (enabled && protocol->HasExtension()) {
+            set_phase(EXTENSION_SEND);
+            if (SendExtension(io, protocol, true) != STEP_OK) {
+                return FinishWithFailure(this, transport);
+            }
+            set_phase(EXTENSION_WAIT);
+            result = ReceiveExtension(io, protocol, nullptr);
+            if (result != STEP_OK && result != STEP_FALLBACK) {
+                return FinishWithFailure(this, transport);
+            }
+            enabled = result == STEP_OK;
+        }
+
+        if (enabled) {
+            set_phase(NEGOTIATING);
+            result = transport->NegotiateResources();
+            if (result != STEP_OK && result != STEP_FALLBACK) {
+                return FinishWithFailure(this, transport);
+            }
+            enabled = result == STEP_OK;
+        }
+
+        set_phase(ACK_SEND);
+        if (SendAck(io, protocol, enabled) != STEP_OK) {
+            return FinishWithFailure(this, transport);
+        }
+
+        if (enabled) {
+            transport->OnEstablished();
+            MarkEstablished();
+            return STEP_OK;
+        }
+        result = transport->RetryAfterNegativeAck(hello_result);
+        if (result == STEP_FALLBACK) {
+            return FinishWithFallback(this, transport);
+        }
+        if (result != STEP_OK) {
+            return FinishWithFailure(this, transport);
+        }
         errno = 0;
     }
-    if (result == STEP_NOT_MINE || result == STEP_NEED_MORE) {
-        errno = EPROTO;
-    }
-    if (result != STEP_OK && result != STEP_FALLBACK) {
-        return FinishWithFailure(this, transport);
-    }
-    bool enabled = result == STEP_OK;
-
-    if (enabled && protocol->HasExtension()) {
-        set_phase(EXTENSION_SEND);
-        if (SendExtension(io, protocol, true) != STEP_OK) {
-            return FinishWithFailure(this, transport);
-        }
-        set_phase(EXTENSION_WAIT);
-        result = ReceiveExtension(io, protocol, nullptr);
-        if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
-        }
-        enabled = result == STEP_OK;
-    }
-
-    if (enabled) {
-        set_phase(NEGOTIATING);
-        result = transport->NegotiateResources();
-        if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
-        }
-        enabled = result == STEP_OK;
-    }
-
-    set_phase(ACK_SEND);
-    if (SendAck(io, protocol, enabled) != STEP_OK) {
-        return FinishWithFailure(this, transport);
-    }
-
-    if (enabled) {
-        transport->OnEstablished();
-        MarkEstablished();
-        return STEP_OK;
-    }
-    return FinishWithFallback(this, transport);
 }
 
 StepResult HandshakeSession::RunServer(

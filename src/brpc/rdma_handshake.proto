@@ -67,11 +67,15 @@ message RdmaHello {
     optional uint32 mtu = 8;
 
     // Profile 1: shared RQ/CQs, RNR retry and request/grant IMM semantics.
-    // `rq_size` must be zero so old v3 peers reject this profile and use TCP.
+    // `rq_size` must be zero so old v3 peers reject this profile.
     // An absent profile retains the private-RQ incremental ACK protocol.
     optional uint32 srq_protocol = 9;
     // Receive-side virtual credit window, independent of physical SRQ depth.
     optional uint32 fc_window = 10;
+
+    // Set to true only in a server reply that declines this RDMA handshake.
+    // Refusals keep the required fields zeroed for older clients.
+    optional bool declined = 11;
 }
 
 // Mirrors ibv_ece with uint32 fields vendor_id, options and comp_mask.
