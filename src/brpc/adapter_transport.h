@@ -34,7 +34,16 @@ namespace brpc {
 // handshake. TCP remains usable before negotiation and after fallback.
 class AdapterTransport : public Transport {
 friend class TransportFactory;
+    class FactoryKey {
+    friend class TransportFactory;
+        FactoryKey() {}
+    };
+
 public:
+    AdapterTransport(FactoryKey,
+                     const handshake::HandshakeRegistration::Upgrade* upgrade);
+    ~AdapterTransport() override;
+
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
     int Reset(int32_t expected_nref) override;
@@ -70,10 +79,6 @@ public:
     static void OnNewDataFromTcp(Socket* socket);
 
 private:
-    explicit AdapterTransport(
-        const handshake::HandshakeRegistration::Upgrade* upgrade);
-    ~AdapterTransport() override;
-
     Transport* ActiveTransport();
     int StartUpgradeReceive();
     void FallbackToTcp();

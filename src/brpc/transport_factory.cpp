@@ -42,17 +42,18 @@ int TransportFactory::ContextInitOrDie(
 
 std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
     if (mode == SOCKET_MODE_TCP) {
-        return std::unique_ptr<Transport>(new AdapterTransport(nullptr));
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{}, nullptr);
     }
 #if BRPC_WITH_URMA
     if (mode == SOCKET_MODE_URMA) {
-        return std::unique_ptr<UrmaTransport>(new UrmaTransport());
+        return std::make_unique<UrmaTransport>();
     }
 #endif
     const auto* registration = handshake::HandshakeRegistration::Find(mode);
     if (registration && registration->upgrade) {
-        return std::unique_ptr<Transport>(
-            new AdapterTransport(registration->upgrade));
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{}, registration->upgrade);
     }
     LOG(ERROR) << "Unknown transport type " << mode;
     return nullptr;

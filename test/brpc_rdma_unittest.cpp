@@ -94,7 +94,6 @@ void TranslateHello(const RdmaHello& msg, ParsedHello* out);
 // HELLO_V2_VERSION / IMPL_V2_VERSION come from
 // brpc/handshake/rdma_handshake_constants.h (shared wire constants).
 
-extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_bool(rdma_connect_srq);

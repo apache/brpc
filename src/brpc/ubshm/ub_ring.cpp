@@ -26,6 +26,7 @@
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
+#include "brpc/ubshm/shm/shm_mgr.h"
 #include "brpc/ubshm/ubr_msg_v2.h"
 
 namespace brpc {
@@ -136,7 +137,12 @@ RETURN_CODE UBRing::UbrTrxAbort() {
     DeleteTimerSafe(_trx->clear_timer_fd);
     UbrTrx* trx = _trx;
     _trx = nullptr;
-    UbrAsynClearCallback(trx);
+    if (GetShmType() == SHM_TYPE_UBS) {
+        // Keep the transaction slot alive while the SDK releases its mappings.
+        UBRingManager::ScheduleCleanup(trx, 0);
+    } else {
+        UbrAsynClearCallback(trx);
+    }
     return UBRING_OK;
 }
 

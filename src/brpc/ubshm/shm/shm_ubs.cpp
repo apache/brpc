@@ -21,9 +21,12 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <gflags/gflags.h>
-#include "brpc/ubshm/timer/timer_mgr.h"
+#include "butil/scoped_lock.h"
+#include "butil/time.h"
 #include "brpc/ubshm/common/thread_lock.h"
 #include "brpc/ubshm/common/common.h"
 #include "brpc/ubshm/shm/shm_def.h"
@@ -49,7 +52,6 @@ DEFINE_int32(ub_flying_io_timeout_s, 5,
              "when the link is disconnected.");
 BRPC_VALIDATE_GFLAG(ub_flying_io_timeout_s, brpc::PositiveInteger);
 char g_region_name[MAX_REGION_NAME_DESC_LENGTH] = {0};
-int g_shm_timer_fd = -1;
 ShmList *g_shm_list = nullptr;
 static RETURN_CODE UbsShmInterfacesLoad(void);
 char hostname[MAX_HOST_NAME_DESC_LENGTH];
@@ -385,7 +387,7 @@ RETURN_CODE UbsShmInit(void)
         return UBRING_ERR;
     }
 
-    if (InitShmTimer(&g_shm_list) != UBRING_OK) {
+    if (InitShmCleanup(&g_shm_list) != UBRING_OK) {
         LOG(ERROR) << "Ubs shm list init failed.";
         return UBRING_ERR;
     }
@@ -394,13 +396,50 @@ RETURN_CODE UbsShmInit(void)
     return UBRING_OK;
 }
 
+namespace {
+
+pthread_mutex_t g_shm_retry_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_shm_retry_wakeup = PTHREAD_COND_INITIALIZER;
+pthread_t g_shm_retry_thread;
+bool g_shm_retry_running = false;
+
+void* RunShmRetry(void* list) {
+    const int interval_s = std::max(1, FLAGS_ub_flying_io_timeout_s);
+    std::unique_lock<pthread_mutex_t> lock(g_shm_retry_mutex);
+    while (g_shm_retry_running) {
+        lock.unlock();
+        UbsShmCallback(list);
+        lock.lock();
+
+        const timespec deadline = butil::seconds_from_now(interval_s);
+        while (g_shm_retry_running &&
+               pthread_cond_timedwait(&g_shm_retry_wakeup, &g_shm_retry_mutex,
+                                      &deadline) == 0) {
+        }
+    }
+    return nullptr;
+}
+
+void StopShmRetry() {
+    {
+        LOCK_GUARD(g_shm_retry_mutex);
+        if (!g_shm_retry_running) {
+            return;
+        }
+        g_shm_retry_running = false;
+        pthread_cond_signal(&g_shm_retry_wakeup);
+    }
+    pthread_join(g_shm_retry_thread, nullptr);
+}
+
+}  // namespace
+
 RETURN_CODE UbsShmFini(void) {
-    DeleteTimerSafe(g_shm_timer_fd);
-    g_shm_timer_fd = -1;
+    StopShmRetry();
     if (g_shm_list != nullptr) {
         UbsShmCallback(g_shm_list);
         if (g_shm_list->size != 0) {
-            UbsShmAddTimer(g_shm_list);
+            StartShmRetry(g_shm_list);
             return UBRING_ERR;
         }
     }
@@ -410,7 +449,7 @@ RETURN_CODE UbsShmFini(void) {
         return UBRING_ERR;
     }
     if (g_shm_list != nullptr) {
-        DestroyShmTimer(g_shm_list);
+        DestroyShmCleanup(g_shm_list);
         g_shm_list = nullptr;
     }
     return UBRING_OK;
@@ -443,25 +482,18 @@ void* UbsShmCallback(void* args) {
     return nullptr;
 }
 
-RETURN_CODE UbsShmAddTimer(ShmList *shm_list)
-{
-    const uint32_t timer_interval_s = FLAGS_ub_flying_io_timeout_s;
-    itimerspec time_spec = {
-        .it_interval = {.tv_sec = timer_interval_s, .tv_nsec = 0},
-        .it_value = {.tv_sec = 0, .tv_nsec = 1}
-    };
-    int timer_fd = TimerStart(&time_spec, UbsShmCallback, (void*)shm_list);
-    if (UNLIKELY(timer_fd == -1)) {
-        LOG(ERROR) << "Start shm timer failed.";
+RETURN_CODE StartShmRetry(ShmList* list) {
+    LOCK_GUARD(g_shm_retry_mutex);
+    const int rc = pthread_create(&g_shm_retry_thread, nullptr, RunShmRetry, list);
+    if (rc != 0) {
+        LOG(ERROR) << "Fail to start UBS shared memory cleanup worker: " << rc;
         return UBRING_ERR;
     }
-    g_shm_timer_fd = timer_fd;
-
+    g_shm_retry_running = true;
     return UBRING_OK;
 }
 
-RETURN_CODE InitShmTimer(ShmList **shm_list)
-{
+RETURN_CODE InitShmCleanup(ShmList** shm_list) {
     *shm_list = (ShmList *)malloc(sizeof(ShmList));
     if (*shm_list == nullptr) {
         LOG(ERROR) << "Malloc shm list failed.";
@@ -477,8 +509,7 @@ RETURN_CODE InitShmTimer(ShmList **shm_list)
         return UBRING_ERR;
     }
 
-    if (UbsShmAddTimer(*shm_list) == UBRING_ERR) {
-        LOG(ERROR) << "Ubs add timer failed.";
+    if (StartShmRetry(*shm_list) == UBRING_ERR) {
         pthread_mutex_destroy(&(*shm_list)->shm_lock);
         FREE_PTR(*shm_list);
         return UBRING_ERR;
@@ -486,10 +517,8 @@ RETURN_CODE InitShmTimer(ShmList **shm_list)
     return UBRING_OK;
 }
 
-RETURN_CODE DestroyShmTimer(ShmList *shm_list)
-{
-    DeleteTimerSafe(g_shm_timer_fd);
-    g_shm_timer_fd = -1;
+RETURN_CODE DestroyShmCleanup(ShmList* shm_list) {
+    StopShmRetry();
     if (shm_list == nullptr) {
         LOG(WARNING) << "Shm list is null.";
         return UBRING_ERR;

@@ -208,6 +208,29 @@ TEST(PollerStartupTest, ubshm_rolls_back_and_retries) {
     }, ::testing::ExitedWithCode(0), "");
     GTEST_FLAG_SET(death_test_style, saved);
 }
+
+TEST(PollerStartupTest, ubshm_callback_requests_shutdown) {
+    using Endpoint = ubring::UBShmEndpoint;
+    auto saved_groups = std::move(Endpoint::_poller_groups);
+    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(1);
+    Endpoint::_poller_groups[0].pollers = std::vector<Endpoint::Poller>(1);
+    bthread::CountdownEvent released, finish_release;
+    BRPC_SCOPE_EXIT {
+        finish_release.signal();
+        Endpoint::PollingModeRelease(0);
+        EXPECT_EQ(INVALID_BTHREAD, Endpoint::_poller_groups[0].pollers[0].tid);
+        Endpoint::_poller_groups = std::move(saved_groups);
+    };
+    ASSERT_EQ(0, Endpoint::PollingModeInitialize(0, [] {
+        Endpoint::PollingModeRelease(0);
+    }, nullptr, [&] {
+        released.signal();
+        finish_release.wait();
+    }));
+    ASSERT_EQ(0, released.timed_wait(butil::milliseconds_from_now(1000)));
+    EXPECT_EQ(-1, Endpoint::PollingModeInitialize(0, nullptr, nullptr, nullptr));
+    EXPECT_EQ(EBUSY, errno);
+}
 #endif
 
 class HandshakeSocketPair {

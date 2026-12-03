@@ -109,7 +109,7 @@ struct ClientHandshakeTask {
 }  // namespace
 
 AdapterTransport::AdapterTransport(
-    const handshake::HandshakeRegistration::Upgrade* upgrade)
+    FactoryKey, const handshake::HandshakeRegistration::Upgrade* upgrade)
     : _upgrade(upgrade) {}
 AdapterTransport::~AdapterTransport() = default;
 

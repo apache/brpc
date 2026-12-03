@@ -179,7 +179,8 @@ private:
         std::vector<Poller> pollers;
         std::atomic<bool> running{false};
         butil::atomic<int>* startup_result;
-        bool stopping{false};
+        enum StopState { NOT_STOPPING, STOP_REQUESTED, JOINING };
+        StopState stop_state{NOT_STOPPING};
         bthread::ConditionVariable stopped;
         void Stop(std::unique_lock<bthread::Mutex>& lock);
     };

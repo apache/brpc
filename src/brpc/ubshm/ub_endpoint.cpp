@@ -382,23 +382,24 @@ decltype(&bthread_start_background) StartPollingThread = bthread_start_backgroun
 #endif
 
 void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock) {
-    // A poller callback cannot join its own group.
+    running.store(false, std::memory_order_relaxed);
+    // A poller may request shutdown. An external caller joins the group.
     const bthread_t self = bthread_self();
     if (self != INVALID_BTHREAD) {
         for (const auto& poller : pollers) {
             if (poller.tid == self) {
+                if (stop_state == NOT_STOPPING) {
+                    stop_state = STOP_REQUESTED;
+                }
                 return;
             }
         }
     }
-    if (stopping) {
-        stopped.wait(lock, [this] { return !stopping; });
+    if (stop_state == JOINING) {
+        stopped.wait(lock, [this] { return stop_state != JOINING; });
         return;
     }
-    if (!running.exchange(false, std::memory_order_relaxed)) {
-        return;
-    }
-    stopping = true;
+    stop_state = JOINING;
     lock.unlock();
     for (const auto& poller : pollers) {
         if (poller.tid != INVALID_BTHREAD) {
@@ -409,7 +410,7 @@ void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock) {
     for (auto& poller : pollers) {
         poller.tid = INVALID_BTHREAD;
     }
-    stopping = false;
+    stop_state = NOT_STOPPING;
     stopped.notify_all();
 }
 
@@ -425,7 +426,7 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
     auto& pollers = group.pollers;
     auto& running = group.running;
     std::unique_lock<bthread::Mutex> lock(group.mutex);
-    if (group.stopping) {
+    if (group.stop_state != PollerGroup::NOT_STOPPING) {
         errno = EBUSY;
         return -1;
     }
