@@ -3025,6 +3025,7 @@ TEST_F(UbsCleanupTest, finalize_retains_failed_tasks_until_sdk_recovery) {
     state.unmap_error.store(0);
     EXPECT_EQ(UBRING_OK, UbsShmFini());
     EXPECT_EQ(nullptr, g_shm_list);
+    EXPECT_EQ(UBRING_OK, UbsShmFini());
     EXPECT_EQ(1, state.finalizes.load());
     EXPECT_EQ(1, state.deallocates.load());
 }

@@ -5501,6 +5501,39 @@ TEST_F(RdmaPollingTest, tag_lifecycles_are_independent) {
     ExpectStopped();
 }
 
+TEST_F(RdmaPollingConcurrencyTest, callback_can_stop_another_tag) {
+    rdma::FLAGS_rdma_poller_num = 1;
+    std::vector<rdma::RqConnection::PollerGroup> groups(2);
+    rdma::RqConnection::_poller_groups.swap(groups);
+    rdma::g_start_rdma_poller_for_test = [](
+        bthread_t* tid, const bthread_attr_t* attr,
+        void* (*fn)(void*), void* arg) {
+        // Only the default bthread tag is installed in this fixture.
+        bthread_attr_t default_attr = *attr;
+        default_attr.tag = BTHREAD_TAG_DEFAULT;
+        return bthread_start_background(tid, &default_attr, fn, arg);
+    };
+
+    bthread::CountdownEvent resume_other;
+    bthread::CountdownEvent released;
+    ASSERT_EQ(0, rdma::RdmaEndpoint::PollingModeInitialize(
+        1, nullptr, [&] { resume_other.wait(); }, nullptr));
+    const int rc = rdma::RdmaEndpoint::PollingModeInitialize(
+        BTHREAD_TAG_DEFAULT, [&] {
+            rdma::RdmaEndpoint::PollingModeRelease(1);
+            rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+            released.signal();
+        }, nullptr, nullptr);
+    if (rc == 0) {
+        EXPECT_EQ(0, released.timed_wait(butil::seconds_from_now(5)));
+    }
+    resume_other.signal();
+    rdma::RdmaEndpoint::PollingModeRelease(1);
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(0, rc);
+    ExpectStopped();
+}
+
 TEST_F(RdmaPollingTest, release_without_initialization_is_final) {
     rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
     EXPECT_EQ(-1, Initialize());

@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <gflags/gflags.h>
+#include "butil/memory/scope_guard.h"
 #include "butil/scoped_lock.h"
 #include "butil/time.h"
 #include "brpc/ubshm/common/thread_lock.h"
@@ -371,6 +372,10 @@ RETURN_CODE UbsShmInit(void)
         LOG(ERROR) << "Ubs shm initialize failed, ret=" << ret;
         return UBRING_ERR;
     }
+    auto finalize_on_error = butil::MakeScopeGuard([] {
+        const int rc = ubsmem_finalize();
+        LOG_IF(ERROR, rc != UBSM_OK) << "Ubs shm finalize failed, ret=" << rc;
+    });
 
     if (UNLIKELY(ubsmem_local_nid_query(&FLAGS_node_location) != UBSM_OK)) {
         LOG(ERROR) << "Get local nid failed.";
@@ -392,6 +397,7 @@ RETURN_CODE UbsShmInit(void)
         return UBRING_ERR;
     }
 
+    finalize_on_error.dismiss();
     LOG(INFO) << "Ubs shm init success.";
     return UBRING_OK;
 }
@@ -435,23 +441,22 @@ void StopShmRetry() {
 }  // namespace
 
 RETURN_CODE UbsShmFini(void) {
+    if (g_shm_list == nullptr) {
+        return UBRING_OK;
+    }
     StopShmRetry();
-    if (g_shm_list != nullptr) {
-        UbsShmCallback(g_shm_list);
-        if (g_shm_list->size != 0) {
-            StartShmRetry(g_shm_list);
-            return UBRING_ERR;
-        }
+    UbsShmCallback(g_shm_list);
+    if (g_shm_list->size != 0) {
+        StartShmRetry(g_shm_list);
+        return UBRING_ERR;
     }
     const int ret = ubsmem_finalize();
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs shm finalize fail, ret=" << ret;
         return UBRING_ERR;
     }
-    if (g_shm_list != nullptr) {
-        DestroyShmCleanup(g_shm_list);
-        g_shm_list = nullptr;
-    }
+    DestroyShmCleanup(g_shm_list);
+    g_shm_list = nullptr;
     return UBRING_OK;
 }
 

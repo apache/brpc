@@ -106,6 +106,8 @@ static RETURN_CODE StartTimeEpoll(void) {
     int ret = pthread_create(&g_epoll_execute_thread, nullptr, TimerEpoll, nullptr);
     if (UNLIKELY(ret != 0)) {
         g_timer_module_initialized = 0;
+        close(g_epoll_fd);
+        g_epoll_fd = -1;
         LOG(ERROR) << "Failed to create thread err=" << ret;
         return UBRING_ERR;
     }
@@ -396,6 +398,7 @@ static int timerfd_create_macosx(int clockid, int flags) {
     if (pipe(pipefd) == -1) {
         return -1;
     }
+    close(pipefd[1]);
     return pipefd[0];
 }
 

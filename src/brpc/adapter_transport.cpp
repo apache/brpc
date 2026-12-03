@@ -253,7 +253,7 @@ int AdapterTransport::Reset(int32_t expected_nref) {
 }
 
 std::shared_ptr<AppConnect> AdapterTransport::Connect() {
-    if (upgrade_capable(_socket->socket_mode())) {
+    if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
         return AdapterConnect::Wrap(_default_connect);
     }
     SocketUser* const client_messenger =
@@ -264,9 +264,8 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
         // resets, so its read path must not depend on another handshake.
         _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
-        return AdapterConnect::Unwrap(_tcp_transport.Connect());
     }
-    return _tcp_transport.Connect();
+    return AdapterConnect::Unwrap(_tcp_transport.Connect());
 }
 
 Transport* AdapterTransport::ActiveTransport() {

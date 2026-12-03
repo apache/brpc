@@ -996,17 +996,23 @@ TEST(TransportHandshakeTest, upgrade_capability_is_mode_specific) {
 #if BRPC_WITH_UBRING
 TEST(TransportHandshakeTest, reused_tls_socket_can_upgrade_to_ubshm) {
     SocketOptions options;
+    options.socket_mode = SOCKET_MODE_UBRING;
+    options.user = get_client_side_messenger();
+    options.initial_ssl_ctx = std::make_shared<SocketSSLContext>();
     SocketId id;
     SocketUniquePtr socket;
     ASSERT_EQ(0, Socket::Create(options, &id));
     ASSERT_EQ(0, Socket::Address(id, &socket));
     Socket* const previous = socket.get();
+    EXPECT_FALSE(socket->is_ssl());
+    EXPECT_EQ(nullptr, socket->_app_connect);
+    EXPECT_EQ(FALLBACK_TCP,
+              AdapterTransport::Get(socket.get())->handshake_phase());
     socket->_ssl_state = SSL_CONNECTED;
     socket->SetFailed();
     socket.reset();
 
-    options.socket_mode = SOCKET_MODE_UBRING;
-    options.user = get_client_side_messenger();
+    options.initial_ssl_ctx.reset();
     ASSERT_EQ(0, Socket::Create(options, &id));
     ASSERT_EQ(0, Socket::Address(id, &socket));
     EXPECT_EQ(previous, socket.get());
