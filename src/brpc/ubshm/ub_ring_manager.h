@@ -61,7 +61,8 @@ public:
     static RETURN_CODE UbrMgrInit();
 
     // Wait for acquired transactions to finish cleanup before freeing the pool.
-    static void UbrMgrFini();
+    // A non-waiting caller gets false while any transaction holds a slot.
+    static bool UbrMgrFini(bool wait_for_transactions = true);
 
     static RETURN_CODE AcquireUbrTrxFromMgr(UbrTrx **trx);
 

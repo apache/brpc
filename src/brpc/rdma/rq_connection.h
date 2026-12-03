@@ -147,7 +147,7 @@ private:
     static void PollCq(Socket* m);
 
     // Add cq socket id to poller
-    void PollerAddCqSid();
+    int PollerAddCqSid();
 
     // Remove cq socket id to poller
     void PollerRemoveCqSid();

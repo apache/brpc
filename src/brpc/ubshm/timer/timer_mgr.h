@@ -56,6 +56,9 @@ typedef struct {
     uint32_t periodical;
     uint32_t generation;
     bool canceled;
+#if defined(OS_MACOSX)
+    int64_t pending_interval_ns;
+#endif
 } TimerFdCtx;
 
 RETURN_CODE TimerInit(void);

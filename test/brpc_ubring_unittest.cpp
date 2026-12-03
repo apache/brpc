@@ -1513,6 +1513,53 @@ TEST_F(UBShmEndpointTest, finalize_waits_for_pending_cleanup) {
     EXPECT_EQ(UBRING_OK, UBRingManager::UbrMgrInit());
 }
 
+TEST_F(UBShmEndpointTest, global_release_leaves_active_transactions_running) {
+    using namespace brpc::ubring;
+    UbrTrx* trx = nullptr;
+    ASSERT_EQ(UBRING_OK, UBRingManager::AcquireUbrTrxFromMgr(&trx));
+    const bool was_available = IsUBAvailable();
+    bthread::CountdownEvent finished;
+    std::thread release([&] {
+        GlobalRelease();
+        finished.signal();
+    });
+    const int result = finished.timed_wait(butil::seconds_from_now(3));
+    EXPECT_EQ(0, result);
+    EXPECT_EQ(was_available, IsUBAvailable());
+    EXPECT_EQ(UBRING_OK, UBRingManager::ReleaseUbrTrxFromMgr(trx));
+    release.join();
+}
+
+#if defined(OS_MACOSX)
+TEST_F(UBShmEndpointTest, periodic_timer_uses_interval_after_first_expiration) {
+    using namespace brpc::ubring;
+    struct Context {
+        bthread::CountdownEvent first_two{2};
+        int64_t first_us = 0;
+        int64_t second_us = 0;
+    } context;
+    itimerspec spec{};
+    spec.it_value.tv_nsec = 5 * 1000 * 1000;
+    spec.it_interval.tv_nsec = 250 * 1000 * 1000;
+    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+        auto* ctx = static_cast<Context*>(arg);
+        if (ctx->first_us == 0) {
+            ctx->first_us = butil::monotonic_time_us();
+            ctx->first_two.signal();
+        } else if (ctx->second_us == 0) {
+            ctx->second_us = butil::monotonic_time_us();
+            ctx->first_two.signal();
+        }
+        return nullptr;
+    }, &context);
+    ASSERT_GE(fd, 0);
+    const int result = context.first_two.timed_wait(butil::seconds_from_now(3));
+    DeleteTimerSafe(fd);
+    ASSERT_EQ(0, result);
+    EXPECT_GE(context.second_us - context.first_us, 50 * 1000);
+}
+#endif
+
 TEST_F(UBShmEndpointTest, reset_unmapped_client_does_not_wait_for_peer) {
     using namespace brpc::ubring;
     const uint32_t allocated = UBRingManager::g_ubr_mgr.trx_num;

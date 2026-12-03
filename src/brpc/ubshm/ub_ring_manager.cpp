@@ -153,16 +153,20 @@ RETURN_CODE UBRingManager::UbrMgrInit() {
     return UBRING_OK;
 }
 
-void UBRingManager::UbrMgrFini() {
+bool UBRingManager::UbrMgrFini(bool wait_for_transactions) {
     LOCK_GUARD(g_ubr_trx_mgr_mtx);
+    if (!wait_for_transactions &&
+        (g_ubr_mgr_draining || g_ubr_mgr.trx_num != 0)) {
+        return false;
+    }
     if (g_ubr_mgr_draining) {
         while (g_ubr_mgr_draining) {
             pthread_cond_wait(&g_ubr_trx_idle, &g_ubr_trx_mgr_mtx);
         }
-        return;
+        return true;
     }
     if (g_ubr_mgr.trx_mgr == nullptr) {
-        return;
+        return true;
     }
     g_ubr_mgr_draining = true;
     // Connections and cleanup callbacks retain transaction slots.
@@ -184,6 +188,7 @@ void UBRingManager::UbrMgrFini() {
     LinkInfoFini();
     g_ubr_mgr_draining = false;
     pthread_cond_broadcast(&g_ubr_trx_idle);
+    return true;
 }
 
 RETURN_CODE UBRingManager::AcquireUbrTrxFromMgr(UbrTrx **trx) {

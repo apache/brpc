@@ -27,6 +27,8 @@
 namespace brpc {
 namespace ubring {
 
+// Call after closing UBSHM connections and draining deferred cleanup.
+// If transactions remain, keep UBSHM running and report the outstanding work.
 void GlobalRelease();
 
 void GlobalUBInitializeOrDie();

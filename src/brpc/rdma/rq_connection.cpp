@@ -807,8 +807,13 @@ int RqConnection::EnableReceive() {
         cq_socket->ResetFileDescriptor(_resource->comp_channel->fd) != 0) {
         return -1;
     }
-    if (FLAGS_rdma_use_polling) {
-        PollerAddCqSid();
+    if (FLAGS_rdma_use_polling && PollerAddCqSid() != 0) {
+        const int error = errno;
+        _receiving_enabled = false;
+        _cq_sid = INVALID_SOCKET_ID;
+        cq_socket->SetFailed();
+        errno = error;
+        return -1;
     }
 
     return 0;
@@ -1332,16 +1337,20 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
     group.joined.notify_all();
 }
 
-void RqConnection::PollerAddCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID) {
-        return;
+int RqConnection::PollerAddCqSid() {
+    const auto tag = _socket->_io_event.bthread_tag();
+    auto& group = _poller_groups[tag];
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    if (group.state != PollerGroup::STARTED) {
+        errno = ESHUTDOWN;
+        return -1;
     }
 
-    _poller_tag = _socket->_io_event.bthread_tag();
-    auto& pollers = _poller_groups[_poller_tag].pollers;
-    auto index = butil::fmix32(_cq_sid) % pollers.size();
-    auto& poller = pollers[index];
+    _poller_tag = tag;
+    const auto index = butil::fmix32(_cq_sid) % group.pollers.size();
+    auto& poller = group.pollers[index];
     poller.op_queue.Enqueue(CqSidOp{_cq_sid, CqSidOp::ADD});
+    return 0;
 }
 
 void RqConnection::PollerRemoveCqSid() {

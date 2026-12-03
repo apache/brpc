@@ -644,7 +644,9 @@ TEST_F(RdmaTest, private_rq_poller_remove_uses_registration_tag) {
     auto connection = std::shared_ptr<rdma::RqConnection>(
         new rdma::RqConnection(socket.get()));
     connection->_cq_sid = sid;
-    connection->PollerAddCqSid();
+    auto& group = rdma::RqConnection::_poller_groups[0];
+    group.state = rdma::RqConnection::PollerGroup::STARTED;
+    ASSERT_EQ(0, connection->PollerAddCqSid());
     EXPECT_EQ(BTHREAD_TAG_DEFAULT, connection->_poller_tag);
     rdma::RqConnection::CqSidOp op;
     EXPECT_TRUE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
@@ -656,6 +658,13 @@ TEST_F(RdmaTest, private_rq_poller_remove_uses_registration_tag) {
     EXPECT_EQ(rdma::RqConnection::CqSidOp::REMOVE, op.type);
     EXPECT_EQ(sid, op.sid);
     EXPECT_FALSE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
+
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::RqConnection::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(-1, connection->PollerAddCqSid());
+    EXPECT_EQ(ESHUTDOWN, errno);
+    EXPECT_FALSE(group.pollers[0].op_queue.Dequeue(op));
     EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
     connection->_cq_sid = INVALID_SOCKET_ID;
 }

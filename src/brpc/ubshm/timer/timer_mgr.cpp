@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include "brpc/ubshm/timer/timer_mgr.h"
 #include "butil/scoped_lock.h"
+#include "butil/time.h"
 
 namespace brpc {
 namespace ubring {
@@ -41,10 +42,24 @@ static pthread_cond_t g_timer_idle = PTHREAD_COND_INITIALIZER;
 static thread_local TimerFdCtx* g_running_timer = nullptr;
 
 #if defined(OS_MACOSX)
-static int timerfd_create_macosx(int clockid, int flags);
-static int timerfd_settime_macosx(int fd, int flags,
-                                   const itimerspec *new_value,
-                                   itimerspec *old_value);
+static int CreateMacTimerFd() {
+    int pipefd[2];
+    if (pipe(pipefd) == -1) {
+        return -1;
+    }
+    close(pipefd[1]);
+    return pipefd[0];
+}
+
+static int ArmMacTimer(int fd, uint32_t generation, int64_t delay_ns,
+                       bool one_shot) {
+    struct kevent event;
+    EV_SET(&event, fd, EVFILT_TIMER,
+           EV_ADD | EV_ENABLE | (one_shot ? EV_ONESHOT : 0),
+           NOTE_NSECONDS, delay_ns,
+           reinterpret_cast<void*>(static_cast<uintptr_t>(generation)));
+    return kevent(g_epoll_fd, &event, 1, nullptr, 0, nullptr);
+}
 #endif
 
 // Called with g_timer_mutex held, after the callback has finished.
@@ -182,6 +197,14 @@ static void DispatchTimer(uint32_t fd, uint32_t generation,
             return;
         }
     }
+#elif defined(OS_MACOSX)
+    // Use a one-shot for the initial delay and a repeating event thereafter.
+    if (ctx.pending_interval_ns != 0) {
+        if (ArmMacTimer(fd, generation, ctx.pending_interval_ns, false) != 0) {
+            PLOG(ERROR) << "Failed to arm periodic UBSHM timer, fd=" << fd;
+        }
+        ctx.pending_interval_ns = 0;
+    }
 #endif
     auto cb = ctx.cb;
     void* cb_args = ctx.args;
@@ -279,7 +302,7 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 #if defined(OS_LINUX)
     int timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 #elif defined(OS_MACOSX)
-    int timer_fd = timerfd_create_macosx(CLOCK_MONOTONIC, 0);
+    int timer_fd = CreateMacTimerFd();
 #endif
 
     if (UNLIKELY(timer_fd >= (int)g_max_system_fd || timer_fd == -1)) {
@@ -290,21 +313,19 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
         return -1;
     }
 
-    ++g_timer_fd_ctx_map[timer_fd].generation;
-    g_timer_fd_ctx_map[timer_fd].canceled = false;
-    g_timer_fd_ctx_map[timer_fd].periodical = 0;
-    g_timer_fd_ctx_map[timer_fd].status = TIMER_CONTEXT_EPOLL_WAITING;
-    g_timer_fd_ctx_map[timer_fd].cb = cb;
-    g_timer_fd_ctx_map[timer_fd].args = args;
-    g_timer_fd_ctx_map[timer_fd].fd = (uint32_t)timer_fd;
-
-    if (LIKELY(time->it_interval.tv_sec > 0 || time->it_interval.tv_nsec > 0)) {
-        g_timer_fd_ctx_map[timer_fd].periodical = 1;
-    }
+    TimerFdCtx& ctx = g_timer_fd_ctx_map[timer_fd];
+    ++ctx.generation;
+    ctx.canceled = false;
+    ctx.periodical =
+        time->it_interval.tv_sec > 0 || time->it_interval.tv_nsec > 0;
+    ctx.status = TIMER_CONTEXT_EPOLL_WAITING;
+    ctx.cb = cb;
+    ctx.args = args;
+    ctx.fd = static_cast<uint32_t>(timer_fd);
 
 #if defined(OS_LINUX)
     const uint64_t token =
-        (static_cast<uint64_t>(g_timer_fd_ctx_map[timer_fd].generation) << 32) |
+        (static_cast<uint64_t>(ctx.generation) << 32) |
         static_cast<uint32_t>(timer_fd);
     struct epoll_event event = {
         .events = EPOLLIN,
@@ -313,13 +334,10 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 
     int32_t ret = epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, timer_fd, &event);
 #elif defined(OS_MACOSX)
-    struct kevent event;
-    uint64_t timeout_nsec = time->it_value.tv_sec * 1000000000ULL + time->it_value.tv_nsec;
-    const auto generation = g_timer_fd_ctx_map[timer_fd].generation;
-    EV_SET(&event, timer_fd, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0,
-           timeout_nsec / 1000000,
-           reinterpret_cast<void*>(static_cast<uintptr_t>(generation)));
-    int32_t ret = kevent(g_epoll_fd, &event, 1, nullptr, 0, nullptr);
+    ctx.pending_interval_ns = butil::timespec_to_nanoseconds(time->it_interval);
+    const int64_t delay_ns = butil::timespec_to_nanoseconds(time->it_value);
+    const int32_t ret = delay_ns == 0
+        ? 0 : ArmMacTimer(timer_fd, ctx.generation, delay_ns, true);
 #endif
 
     if (UNLIKELY(ret != 0)) {
@@ -332,18 +350,8 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 
 #if defined(OS_LINUX)
     ret = timerfd_settime(timer_fd, 0, time, nullptr);
-#elif defined(OS_MACOSX)
-    ret = timerfd_settime_macosx(timer_fd, 0, time, nullptr);
-#endif
-
     if (UNLIKELY(ret != 0)) {
-#if defined(OS_LINUX)
         if (epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, timer_fd, nullptr) != 0) {
-#elif defined(OS_MACOSX)
-        struct kevent evt;
-        EV_SET(&evt, timer_fd, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
-        if (kevent(g_epoll_fd, &evt, 1, nullptr, 0, nullptr) != 0) {
-#endif
             LOG(ERROR) << "Failed to delete the timer fd=" << timer_fd << " with errno=" << errno;
         }
         CloseTimerFd(timer_fd);
@@ -351,6 +359,7 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
         LOG(ERROR) << "Failed to set timer";
         return -1;
     }
+#endif
 
     if (registered_fd != nullptr) {
         *registered_fd = timer_fd;
@@ -391,26 +400,6 @@ void TimerModuleDestroy(void) {
         return;
     }
 }
-
-#if defined(OS_MACOSX)
-static int timerfd_create_macosx(int clockid, int flags) {
-    int pipefd[2];
-    if (pipe(pipefd) == -1) {
-        return -1;
-    }
-    close(pipefd[1]);
-    return pipefd[0];
-}
-
-static int timerfd_settime_macosx(int fd, int flags,
-                                   const itimerspec *new_value,
-                                   itimerspec *old_value) {
-    if (old_value != nullptr) {
-        memset(old_value, 0, sizeof(itimerspec));
-    }
-    return 0;
-}
-#endif
 
 }  // namespace ubring
 }  // namespace brpc
