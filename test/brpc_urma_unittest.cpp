@@ -792,8 +792,12 @@ TEST_F(UrmaConnectionTest, invalid_sge_restores_unsubmitted_wr_inputs) {
     bad.append_user_data(unregistered, sizeof(unregistered), [](void*) {});
     butil::IOBuf* data[] = {&good, &bad};
     EXPECT_EQ(-1, a->CutFromIOBufList(data, 2));
+    EXPECT_EQ(ERDMAMEM, errno);
     EXPECT_EQ("registered-prefix", good.to_string());
     EXPECT_EQ(sizeof(unregistered), bad.size());
+    EXPECT_TRUE(a->IsWritable());
+    std::lock_guard<std::mutex> lock(connection_test_mutex);
+    EXPECT_EQ(0, connection_errors);
 }
 
 TEST_F(UrmaConnectionTest, rejected_wr_restores_multiple_input_buffers) {
@@ -1209,6 +1213,7 @@ public:
 };
 
 TEST_F(UrmaConnectionTest, multiconnection_rpc_preserves_v2_v3_and_credit_progress) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
     ResourceEchoService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
@@ -1352,6 +1357,10 @@ TEST_F(UrmaConnectionTest, failed_import_terminates_connection_before_rebind) {
 }
 
 TEST_F(UrmaConnectionTest, callbacks_can_close_their_own_connection) {
+    using FailSend = void (*)(int);
+    auto fail_send = reinterpret_cast<FailSend>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_fail_send_after"));
+    ASSERT_NE(nullptr, fail_send);
     Bind();
     {
         std::lock_guard<std::mutex> lock(connection_test_mutex);
@@ -1362,10 +1371,10 @@ TEST_F(UrmaConnectionTest, callbacks_can_close_their_own_connection) {
     ASSERT_EQ(18, a->CutFromIOBufList(data, 1));
     for (int i = 0; i < 1000 && b->IsWritable(); ++i) usleep(1000);
     EXPECT_FALSE(b->IsWritable());
-    char memory[32] = {};
-    butil::IOBuf invalid;
-    invalid.append_user_data(memory, sizeof(memory), [](void*) {});
-    data[0] = &invalid;
+    butil::IOBuf trigger;
+    trigger.append("close-from-error");
+    data[0] = &trigger;
+    fail_send(0);
     EXPECT_EQ(-1, a->CutFromIOBufList(data, 1));
     EXPECT_FALSE(a->IsWritable());
 }

@@ -654,18 +654,23 @@ ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t nd
 
     size_t current = 0;
     ssize_t total_len = 0;
-    auto failed = [&](int error) -> ssize_t {
-        // No CQE can reference an unsubmitted WR. Restore each prefix before
-        // its original suffix without copying payload or losing user metadata.
+    auto failed = [&](int error, bool report_error) -> ssize_t {
+        // No CQE can reference an unsubmitted WR. Cut staged slices in forward
+        // order and prepend in reverse so even repeated input pointers restore
+        // their original byte order without copying or losing user metadata.
         butil::IOBuf* staged = &_sbuf[_sq_current];
+        std::vector<butil::IOBuf> prefixes(nconsumed);
         for (size_t i = 0; i < nconsumed; ++i) {
-            butil::IOBuf prefix;
-            staged->cutn(&prefix, consumed[i].bytes);
-            prefix.append(consumed[i].input->movable());
-            consumed[i].input->swap(prefix);
+            staged->cutn(&prefixes[i], consumed[i].bytes);
+        }
+        for (size_t i = nconsumed; i > 0; --i) {
+            prefixes[i - 1].append(consumed[i - 1].input->movable());
+            consumed[i - 1].input->swap(prefixes[i - 1]);
         }
         staged->clear();
-        ReportError(error);
+        if (report_error) {
+            ReportError(error);
+        }
         errno = error;
         return total_len > 0 ? total_len : -1;
     };
@@ -705,9 +710,15 @@ ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t nd
             const ssize_t n = reinterpret_cast<UrmaIOBuf*>(input)->CutIntoSgList(
                 sglist, &sge_index, to, max_sge, max_len - this_len);
             const size_t bytes = before - input->size();
-            if (bytes) consumed[nconsumed++] = InputSlice{input, bytes};
+            if (bytes) {
+                if (nconsumed > 0 && consumed[nconsumed - 1].input == input) {
+                    consumed[nconsumed - 1].bytes += bytes;
+                } else {
+                    consumed[nconsumed++] = InputSlice{input, bytes};
+                }
+            }
             if (n < 0)
-                return failed(errno);
+                return failed(errno, false);
             this_len += n;
         }
         if (sge_index == 0) {
@@ -738,7 +749,7 @@ ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t nd
         // window and makes the strict credit check tear down a healthy
         // connection.
         if (_closed.load(butil::memory_order_acquire)) {
-            return failed(EPIPE);
+            return failed(EPIPE, false);
         }
         _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed);
         _sq_window_size.fetch_sub(1, butil::memory_order_relaxed);
@@ -761,7 +772,7 @@ ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t nd
                          << ", configured_max_sge=" << GetUrmaMaxSge()
                          << ", payload_size=" << this_len << " on "
                          << _options.socket_id;
-            return failed(provider_errno ? provider_errno : EIO);
+            return failed(provider_errno ? provider_errno : EIO, true);
         }
         _sq_current = (_sq_current + 1) % (_sq_size - RESERVED_WR_NUM);
         total_len += static_cast<ssize_t>(this_len);
@@ -1113,15 +1124,23 @@ void UrmaExclusiveConnection::PollJfc(Socket* socket) {
 }
 
 void UrmaExclusiveConnection::DrainCq(Socket* m) {
-    SocketUniquePtr socket;
-    if (Socket::Address(_options.socket_id, &socket) != 0 || socket->Failed()) {
-        return;
-    }
     const bool event_mode = !FLAGS_urma_use_polling;
+    SocketUniquePtr socket;
+    // Resolve the owner socket lazily so idle polling iterations do not
+    // transiently pin the Socket or incur atomic refcount traffic.
+    auto resolve_socket = [&]() -> Socket* {
+        if (!socket && Socket::Address(_options.socket_id, &socket) != 0) {
+            return nullptr;
+        }
+        return socket->Failed() ? nullptr : socket.get();
+    };
     int progress = Socket::PROGRESS_INIT;
     while (true) {
         urma_jfc_t* event_jfc = nullptr;
         if (event_mode) {
+            if (!resolve_socket()) {
+                return;
+            }
             const int event_count = WaitCqEvent(&event_jfc);
             if (event_count < 0) {
                 return;
@@ -1135,6 +1154,7 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
         }
 
         butil::IOBuf received;
+        bool stopped = false;
         auto drain_cq = [&]() -> int {
             while (true) {
                 const int n =
@@ -1147,13 +1167,19 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
                 if (cnt == 0) {
                     return 0;
                 }
+                Socket* owner = resolve_socket();
+                if (!owner) {
+                    stopped = true;
+                    return 0;
+                }
                 for (int i = 0; i < cnt; ++i) {
                     if (_closed.load(butil::memory_order_acquire) ||
-                        socket->Failed()) {
-                        return ECANCELED;
+                        owner->Failed()) {
+                        stopped = true;
+                        return 0;
                     }
                     const ssize_t nr =
-                        HandleCompletion(crs[i], &received, socket.get());
+                        HandleCompletion(crs[i], &received, owner);
                     if (nr < 0) {
                         return errno ? errno : EIO;
                     }
@@ -1169,7 +1195,7 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
             // leaves those physical JFCs unarmed.
             uint32_t nevents = 1;
             urma_ack_jfc(&event_jfc, &nevents, 1);
-            if (completion_error == 0) {
+            if (completion_error == 0 && !stopped) {
                 if (ReqNotifyCq() != 0) {
                     ReportError(errno ? errno : EIO);
                     return;
@@ -1189,7 +1215,10 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
             }
             return;
         }
-        if (!received.empty() && !socket->Failed()) {
+        if (stopped) {
+            return;
+        }
+        if (!received.empty() && socket && !socket->Failed()) {
             DeliverReceivedBytes(socket, received.movable(),
                                  _provider_state->callbacks);
         }
