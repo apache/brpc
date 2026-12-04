@@ -87,13 +87,15 @@ const replyKey = reply => `${reply.thread ? 't' : reply.submitted_at ? 'r' : 'c'
 const dismissalKey = item => `${item.id ?? ''}:${item.created_at || ''}:${item.dismissed_review?.review_id ?? ''}`;
 
 function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha, dismissedAt = new Map()) {
+  const stateAt = (review, at) => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > at
+    ? 'CHANGES_REQUESTED' : review.state);
   const replies = [...allAuthorReplies]
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || (a.id || 0) - (b.id || 0));
   const answered = new Set();
   for (const reply of replies) {
     if (reply.thread) {
       for (const review of trustedFormalReviews) {
-        if (review.state === 'CHANGES_REQUESTED'
+        if (stateAt(review, reply.created_at) === 'CHANGES_REQUESTED'
             && reply.created_at > review.submitted_at
             && reply.reviewIds.has(review.id)) {
           answered.add(review.id);
@@ -102,8 +104,7 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
     } else {
       const priorReviews = trustedFormalReviews
         .filter(review => review.submitted_at < reply.created_at)
-        .map(review => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > reply.created_at
-          ? { ...review, state: 'CHANGES_REQUESTED' } : review));
+        .map(review => ({ ...review, state: stateAt(review, reply.created_at) }));
       const atReply = latestFormalOpinions(priorReviews, headSha);
       const pending = [...atReply.values()].filter(review =>
         review.state === 'CHANGES_REQUESTED' && !answered.has(review.id));
@@ -618,8 +619,16 @@ async function sync({
       .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '') || b.id - a.id)[0]
     : null;
   const prevStateAt = prevNonAuthor?.created_at || '';
+  const prevStateIndex = prevNonAuthor
+    ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === prevNonAuthor.id)
+    : -1;
+  const afterPrevState = review => {
+    if (!prevStateAt || review.submitted_at > prevStateAt) return true;
+    if (review.submitted_at !== prevStateAt || prevStateIndex < 0) return false;
+    return timelineEvents.findIndex(item => item.event === 'reviewed' && item.id === review.id) > prevStateIndex;
+  };
   const inRequestScope = review => (state === AUTHOR
-    ? review.commit_id === pr.head.sha || !prevStateAt || review.submitted_at > prevStateAt
+    ? afterPrevState(review)
     : review.commit_id === pr.head.sha);
   const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];

@@ -1268,6 +1268,42 @@ test('same-second reviews use timeline order to distinguish post-handoff reviews
   assert.deepEqual(await before.run(), [PROGRESS]);
 });
 
+test('thread reply to a later-dismissed request still counts when attributing a subsequent general comment', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } }),
+      { id: 2, event: 'review_dismissed', created_at: '2026-11-28T05:00:00Z',
+        dismissed_review: { review_id: 10, state: 'changes_requested' } },
+    ],
+    reviews: [
+      review('DISMISSED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:01:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T03:00:00Z' },
+    ],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed B as well.', created_at: '2026-11-28T04:00:00Z' }] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('same-head change requests predating a later non-author handoff do not block a newer awaiting-author handoff', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '02:00', { id: 1 }),
+      labelEvent(AUTHOR, '03:05', { id: 2, actor: { login: 'github-actions[bot]' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: HEAD, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: HEAD, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
   const f = fixture({ labels: [PROGRESS], comments: [botRecord(progressMarker(OLD))] });
   f.context.payload.workflow_run.name = 'PR activity signal';
