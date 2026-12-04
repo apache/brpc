@@ -18,6 +18,8 @@
 // bthread - An M:N threading library to make applications more concurrent.
 
 
+#include <cerrno>
+
 #include <gflags/gflags.h>
 #include "butil/scoped_lock.h"
 #include "butil/logging.h"
@@ -180,6 +182,7 @@ TimerThread::TimerThread()
     , _before_bucket_scan_hook_arg(nullptr)
     , _before_wait_hook(nullptr)
     , _before_wait_hook_arg(nullptr)
+    , _last_timed_out_wait_ns_for_test(-1)
 #endif
 {
 }
@@ -288,23 +291,23 @@ TimerThread::TaskId TimerThread::schedule(
         _buckets[butil::fmix64(pthread_numeric_id()) % _options.num_buckets]
         .schedule(fn, arg, abstime);
     if (result.earlier || result.became_nonempty) {
-        bool earlier = false;
+        bool should_wake = result.became_nonempty;
         const int64_t run_time = butil::timespec_to_microseconds(abstime);
         {
             BAIDU_SCOPED_LOCK(_mutex);
             if (result.earlier && run_time < _nearest_run_time) {
                 _nearest_run_time = run_time;
-                earlier = true;
+                should_wake = true;
             }
             // An empty-to-nonempty transition is a publication event even
             // when its task is later than the heap minimum. The timer
             // snapshots this sequence before polling buckets, preventing a
             // stale empty-hint read from being followed by an indefinite wait.
-            if (earlier || result.became_nonempty) {
+            if (should_wake) {
                 ++_nsignals;
             }
         }
-        if (earlier || result.became_nonempty) {
+        if (should_wake) {
             futex_wake_private(&_nsignals, 1);
         }
     }
@@ -568,7 +571,15 @@ void TimerThread::run() {
             _before_wait_hook(_before_wait_hook_arg);
         }
 #endif
+#if defined(UNIT_TEST)
+        const int wait_rc = futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
+        if (ptimeout != nullptr && wait_rc < 0 && errno == ETIMEDOUT) {
+            _last_timed_out_wait_ns_for_test.store(
+                butil::timespec_to_nanoseconds(*ptimeout), butil::memory_order_relaxed);
+        }
+#else
         futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
+#endif
         last_sleep_time = butil::gettimeofday_us();
     }
     BT_VLOG << "Ended TimerThread=" << pthread_self();
