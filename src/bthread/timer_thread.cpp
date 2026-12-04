@@ -176,6 +176,8 @@ TimerThread::TimerThread()
     , _npending(0)
     , _thread(0)
 #if defined(UNIT_TEST)
+    , _before_bucket_scan_hook(nullptr)
+    , _before_bucket_scan_hook_arg(nullptr)
     , _before_wait_hook(nullptr)
     , _before_wait_hook_arg(nullptr)
 #endif
@@ -434,6 +436,12 @@ void TimerThread::run() {
             _nearest_run_time = std::numeric_limits<int64_t>::max();
             expected_nsignals = _nsignals;
         }
+
+#if defined(UNIT_TEST)
+        if (_before_bucket_scan_hook != nullptr) {
+            _before_bucket_scan_hook(_before_bucket_scan_hook_arg);
+        }
+#endif
         
         // Pull tasks from buckets.
         for (size_t i = 0; i < _options.num_buckets; ++i) {

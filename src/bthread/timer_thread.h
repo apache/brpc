@@ -106,7 +106,10 @@ private:
     butil::atomic<int64_t> _npending;
     pthread_t _thread;       // all scheduled task will be run on this thread
 #if defined(UNIT_TEST)
-    // Test-only hook, configured before start() for deterministic wait tests.
+    // Test-only hooks, configured before start() for deterministic timer-loop
+    // interleavings in unit tests.
+    void (*_before_bucket_scan_hook)(void*);
+    void* _before_bucket_scan_hook_arg;
     void (*_before_wait_hook)(void*);
     void* _before_wait_hook_arg;
     void force_empty_bucket_hint_once_for_test(size_t bucket);
