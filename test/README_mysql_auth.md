@@ -105,7 +105,7 @@ only ever sends the password encrypted under that key:
 | `PlainTcpWithMismatchedPinnedKeyFails` | a server key that differs from the pinned key is refused, no ciphertext is sent |
 | `PlainTcpWithPinnedKeySucceeds` | the matching pinned key is used, and the server recovers the password from the ciphertext |
 | `PinnedKeyWithTabInParamsSucceeds` | connection params containing a `\t` and the pinned key both survive the auth context unchanged |
-| `SecureTransportSendsCleartextRegardlessOfPin` | the secure-transport branch (an already TLS-wrapped socket) still sends the password in the clear, with or without a pin |
+| `SecureTransportSendsCleartextRegardlessOfPin` | payload-only: `CachingSha2PasswordSlowPath(password, salt, pin_or_empty, is_ssl=true)` returns `password` + `'\0'` with or without a pin; no TLS socket is opened and nothing is sent |
 
 ```sh
 cd test && ./brpc_mysql_full_auth_unittest

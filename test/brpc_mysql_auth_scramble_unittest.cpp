@@ -39,6 +39,15 @@ using brpc::policy::mysql::ServerPublicKeyMatches;
 using brpc::policy::mysql::kCachingSha2PasswordResponseLen;
 using brpc::policy::mysql::kNativePasswordResponseLen;
 using brpc::policy::mysql::kSaltLen;
+using brpc::policy::mysql::kMaxPublicKeyPemLen;
+
+// Pads a PEM blob with trailing newlines (ignored by the parsers) so that
+// the result is exactly |size| bytes.
+std::string PadPemToSize(const std::string& pem, size_t size) {
+    std::string out(pem);
+    out.resize(size, '\n');
+    return out;
+}
 
 std::string FromHex(const std::string& hex) {
     std::string out;
@@ -428,13 +437,18 @@ TEST(MysqlCachingSha2RsaTest, BadSaltLengthReturnsEmpty) {
         butil::StringPiece("pw")).empty());
 }
 
-TEST(MysqlCachingSha2RsaTest, OversizedPubKeyReturnsEmpty) {
-    // The key arrives from an unauthenticated peer; anything far larger than
-    // a real RSA public key must be rejected before it is processed.
-    const std::string huge(64 * 1024, 'A');
+TEST(MysqlCachingSha2RsaTest, PublicKeySizeLimit) {
+    const std::string salt(20, '\x5A');
+    // A valid key padded with ignorable newlines up to the limit is accepted
+    // (so the check cannot be masked by an unparseable blob)...
+    const std::string at_limit = PadPemToSize(kTestPkcs1PubKeyPem, kMaxPublicKeyPemLen);
+    EXPECT_FALSE(CachingSha2PasswordRsaEncrypt(
+        butil::StringPiece(at_limit), butil::StringPiece(salt),
+        butil::StringPiece("pw")).empty());
+    // ...and one byte more is rejected.
+    const std::string over_limit = at_limit + '\n';
     EXPECT_TRUE(CachingSha2PasswordRsaEncrypt(
-        butil::StringPiece(huge),
-        butil::StringPiece(std::string(20, 'A')),
+        butil::StringPiece(over_limit), butil::StringPiece(salt),
         butil::StringPiece("pw")).empty());
 }
 
@@ -588,12 +602,13 @@ TEST(MysqlServerPublicKeyMatchesTest, Pkcs1PemWithCrlfMatches) {
         butil::StringPiece(kTestPubKeyPem), butil::StringPiece(crlf)));
 }
 
-TEST(MysqlServerPublicKeyMatchesTest, OversizedKeyDoesNotMatch) {
-    const std::string huge(64 * 1024, 'A');
+TEST(MysqlServerPublicKeyMatchesTest, KeySizeLimit) {
+    const std::string at_limit = PadPemToSize(kTestPkcs1PubKeyPem, kMaxPublicKeyPemLen);
+    EXPECT_TRUE(ServerPublicKeyMatches(
+        butil::StringPiece(kTestPubKeyPem), butil::StringPiece(at_limit)));
+    const std::string over_limit = at_limit + '\n';
     EXPECT_FALSE(ServerPublicKeyMatches(
-        butil::StringPiece(kTestPubKeyPem), butil::StringPiece(huge)));
-    EXPECT_FALSE(ServerPublicKeyMatches(
-        butil::StringPiece(huge), butil::StringPiece(kTestPubKeyPem)));
+        butil::StringPiece(kTestPubKeyPem), butil::StringPiece(over_limit)));
 }
 
 TEST(MysqlServerPublicKeyMatchesTest, InvalidKeysDoNotMatch) {

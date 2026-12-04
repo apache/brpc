@@ -471,9 +471,10 @@ TEST(MysqlFullAuthTest, PlainTcpWithPinnedKeySucceeds) {
     EXPECT_TRUE(server.completed());
 }
 
-// The secure-transport branch is untouched: on a TLS-protected connection
-// the password travels in the clear (protected by TLS), whatever pinned key
-// is configured, so full authentication there does not depend on a pin.
+// The secure-transport decision is unchanged: CachingSha2PasswordSlowPath()
+// with is_ssl=true returns the cleartext payload (password + '\0') whatever
+// pinned key is configured.  This asserts the payload only; it does not open
+// a TLS connection or send anything.
 TEST(MysqlFullAuthTest, SecureTransportSendsCleartextRegardlessOfPin) {
     ASSERT_NE(nullptr, GetServerKey());
     const std::string pinned = GetServerKey()->public_pem;
