@@ -86,20 +86,27 @@ function buildThreadReviewLookup(threadReplies, authorLogin) {
 const replyKey = reply => `${reply.thread ? 't' : reply.submitted_at ? 'r' : 'c'}:${reply.id ?? reply.created_at}`;
 const dismissalKey = item => `${item.id ?? ''}:${item.created_at || ''}:${item.dismissed_review?.review_id ?? ''}`;
 
-function hasUnansweredRequest(requests, allAuthorReplies) {
+function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha, dismissedAt = new Map()) {
   const replies = [...allAuthorReplies]
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || (a.id || 0) - (b.id || 0));
   const answered = new Set();
   for (const reply of replies) {
     if (reply.thread) {
-      for (const review of requests) {
-        if (reply.created_at > review.submitted_at && reply.reviewIds.has(review.id)) {
+      for (const review of trustedFormalReviews) {
+        if (review.state === 'CHANGES_REQUESTED'
+            && reply.created_at > review.submitted_at
+            && reply.reviewIds.has(review.id)) {
           answered.add(review.id);
         }
       }
     } else {
-      const pending = requests.filter(review =>
-        review.submitted_at < reply.created_at && !answered.has(review.id));
+      const priorReviews = trustedFormalReviews
+        .filter(review => review.submitted_at < reply.created_at)
+        .map(review => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > reply.created_at
+          ? { ...review, state: 'CHANGES_REQUESTED' } : review));
+      const atReply = latestFormalOpinions(priorReviews, headSha);
+      const pending = [...atReply.values()].filter(review =>
+        review.state === 'CHANGES_REQUESTED' && !answered.has(review.id));
       if (pending.length === 1) answered.add(pending[0].id);
     }
   }
@@ -144,24 +151,28 @@ async function resolveWorkflowRunPrs({ github, context }) {
       throw error;
     }
   };
-  let prs = run.pull_requests?.length ? run.pull_requests.filter(sameRepo) : [];
-  if (!prs.length && run.head_sha) {
+  const directPrs = run.pull_requests?.length ? run.pull_requests.filter(sameRepo) : [];
+  let prs = [...directPrs];
+  if (!directPrs.length && run.head_sha) {
     try {
-      prs = (await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+      prs.push(...(await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
         owner, repo, commit_sha: run.head_sha, per_page: 100,
-      })).filter(sameRepo);
+      })).filter(sameRepo));
     } catch (error) {
       if (![404, 422].includes(error.status)) throw error;
     }
   }
   const headOwner = run.head_repository?.owner?.login
     || run.head_repository?.full_name?.split('/')[0];
-  if (!prs.length && headOwner && run.head_branch) {
+  // Even when commit association matches an older merged PR (e.g. backporting
+  // an existing commit to a release branch), also check the run's source branch.
+  if (!directPrs.length && headOwner && run.head_branch) {
     const byHead = await github.paginate(github.rest.pulls.list, {
       owner, repo, state: 'all', head: `${headOwner}:${run.head_branch}`, per_page: 100,
     });
-    prs = byHead.filter(pr => pr.head?.sha === run.head_sha);
-    if (!prs.length && run.head_sha) {
+    const exact = byHead.filter(pr => pr.head?.sha === run.head_sha);
+    prs.push(...exact);
+    if (!exact.length && run.head_sha) {
       for (const candidate of byHead.filter(pr => pr.state === 'open')) {
         if (await prHasCommit(candidate.number, run.head_sha)) prs.push(candidate);
       }
@@ -290,6 +301,17 @@ async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBra
   if (!baseRef) return false;
   if ((!defaultBranch || baseRef !== defaultBranch)
       && await blobSha(pr.base?.sha || baseRef) !== expected) return false;
+  if (run.created_at && github.rest.repos.listCommits) {
+    try {
+      const { data } = await github.rest.repos.listCommits({
+        owner, repo, sha: baseRef, path: LABEL_WORKFLOW, until: run.created_at, per_page: 1,
+      });
+      if (!data?.length || await blobSha(data[0].sha) !== expected) return false;
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      return false;
+    }
+  }
   const headBlob = await blobSha(run.head_sha);
   if (headBlob === expected) return true;
   if (headBlob === undefined) return false;
@@ -408,6 +430,11 @@ async function sync({
     if (!/^[0-9a-f]{40}$/.test(sha || '')) throw new Error('Invalid head SHA');
     if (!numberOf(labelId)) throw new Error('Invalid label event ID');
     const existing = await markerComments(pattern);
+    // Never overwrite a confirmed SHA already bound to the same label event ID.
+    if (existing.some(comment => {
+      const match = pattern.exec(comment.body.trim());
+      return Number(match?.[2]) === labelId && match[1] !== sha;
+    })) return;
     const body = `<!-- pr-status-label:${kind} sha=${sha} label=${labelId} -->`;
     if (existing.length === 1 && existing[0].body.trim() === body) return;
     if (existing.length) {
@@ -459,9 +486,13 @@ async function sync({
     }
     if (!verifiedDefinition) return null;
     const label = await latestLabel(name);
-    const lag = Date.parse(snapshot[4]) - Date.parse(label?.created_at);
-    if (!label?.actor?.login || label.actor.login !== run.actor?.login
-        || !(lag >= 0 && lag <= 5000)
+    const matches = (await timeline()).filter(item => {
+      if (item.event !== 'labeled' || item.label?.name !== name) return false;
+      if (!item.actor?.login || item.actor.login !== run.actor?.login) return false;
+      const lag = Date.parse(snapshot[4]) - Date.parse(item.created_at);
+      return lag >= 0 && lag <= 5000;
+    });
+    if (!label || matches.length !== 1 || matches[0].id !== label.id
         || (name === READY && !await canDecide(label.actor.login))) return null;
     return { label, sha: snapshot[3] };
   };
@@ -504,11 +535,19 @@ async function sync({
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
     const latest = await readPr();
     if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return null;
+    const beforeAddId = (await latestLabel(next, true))?.id || 0;
     await github.rest.issues.addLabels({ ...args, labels: [next] });
     const landed = await readPr();
-    if (!active(landed) || landed.head.sha !== pr.head.sha
-        || statusOf(landed).some(name => name !== next)) {
+    if (!active(landed)) {
       await remove(next);
+      return null;
+    }
+    if (landed.head.sha !== pr.head.sha
+        || statusOf(landed).some(name => name !== next)) {
+      const latestNext = await latestLabel(next, true);
+      if (!latestNext || (latestNext.actor?.login === BOT && latestNext.id >= beforeAddId)) {
+        await remove(next);
+      }
       return null;
     }
     if (!statusOf(landed).includes(next)) return null;
@@ -560,15 +599,35 @@ async function sync({
   // Without a recorded handoff, do not reinterpret historical reviews over an
   // explicit state. Unlabeled PRs can still be classified from current facts.
   if (state && !handoff && !needsMaintainer) return;
+  const timelineEvents = state && handoff ? await timeline() : [];
+  const handoffIndex = handoff
+    ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === handoff.id)
+    : -1;
+  const afterBoundary = review => {
+    if (review.submitted_at > boundary) return true;
+    if (review.submitted_at !== boundary || handoffIndex < 0) return false;
+    return timelineEvents.findIndex(item => item.event === 'reviewed' && item.id === review.id) > handoffIndex;
+  };
   const fresh = activeCurrentReviews.filter(review =>
-    review.submitted_at > boundary || _racingReviews?.has(review.id));
+    afterBoundary(review) || _racingReviews?.has(review.id));
+  const prevNonAuthor = state === AUTHOR && handoff
+    ? timelineEvents.filter(item => item.event === 'labeled'
+      && STATUS.includes(item.label?.name) && item.label.name !== AUTHOR
+      && ((item.created_at || '') < (handoff.created_at || '')
+        || (item.created_at === handoff.created_at && item.id < handoff.id)))
+      .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '') || b.id - a.id)[0]
+    : null;
+  const prevStateAt = prevNonAuthor?.created_at || '';
+  const inRequestScope = review => (state === AUTHOR
+    ? review.commit_id === pr.head.sha || !prevStateAt || review.submitted_at > prevStateAt
+    : review.commit_id === pr.head.sha);
   const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (state !== AUTHOR && review.commit_id !== pr.head.sha) continue;
+    if (!inRequestScope(review)) continue;
     if (state && state !== AUTHOR && !superseded
-        && review.submitted_at <= boundary && !_racingReviews?.has(review.id)) continue;
+        && !afterBoundary(review) && !_racingReviews?.has(review.id)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
 
@@ -589,13 +648,35 @@ async function sync({
   };
   const allAuthorReplies = (state === AUTHOR || requests.length)
     ? await readAuthorReplies(allReviews) : [];
+  let unanswered = false;
+  if (requests.length) {
+    const trustedFormalReviews = [];
+    for (const review of reviews) {
+      if (!FORMAL_STATES.includes(review.state) || !inRequestScope(review)) continue;
+      if (await canDecide(review.user.login)) trustedFormalReviews.push(review);
+    }
+    const dismissedAt = new Map();
+    if (trustedFormalReviews.some(review => review.state === 'DISMISSED')) {
+      for (const item of await timeline()) {
+        if (item.event === 'review_dismissed'
+            && item.dismissed_review?.state?.toUpperCase() === 'CHANGES_REQUESTED'
+            && item.dismissed_review.review_id) {
+          dismissedAt.set(item.dismissed_review.review_id, item.created_at);
+        }
+      }
+    }
+    unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, pr.head.sha, dismissedAt);
+  }
   const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
-  const unanswered = hasUnansweredRequest(requests, allAuthorReplies);
-  const replyNeedsVerification = allAuthorReplies.some(reply =>
-    reply.created_at > boundary || _racingReplies?.has(replyKey(reply)));
+  const replyNeedsVerification = allAuthorReplies.some(reply => {
+    if (reply.created_at > boundary || _racingReplies?.has(replyKey(reply))) return true;
+    if (reply.created_at !== boundary || handoffIndex < 0) return false;
+    const eventType = reply.submitted_at ? 'reviewed' : 'commented';
+    return timelineEvents.findIndex(item => item.event === eventType && item.id === reply.id) > handoffIndex;
+  });
 
   const priorOpinions = latestFormalOpinions(
-    reviews.filter(review => review.submitted_at <= boundary && !_racingReviews?.has(review.id)),
+    reviews.filter(review => !afterBoundary(review) && !_racingReviews?.has(review.id)),
     pr.head.sha);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {

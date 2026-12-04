@@ -121,6 +121,10 @@ function fixture(options = {}) {
     },
   };
   const repos = { listPullRequestsAssociatedWithCommit() {}, getBranchRules() {},
+    async listCommits() {
+      if (options.baseWorkflowCommits) return { data: options.baseWorkflowCommits };
+      return { data: [{ sha: 'e'.repeat(40) }] };
+    },
     async compareCommitsWithBasehead() {
       if (options.compareError) throw Object.assign(new Error('Compare failed'), { status: options.compareError });
       return { data: { merge_base_commit: { sha: options.mergeBaseSha || '0'.repeat(40) } } };
@@ -1168,6 +1172,100 @@ test('standalone author root inline diff notes do not advance manual awaiting-au
       { id: 301, user: { login: 'author' }, body: 'Self note on diff.', created_at: '2026-11-28T03:00:00Z' },
     ] });
   assert.deepEqual(await f.run(), [AUTHOR]);
+});
+
+test('default branch workflow updated while signal was queued cannot confirm the older run', async () => {
+  const oldCommit = 'f'.repeat(40);
+  const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    baseWorkflowCommits: [{ sha: oldCommit }],
+    contentByRef: { [HEAD]: 'old-blob', ['0'.repeat(40)]: 'old-blob', [oldCommit]: 'old-blob' } });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+  assert.equal(f.comments.length, 0);
+});
+
+test('backported commit matching an older merged PR still collects the source branch PR', async () => {
+  const f = fixture({ eventName: 'workflow_run',
+    associatedPrs: [{ number: 100, state: 'closed', base: { repo: { full_name: 'apache/brpc' } } }],
+    pullsByHead: { 'contrib:release-1.10': [{ number: 200, state: 'open', head: { sha: HEAD } }] },
+    payload: { pull_request: undefined, workflow_run: {
+      name: 'PR label #200 status/ready-to-merge', event: 'pull_request',
+      path: '.github/workflows/pr-label-signal.yml', head_sha: HEAD,
+      head_branch: 'release-1.10', head_repository: { owner: { login: 'contrib' } },
+      pull_requests: [],
+    } } });
+  assert.deepEqual(await collect(f), [100, 200]);
+});
+
+test('same-second multi-candidate label applications are rejected and confirmed event IDs are immutable', async () => {
+  const ambiguous = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventHead: OLD, eventAt: '2026-11-28T01:00:00Z', timeline: [
+      labelEvent(READY, '01:00', { id: 1 }),
+      labelEvent(READY, '01:00', { id: 2 }),
+    ] });
+  assert.deepEqual(await ambiguous.run(), [MAINTAINER]);
+  assert.equal(ambiguous.comments.length, 0);
+
+  const protectedMarker = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventHead: OLD, comments: [botRecord(marker(HEAD, 1))],
+    timeline: [labelEvent(READY, '01:00', { id: 1 })] });
+  assert.deepEqual(await protectedMarker.run(), [READY]);
+  assert.equal(protectedMarker.comments[0].body, marker(HEAD, 1));
+});
+
+test('a general comment posted while two requests were pending cannot retroactively answer one after the other approves', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:05', { actor: { login: 'github-actions[bot]' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:01:00Z' }),
+      review('APPROVED', { id: 12, user: { login: 'rev-a' }, submitted_at: '2026-11-28T04:00:00Z' }),
+    ],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Updated.', created_at: '2026-11-28T03:00:00Z' }] });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+});
+
+test('old-head change requests predating a later non-author handoff do not block a newer awaiting-author handoff', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '02:00', { id: 1 }),
+      labelEvent(AUTHOR, '03:05', { id: 2, actor: { login: 'github-actions[bot]' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: OLD, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: HEAD, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('head-change rollback preserves a label manually reapplied on the new head', async () => {
+  const f = fixture({ onAdd(pr, { timeline }) {
+    pr.head.sha = 'c'.repeat(40);
+    timeline.push(labelEvent(REVIEWABLE, '06:01', { id: 99, actor: { login: 'maintainer' } }));
+  } });
+  assert.deepEqual(await f.run(), [REVIEWABLE]);
+  assert.ok(!f.writes.some(write => write[0] === 'remove' && write[1] === REVIEWABLE));
+});
+
+test('same-second reviews use timeline order to distinguish post-handoff reviews from earlier ones', async () => {
+  const after = fixture({ labels: [PROGRESS], eventName: 'schedule',
+    reviews: [review('COMMENTED', { id: 10, submitted_at: '2026-11-28T01:00:00Z' })],
+    timeline: [
+      labelEvent(PROGRESS, '01:00', { id: 1 }),
+      { id: 10, event: 'reviewed', submitted_at: '2026-11-28T01:00:00Z' },
+    ] });
+  assert.deepEqual(await after.run(), [MAINTAINER]);
+
+  const before = fixture({ labels: [PROGRESS], eventName: 'schedule',
+    reviews: [review('COMMENTED', { id: 10, submitted_at: '2026-11-28T01:00:00Z' })],
+    timeline: [
+      { id: 10, event: 'reviewed', submitted_at: '2026-11-28T01:00:00Z' },
+      labelEvent(PROGRESS, '01:00', { id: 1 }),
+    ] });
+  assert.deepEqual(await before.run(), [PROGRESS]);
 });
 
 test('ordinary lifecycle activity cannot rewrite a previous label confirmation for a newer head', async () => {
