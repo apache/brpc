@@ -398,12 +398,14 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
     }
 
     int64_t freq = butil::detail::invariant_cpu_freq;
+    bool has_authoritative_freq = (freq > 0);
 #if defined(__aarch64__)
 #if !BUTIL_USE_CPU_FREQUENCY
     if (freq <= 0) {
         // Exercise the hardware CNTFRQ_EL0 rate even when built with default
         // WITH_CPU_FREQUENCY=OFF.
         __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+        has_authoritative_freq = (freq > 0);
     }
 #endif
     ASSERT_GT(freq, 0);
@@ -438,13 +440,17 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
 #endif
 
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__amd64__) || defined(__loongarch64)
-    const uint64_t tsc_now = butil::detail::clock_cycles();
-    const uint64_t ufreq = static_cast<uint64_t>(freq);
-    const int64_t div_ns = static_cast<int64_t>(
-        (tsc_now % ufreq) * 1000000000ULL / ufreq + (tsc_now / ufreq) * 1000000000ULL);
-    const int64_t mul_ns = butil::detail::cycles_to_ns(tsc_now, mult, shift);
-    ASSERT_GE(mul_ns, div_ns);
-    ASSERT_LE(mul_ns, div_ns + 2);
+    if (has_authoritative_freq) {
+        const uint64_t tsc_now = butil::detail::clock_cycles();
+        const uint64_t ufreq = static_cast<uint64_t>(freq);
+        const int64_t div_ns = static_cast<int64_t>(
+            (tsc_now % ufreq) * 1000000000ULL / ufreq + (tsc_now / ufreq) * 1000000000ULL);
+        const int64_t mul_ns = butil::detail::cycles_to_ns(tsc_now, mult, shift);
+        ASSERT_GE(mul_ns, div_ns);
+        ASSERT_LE(mul_ns, div_ns + 2);
+    }
+#else
+    (void)has_authoritative_freq;
 #endif
 
 #if defined(__SIZEOF_INT128__)
