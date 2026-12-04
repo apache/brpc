@@ -47,6 +47,13 @@ static const size_t kNativePasswordResponseLen = 20;
 // response.
 static const size_t kCachingSha2PasswordResponseLen = 32;
 
+// Upper bound for a PEM-encoded server public key accepted by the
+// caching_sha2_password RSA full-authentication path.  A MySQL server sends at
+// most an 8192-bit key (well below 2KB in PEM form); a larger blob cannot be a
+// usable key, and it arrives from an unauthenticated peer, so it must not
+// drive the temporary buffers built while normalizing it.
+static const size_t kMaxPublicKeyPemLen = 16 * 1024;
+
 // Computes the mysql_native_password scramble.
 //   scramble = SHA1(p) XOR SHA1( salt || SHA1( SHA1(p) ) )
 //

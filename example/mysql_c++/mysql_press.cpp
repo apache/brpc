@@ -26,6 +26,7 @@
 #include <brpc/channel.h>
 #include "brpc/policy/mysql/mysql.h"
 #include "brpc/policy/mysql/mysql_authenticator.h"
+#include "brpc/policy/mysql/mysql_auth_scramble.h"
 #include <bvar/bvar.h>
 #include <bthread/bthread.h>
 #include <brpc/server.h>
@@ -134,8 +135,14 @@ int main(int argc, char* argv[]) {
     brpc::policy::MysqlAuthenticator* auth = new brpc::policy::MysqlAuthenticator(
         FLAGS_user, FLAGS_password, FLAGS_schema, FLAGS_params, FLAGS_collation);
     if (!FLAGS_server_public_key.empty()) {
+        // ReadFileToString() rejects paths containing "..", so resolve the
+        // path given on the command line first.
+        const butil::FilePath path =
+            butil::MakeAbsoluteFilePath(butil::FilePath(FLAGS_server_public_key));
         std::string pem;
-        if (!butil::ReadFileToString(butil::FilePath(FLAGS_server_public_key), &pem)) {
+        if (path.empty() ||
+            !butil::ReadFileToString(path, &pem,
+                                     brpc::policy::mysql::kMaxPublicKeyPemLen)) {
             LOG(ERROR) << "Fail to read " << FLAGS_server_public_key;
             return -1;
         }
