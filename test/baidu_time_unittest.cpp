@@ -216,13 +216,19 @@ TEST(BaiduTimeTest, timer_auto_start) {
 
 TEST(BaiduTimeTest, clock_cycles_monotonic_and_serialized) {
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__amd64__) || defined(__loongarch64)
-    uint64_t prev = butil::detail::clock_cycles();
+    const uint64_t first = butil::detail::clock_cycles();
+    uint64_t prev = first;
     ASSERT_GT(prev, static_cast<uint64_t>(0));
     for (int i = 0; i < 10000; ++i) {
         const uint64_t cur = butil::detail::clock_cycles();
         ASSERT_GE(cur, prev) << "Non-monotonic clock_cycles at iteration " << i;
         prev = cur;
     }
+    if (prev == first) {
+        usleep(1000);
+        prev = butil::detail::clock_cycles();
+    }
+    ASSERT_GT(prev, first) << "clock_cycles did not advance";
 #endif
 #if defined(__aarch64__)
     // Verify cross-thread acquire/release ordering of clock_cycles() on AArch64:
