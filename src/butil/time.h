@@ -270,9 +270,16 @@ inline uint64_t clock_cycles() {
 #endif
 }
 
-// Precompute fixed-point multiplier and right-shift so that
-// cycles_to_ns(cycles, mult, shift) == (cycles * 10^9) / freq without runtime
-// 64-bit integer divisions.
+// Precompute fixed-point multiplier and right-shift to approximate
+// floor((cycles * 10^9) / freq) without runtime 64-bit integer divisions.
+// Because mult = ceil(10^9 * 2^shift / freq), cycles_to_ns() never
+// underestimates exact floor division; for any cycles whose exact nanosecond
+// result fits in int64_t, the additive error satisfies:
+//   0 <= cycles_to_ns(cycles, mult, shift) - floor((cycles * 10^9) / freq) <= 1 ns
+// for all cycles < 2^shift (every int64_t-representable timestamp when
+// freq <= 10^9, and >80 years at 3.6 GHz when freq > 10^9), and <= 2 ns
+// across the full uint64_t cycles range (when freq > 10^9, shift == 63, and
+// cycles >= 2^63).
 inline void compute_cpu_frequency_scale(int64_t freq, uint64_t* mult, uint32_t* shift) {
     if (freq <= 0) {
         *mult = 0;

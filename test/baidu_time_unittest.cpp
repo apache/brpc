@@ -336,6 +336,31 @@ TEST(BaiduTimeTest, cpu_frequency_scale_accuracy_and_monotonicity) {
             }
         }
     }
+
+    // 3. Upper-range uint64_t boundary check where cycles >= 2^63 with
+    // freq > 10^9 (shift == 63): the rounded-up multiplier can exceed exact
+    // floor division by up to +2 ns while both values fit in int64_t.
+    {
+        const int64_t freq = 2500000000LL;
+        const uint64_t ufreq = static_cast<uint64_t>(freq);
+        uint64_t mult = 0;
+        uint32_t shift = 0;
+        butil::detail::compute_cpu_frequency_scale(freq, &mult, &shift);
+        int64_t prev_ns = 0;
+        for (uint64_t delta = 16; ; --delta) {
+            const uint64_t tsc = UINT64_MAX - delta;
+            const int64_t actual = butil::detail::cycles_to_ns(tsc, mult, shift);
+            const int64_t expected = static_cast<int64_t>(
+                (tsc % ufreq) * 1000000000ULL / ufreq + (tsc / ufreq) * 1000000000ULL);
+            ASSERT_GE(actual, expected) << "freq=" << freq << " tsc=" << tsc;
+            ASSERT_LE(actual, expected + 2) << "freq=" << freq << " tsc=" << tsc;
+            ASSERT_GE(actual, prev_ns) << "freq=" << freq << " tsc=" << tsc;
+            prev_ns = actual;
+            if (delta == 0) {
+                break;
+            }
+        }
+    }
 }
 
 TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
@@ -350,7 +375,7 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
         // 1. Direct cycle-bracket check: regardless of OS scheduling or whether
         // invariant_cpu_freq is CNTFRQ_EL0 (ARM64) or /proc/cpuinfo (x86),
         // cpuwide_time_ns() must lie between the legacy division conversion of
-        // two bracketing clock_cycles() reads (within 1ns rounding).
+        // two bracketing clock_cycles() reads (within [0, +2] ns rounding).
         const uint64_t ufreq = static_cast<uint64_t>(butil::detail::invariant_cpu_freq);
         for (int i = 0; i < 1000; ++i) {
             const uint64_t c0 = butil::detail::clock_cycles();
@@ -360,8 +385,8 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
                 (c0 % ufreq) * 1000000000ULL / ufreq + (c0 / ufreq) * 1000000000ULL);
             const int64_t ns1 = static_cast<int64_t>(
                 (c1 % ufreq) * 1000000000ULL / ufreq + (c1 / ufreq) * 1000000000ULL);
-            ASSERT_GE(t_cpu + 1, ns0);
-            ASSERT_LE(t_cpu - 1, ns1);
+            ASSERT_GE(t_cpu, ns0);
+            ASSERT_LE(t_cpu - 2, ns1);
         }
     }
 #endif
@@ -418,8 +443,8 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
     const int64_t div_ns = static_cast<int64_t>(
         (tsc_now % ufreq) * 1000000000ULL / ufreq + (tsc_now / ufreq) * 1000000000ULL);
     const int64_t mul_ns = butil::detail::cycles_to_ns(tsc_now, mult, shift);
-    ASSERT_GE(mul_ns, div_ns - 1);
-    ASSERT_LE(mul_ns, div_ns + 1);
+    ASSERT_GE(mul_ns, div_ns);
+    ASSERT_LE(mul_ns, div_ns + 2);
 #endif
 
     // 3. Dependent-chain microbenchmark of 2x 64-bit udiv vs 128-bit mul+shift
