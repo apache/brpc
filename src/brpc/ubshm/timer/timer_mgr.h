@@ -42,6 +42,13 @@ struct itimerspec
 #endif
 namespace brpc {
 namespace ubring {
+struct TimerId {
+    int fd = -1;
+    uint32_t generation = 0;
+
+    explicit operator bool() const { return fd >= 0; }
+};
+
 typedef enum {
     TIMER_CONTEXT_NOT_USING,
     TIMER_CONTEXT_EPOLL_WAITING,
@@ -64,16 +71,14 @@ typedef struct {
 RETURN_CODE TimerInit(void);
 void TimerModuleDestroy(void);
 void *TimerEpoll(void *args);
-// Store the descriptor before the callback can run when requested.
-int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
-                   int* registered_fd = nullptr);
+// Publish the timer ID before the callback can run when requested.
+TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
+                   TimerId* registered_timer = nullptr);
 uint32_t GetActiveTimerNum(void);
-void CloseTimerFd(int fd);
 
 // Wait for an active callback before closing its descriptor. Self-cancellation
 // closes the descriptor when the callback returns.
-void DeleteTimerSafe(int fd);
-void DeleteTimer(uint32_t fd);
+void DeleteTimerSafe(TimerId timer);
 }
 }
 #endif //BRPC_TIMER_MGR_H

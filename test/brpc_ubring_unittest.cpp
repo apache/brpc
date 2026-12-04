@@ -417,10 +417,10 @@ TEST(IpcV2FormatPreparationTest, prepares_layout_without_activation) {
     EXPECT_EQ(2u, trx.ubr_rx.capacity);
     EXPECT_EQ(0u, trx.ubr_rx.read_pos);
     EXPECT_EQ(0u, trx.ubr_rx.ipc_v2_read_offset);
-    EXPECT_EQ(UBR_STATE_NONE, trx.ubr_tx.trx_state);
-    EXPECT_EQ(UBR_STATE_NONE, trx.ubr_rx.trx_state);
-    EXPECT_EQ(0, trx.timer_fd);
-    EXPECT_EQ(0, trx.hb_timer_fd);
+    EXPECT_EQ(UBR_STATE_NONE, trx.ubr_tx.trx_state.load());
+    EXPECT_EQ(UBR_STATE_NONE, trx.ubr_rx.trx_state.load());
+    EXPECT_FALSE(trx.close_timer);
+    EXPECT_FALSE(trx.heartbeat_timer);
     EXPECT_EQ(91u, local_status.tail);
     EXPECT_EQ(1u, __atomic_load_n(&remote_status.tail, __ATOMIC_ACQUIRE));
     EXPECT_EQ(111u, local_status.timeout);
@@ -1284,13 +1284,13 @@ TEST_F(UBShmEndpointTest, cancel_unexpired_timer_does_not_wait_for_expiration) {
     std::atomic<int> callbacks(0);
     itimerspec spec{};
     spec.it_value.tv_sec = 10;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
         static_cast<std::atomic<int>*>(arg)->fetch_add(1);
         return nullptr;
     }, &callbacks);
-    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(timer);
     std::thread cancel([&] {
-        DeleteTimerSafe(fd);
+        DeleteTimerSafe(timer);
         canceled.signal();
     });
     const int result = canceled.timed_wait(butil::milliseconds_from_now(1000));
@@ -1298,35 +1298,66 @@ TEST_F(UBShmEndpointTest, cancel_unexpired_timer_does_not_wait_for_expiration) {
         // Wake a blocking delete so a failure can still join the thread.
         spec.it_value.tv_sec = 0;
         spec.it_value.tv_nsec = 1;
-        timerfd_settime(fd, 0, &spec, nullptr);
+        timerfd_settime(timer.fd, 0, &spec, nullptr);
     }
     cancel.join();
     EXPECT_EQ(0, result);
     EXPECT_EQ(0, callbacks.load());
 }
 
-TEST_F(UBShmEndpointTest, expired_one_shot_timer_releases_its_descriptor) {
+TEST_F(UBShmEndpointTest, expired_timer_cannot_cancel_reused_descriptor) {
     using namespace brpc::ubring;
     const uint32_t timers = GetActiveTimerNum();
     bthread::CountdownEvent called;
     itimerspec spec{};
     spec.it_value.tv_nsec = 1;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId expired = TimerStart(&spec, [](void* arg) -> void* {
         static_cast<bthread::CountdownEvent*>(arg)->signal();
         return nullptr;
     }, &called);
-    ASSERT_GE(fd, 0);
-    EXPECT_EQ(0, called.timed_wait(butil::milliseconds_from_now(1000)));
+    ASSERT_TRUE(expired);
+    BRPC_SCOPE_EXIT { DeleteTimerSafe(expired); };
+    ASSERT_EQ(0, called.timed_wait(butil::milliseconds_from_now(1000)));
     const int64_t deadline = butil::gettimeofday_us() + 1000000;
     while (GetActiveTimerNum() != timers &&
            butil::gettimeofday_us() < deadline) {
         bthread_usleep(1000);
     }
-    const bool released = GetActiveTimerNum() == timers;
-    if (!released) {
-        timerfd_settime(fd, 0, &spec, nullptr);
-    }
-    EXPECT_TRUE(released);
+    ASSERT_EQ(timers, GetActiveTimerNum());
+
+    spec = {};
+    const TimerId replacement = TimerStart(&spec, [](void*) -> void* {
+        return nullptr;
+    }, nullptr);
+    ASSERT_TRUE(replacement);
+    BRPC_SCOPE_EXIT { DeleteTimerSafe(replacement); };
+    ASSERT_EQ(expired.fd, replacement.fd);
+    EXPECT_NE(expired.generation, replacement.generation);
+    DeleteTimerSafe(expired);
+    EXPECT_GE(fcntl(replacement.fd, F_GETFD), 0);
+    EXPECT_EQ(timers + 1, GetActiveTimerNum());
+}
+
+TEST_F(UBShmEndpointTest, heartbeat_start_failure_cancels_close_timer) {
+    using namespace brpc::ubring;
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    FLAGS_ub_event_queue_timer_interval_us = 100;
+    // timerfd_settime rejects the heartbeat interval after the close timer starts.
+    FLAGS_ub_hb_timer_interval_s = -1;
+    UBRing ring;
+    SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
+    ASSERT_EQ(UBRING_OK, ring.UbrAllocateLocalShm(&local, "heartbeat_start_failure"));
+    BRPC_SCOPE_EXIT { ring.UbrTrxAbort(); };
+    const uint32_t timers = GetActiveTimerNum();
+
+    EXPECT_EQ(UBRING_ERR, ring.UbrAddTimer());
+    EXPECT_FALSE(ring._trx->close_timer);
+    EXPECT_FALSE(ring._trx->heartbeat_timer);
+    EXPECT_EQ(timers, GetActiveTimerNum());
+
+    FLAGS_ub_hb_timer_interval_s = 5;
+    ASSERT_EQ(UBRING_OK, ring.UbrAddTimer());
+    EXPECT_EQ(timers + 2, GetActiveTimerNum());
 }
 
 TEST_F(UBShmEndpointTest, repeated_close_preserves_deferred_cleanup_timer) {
@@ -1336,9 +1367,9 @@ TEST_F(UBShmEndpointTest, repeated_close_preserves_deferred_cleanup_timer) {
         SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
         ASSERT_EQ(0, ring.UbrAllocateLocalShm(&local, "close_once"));
         UbrTrx& trx = *ring._trx;
-        EXPECT_EQ(-1, trx.timer_fd);
-        EXPECT_EQ(-1, trx.hb_timer_fd);
-        EXPECT_EQ(-1, trx.clear_timer_fd);
+        EXPECT_FALSE(trx.close_timer);
+        EXPECT_FALSE(trx.heartbeat_timer);
+        EXPECT_FALSE(trx.cleanup_timer);
         reinterpret_cast<UbrEventQMsg*>(trx.ubr_tx.local_tx_event_q.addr)
             ->flag = UBR_STATE_CONNECTED;
         trx.initializing = false;
@@ -1346,12 +1377,12 @@ TEST_F(UBShmEndpointTest, repeated_close_preserves_deferred_cleanup_timer) {
         spec.it_interval.tv_sec = 10;
         spec.it_value.tv_sec = 10;
         auto noop = [](void*) -> void* { return nullptr; };
-        trx.timer_fd = TimerStart(&spec, noop, nullptr);
-        trx.hb_timer_fd = TimerStart(&spec, noop, nullptr);
-        ASSERT_GE(trx.timer_fd, 0);
-        ASSERT_GE(trx.hb_timer_fd, 0);
+        trx.close_timer = TimerStart(&spec, noop, nullptr);
+        trx.heartbeat_timer = TimerStart(&spec, noop, nullptr);
+        ASSERT_TRUE(trx.close_timer);
+        ASSERT_TRUE(trx.heartbeat_timer);
         BRPC_SCOPE_EXIT {
-            DeleteTimerSafe(trx.clear_timer_fd);
+            DeleteTimerSafe(trx.cleanup_timer);
             if (ATOMIC_LOAD(trx.ref_count) == 2) {
                 UBRing::UbrAsynClearCallback(&trx);
             }
@@ -1360,7 +1391,7 @@ TEST_F(UBShmEndpointTest, repeated_close_preserves_deferred_cleanup_timer) {
         ASSERT_EQ(UBRING_OK, UBRing::ClearTrxResource(&trx, type));
         EXPECT_EQ(UBRING_REENTRY,
                   UBRing::ClearTrxResource(&trx, UBR_SEND_CLOSE));
-        EXPECT_GE(fcntl(trx.clear_timer_fd, F_GETFD), 0);
+        EXPECT_GE(fcntl(trx.cleanup_timer.fd, F_GETFD), 0);
     }
 }
 
@@ -1376,12 +1407,12 @@ TEST_F(UBShmEndpointTest, concurrent_close_schedules_one_cleanup_timer) {
     itimerspec spec{};
     spec.it_value.tv_sec = 10;
     auto noop = [](void*) -> void* { return nullptr; };
-    trx.timer_fd = TimerStart(&spec, noop, nullptr);
-    trx.hb_timer_fd = TimerStart(&spec, noop, nullptr);
-    ASSERT_GE(trx.timer_fd, 0);
-    ASSERT_GE(trx.hb_timer_fd, 0);
+    trx.close_timer = TimerStart(&spec, noop, nullptr);
+    trx.heartbeat_timer = TimerStart(&spec, noop, nullptr);
+    ASSERT_TRUE(trx.close_timer);
+    ASSERT_TRUE(trx.heartbeat_timer);
     BRPC_SCOPE_EXIT {
-        DeleteTimerSafe(trx.clear_timer_fd);
+        DeleteTimerSafe(trx.cleanup_timer);
         if (ATOMIC_LOAD(trx.ref_count) == 2) {
             UBRing::UbrAsynClearCallback(&trx);
         }
@@ -1403,7 +1434,7 @@ TEST_F(UBShmEndpointTest, concurrent_close_schedules_one_cleanup_timer) {
     std::sort(expected, expected + 2);
     EXPECT_EQ(expected[0], results[0]);
     EXPECT_EQ(expected[1], results[1]);
-    EXPECT_GE(fcntl(trx.clear_timer_fd, F_GETFD), 0);
+    EXPECT_GE(fcntl(trx.cleanup_timer.fd, F_GETFD), 0);
 }
 
 TEST_F(UBShmEndpointTest, fd_exhaustion_defers_transaction_cleanup) {
@@ -1433,10 +1464,10 @@ TEST_F(UBShmEndpointTest, fd_exhaustion_defers_transaction_cleanup) {
         itimerspec spec{};
         spec.it_value.tv_sec = 10;
         auto noop = [](void*) -> void* { return nullptr; };
-        trx->timer_fd = TimerStart(&spec, noop, nullptr);
-        trx->hb_timer_fd = TimerStart(&spec, noop, nullptr);
-        ASSERT_GE(trx->timer_fd, 0);
-        ASSERT_GE(trx->hb_timer_fd, 0);
+        trx->close_timer = TimerStart(&spec, noop, nullptr);
+        trx->heartbeat_timer = TimerStart(&spec, noop, nullptr);
+        ASSERT_TRUE(trx->close_timer);
+        ASSERT_TRUE(trx->heartbeat_timer);
 
         // Closing existing descriptors still works, but timerfd_create fails.
         struct rlimit exhausted = limit;
@@ -1541,7 +1572,7 @@ TEST_F(UBShmEndpointTest, periodic_timer_uses_interval_after_first_expiration) {
     itimerspec spec{};
     spec.it_value.tv_nsec = 5 * 1000 * 1000;
     spec.it_interval.tv_nsec = 250 * 1000 * 1000;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
         auto* ctx = static_cast<Context*>(arg);
         if (ctx->first_us == 0) {
             ctx->first_us = butil::monotonic_time_us();
@@ -1552,9 +1583,9 @@ TEST_F(UBShmEndpointTest, periodic_timer_uses_interval_after_first_expiration) {
         }
         return nullptr;
     }, &context);
-    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(timer);
     const int result = context.first_two.timed_wait(butil::seconds_from_now(3));
-    DeleteTimerSafe(fd);
+    DeleteTimerSafe(timer);
     ASSERT_EQ(0, result);
     EXPECT_GE(context.second_us - context.first_us, 50 * 1000);
 }
@@ -2337,39 +2368,39 @@ TEST_F(UBShmEndpointTest, cancel_waits_for_callback_before_releasing_descriptor)
     } context;
     itimerspec spec{};
     spec.it_value.tv_nsec = 1;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
         auto* ctx = static_cast<Context*>(arg);
         ctx->entered.signal();
         ctx->release.wait();
         return nullptr;
     }, &context);
-    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(timer);
     bool released = false;
     BRPC_SCOPE_EXIT {
         if (!released) { context.release.signal(); }
-        DeleteTimerSafe(fd);
+        DeleteTimerSafe(timer);
     };
     ASSERT_EQ(0, context.entered.timed_wait(butil::milliseconds_from_now(1000)));
     bthread::CountdownEvent cancel_started;
     bthread::CountdownEvent canceled;
     std::thread cancel([&] {
         cancel_started.signal();
-        DeleteTimerSafe(fd);
+        DeleteTimerSafe(timer);
         canceled.signal();
     });
     cancel_started.wait();
     const int wait_result = canceled.timed_wait(butil::milliseconds_from_now(100));
     spec.it_value.tv_nsec = 0;
     spec.it_value.tv_sec = 10;
-    const int replacement = TimerStart(&spec, [](void*) -> void* {
+    const TimerId replacement = TimerStart(&spec, [](void*) -> void* {
         return nullptr;
     }, nullptr);
     context.release.signal();
     released = true;
     cancel.join();
     EXPECT_EQ(ETIMEDOUT, wait_result);
-    EXPECT_NE(fd, replacement);
-    EXPECT_GE(fcntl(replacement, F_GETFD), 0);
+    EXPECT_NE(timer.fd, replacement.fd);
+    EXPECT_GE(fcntl(replacement.fd, F_GETFD), 0);
     DeleteTimerSafe(replacement);
 }
 
@@ -2378,23 +2409,23 @@ TEST_F(UBShmEndpointTest, callback_can_cancel_its_own_periodic_timer) {
     struct Context {
         bthread::CountdownEvent ready;
         bthread::CountdownEvent done;
-        int fd;
+        TimerId timer;
     } context;
     itimerspec spec{};
     spec.it_value.tv_nsec = 1;
     spec.it_interval.tv_sec = 10;
-    context.fd = TimerStart(&spec, [](void* arg) -> void* {
+    context.timer = TimerStart(&spec, [](void* arg) -> void* {
         auto* ctx = static_cast<Context*>(arg);
         ctx->ready.wait();
-        DeleteTimerSafe(ctx->fd);
+        DeleteTimerSafe(ctx->timer);
         ctx->done.signal();
         return nullptr;
     }, &context);
-    ASSERT_GE(context.fd, 0);
+    ASSERT_TRUE(context.timer);
     context.ready.signal();
     EXPECT_EQ(0, context.done.timed_wait(butil::milliseconds_from_now(1000)));
-    DeleteTimerSafe(context.fd);
-    EXPECT_EQ(-1, fcntl(context.fd, F_GETFD));
+    DeleteTimerSafe(context.timer);
+    EXPECT_EQ(-1, fcntl(context.timer.fd, F_GETFD));
 }
 #endif
 
@@ -2630,11 +2661,11 @@ TEST_F(UbsCleanupTest, transaction_unmap_leaves_the_timer_thread_available) {
     bthread::CountdownEvent fired;
     itimerspec spec{};
     spec.it_value.tv_nsec = MSEC_TO_NSEC;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
         static_cast<bthread::CountdownEvent*>(arg)->signal();
         return nullptr;
     }, &fired);
-    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(timer);
     const int rc = fired.timed_wait(butil::milliseconds_from_now(1000));
     EXPECT_EQ(0, rc);
     if (rc != 0) {
@@ -3092,12 +3123,12 @@ TEST_F(UbsCleanupTest, finalize_waits_for_an_active_retry_callback) {
     bthread::CountdownEvent timer_fired;
     itimerspec spec{};
     spec.it_value.tv_nsec = MSEC_TO_NSEC;
-    const int fd = TimerStart(&spec, [](void* arg) -> void* {
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
         static_cast<bthread::CountdownEvent*>(arg)->signal();
         return nullptr;
     }, &timer_fired);
-    EXPECT_GE(fd, 0);
-    if (fd >= 0) {
+    EXPECT_TRUE(timer);
+    if (timer) {
         EXPECT_EQ(0, timer_fired.timed_wait(butil::milliseconds_from_now(1000)));
     }
     bthread::CountdownEvent started;
@@ -3113,7 +3144,7 @@ TEST_F(UbsCleanupTest, finalize_waits_for_an_active_retry_callback) {
     EXPECT_EQ(0, state.finalizes.load());
     state.resume.signal();
     close.join();
-    if (fd >= 0) {
+    if (timer) {
         timer_fired.wait();
     }
     EXPECT_EQ(UBRING_OK, rc);

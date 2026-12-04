@@ -81,29 +81,23 @@ static void CloseTimerLocked(uint32_t fd) {
     pthread_cond_broadcast(&g_timer_idle);
 }
 
-static RETURN_CODE DeleteTimerInner(uint32_t fd) {
-    pthread_mutex_lock(&g_timer_mutex);
-    if (g_timer_fd_ctx_map == nullptr || fd >= g_max_system_fd) {
-        pthread_mutex_unlock(&g_timer_mutex);
-        return UBRING_OK;
+static void CancelTimerLocked(TimerId timer) {
+    TimerFdCtx& ctx = g_timer_fd_ctx_map[timer.fd];
+    if (ctx.generation != timer.generation ||
+        ctx.status == TIMER_CONTEXT_NOT_USING) {
+        return;
     }
-    TimerFdCtx& ctx = g_timer_fd_ctx_map[fd];
-    const uint32_t generation = ctx.generation;
-    if (ctx.status != TIMER_CONTEXT_NOT_USING) {
-        ctx.canceled = true;
-        if (ctx.status == TIMER_CONTEXT_CALLBACK_ONGOING) {
-            // A callback can cancel itself. Its epilogue closes the descriptor.
-            while (g_running_timer != &ctx &&
-                   ctx.generation == generation &&
-                   ctx.status == TIMER_CONTEXT_CALLBACK_ONGOING) {
-                pthread_cond_wait(&g_timer_idle, &g_timer_mutex);
-            }
-        } else {
-            CloseTimerLocked(fd);
-        }
+
+    ctx.canceled = true;
+    if (ctx.status != TIMER_CONTEXT_CALLBACK_ONGOING) {
+        CloseTimerLocked(timer.fd);
+        return;
     }
-    pthread_mutex_unlock(&g_timer_mutex);
-    return UBRING_OK;
+    // A callback can cancel itself. Its epilogue closes the descriptor.
+    while (g_running_timer != &ctx && ctx.generation == timer.generation &&
+           ctx.status == TIMER_CONTEXT_CALLBACK_ONGOING) {
+        pthread_cond_wait(&g_timer_idle, &g_timer_mutex);
+    }
 }
 
 static RETURN_CODE StartTimeEpoll(void) {
@@ -281,22 +275,25 @@ void *TimerEpoll(void *args) {
     return nullptr;
 }
 
-void DeleteTimerSafe(int fd) {
-    if (fd >= 0) {
-        DeleteTimerInner(fd);
+void DeleteTimerSafe(TimerId timer) {
+    if (!timer) {
+        return;
+    }
+    BAIDU_SCOPED_LOCK(g_timer_mutex);
+    if (g_timer_fd_ctx_map != nullptr &&
+        static_cast<uint32_t>(timer.fd) < g_max_system_fd) {
+        CancelTimerLocked(timer);
     }
 }
 
-void DeleteTimer(uint32_t fd) {
-    DeleteTimerInner(fd);
-}
+static void CloseUnregisteredTimer(int fd);
 
-int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
-                   int* registered_fd) {
+TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
+                   TimerId* registered_timer) {
     BAIDU_SCOPED_LOCK(g_timer_mutex);
     if (g_epoll_fd == -1) {
         LOG(ERROR) << "Timer epoll/kqueue encountered internal error.";
-        return -1;
+        return {};
     }
 
 #if defined(OS_LINUX)
@@ -310,7 +307,7 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
             close(timer_fd);
         }
         LOG(ERROR) << "Failed to create timerfd=" << timer_fd << " errno=" << errno;
-        return -1;
+        return {};
     }
 
     TimerFdCtx& ctx = g_timer_fd_ctx_map[timer_fd];
@@ -341,9 +338,9 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 #endif
 
     if (UNLIKELY(ret != 0)) {
-        CloseTimerFd(timer_fd);
+        CloseUnregisteredTimer(timer_fd);
         LOG(ERROR) << "Failed to add event to epoll/kqueue. errno=" << errno;
-        return -1;
+        return {};
     }
 
     std::atomic_fetch_add(&g_total_timer_num, 1U);
@@ -354,24 +351,25 @@ int32_t TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
         if (epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, timer_fd, nullptr) != 0) {
             LOG(ERROR) << "Failed to delete the timer fd=" << timer_fd << " with errno=" << errno;
         }
-        CloseTimerFd(timer_fd);
+        CloseUnregisteredTimer(timer_fd);
         std::atomic_fetch_sub(&g_total_timer_num, 1U);
         LOG(ERROR) << "Failed to set timer";
-        return -1;
+        return {};
     }
 #endif
 
-    if (registered_fd != nullptr) {
-        *registered_fd = timer_fd;
+    const TimerId timer{timer_fd, ctx.generation};
+    if (registered_timer != nullptr) {
+        *registered_timer = timer;
     }
-    return timer_fd;
+    return timer;
 }
 
 uint32_t GetActiveTimerNum(void) {
     return std::atomic_load(&g_total_timer_num);
 }
 
-void CloseTimerFd(int fd) {
+static void CloseUnregisteredTimer(int fd) {
     g_timer_fd_ctx_map[fd].cb = nullptr;
     g_timer_fd_ctx_map[fd].args = nullptr;
     g_timer_fd_ctx_map[fd].status = TIMER_CONTEXT_NOT_USING;
@@ -387,7 +385,9 @@ void TimerModuleDestroy(void) {
     uint32_t max_fd = g_max_system_fd;
     if (g_timer_fd_ctx_map) {
         for (uint32_t fd = 0; fd < max_fd; fd++) {
-            DeleteTimerSafe(fd);
+            BAIDU_SCOPED_LOCK(g_timer_mutex);
+            CancelTimerLocked({static_cast<int>(fd),
+                               g_timer_fd_ctx_map[fd].generation});
         }
     }
     close(g_epoll_fd);

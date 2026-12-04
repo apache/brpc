@@ -132,9 +132,9 @@ RETURN_CODE UBRing::UbrTrxAbort() {
         return ReleaseTrx();
     }
     // Drain timer callbacks before unmapping the queues they access.
-    DeleteTimerSafe(_trx->timer_fd);
-    DeleteTimerSafe(_trx->hb_timer_fd);
-    DeleteTimerSafe(_trx->clear_timer_fd);
+    DeleteTimerSafe(_trx->close_timer);
+    DeleteTimerSafe(_trx->heartbeat_timer);
+    DeleteTimerSafe(_trx->cleanup_timer);
     UbrTrx* trx = _trx;
     _trx = nullptr;
     if (GetShmType() == SHM_TYPE_UBS) {
@@ -175,7 +175,7 @@ RETURN_CODE UBRing::UbrTrxClose() {
         trx->ubr_tx.local_tx_event_q.addr);
     if (local_tx->flag == UBR_STATE_CONNECTED) {
         local_tx->flag = UBR_STATE_CLOSED;
-        trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
+        trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED);
     }
     auto* remote_rx = reinterpret_cast<UbrEventQMsg*>(
         trx->ubr_tx.remote_rx_event_q.addr);
@@ -228,12 +228,10 @@ RETURN_CODE UBRing::UbrAddCloseTimer() {
             .it_interval = {.tv_sec = 0, .tv_nsec = event_q_timer_interval_ns},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    int timer_fd = TimerStart(&time_spec, UbrTrxCloseCallback, (void*)_trx);
-    if (UNLIKELY(timer_fd == -1)) {
+    if (!TimerStart(&time_spec, UbrTrxCloseCallback, _trx, &_trx->close_timer)) {
         LOG(ERROR) << "Start ubr close timer failed, trx local name=" << _trx->local_shm.name;
         return UBRING_ERR;
     }
-    _trx->timer_fd = timer_fd;
     return UBRING_OK;
 }
 
@@ -244,8 +242,8 @@ RETURN_CODE UBRing::UbrAddTimer() {
     }
 
     if (UNLIKELY(UbrAddHBTimer() != UBRING_OK)) {
-        DeleteTimerSafe(_trx->timer_fd);
-        _trx->timer_fd = -1;
+        DeleteTimerSafe(_trx->close_timer);
+        _trx->close_timer = {};
         LOG(ERROR) << "Ubr " << _trx->local_shm.name << " add heartbeat timer failed.";
         return UBRING_ERR;
     }
@@ -282,12 +280,10 @@ RETURN_CODE UBRing::UbrAddHBTimer() {
             .it_interval = {.tv_sec = FLAGS_ub_hb_timer_interval_s, .tv_nsec = 0},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    int timer_fd = TimerStart(&time_spec, UbrTrxHBCallback, (void*)_trx);
-    if (UNLIKELY(timer_fd == -1)) {
+    if (!TimerStart(&time_spec, UbrTrxHBCallback, _trx, &_trx->heartbeat_timer)) {
         LOG(ERROR) << "Start ubr heartbeat timer failed.";
         return UBRING_ERR;
     }
-    _trx->hb_timer_fd = timer_fd;
     return UBRING_OK;
 }
 
@@ -309,7 +305,8 @@ void* UBRing::UbrTrxHBCallback(void* args) {
         return nullptr;
     }
 
-    if (trx->ubr_tx.trx_state != UBR_STATE_CONNECTED || trx->ubr_rx.trx_state != UBR_STATE_CONNECTED) {
+    if (trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED ||
+        trx->ubr_rx.trx_state.load() != UBR_STATE_CONNECTED) {
         LOG_EVERY_SECOND(INFO) << "Heartbeat cannot be started, wait connected state.";
         return nullptr;
     }
@@ -339,7 +336,7 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
         return UBRING_ERR;
     }
 
-    if (trx->clear_timer_fd >= 0) {
+    if (trx->cleanup_timer) {
         return UBRING_OK;
     }
 
@@ -351,8 +348,7 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
         UBRingManager::ScheduleCleanup(static_cast<UbrTrx*>(args), 0);
         return nullptr;
     };
-    if (TimerStart(&time_spec, enqueue_cleanup, trx,
-                   &trx->clear_timer_fd) >= 0) {
+    if (TimerStart(&time_spec, enqueue_cleanup, trx, &trx->cleanup_timer)) {
         return UBRING_OK;
     }
 
@@ -381,7 +377,7 @@ void UBRing::FinishTrxCleanup(UbrTrx* trx) {
     if (UbrTrxFreeShm(trx) != UBRING_OK) {
         LOG_EVERY_SECOND(ERROR) << "Trx close, retry cleanup for "
                                << trx->local_shm.name;
-        trx->clear_timer_fd = -1;
+        trx->cleanup_timer = {};
         UbrAddAsynClearTimer(trx);
         return;
     }
@@ -763,7 +759,7 @@ RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
         LOG(ERROR) << "The trx local_shm to be checked is NULL.";
         return UBRING_ERR;
     }
-    if (UNLIKELY(_trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
         return UBRING_ERR;
     }
     if (_trx->data_format == UBR_DATA_FORMAT_IPC_V2) {
@@ -813,7 +809,7 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
         return UBRING_ERR;
     }
 
-    if (UNLIKELY(_trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
         LOG(ERROR) << "The trx is not connected state.";
         return UBRING_ERR;
     }
@@ -1129,8 +1125,8 @@ RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
 
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state = UBR_STATE_CONNECTED;
-    _trx->ubr_rx.trx_state = UBR_STATE_CONNECTED;
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED);
     _trx->data_format = format;
     ATOMIC_STORE(_trx->initializing, false);
     return UBRING_OK;
@@ -1281,8 +1277,8 @@ RETURN_CODE UBRing::ActivateClientFormat()
     // already started the timers; preserve that legacy ordering.
     ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state = UBR_STATE_CONNECTED;
-    _trx->ubr_rx.trx_state = UBR_STATE_CONNECTED;
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED);
     ATOMIC_STORE(_trx->initializing, false);
     return UBRING_OK;
 }
@@ -1350,10 +1346,10 @@ RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *loca
     uint32_t timeout = ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->timeout;
     if (HasTimedOut(start_time, timeout) != UBRING_OK) {
         LOG(ERROR) << "Local shm " << local_trx_shm->name << " wait for connect remote map timeout.";
-        DeleteTimerSafe(_trx->hb_timer_fd);
-        DeleteTimerSafe(_trx->timer_fd);
-        _trx->hb_timer_fd = -1;
-        _trx->timer_fd = -1;
+        DeleteTimerSafe(_trx->heartbeat_timer);
+        DeleteTimerSafe(_trx->close_timer);
+        _trx->heartbeat_timer = {};
+        _trx->close_timer = {};
         return UBRING_ERR_TIMEOUT;
     }
 
@@ -1469,10 +1465,10 @@ RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
         local_tx_event_q->flag = UBR_STATE_CLOSING;
     }
 
-    DeleteTimerSafe(trx->timer_fd);
-    DeleteTimerSafe(trx->hb_timer_fd);
-    trx->timer_fd = -1;
-    trx->hb_timer_fd = -1;
+    DeleteTimerSafe(trx->close_timer);
+    DeleteTimerSafe(trx->heartbeat_timer);
+    trx->close_timer = {};
+    trx->heartbeat_timer = {};
 
     if (local_tx_event_q->flag == UBR_STATE_CLOSING) {
         local_tx_event_q->flag = UBR_STATE_CLOSED;
@@ -1480,8 +1476,8 @@ RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
     if (trx->ubr_rx.local_rx_event_q.addr != nullptr) {
         ((UbrEventQMsg*)trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CLOSED;
     }
-    trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-    trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
+    trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED);
+    trx->ubr_rx.trx_state.store(UBR_STATE_CLOSED);
 
     return UBRING_OK;
 }

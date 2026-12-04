@@ -16,6 +16,7 @@
 // under the License.
 
 #include <mutex>
+#include <new>
 #include <gflags/gflags.h>
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
@@ -123,14 +124,14 @@ RETURN_CODE UBRingManager::UbrMgrInit() {
         return rc;
     }
 
-    size_t trx_mgr_size = g_ubr_mgr.trx_cap * sizeof(UbrTrx);
-    g_ubr_mgr.trx_mgr = (UbrTrx *)malloc(trx_mgr_size);
+    g_ubr_mgr.trx_mgr = new (std::nothrow) UbrTrx[g_ubr_mgr.trx_cap];
     size_t trx_mgr_status_size = g_ubr_mgr.trx_cap * sizeof(UbrMgrUnitStatus);
     g_ubr_mgr.trx_mgr_unit_status = (UbrMgrUnitStatus *)malloc(trx_mgr_status_size);
     if (UNLIKELY(g_ubr_mgr.trx_mgr == nullptr ||
                  g_ubr_mgr.trx_mgr_unit_status == nullptr)) {
         LOG(ERROR) << "Ubr manager memory allocation failed.";
-        FREE_PTR(g_ubr_mgr.trx_mgr);
+        delete[] g_ubr_mgr.trx_mgr;
+        g_ubr_mgr.trx_mgr = nullptr;
         FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
         g_ubr_mgr.trx_cap = 0;
         return UBRING_ERR;
@@ -142,12 +143,12 @@ RETURN_CODE UBRingManager::UbrMgrInit() {
     if (thread_error != 0) {
         LOG(ERROR) << "Failed to start UBSHM cleanup worker, error="
                    << thread_error;
-        FREE_PTR(g_ubr_mgr.trx_mgr);
+        delete[] g_ubr_mgr.trx_mgr;
+        g_ubr_mgr.trx_mgr = nullptr;
         FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
         g_ubr_mgr.trx_cap = 0;
         return UBRING_ERR;
     }
-    memset(g_ubr_mgr.trx_mgr, 0, trx_mgr_size);
     memset(g_ubr_mgr.trx_mgr_unit_status, UBR_MGR_UNIT_FREE, trx_mgr_status_size);
     LinkInfoInit();
     return UBRING_OK;
@@ -179,7 +180,8 @@ bool UBRingManager::UbrMgrFini(bool wait_for_transactions) {
         pthread_cond_signal(&g_cleanup_ready);
     }
     pthread_join(g_cleanup_thread, nullptr);
-    FREE_PTR(g_ubr_mgr.trx_mgr);
+    delete[] g_ubr_mgr.trx_mgr;
+    g_ubr_mgr.trx_mgr = nullptr;
     FREE_PTR(g_ubr_mgr.trx_mgr_unit_status);
     g_ubr_mgr.trx_cap = 0;
     {
@@ -210,12 +212,8 @@ RETURN_CODE UBRingManager::AcquireUbrTrxFromMgr(UbrTrx **trx) {
 
     for (uint32_t i = 0; i < g_ubr_mgr.trx_cap; ++i) {
         if (g_ubr_mgr.trx_mgr_unit_status[i] == UBR_MGR_UNIT_FREE) {
-            memset(&g_ubr_mgr.trx_mgr[i], 0, sizeof(UbrTrx));
+            *trx = new (&g_ubr_mgr.trx_mgr[i]) UbrTrx{};
             g_ubr_mgr.trx_mgr_unit_status[i] = UBR_MGR_UNIT_USED;
-            *trx = &g_ubr_mgr.trx_mgr[i];
-            (*trx)->timer_fd = -1;
-            (*trx)->hb_timer_fd = -1;
-            (*trx)->clear_timer_fd = -1;
             (*trx)->trx_mgr_index = i;
             (*trx)->ubr_id = g_ubr_trx_num;
             (*trx)->ref_count = 1;

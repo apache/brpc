@@ -139,7 +139,7 @@ public:
             LOG(ERROR) << "Trx send failed, trx is null.";
             return UBRING_ERR;
         }
-        if (UNLIKELY(trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
+        if (UNLIKELY(trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
             LOG(ERROR) << "Trx send failed, trx is not connected state.";
             return UBRING_ERR;
         }
@@ -158,8 +158,9 @@ public:
             return UBRING_ERR;
         }
 
-        if (UNLIKELY(trx->ubr_rx.trx_state != UBR_STATE_CONNECTED)) {
-            LOG(ERROR) << "Trx recv failed, trx is not connected statep=" << trx->ubr_rx.trx_state;
+        const auto state = trx->ubr_rx.trx_state.load();
+        if (UNLIKELY(state != UBR_STATE_CONNECTED)) {
+            LOG(ERROR) << "Trx recv failed, trx is not connected, state=" << state;
             return UBR_NOT_CONNECTED;
         }
         if (UNLIKELY(buf == nullptr)) {
@@ -175,7 +176,7 @@ public:
 
     static inline RETURN_CODE CheckTrxRecvPreCheck(UbrTrx *trx)
     {
-        if (UNLIKELY(trx->ubr_rx.trx_state != UBR_STATE_CONNECTED)) {
+        if (UNLIKELY(trx->ubr_rx.trx_state.load() != UBR_STATE_CONNECTED)) {
             LOG(ERROR) << "Trx recv failed, trx is not connected state.";
             return UBRING_ERR;
         }

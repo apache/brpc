@@ -23,6 +23,7 @@
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/common/common.h"
 #include "brpc/ubshm/common/thread_lock.h"
+#include "brpc/ubshm/timer/timer_mgr.h"
 #include "brpc/ubshm/ubr_data_format.h"
 #include "brpc/ubshm/ubr_msg.h"
 
@@ -112,7 +113,7 @@ typedef struct TagUbrTx {
     UbrMsgFormat local_msg_space;
     uint32_t hb_retry_cnt;
     uint32_t ep_last_cap;
-    volatile EventQState trx_state;
+    std::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrTx;
 
 typedef struct TagUbrRx {
@@ -127,7 +128,7 @@ typedef struct TagUbrRx {
     uint32_t deal_msg_max_cnt;
     uint32_t ep_eof_pos;
     uint32_t ipc_v2_read_offset;
-    volatile EventQState trx_state;
+    std::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrRx;
 
 enum UbrShmNameState {
@@ -145,22 +146,22 @@ typedef struct TagUbrTrx {
     UbrDataFormat data_format;
     SHM local_shm;
     SHM remote_shm;
-    int timer_fd;
-    int hb_timer_fd;
-    int clear_timer_fd;
+    TimerId close_timer;
+    TimerId heartbeat_timer;
+    TimerId cleanup_timer;
     struct TagUbrTrx* cleanup_next;
     int64_t cleanup_deadline_us;
     // The ring, cleanup callback and device-event callback hold references.
-    AtomicInt ref_count;
+    AtomicInt ref_count{0};
     // SDK events defer cleanup until queue initialization has completed.
-    AtomicBool initializing;
-    AtomicBool device_fault;
-    AtomicInt local_name_state;
+    AtomicBool initializing{false};
+    AtomicBool device_fault{false};
+    AtomicInt local_name_state{UBR_SHM_NAME_OWNED};
     bool local_shm_released;
     bool remote_shm_released;
-    AtomicInt close_cnt;
-    AtomicInt close_state;
-    AtomicInt active_io;
+    AtomicInt close_cnt{0};
+    AtomicInt close_state{UBR_CLOSE_FIRST};
+    AtomicInt active_io{0};
 } UbrTrx;
 
 typedef struct TagFileLock {
