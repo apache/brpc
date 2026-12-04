@@ -447,6 +447,7 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
     ASSERT_LE(mul_ns, div_ns + 2);
 #endif
 
+#if defined(__SIZEOF_INT128__)
     // 3. Dependent-chain microbenchmark of 2x 64-bit udiv vs 128-bit mul+shift
     // using volatile runtime parameters so the compiler cannot constant-fold.
     const size_t N = 200000;
@@ -474,6 +475,7 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
     printf("2x 64-bit udiv takes %" PRId64 "ns, 128-bit mul-shift takes %" PRId64 "ns (dep=%" PRIu64 ")\n",
            t_div.n_elapsed() / static_cast<int64_t>(N),
            t_mul.n_elapsed() / static_cast<int64_t>(N), dep);
+#endif
 }
 
 } // namespace
