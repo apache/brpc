@@ -215,7 +215,11 @@ TEST(BaiduTimeTest, timer_auto_start) {
 }
 
 TEST(BaiduTimeTest, clock_cycles_monotonic_and_serialized) {
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__amd64__) || defined(__loongarch64)
+#if defined(__aarch64__) || defined(__loongarch64)
+    // Only test raw clock_cycles() monotonicity on architectures whose counter
+    // is architecturally synchronized across cores (AArch64 CNTVCT_EL0 and
+    // LoongArch StableCounter). Unpinned x86 rdtsc can observe cross-core skew
+    // on VMs/hosts without invariant synchronized TSC.
     const uint64_t first = butil::detail::clock_cycles();
     uint64_t prev = first;
     ASSERT_GT(prev, static_cast<uint64_t>(0));
