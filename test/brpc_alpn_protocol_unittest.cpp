@@ -129,6 +129,22 @@ TEST(ALPNProtocolToStringTest, OnlyHttpIsMappedToHttp11) {
     ASSERT_EQ("http_alt", http_alt.substr(1));
 }
 
+TEST(ALPNProtocolToStringTest, LengthIsEncodedAsUnsignedByte) {
+    // 128 bytes must be encoded as 0x80 (not a negative char) and all bytes
+    // must be kept.
+    const std::string name(128, 'a');
+    const std::string raw = brpc::ALPNProtocolToString(
+        brpc::AdaptiveProtocolType(name));
+    ASSERT_EQ(129u, raw.size());
+    ASSERT_EQ(128, static_cast<int>(static_cast<unsigned char>(raw[0])));
+    ASSERT_EQ(name, raw.substr(1));
+
+    // Names longer than 255 bytes cannot be encoded and are rejected.
+    const std::string too_long(256, 'a');
+    ASSERT_TRUE(brpc::ALPNProtocolToString(
+                    brpc::AdaptiveProtocolType(too_long)).empty());
+}
+
 TEST_F(ALPNTest, Server) {
     // Server alpn support h2 http baidu_std, test the following case:
     // 1. Client provides 1 protocol which is in the list supported by the server.

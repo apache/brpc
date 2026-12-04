@@ -1005,14 +1005,20 @@ std::string ALPNProtocolToString(const AdaptiveProtocolType& protocol) {
         name.set("http/1.1");
     }
 
-    // ALPN extension uses 1 byte to record the protocol length
-    // and it's maximum length is 255.
-    if (name.size() > CHAR_MAX) {
-        name = name.substr(0, CHAR_MAX); 
+    // ALPN extension uses 1 byte to record the protocol length, which is at
+    // most 255 bytes. Truncating the name silently would produce a wrong ALPN
+    // entry, so reject it instead.
+    if (name.size() > 255) {
+        LOG(ERROR) << "Invalid alpn name=`" << name
+                   << "', it's longer than 255 bytes";
+        return std::string();
     }
 
-    char length = static_cast<char>(name.size());
-    return std::string(&length, 1) + name.data(); 
+    const unsigned char length = static_cast<unsigned char>(name.size());
+    std::string raw_alpn;
+    raw_alpn.append(reinterpret_cast<const char*>(&length), 1);
+    raw_alpn.append(name.data(), name.size());
+    return raw_alpn;
 }
 
 bool BuildALPNProtocolList(

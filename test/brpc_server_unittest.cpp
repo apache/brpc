@@ -730,6 +730,12 @@ TEST_F(ServerTest, restart_rejects_changed_enabled_protocols) {
     ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+
+    // rdma_handshake is always served, so naming it selects the same handlers.
+    opt.enabled_protocols = "baidu_std rdma_handshake";
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
 }
 
 // http (or h2) in the whitelist keeps builtin services reachable, and naming
@@ -910,8 +916,22 @@ TEST_F(ServerTest, restful_service_added_in_init_fn_is_rejected) {
     ASSERT_EQ(0, server.Join());
 }
 
+class SessionDataService : public test::EchoService {
+public:
+    void Echo(google::protobuf::RpcController* cntl_base,
+              const test::EchoRequest*,
+              test::EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+        response->set_message(cntl->session_local_data() == nullptr
+                                  ? "nullptr" : "data");
+    }
+};
+
 // A failure of bthread_init_fn happens after session data was reserved through
-// the caller's factory, so the data must be destroyed before Start() returns.
+// the caller's factory, so the data must be destroyed and the pool dropped
+// before Start() returns.
 TEST_F(ServerTest, failed_init_fn_cleans_reserved_session_data) {
     CountingDataFactory factory;
     EchoServiceImpl echo_svc;
@@ -928,6 +948,34 @@ TEST_F(ServerTest, failed_init_fn_cleans_reserved_session_data) {
     ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
     ASSERT_EQ(4, factory.created);
     ASSERT_EQ(4, factory.destroyed);
+    ASSERT_TRUE(server._session_local_data_pool == nullptr);
+
+    // Retrying without a factory: session_local_data() must be nullptr instead
+    // of being created through the removed factory.
+    SessionDataService svc;
+    ASSERT_EQ(0, server.AddService(&svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    opt.bthread_init_fn = nullptr;
+    opt.bthread_init_args = nullptr;
+    opt.bthread_init_count = 0;
+    opt.session_local_data_factory = nullptr;
+    opt.reserved_session_local_data = 0;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
+
+    brpc::ChannelOptions copt;
+    copt.protocol = "baidu_std";
+    brpc::Channel chan;
+    ASSERT_EQ(0, chan.Init(server.listen_address(), &copt));
+    test::EchoRequest req;
+    test::EchoResponse res;
+    req.set_message(EXP_REQUEST);
+    brpc::Controller cntl;
+    test::EchoService_Stub stub(&chan);
+    stub.Echo(&cntl, &req, &res, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ("nullptr", res.message());
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
 }
 
 TEST_F(ServerTest, enabled_protocols_must_include_http_for_restful_services) {

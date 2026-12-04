@@ -727,13 +727,19 @@ static void ParseEnabledProtocols(const std::string& enabled_protocols,
     }
 }
 
-// Returns true if `a' and `b' list the same set of protocols, in which case the
-// handlers built from one of them also match the other.
+// Returns true if `a' and `b' select the same protocols to serve, in which case
+// the handlers built from one of them also match the other. An empty list means
+// all protocols, and rdma_handshake is served whatever a non-empty list says.
 static bool SameEnabledProtocols(const std::string& a, const std::string& b) {
     std::unordered_set<std::string> wa;
     std::unordered_set<std::string> wb;
     ParseEnabledProtocols(a, &wa);
     ParseEnabledProtocols(b, &wb);
+    if (wa.empty() || wb.empty()) {
+        return wa.empty() && wb.empty();
+    }
+    wa.erase("rdma_handshake");
+    wb.erase("rdma_handshake");
     return wa == wb;
 }
 
@@ -890,7 +896,11 @@ int Server::InitALPNOptions(const ServerSSLOptions* options,
             errno = EINVAL;
             return -1;
         }
-        raw_protocol.append(ALPNProtocolToString(protocol_type));
+        const std::string raw_alpn = ALPNProtocolToString(protocol_type);
+        if (raw_alpn.empty()) {
+            return -1;
+        }
+        raw_protocol.append(raw_alpn);
     }
     _raw_alpns = std::move(raw_protocol);
     return 0;
@@ -1589,10 +1599,10 @@ void Server::DestroyPreStartAllocations() {
         return;
     }
     // Destroy data reserved through the caller's factory, which may be gone
-    // after a failed Start().
-    if (_session_local_data_pool != nullptr) {
-        _session_local_data_pool->Reset(nullptr);
-    }
+    // after a failed Start(), and drop the pool so that it is never used
+    // without a factory.
+    delete _session_local_data_pool;
+    _session_local_data_pool = nullptr;
     DestroyThreadLocalResources();
 }
 
