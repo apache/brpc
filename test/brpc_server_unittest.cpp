@@ -864,6 +864,22 @@ TEST_F(ServerTest, rejected_alpn_creates_no_session_data) {
     ASSERT_EQ(0, factory.created);
 }
 
+// rdma_handshake is served whatever enabled_protocols says, so it may be
+// listed in alpns as well. This start fails on the missing certificate, not on
+// the protocol whitelist.
+TEST_F(ServerTest, alpn_can_name_always_served_rdma_handshake) {
+    brpc::Server server;
+    brpc::ServerOptions opt;
+    opt.has_builtin_services = false;
+    opt.enabled_protocols = "baidu_std";
+    opt.mutable_ssl_options()->alpns = "rdma_handshake";
+    LogSinkScope log_scope;
+    ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
+    ASSERT_EQ(std::string::npos,
+              log_scope.sink().find(
+                  "is not in ServerOptions.enabled_protocols"));
+}
+
 // ALPN must not negotiate a protocol whose handler is not installed.
 TEST_F(ServerTest, enabled_protocols_must_include_alpn_protocols) {
     brpc::Server server;

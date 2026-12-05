@@ -200,9 +200,11 @@ TEST(TimerThreadTest, start_after_schedule) {
     keeper.schedule(&timer_thread);
     ASSERT_EQ(bthread::TimerThread::INVALID_TASK_ID, keeper._task_id);
     ASSERT_EQ(0, timer_thread.start(nullptr));
+    // The task is due immediately, so it may run before the next statement.
+    // Take the reference time before scheduling it.
+    timespec current_time = butil::seconds_from_now(0);
     keeper.schedule(&timer_thread);
     ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, keeper._task_id);
-    timespec current_time = butil::seconds_from_now(0);
     sleep(1);  // make sure timer thread start and run
     timer_thread.stop_and_join();
     keeper.expect_first_run(current_time);

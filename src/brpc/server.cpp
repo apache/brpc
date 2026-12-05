@@ -887,9 +887,11 @@ int Server::InitALPNOptions(const ServerSSLOptions* options,
         }
         // Negotiating a protocol without an installed handler makes the client
         // fail on its first request, reject the configuration instead.
+        // rdma_handshake is served whatever the whitelist says.
         std::unordered_set<std::string> whitelist;
         ParseEnabledProtocols(enabled_protocols, &whitelist);
-        if (!whitelist.empty() && whitelist.count(protocol->name) == 0) {
+        if (!whitelist.empty() && whitelist.count(protocol->name) == 0 &&
+            !is_rdma_handshake_protocol(protocol->name)) {
             LOG(ERROR) << "alpn=" << alpn << " is not in "
                        << "ServerOptions.enabled_protocols=`"
                        << enabled_protocols << '\'';
