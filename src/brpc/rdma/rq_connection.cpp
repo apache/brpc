@@ -16,6 +16,7 @@
 // under the License.
 
 #if BRPC_WITH_RDMA
+#include <algorithm>
 #include <mutex>
 #include <new>
 #include <unordered_set>
@@ -35,8 +36,7 @@
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma_transport.h"
-#include "brpc/rdma/rdma_handshake.h"
-#include "brpc/rdma/rdma_handshake_constants.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
 
 
 DECLARE_int32(task_group_ntags);
@@ -807,8 +807,13 @@ int RqConnection::EnableReceive() {
         cq_socket->ResetFileDescriptor(_resource->comp_channel->fd) != 0) {
         return -1;
     }
-    if (FLAGS_rdma_use_polling) {
-        PollerAddCqSid();
+    if (FLAGS_rdma_use_polling && PollerAddCqSid() != 0) {
+        const int error = errno;
+        _receiving_enabled = false;
+        _cq_sid = INVALID_SOCKET_ID;
+        cq_socket->SetFailed();
+        errno = error;
+        return -1;
     }
 
     return 0;
@@ -928,7 +933,7 @@ void RqConnection::PollCq(Socket* m) {
     if (Socket::Address(c->_sid, &s) < 0) {
         return;
     }
-    auto* transport = static_cast<RdmaTransport*>(s->_transport.get());
+    auto* transport = RdmaTransport::Get(s);
     RdmaEndpoint* ep = transport->GetRdmaEp();
     if (m->id() != c->_cq_sid || !ep->OwnsConnection(c)) {
         return;
@@ -1187,7 +1192,7 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
             poller->init_fn();
         }
 
-        while (running->load(butil::memory_order_relaxed)) {
+        while (running->load(std::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == CqSidOp::ADD) {
                     cq_sids.emplace(op.sid);
@@ -1281,35 +1286,71 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
     if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
         return;
     }
+    const bthread_t self = bthread_self();
+    const bthread_tag_t current_tag = bthread_self_tag();
+    bool called_from_poller = false;
+    if (self != INVALID_BTHREAD && current_tag >= 0 &&
+        static_cast<size_t>(current_tag) < _poller_groups.size()) {
+        auto& current = _poller_groups[current_tag];
+        BAIDU_SCOPED_LOCK(current.lifecycle_mutex);
+        called_from_poller = std::any_of(
+            current.pollers.begin(), current.pollers.end(),
+            [self](const Poller& poller) { return poller.tid == self; });
+    }
+
     auto& group = _poller_groups[tag];
-    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
-    // Preserve the original creation error, including after final shutdown.
-    if (group.state == PollerGroup::FAILED ||
-        group.state == PollerGroup::RELEASED) {
+    std::unique_lock<bthread::Mutex> lock(group.lifecycle_mutex);
+    if (group.state == PollerGroup::FAILED) {
         return;
     }
     group.state = PollerGroup::RELEASED;
     group.error = ESHUTDOWN;
     group.running.store(false, butil::memory_order_relaxed);
-    for (auto& poller : group.pollers) {
-        if (poller.tid != INVALID_BTHREAD) {
-            bthread_join(poller.tid, nullptr);
-            poller.tid = INVALID_BTHREAD;
-        }
-    }
-}
 
-void RqConnection::PollerAddCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID) {
+    // Poller callbacks request shutdown. Callers outside the pollers join.
+    if (called_from_poller) {
+        return;
+    }
+    if (group.joining) {
+        group.joined.wait(lock, [&group] { return !group.joining; });
+        return;
+    }
+    if (std::none_of(group.pollers.begin(), group.pollers.end(),
+                     [](const Poller& poller) {
+                         return poller.tid != INVALID_BTHREAD;
+                     })) {
         return;
     }
 
-    _poller_tag = bthread_self_tag();
-    auto index = butil::fmix32(_cq_sid) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
-    auto& poller = pollers[index];
+    group.joining = true;
+    lock.unlock();
+    for (const auto& poller : group.pollers) {
+        if (poller.tid != INVALID_BTHREAD) {
+            bthread_join(poller.tid, nullptr);
+        }
+    }
+    lock.lock();
+    for (auto& poller : group.pollers) {
+        poller.tid = INVALID_BTHREAD;
+    }
+    group.joining = false;
+    group.joined.notify_all();
+}
+
+int RqConnection::PollerAddCqSid() {
+    const auto tag = _socket->_io_event.bthread_tag();
+    auto& group = _poller_groups[tag];
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    if (group.state != PollerGroup::STARTED) {
+        errno = ESHUTDOWN;
+        return -1;
+    }
+
+    _poller_tag = tag;
+    const auto index = butil::fmix32(_cq_sid) % group.pollers.size();
+    auto& poller = group.pollers[index];
     poller.op_queue.Enqueue(CqSidOp{_cq_sid, CqSidOp::ADD});
+    return 0;
 }
 
 void RqConnection::PollerRemoveCqSid() {
@@ -1317,9 +1358,8 @@ void RqConnection::PollerRemoveCqSid() {
         return;
     }
 
-    auto index = butil::fmix32(_cq_sid) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
+    auto& pollers = _poller_groups[_poller_tag].pollers;
+    auto index = butil::fmix32(_cq_sid) % pollers.size();
     auto& poller = pollers[index];
     poller.op_queue.Enqueue(CqSidOp{_cq_sid, CqSidOp::REMOVE});
     _poller_tag = BTHREAD_TAG_INVALID;
