@@ -625,6 +625,10 @@ cc_library(
         "//bazel/config:brpc_with_urma_use_real": ["-lurma"],
         "//conditions:default": [],
     }),
+    local_defines = select({
+        "//bazel/config:brpc_with_builtin_crc32c": [],
+        "//conditions:default": ["BRPC_WITH_GOOGLE_CRC32C"],
+    }),
     visibility = ["//visibility:public"],
     deps = [
         ":brpc_internal_cc_proto",
@@ -635,6 +639,9 @@ cc_library(
         ":mcpack2pb",
         "@com_github_google_leveldb//:leveldb",
     ] + select({
+        "//bazel/config:brpc_with_builtin_crc32c": [],
+        "//conditions:default": ["@com_github_google_crc32c//:crc32c"],
+    }) + select({
         "//bazel/config:brpc_with_urma_download_headers_disabled": [],
         "//bazel/config:brpc_with_urma": [
             "@umdk//:urma_headers",

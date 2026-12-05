@@ -23,12 +23,24 @@ target_link_libraries(cmake_logging_link_check PRIVATE brpc-static)
 add_executable(cmake_leveldb_link_check leveldb.cpp)
 target_link_libraries(cmake_leveldb_link_check PRIVATE brpc_leveldb)
 
+set(brpc_shared_library)
+if(TARGET brpc-shared)
+    set(brpc_shared_library $<TARGET_FILE:brpc-shared>)
+endif()
+
 add_custom_target(cmake_link_checks
     COMMAND ${CMAKE_COMMAND}
         -DPKGCONFIG_FILE=${PROJECT_BINARY_DIR}/brpc.pc
         -DWITH_GLOG=${WITH_GLOG} -DWITH_THRIFT=${WITH_THRIFT}
         -DWITH_SNAPPY=${WITH_SNAPPY} -DWITH_RDMA=${WITH_RDMA}
         -DWITH_MESALINK=${WITH_MESALINK}
+        -DWITH_GOOGLE_CRC32C=${WITH_GOOGLE_CRC32C}
+        "-DCRC32C_LIB=${CRC32C_LIB}"
+        "-DBRPC_STATIC_LIBRARY=$<TARGET_FILE:brpc-static>"
+        "-DBRPC_SHARED_LIBRARY=${brpc_shared_library}"
+        "-DCMAKE_NM=${CMAKE_NM}"
+        "-DCMAKE_CXX_COMPILER_NM=${CMAKE_CXX_COMPILER_NM}"
+        "-DCMAKE_STATIC_LIBRARY_SUFFIX=${CMAKE_STATIC_LIBRARY_SUFFIX}"
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_pkgconfig.cmake
     COMMAND $<TARGET_FILE:cmake_bundle_link_check>
     COMMAND $<TARGET_FILE:cmake_logging_link_check>
