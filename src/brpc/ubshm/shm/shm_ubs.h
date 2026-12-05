@@ -35,6 +35,8 @@ RETURN_CODE UbsShmFree(SHM *shm);
 RETURN_CODE UbsShmLocalFree(SHM *shm);
 RETURN_CODE UbsShmRemoteMalloc(SHM *shm);
 RETURN_CODE UbsShmRemoteFree(SHM *shm);
+// Reject a segment whose declared length exceeds the actual object size.
+RETURN_CODE CheckUbsShmSize(const SHM *shm, size_t actual_len);
 RETURN_CODE UbsShmInit(void);
 RETURN_CODE UbsShmFini(void);
 RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot);

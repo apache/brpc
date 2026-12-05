@@ -40,6 +40,7 @@
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
 #include "brpc/ubshm/shm/shm_mgr.h"
+#include "brpc/ubshm/shm/shm_ubs.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ubr_msg.h"
@@ -840,6 +841,19 @@ TEST(UBRingConfigurationTest, time_flags_include_units_and_expected_defaults) {
               static_cast<uint32_t>(
                   brpc::ubring::FLAGS_ub_event_queue_timer_interval_us) *
                   USEC_TO_NSEC);
+}
+
+// The ubsm SDK is not available in unit tests, so the object-size query is
+// injected here. This covers the check that runs before ubsmem_shmem_map in
+// both the remote-map and local-mmap paths.
+TEST(UbsShmSizeValidationTest, declared_length_must_not_exceed_actual_size) {
+    brpc::ubring::SHM shm = {nullptr, 8 * 1024 * 1024, 0, {0}, 0};
+    ASSERT_LT(strlen("/brpc_ubs_size"), sizeof(shm.name));
+    strcpy(shm.name, "/brpc_ubs_size");
+
+    EXPECT_EQ(SHM_ERR, brpc::ubring::CheckUbsShmSize(&shm, 4 * 1024 * 1024));
+    EXPECT_EQ(0, brpc::ubring::CheckUbsShmSize(&shm, shm.len));
+    EXPECT_EQ(0, brpc::ubring::CheckUbsShmSize(&shm, shm.len + SHM_ALLOC_UNIT_SIZE));
 }
 
 // Newly created segments must not be accessible to other users of the host.

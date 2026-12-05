@@ -132,6 +132,31 @@ static uint64_t AquireFlagIfWrDelayComp(const uint64_t flag)
     return flag | UBSM_FLAG_WR_DELAY_COMP;
 }
 
+RETURN_CODE CheckUbsShmSize(const SHM *shm, size_t actual_len)
+{
+    if (actual_len < shm->len) {
+        LOG(ERROR) << "Ubs shm=" << shm->name << " actual length=" << actual_len
+                   << " is shorter than requested length=" << shm->len << ".";
+        return SHM_ERR;
+    }
+    return UBRING_OK;
+}
+
+static RETURN_CODE CheckUbsShmActualSize(const SHM *shm)
+{
+    if (ubsmem_shmem_lookup == nullptr) {
+        LOG(ERROR) << "Ubs SDK cannot query shm size, refuse to map shm=" << shm->name;
+        return SHM_ERR;
+    }
+    ubsmem_shmem_info_t info = {};
+    int ret = ubsmem_shmem_lookup(shm->name, &info);
+    if (ret != UBSM_OK) {
+        LOG(ERROR) << "Ubs lookup shm=" << shm->name << " failed, ret=" << ret;
+        return SHM_ERR;
+    }
+    return CheckUbsShmSize(shm, info.size);
+}
+
 RETURN_CODE UbsShmLocalMalloc(SHM *shm)
 {
     int ret = ubsmem_shmem_allocate(g_region_name, shm->name, shm->len, SHM_SEGMENT_MODE,
@@ -254,6 +279,10 @@ RETURN_CODE UbsShmLocalFree(SHM *shm)
 
 RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
 {
+    if (CheckUbsShmActualSize(shm) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
     int ret = ubsmem_shmem_map(nullptr, shm->len, PROT_READ | PROT_WRITE, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
@@ -266,6 +295,10 @@ RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
 
 RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
 {
+    if (CheckUbsShmActualSize(shm) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
     int ret = ubsmem_shmem_map(nullptr, shm->len, prot, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
