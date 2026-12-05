@@ -238,3 +238,6 @@ After an automatic label write, the receiver checks the resulting head and statu
 labels. If a concurrent manual handoff added another state, it removes only its
 own proposed label and retains the manual state. Label APIs still provide no
 atomic compare-and-swap guarantee.
+
+Undoing a conflicting label restores the manual boundary that remained valid
+before the conflict, including when multiple conflicting labels were undone.

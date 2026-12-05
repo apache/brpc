@@ -1764,3 +1764,40 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
     assert.deepEqual(await repairAfterResumePush.run(), [AUTHOR]);
   }
 });
+
+test('undoing an accidental conflicting label restores the still-active manual handoff boundary', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
+    labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+    labelEvent(PROGRESS, '02:10', { id: 2, actor: { login: 'maintainer' } }),
+    { id: 3, event: 'unlabeled', label: { name: PROGRESS }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:11:00Z' },
+    { id: 4, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+    labelEvent(AUTHOR, '03:05', { id: 5, actor: { login: 'github-actions[bot]' } }),
+  ], reviews: [
+    review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+    review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+  ], threadReplies: [
+    { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Change B.', created_at: '2026-11-28T03:00:00Z' },
+    { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Addressed B.', created_at: '2026-11-28T04:00:00Z' },
+  ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+
+test('undoing nested conflicting labels does not restore a boundary from an already-undone label', async () => {
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
+    labelEvent(MAINTAINER, '02:00', { id: 1 }),
+    labelEvent(PROGRESS, '02:10', { id: 2 }),
+    labelEvent(READY, '02:11', { id: 3 }),
+    { id: 4, event: 'unlabeled', label: { name: PROGRESS }, actor: { login: 'labeler' }, created_at: '2026-11-28T02:12:00Z' },
+    { id: 5, event: 'unlabeled', label: { name: READY }, actor: { login: 'labeler' }, created_at: '2026-11-28T02:13:00Z' },
+    { id: 6, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+    labelEvent(AUTHOR, '03:05', { id: 7, actor: { login: 'github-actions[bot]' } }),
+  ], reviews: [
+    review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:05:00Z' }),
+    review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+  ], threadReplies: [
+    { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Change B.', created_at: '2026-11-28T03:00:00Z' },
+    { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Addressed B.', created_at: '2026-11-28T04:00:00Z' },
+  ] });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+});

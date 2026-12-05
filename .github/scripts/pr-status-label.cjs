@@ -159,7 +159,7 @@ function replayHandoffHistory(timelineEvents, handoff) {
         carriedBoundary = preservesBoundary(pendingSwap, item) ? pendingSwap.boundary : null;
         pendingSwap = null;
       }
-      activeLabels.set(name, { item, index: i });
+      activeLabels.set(name, { item, index: i, previousBoundary: carriedBoundary });
       if (name === BLOCKED) {
         carriedBoundary = null;
       } else if (!isClosed && !isDraft && name !== AUTHOR && item.actor?.login !== BOT) {
@@ -168,12 +168,21 @@ function replayHandoffHistory(timelineEvents, handoff) {
     } else if (item.event === 'unlabeled' && STATUS.includes(item.label?.name)) {
       const removed = activeLabels.get(item.label.name);
       activeLabels.delete(item.label.name);
+      // Undoing an intermediate conflicting label must also repair the saved
+      // boundary of a later conflict, rather than restoring the undone label.
+      if (removed && [...activeLabels.values()].some(entry => entry.index < removed.index)) {
+        for (const entry of activeLabels.values()) {
+          if (entry.previousBoundary?.id === removed.item.id) {
+            entry.previousBoundary = removed.previousBoundary;
+          }
+        }
+      }
       if (removed && !activeLabels.size && !isClosed && !isDraft) {
         pendingSwap = { boundary: carriedBoundary, removedAt: item.created_at, actor: item.actor?.login };
         carriedBoundary = null;
       } else if (removed && carriedBoundary && removed.item.id === carriedBoundary.id) {
         const hasNewerActive = [...activeLabels.values()].some(entry => entry.index > removed.index);
-        if (!hasNewerActive) carriedBoundary = null;
+        if (!hasNewerActive) carriedBoundary = removed.previousBoundary;
       }
     }
   }
