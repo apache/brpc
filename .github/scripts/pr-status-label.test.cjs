@@ -1783,6 +1783,22 @@ test('undoing an accidental conflicting label restores the still-active manual h
 });
 
 
+test('failed superseded-head requeue retains the accepted head for recovery instead of reviving old requests', async () => {
+  const failed = fixture({ labels: [PROGRESS], eventName: 'schedule',
+    comments: [botRecord(progressMarker(OLD))],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD })],
+    failBeforeAdd: Object.assign(new Error('Requeue failed'), { status: 502 }),
+  });
+  await assert.rejects(failed.run(), /Requeue failed/);
+  assert.deepEqual(failed.pr.labels, []);
+  assert.equal(failed.comments[0].body, progressMarker(OLD));
+  const repair = fixture({ labels: [], eventName: 'schedule', comments: failed.comments,
+    timeline: failed.timeline, reviews: failed.reviews });
+  assert.deepEqual(await repair.run(), [REVIEWABLE]);
+  assert.equal(repair.comments.length, 0);
+});
+
+
 test('undoing nested conflicting labels does not restore a boundary from an already-undone label', async () => {
   const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
     labelEvent(MAINTAINER, '02:00', { id: 1 }),

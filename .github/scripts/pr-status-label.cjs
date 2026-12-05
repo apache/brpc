@@ -178,7 +178,8 @@ function replayHandoffHistory(timelineEvents, handoff) {
         }
       }
       if (removed && !activeLabels.size && !isClosed && !isDraft) {
-        pendingSwap = { boundary: carriedBoundary, removedAt: item.created_at, actor: item.actor?.login };
+        pendingSwap = { boundary: carriedBoundary, removedAt: item.created_at,
+          actor: item.actor?.login, source: removed.item };
         carriedBoundary = null;
       } else if (removed && carriedBoundary && removed.item.id === carriedBoundary.id) {
         const hasNewerActive = [...activeLabels.values()].some(entry => entry.index > removed.index);
@@ -188,7 +189,8 @@ function replayHandoffHistory(timelineEvents, handoff) {
   }
   if (!handoff) {
     const pendingBotSwap = pendingSwap?.actor === BOT;
-    return { boundary: pendingBotSwap ? pendingSwap.boundary : null, pendingBotSwap };
+    return { boundary: pendingBotSwap ? pendingSwap.boundary : null, pendingBotSwap,
+      source: pendingBotSwap ? pendingSwap.source : null };
   }
   if (pendingSwap) {
     return { boundary: preservesBoundary(pendingSwap, handoff) ? pendingSwap.boundary : null, pendingBotSwap: false };
@@ -639,6 +641,7 @@ async function sync({
   if (_expected && (pr.head.sha !== _expected.headSha
       || state !== _expected.state || handoff?.id !== _expected.handoffId)) return;
   let preReadAt = new Date(now).toISOString();
+  let recoveredMarkerPattern = null;
   const warnManualRecovery = (reason, appliedState, writtenInfo = null) => (core.warning || core.info)(
     `PR #${number}: post-write recheck ${reason} after applying ${appliedState}`
     + (writtenInfo
@@ -651,8 +654,9 @@ async function sync({
     if (state === next || !unchanged(pr, await readPr())) return null;
     if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
     for (const name of current) await remove(name);
-    if (state === READY) await deleteMarkers(TRACKER);
-    if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
+    // Keep the accepted-head record until the replacement is confirmed. If
+    // addLabels fails without writing, a later scan still needs that evidence
+    // to distinguish a superseded review from outstanding author feedback.
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
     const latest = await readPr();
@@ -701,6 +705,9 @@ async function sync({
         return null;
       }
       if (applied.actor?.login !== BOT || !applied.id) return null;
+      if (state === READY) await deleteMarkers(TRACKER);
+      if (state === PROGRESS) await deleteMarkers(PROGRESS_RECORD);
+      if (recoveredMarkerPattern) await deleteMarkers(recoveredMarkerPattern);
       core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
       return { headSha: pr.head.sha, state: next, handoffId: applied.id,
         createdAt: applied.created_at || new Date(now).toISOString() };
@@ -774,6 +781,16 @@ async function sync({
     : { boundary: null, pendingBotSwap: false };
   const prevNonAuthor = replayed.boundary;
   const pendingBotSwap = !state && replayed.pendingBotSwap;
+  if (pendingBotSwap && [READY, PROGRESS].includes(replayed.source?.label?.name)) {
+    const pattern = replayed.source.label.name === READY ? TRACKER : PROGRESS_RECORD;
+    const prior = (await markerComments(pattern)).find(comment =>
+      Number(pattern.exec(comment.body.trim())[2]) === replayed.source.id);
+    if (prior && pattern.exec(prior.body.trim())[1] !== pr.head.sha) {
+      superseded = true;
+      boundary = '';
+      recoveredMarkerPattern = pattern;
+    }
+  }
   const prevStateAt = prevNonAuthor?.created_at || '';
   const prevStateIndex = prevNonAuthor
     ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === prevNonAuthor.id)
@@ -783,14 +800,14 @@ async function sync({
     if (review.submitted_at !== prevStateAt || prevStateIndex < 0) return false;
     return timelineEvents.findIndex(item => item.event === 'reviewed' && item.id === review.id) > prevStateIndex;
   };
-  const afterExplicitBoundary = review => (state === AUTHOR || !state
+  const afterExplicitBoundary = review => superseded || (state === AUTHOR || !state
     ? afterPrevState(review)
-    : superseded || afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
+    : afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
   const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (state !== AUTHOR && !pendingBotSwap && review.commit_id !== pr.head.sha) continue;
+    if (state !== AUTHOR && (!pendingBotSwap || superseded) && review.commit_id !== pr.head.sha) continue;
     if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }

@@ -241,3 +241,8 @@ atomic compare-and-swap guarantee.
 
 Undoing a conflicting label restores the manual boundary that remained valid
 before the conflict, including when multiple conflicting labels were undone.
+
+Accepted-head records are retained until a replacement label is confirmed. If a
+bot swap fails after removing a superseded review label, recovery uses that
+record and source label-event ID to classify the current head rather than
+reviving requests on the replaced head.
