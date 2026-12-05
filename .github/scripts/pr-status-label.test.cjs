@@ -49,7 +49,9 @@ function fixture(options = {}) {
       created_at: name === AUTHOR ? '2026-11-28T02:30:00Z' : '2026-11-28T01:00:00Z',
     }));
   const writes = [];
+  const warnings = [];
   let reads = 0;
+  let reviewReads = 0;
   let checkPages = 0;
   const checkShas = [];
   const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
@@ -82,9 +84,14 @@ function fixture(options = {}) {
     async removeLabel({ name }) {
       writes.push(['remove', name]);
       pr.labels = pr.labels.filter(label => label.name !== name);
+      if (name.startsWith('status/')) {
+        timeline.push({ id: timeline.length + 10, event: 'unlabeled', label: { name },
+          actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T06:00:00Z' });
+      }
     },
     async addLabels({ labels }) {
       writes.push(['add', ...labels]);
+      if (options.failBeforeAdd) throw options.failBeforeAdd;
       for (const name of labels) {
         pr.labels.push({ name });
         if (name.startsWith('status/')) {
@@ -165,7 +172,10 @@ function fixture(options = {}) {
         }
         return options.associatedPrs || [];
       }
-      if (method === pulls.listReviews) return structuredClone(reviews);
+      if (method === pulls.listReviews) {
+        options.onListReviews?.(++reviewReads, reviews);
+        return structuredClone(reviews);
+      }
       if (method === pulls.list) {
         if (params.head) return options.pullsByHead?.[params.head] || [];
         return options.openPrs || [];
@@ -192,9 +202,10 @@ function fixture(options = {}) {
       } } } };
     },
   };
-  return { pr, github, context, comments, writes, checkShas,
+  return { pr, github, context, comments, reviews, timeline, writes, warnings, checkShas,
     async run() {
-      await sync({ github, context, core: { info() {} }, number: 1, now: options.now });
+      await sync({ github, context, core: { info() {}, warning(msg) { warnings.push(msg); } },
+        number: 1, now: options.now });
       return pr.labels.map(label => label.name).sort();
     } };
 }
@@ -1311,4 +1322,445 @@ test('ordinary lifecycle activity cannot rewrite a previous label confirmation f
   f.context.payload.workflow_run.display_title = `PR label #1 ${PROGRESS} sha=${HEAD} at=2026-11-28T01:00:00Z`;
   assert.deepEqual(await f.run(), [REVIEWABLE]);
   assert.ok(!f.writes.some(write => write[0] === 'comment'));
+});
+
+test('blocked, draft, closed and manual-unlabel history does not erase carried-over awaiting-author requests', async () => {
+  const blocked = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(AUTHOR, '01:10', { id: 1, actor: { login: 'github-actions[bot]' } }),
+      { id: 2, event: 'unlabeled', label: { name: AUTHOR }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:00:00Z' },
+      labelEvent(BLOCKED, '02:00', { id: 3, actor: { login: 'maintainer' } }),
+      { id: 4, event: 'unlabeled', label: { name: BLOCKED }, actor: { login: 'maintainer' }, created_at: '2026-11-28T03:00:00Z' },
+      labelEvent(AUTHOR, '03:00', { id: 5, actor: { login: 'maintainer' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T01:05:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T01:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await blocked.run(), [AUTHOR]);
+
+  for (const resetEvent of ['convert_to_draft', 'closed']) {
+    const reset = fixture({ labels: [AUTHOR], eventName: 'schedule',
+      timeline: [
+        labelEvent(MAINTAINER, '01:30', { id: 1, actor: { login: 'maintainer' } }),
+        { id: 2, event: resetEvent, created_at: '2026-11-28T02:00:00Z' },
+        labelEvent(AUTHOR, '03:00', { id: 3, actor: { login: 'github-actions[bot]' } }),
+      ],
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+        review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:30:00Z' }),
+      ],
+      threadReplies: [
+        { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T02:30:00Z' },
+        { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+      ] });
+    assert.deepEqual(await reset.run(), [AUTHOR]);
+  }
+
+  const manualUnlabel = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '01:30', { id: 1, actor: { login: 'maintainer' } }),
+      { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:00:00Z' },
+      labelEvent(AUTHOR, '02:35', { id: 3, actor: { login: 'github-actions[bot]' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T02:30:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T02:30:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await manualUnlabel.run(), [AUTHOR]);
+
+  const directSwap = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+      { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+      labelEvent(AUTHOR, '03:05', { id: 3, actor: { login: 'github-actions[bot]' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await directSwap.run(), [MAINTAINER]);
+});
+
+test('a post-write recheck transition into awaiting-author does not hide its racing request on later scans', async () => {
+  const f = fixture({
+    eventName: 'schedule',
+    reviews: [review('COMMENTED', { id: 9, user: { login: 'other' }, submitted_at: '2026-11-28T01:00:00Z' })],
+    threadReplies: [
+      { id: 901, pull_request_review_id: 9, user: { login: 'other' }, body: 'Nit.', created_at: '2026-11-28T01:00:00Z' },
+    ],
+    onAdd(_pr, { reviews }) {
+      if (reviews.length === 1) {
+        reviews.push(review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' },
+          submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    },
+  });
+  assert.deepEqual(await f.run(), [AUTHOR]);
+  // Author replies only on the unrelated COMMENTED thread; a later independent
+  // scan must still treat racing rev-a (05:59:59) as unanswered.
+  const followUp = fixture({
+    labels: [AUTHOR], eventName: 'schedule',
+    timeline: f.timeline,
+    reviews: f.reviews,
+    threadReplies: [
+      { id: 901, pull_request_review_id: 9, user: { login: 'other' }, body: 'Nit.', created_at: '2026-11-28T01:00:00Z' },
+      { id: 902, in_reply_to_id: 901, user: { login: 'author' }, body: 'Noted.', created_at: '2026-11-28T06:05:00Z' },
+    ],
+  });
+  assert.deepEqual(await followUp.run(), [AUTHOR]);
+});
+
+test('non-author handoff boundary excludes earlier requests from regular-comment attribution while preserving old-head ambiguity', async () => {
+  const afterHandoff = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+    timeline: [labelEvent(MAINTAINER, '02:00', { id: 1 })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T03:30:00Z' }] });
+  assert.deepEqual(await afterHandoff.run(), [MAINTAINER]);
+
+  const oldHeadAmbiguous = fixture({ eventName: 'schedule',
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: OLD, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
+    ],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Updated.', created_at: '2026-11-28T03:00:00Z' }] });
+  assert.deepEqual(await oldHeadAmbiguous.run(), [AUTHOR]);
+});
+
+test('bounded post-write recheck handles chained races and warns with recovery window on failure or retry cap', async () => {
+  const chained = fixture({
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onAdd(pr, { reviews, comments }) {
+      const activeLabel = pr.labels.find(label => label.name.startsWith('status/'))?.name;
+      if (activeLabel === REVIEWABLE && !reviews.length) {
+        reviews.push(review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' },
+          submitted_at: '2026-11-28T05:59:55Z' }));
+      } else if (activeLabel === AUTHOR && !comments.length) {
+        comments.push({ id: 50, user: { login: 'author' }, body: 'Fixed.',
+          created_at: '2026-11-28T05:59:58Z' });
+      }
+    },
+  });
+  assert.deepEqual(await chained.run(), [MAINTAINER]);
+  assert.equal(chained.warnings.length, 0);
+
+  const recheckError = fixture({
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onListReviews(count) {
+      if (count === 2) throw Object.assign(new Error('Service unavailable'), { status: 503 });
+    },
+  });
+  await assert.rejects(recheckError.run(), /Service unavailable/);
+  assert.equal(recheckError.warnings.length, 1);
+  assert.match(recheckError.warnings[0], /PR #1.*status\/ready-for-review/);
+  assert.match(recheckError.warnings[0], /\[2026-11-28T05:59:50\.000Z, 2026-11-28T06:00:00Z\]/);
+  assert.match(recheckError.warnings[0], /Rerunning this job will not recover/);
+
+  const postAddError = fixture({
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onRead(_pr, count) {
+      if (count === 4) throw Object.assign(new Error('Bad gateway'), { status: 502 });
+    },
+  });
+  await assert.rejects(postAddError.run(), /Bad gateway/);
+  assert.equal(postAddError.warnings.length, 1);
+  assert.match(postAddError.warnings[0], /PR #1.*status\/ready-for-review/);
+  assert.match(postAddError.warnings[0], /Rerunning this job will not recover/);
+
+  let step = 0;
+  const retryCap = fixture({
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onAdd(pr, { reviews, comments }) {
+      const activeLabel = pr.labels.find(label => label.name.startsWith('status/'))?.name;
+      step += 1;
+      if (activeLabel === REVIEWABLE || activeLabel === MAINTAINER) {
+        reviews.push(review('CHANGES_REQUESTED', { id: 100 + step, user: { login: `rev-${step}` },
+          submitted_at: `2026-11-28T05:59:5${Math.min(step, 9)}Z` }));
+      } else if (activeLabel === AUTHOR) {
+        comments.push({ id: 200 + step, user: { login: 'author' }, body: `Fixed ${step}.`,
+          created_at: `2026-11-28T05:59:5${Math.min(step, 9)}Z` });
+      }
+    },
+  });
+  await retryCap.run();
+  assert.equal(retryCap.warnings.length, 1);
+  assert.match(retryCap.warnings[0], /reached the bounded retry limit/);
+  assert.match(retryCap.warnings[0], /Rerunning this job will not recover/);
+});
+
+test('same-second thread reply ordering allows direct replies and blocks later or ambiguous renewed requests', async () => {
+  const directSameSecond = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '03:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await directSameSecond.run(), [MAINTAINER]);
+
+  // Reply 102 at 03:00:00 must not answer renewed request 11 (comment 103) submitted afterward in 03:00:00.
+  const renewedAfterReply = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-a' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 103, in_reply_to_id: 101, pull_request_review_id: 11, user: { login: 'rev-a' }, body: 'Still broken.', created_at: '2026-11-28T03:00:00Z' },
+    ] });
+  assert.deepEqual(await renewedAfterReply.run(), [AUTHOR]);
+
+  // Ambiguous same-second sibling (e.g. drafted earlier with smaller ID, submitted at 03:00:00) stays unanswered.
+  const ambiguousSibling = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-a' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 100, in_reply_to_id: 101, pull_request_review_id: 11, user: { login: 'rev-a' }, body: 'Drafted earlier.', created_at: '2026-11-28T02:59:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T03:00:00Z' },
+    ] });
+  assert.deepEqual(await ambiguousSibling.run(), [AUTHOR]);
+
+  // A follow-up reply in a later second answers the renewed request cleanly.
+  const laterReply = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-a' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 101, pull_request_review_id: 10, user: { login: 'rev-a' }, body: 'Fix A.', created_at: '2026-11-28T02:00:00Z' },
+      { id: 102, in_reply_to_id: 101, user: { login: 'author' }, body: 'Fixed A.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 103, in_reply_to_id: 101, pull_request_review_id: 11, user: { login: 'rev-a' }, body: 'Still broken.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 104, in_reply_to_id: 101, user: { login: 'author' }, body: 'Really fixed now.', created_at: '2026-11-28T03:00:01Z' },
+    ] });
+  assert.deepEqual(await laterReply.run(), [MAINTAINER]);
+});
+
+test('multi-cycle automatic handoff chain carries an earlier manual boundary without resurrecting superseded requests', async () => {
+  // Manual MAINTAINER at 02:00 supersedes rev-a (01:00). Subsequent automatic
+  // transitions MAINTAINER -> AUTHOR (rev-b) -> MAINTAINER -> AUTHOR (rev-c)
+  // must keep the 02:00 manual boundary so answering rev-b and rev-c advances.
+  const timeline = [
+    labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+    { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+    labelEvent(AUTHOR, '03:05', { id: 3, actor: { login: 'github-actions[bot]' } }),
+    { id: 4, event: 'unlabeled', label: { name: AUTHOR }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:35:00Z' },
+    labelEvent(MAINTAINER, '03:35', { id: 5, actor: { login: 'github-actions[bot]' } }),
+    { id: 6, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T04:05:00Z' },
+    labelEvent(AUTHOR, '04:05', { id: 7, actor: { login: 'github-actions[bot]' } }),
+  ];
+  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline,
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 12, user: { login: 'rev-c' }, submitted_at: '2026-11-28T04:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T03:30:00Z' },
+      { id: 301, pull_request_review_id: 12, user: { login: 'rev-c' }, body: 'Fix C.', created_at: '2026-11-28T04:00:00Z' },
+      { id: 302, in_reply_to_id: 301, user: { login: 'author' }, body: 'Fixed C.', created_at: '2026-11-28T04:30:00Z' },
+    ] });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+
+  // Undoing an accidentally added MAINTAINER while AUTHOR remained active must not create a boundary.
+  const undoneConflict = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(AUTHOR, '01:10', { id: 1, actor: { login: 'github-actions[bot]' } }),
+      labelEvent(MAINTAINER, '02:00', { id: 2, actor: { login: 'maintainer' } }),
+      { id: 3, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:00:05Z' },
+      { id: 4, event: 'unlabeled', label: { name: AUTHOR }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+      labelEvent(AUTHOR, '03:05', { id: 5, actor: { login: 'github-actions[bot]' } }),
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await undoneConflict.run(), [AUTHOR]);
+});
+
+test('ambiguous addLabels failures reconcile persisted handoffs, warn when unverifiable, and stay quiet when unwritten', async () => {
+  // Committed addLabels followed by 502 response still reconciles racing CHANGES_REQUESTED.
+  let threwOnce = false;
+  const committedThen502 = fixture(signalOptions([review('COMMENTED')], {
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onAdd(_pr, { reviews }) {
+      if (!threwOnce) {
+        threwOnce = true;
+        reviews.push(review('CHANGES_REQUESTED', { id: 22, user: { login: 'other' },
+          submitted_at: '2026-11-28T05:59:55Z' }));
+        throw Object.assign(new Error('Bad gateway'), { status: 502 });
+      }
+    },
+  }));
+  assert.deepEqual(await committedThen502.run(), [AUTHOR]);
+  assert.equal(committedThen502.warnings.length, 0);
+  // A subsequent independent scan preserves AUTHOR rather than hiding the racing request.
+  const rerun = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: committedThen502.timeline, reviews: committedThen502.reviews });
+  assert.deepEqual(await rerun.run(), [AUTHOR]);
+
+  // Committed addLabels + 502 response + follow-up read failure emits manual-recovery warning.
+  const unverifiable = fixture(signalOptions([review('COMMENTED')], {
+    now: Date.parse('2026-11-28T05:59:50Z'),
+    onAdd() {
+      throw Object.assign(new Error('Bad gateway on add'), { status: 502 });
+    },
+    onRead(_pr, count) {
+      if (count === 4) throw Object.assign(new Error('Bad gateway on read'), { status: 502 });
+    },
+  }));
+  await assert.rejects(unverifiable.run(), /Bad gateway on read/);
+  assert.equal(unverifiable.warnings.length, 1);
+  assert.match(unverifiable.warnings[0], /PR #1.*ambiguous addLabels outcome.*status\/awaiting-maintainer/);
+  assert.match(unverifiable.warnings[0], /2026-11-28T05:59:50\.000Z/);
+  assert.match(unverifiable.warnings[0], /Rerunning this job will not recover/);
+
+  // Uncommitted addLabels failure verified absent on readPr rethrows without false-alarm warning.
+  const unwritten = fixture({
+    failBeforeAdd: Object.assign(new Error('Upstream timeout'), { status: 504 }),
+  });
+  await assert.rejects(unwritten.run(), /Upstream timeout/);
+  assert.equal(unwritten.warnings.length, 0);
+
+  // Delayed bot swap (>60s) and unwritten addLabels repaired by a later scan preserve the manual boundary.
+  const delayedBotSwap = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+      { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
+      { id: 3, event: 'labeled', label: { name: AUTHOR }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:06:01Z' },
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await delayedBotSwap.run(), [MAINTAINER]);
+
+  // End-to-end: failed addLabels leaves PR unlabeled; author answers rev-b before repair;
+  // unlabeled repair scan must recover the 02:00 manual boundary and apply MAINTAINER directly,
+  // and a subsequent scan must preserve MAINTAINER.
+  const failedSwap = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+    timeline: [labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    failBeforeAdd: Object.assign(new Error('Upstream timeout'), { status: 504 }),
+  });
+  await assert.rejects(failedSwap.run(), /Upstream timeout/);
+  assert.deepEqual(failedSwap.pr.labels, []);
+
+  const unlabeledRepair = fixture({ labels: [], eventName: 'schedule',
+    now: Date.parse('2026-11-28T06:05:00Z'),
+    timeline: failedSwap.timeline,
+    reviews: failedSwap.reviews,
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T06:01:00Z' },
+    ] });
+  assert.deepEqual(await unlabeledRepair.run(), [MAINTAINER]);
+
+  const postRepairScan = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+    timeline: unlabeledRepair.timeline,
+    reviews: unlabeledRepair.reviews,
+    threadReplies: [
+      { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Fix B.', created_at: '2026-11-28T03:00:00Z' },
+      { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T06:01:00Z' },
+    ] });
+  assert.deepEqual(await postRepairScan.run(), [MAINTAINER]);
+
+  // Failed AUTHOR addition followed by a head push before repair must still preserve
+  // unanswered old-head requests within the recovered boundary (a push alone is not a reply).
+  const failedAuthorAdd = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+    timeline: [labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } })],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: OLD, submitted_at: '2026-11-28T01:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+    ],
+    failBeforeAdd: Object.assign(new Error('Upstream timeout'), { status: 504 }),
+  });
+  failedAuthorAdd.pr.head.sha = OLD;
+  await assert.rejects(failedAuthorAdd.run(), /Upstream timeout/);
+  assert.deepEqual(failedAuthorAdd.pr.labels, []);
+
+  const repairAfterPush = fixture({ labels: [], eventName: 'schedule',
+    timeline: failedAuthorAdd.timeline,
+    reviews: failedAuthorAdd.reviews });
+  assert.deepEqual(await repairAfterPush.run(), [AUTHOR]);
+
+  const scanAfterPushRepair = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    timeline: repairAfterPush.timeline,
+    reviews: repairAfterPush.reviews });
+  assert.deepEqual(await scanAfterPushRepair.run(), [AUTHOR]);
+
+  // Same after closed/reopen: closed cleanup is NOT a pending bot swap, so old-head requests do not resurrect.
+  const reopenedAfterClose = fixture({ labels: [], eventName: 'schedule',
+    timeline: [
+      labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+      { id: 2, event: 'closed', created_at: '2026-11-28T04:00:00Z' },
+      { id: 3, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T04:01:00Z' },
+      { id: 4, event: 'reopened', created_at: '2026-11-28T04:02:00Z' },
+    ],
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await reopenedAfterClose.run(), [REVIEWABLE]);
+
+  // Close/reopen or draft/ready_for_review without intervening cleanup retains the physical label;
+  // a subsequent active bot swap whose addLabels fails before a push still preserves old-head requests.
+  for (const [pauseEvent, resumeEvent] of [['closed', 'reopened'], ['convert_to_draft', 'ready_for_review']]) {
+    const failedAfterResume = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+      timeline: [
+        labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
+        { id: 2, event: pauseEvent, created_at: '2026-11-28T02:30:00Z' },
+        { id: 3, event: resumeEvent, created_at: '2026-11-28T02:35:00Z' },
+      ],
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+      ],
+      failBeforeAdd: Object.assign(new Error('Upstream timeout'), { status: 504 }),
+    });
+    failedAfterResume.pr.head.sha = OLD;
+    await assert.rejects(failedAfterResume.run(), /Upstream timeout/);
+    assert.deepEqual(failedAfterResume.pr.labels, []);
+
+    const repairAfterResumePush = fixture({ labels: [], eventName: 'schedule',
+      timeline: failedAfterResume.timeline,
+      reviews: failedAfterResume.reviews });
+    assert.deepEqual(await repairAfterResumePush.run(), [AUTHOR]);
+  }
 });

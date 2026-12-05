@@ -60,6 +60,25 @@ function buildThreadReviewLookup(threadReplies, authorLogin) {
     }
     return root.id;
   };
+  const ancestorCommentsOf = reply => {
+    const visited = new Set([reply.id]);
+    const ancestors = [];
+    let current = reply;
+    while (current.in_reply_to_id) {
+      if (visited.has(current.in_reply_to_id)) break;
+      visited.add(current.in_reply_to_id);
+      current = byId.get(current.in_reply_to_id);
+      if (!current) break;
+      ancestors.push(current);
+    }
+    return ancestors;
+  };
+  const commentBeforeReply = (comment, reply) => {
+    if (!comment.created_at || !reply.created_at) return false;
+    if (comment.created_at < reply.created_at) return true;
+    if (comment.created_at > reply.created_at) return false;
+    return Number.isInteger(comment.id) && Number.isInteger(reply.id) && comment.id < reply.id;
+  };
   const byRoot = new Map();
   for (const comment of threadReplies) {
     const rootId = rootIdOf(comment);
@@ -68,23 +87,105 @@ function buildThreadReviewLookup(threadReplies, authorLogin) {
     byRoot.get(rootId).push(comment);
   }
   return reply => {
-    const ids = new Set();
-    if (!reply.in_reply_to_id) return ids;
+    const reviewIds = new Set();
+    const directReviewIds = new Set();
+    if (!reply.in_reply_to_id) return { reviewIds, directReviewIds };
     const rootId = rootIdOf(reply);
-    if (!rootId) return ids;
+    if (!rootId) return { reviewIds, directReviewIds };
+    for (const comment of ancestorCommentsOf(reply)) {
+      if (!comment.pull_request_review_id) continue;
+      if (authorLogin && comment.user?.login === authorLogin) continue;
+      if (!comment.created_at || commentBeforeReply(comment, reply)) {
+        reviewIds.add(comment.pull_request_review_id);
+        directReviewIds.add(comment.pull_request_review_id);
+      }
+    }
     for (const comment of byRoot.get(rootId) || []) {
       if (!comment.pull_request_review_id) continue;
       if (authorLogin && comment.user?.login === authorLogin) continue;
-      if (!comment.created_at || !reply.created_at || comment.created_at <= reply.created_at) {
-        ids.add(comment.pull_request_review_id);
+      if (commentBeforeReply(comment, reply)) {
+        reviewIds.add(comment.pull_request_review_id);
       }
     }
-    return ids;
+    return { reviewIds, directReviewIds };
   };
 }
 
 const replyKey = reply => `${reply.thread ? 't' : reply.submitted_at ? 'r' : 'c'}:${reply.id ?? reply.created_at}`;
 const dismissalKey = item => `${item.id ?? ''}:${item.created_at || ''}:${item.dismissed_review?.review_id ?? ''}`;
+const MAX_RECHECK_DEPTH = 3;
+
+function replayHandoffHistory(timelineEvents, handoff) {
+  const handoffIndex = handoff
+    ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === handoff.id)
+    : -1;
+  const beforeHandoff = item => (!handoff
+    || (item.created_at || '') < (handoff.created_at || '')
+    || (item.created_at === handoff.created_at && (item.id || 0) < (handoff.id || 0)));
+  const preservesBoundary = (swap, next) => {
+    if (!swap?.boundary) return false;
+    if (swap.actor === BOT) return true;
+    if (!next) return false;
+    const nextMs = Date.parse(next.created_at);
+    const removedMs = Date.parse(swap.removedAt);
+    return !Number.isNaN(nextMs) && !Number.isNaN(removedMs)
+      && nextMs - removedMs <= 60000
+      && Boolean(next.actor?.login && swap.actor === next.actor.login);
+  };
+  const activeLabels = new Map();
+  let isClosed = false;
+  let isDraft = false;
+  let carriedBoundary = null;
+  let pendingSwap = null;
+  const limit = handoffIndex >= 0 ? handoffIndex : timelineEvents.length;
+  for (let i = 0; i < limit; i++) {
+    const item = timelineEvents[i];
+    if (handoffIndex < 0 && handoff?.created_at && item.created_at && !beforeHandoff(item)) continue;
+    if (item.event === 'closed') {
+      isClosed = true;
+      carriedBoundary = null;
+      pendingSwap = null;
+    } else if (item.event === 'reopened') {
+      isClosed = false;
+    } else if (item.event === 'convert_to_draft') {
+      isDraft = true;
+      carriedBoundary = null;
+      pendingSwap = null;
+    } else if (item.event === 'ready_for_review') {
+      isDraft = false;
+    } else if (item.event === 'labeled' && STATUS.includes(item.label?.name)) {
+      const name = item.label.name;
+      if (pendingSwap) {
+        carriedBoundary = preservesBoundary(pendingSwap, item) ? pendingSwap.boundary : null;
+        pendingSwap = null;
+      }
+      activeLabels.set(name, { item, index: i });
+      if (name === BLOCKED) {
+        carriedBoundary = null;
+      } else if (!isClosed && !isDraft && name !== AUTHOR && item.actor?.login !== BOT) {
+        carriedBoundary = item;
+      }
+    } else if (item.event === 'unlabeled' && STATUS.includes(item.label?.name)) {
+      const removed = activeLabels.get(item.label.name);
+      activeLabels.delete(item.label.name);
+      if (removed && !activeLabels.size && !isClosed && !isDraft) {
+        pendingSwap = { boundary: carriedBoundary, removedAt: item.created_at, actor: item.actor?.login };
+        carriedBoundary = null;
+      } else if (removed && carriedBoundary && removed.item.id === carriedBoundary.id) {
+        const hasNewerActive = [...activeLabels.values()].some(entry => entry.index > removed.index);
+        if (!hasNewerActive) carriedBoundary = null;
+      }
+    }
+  }
+  if (!handoff) {
+    const pendingBotSwap = pendingSwap?.actor === BOT;
+    return { boundary: pendingBotSwap ? pendingSwap.boundary : null, pendingBotSwap };
+  }
+  if (pendingSwap) {
+    return { boundary: preservesBoundary(pendingSwap, handoff) ? pendingSwap.boundary : null, pendingBotSwap: false };
+  }
+  return { boundary: carriedBoundary, pendingBotSwap: false };
+}
 
 function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha, dismissedAt = new Map()) {
   const stateAt = (review, at) => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > at
@@ -95,9 +196,11 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
   for (const reply of replies) {
     if (reply.thread) {
       for (const review of trustedFormalReviews) {
-        if (stateAt(review, reply.created_at) === 'CHANGES_REQUESTED'
-            && reply.created_at > review.submitted_at
-            && reply.reviewIds.has(review.id)) {
+        const afterReview = reply.created_at > review.submitted_at
+          ? reply.reviewIds.has(review.id)
+          : reply.created_at === review.submitted_at
+            && Boolean(reply.directReviewIds?.has(review.id));
+        if (stateAt(review, reply.created_at) === 'CHANGES_REQUESTED' && afterReview) {
           answered.add(review.id);
         }
       }
@@ -397,7 +500,7 @@ function decideNextStatus({
 
 async function sync({
   github, context, core, number, now = Date.now(),
-  _expected = null, _racingReviews = null, _racingReplies = null, _racingDismissals = null,
+  _expected = null, _depth = 0, _racingReviews = null, _racingReplies = null, _racingDismissals = null,
 }) {
   if (!numberOf(number)) throw new Error('Invalid PR number');
   const { owner, repo } = context.repo;
@@ -526,6 +629,15 @@ async function sync({
   const handoff = await latestLabel(state);
   if (_expected && (pr.head.sha !== _expected.headSha
       || state !== _expected.state || handoff?.id !== _expected.handoffId)) return;
+  let preReadAt = new Date(now).toISOString();
+  const warnManualRecovery = (reason, appliedState, writtenInfo = null) => (core.warning || core.info)(
+    `PR #${number}: post-write recheck ${reason} after applying ${appliedState}`
+    + (writtenInfo
+      ? ` (label=${writtenInfo.handoffId}) for window [${preReadAt}, ${writtenInfo.createdAt}]. `
+      : ` (window starting ${preReadAt}). `)
+    + 'Rerunning this job will not recover activity from that window because the new '
+    + 'label timestamp is now the cutoff; inspect the PR manually and adjust its status label if needed.'
+  );
   const setStatus = async next => {
     if (state === next || !unchanged(pr, await readPr())) return null;
     if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
@@ -537,25 +649,61 @@ async function sync({
     const latest = await readPr();
     if (!active(latest) || latest.head.sha !== pr.head.sha || statusOf(latest).length) return null;
     const beforeAddId = (await latestLabel(next, true))?.id || 0;
-    await github.rest.issues.addLabels({ ...args, labels: [next] });
-    const landed = await readPr();
-    if (!active(landed)) {
-      await remove(next);
-      return null;
+    let addError = null;
+    try {
+      await github.rest.issues.addLabels({ ...args, labels: [next] });
+    } catch (error) {
+      addError = error;
     }
-    if (landed.head.sha !== pr.head.sha
-        || statusOf(landed).some(name => name !== next)) {
-      const latestNext = await latestLabel(next, true);
-      if (!latestNext || (latestNext.actor?.login === BOT && latestNext.id >= beforeAddId)) {
-        await remove(next);
+    let confirmedUnwritten = false;
+    try {
+      const landed = await readPr();
+      if (addError && !statusOf(landed).includes(next)) {
+        confirmedUnwritten = true;
+        throw addError;
       }
-      return null;
+      if (!active(landed)) {
+        const latestNext = addError ? await latestLabel(next, true) : null;
+        if (!addError || (latestNext?.actor?.login === BOT && latestNext.id > beforeAddId)) {
+          await remove(next);
+        }
+        return null;
+      }
+      if (landed.head.sha !== pr.head.sha
+          || statusOf(landed).some(name => name !== next)) {
+        const latestNext = await latestLabel(next, true);
+        if ((!addError && !latestNext)
+            || (latestNext?.actor?.login === BOT
+              && (addError ? latestNext.id > beforeAddId : latestNext.id >= beforeAddId))) {
+          await remove(next);
+        }
+        return null;
+      }
+      if (!statusOf(landed).includes(next)) return null;
+      const applied = await latestLabel(next, true);
+      if (!applied || (addError && applied.actor?.login === BOT && applied.id <= beforeAddId)) {
+        warnManualRecovery(addError
+          ? 'failed with ambiguous addLabels outcome (write may have landed)'
+          : 'skipped (label event not visible yet)', next);
+        if (addError) {
+          if (typeof addError === 'object') addError._recheckWarned = true;
+          throw addError;
+        }
+        return null;
+      }
+      if (applied.actor?.login !== BOT || !applied.id) return null;
+      core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
+      return { headSha: pr.head.sha, state: next, handoffId: applied.id,
+        createdAt: applied.created_at || new Date(now).toISOString() };
+    } catch (error) {
+      if (!confirmedUnwritten && !error?._recheckWarned) {
+        warnManualRecovery(addError
+          ? 'failed with ambiguous addLabels outcome (write may have landed)'
+          : 'failed after addLabels', next);
+        if (error && typeof error === 'object') error._recheckWarned = true;
+      }
+      throw error;
     }
-    if (!statusOf(landed).includes(next)) return null;
-    core.info(`PR #${number}: ${state || 'none'} -> ${next}`);
-    const applied = await latestLabel(next, true);
-    return applied?.actor?.login === BOT && applied.id
-      ? { headSha: pr.head.sha, state: next, handoffId: applied.id } : null;
   };
 
   let boundary = handoff?.created_at || '';
@@ -589,6 +737,7 @@ async function sync({
   // Every notification is only a wake-up. Durable API timestamps, bounded by
   // the current handoff, prevent replay and let scheduled scans recover work.
   // Edits never change a review's submitted_at or a reply's created_at.
+  preReadAt = new Date(now).toISOString();
   const allReviews = await github.paginate(github.rest.pulls.listReviews,
     { owner, repo, pull_number: number, per_page: 100 });
   const reviews = allReviews.filter(review =>
@@ -600,7 +749,7 @@ async function sync({
   // Without a recorded handoff, do not reinterpret historical reviews over an
   // explicit state. Unlabeled PRs can still be classified from current facts.
   if (state && !handoff && !needsMaintainer) return;
-  const timelineEvents = state && handoff ? await timeline() : [];
+  const timelineEvents = (state && handoff) || !state ? await timeline() : [];
   const handoffIndex = handoff
     ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === handoff.id)
     : -1;
@@ -611,13 +760,11 @@ async function sync({
   };
   const fresh = activeCurrentReviews.filter(review =>
     afterBoundary(review) || _racingReviews?.has(review.id));
-  const prevNonAuthor = state === AUTHOR && handoff
-    ? timelineEvents.filter(item => item.event === 'labeled'
-      && STATUS.includes(item.label?.name) && item.label.name !== AUTHOR
-      && ((item.created_at || '') < (handoff.created_at || '')
-        || (item.created_at === handoff.created_at && item.id < handoff.id)))
-      .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '') || b.id - a.id)[0]
-    : null;
+  const replayed = (state === AUTHOR && handoff) || !state
+    ? replayHandoffHistory(timelineEvents, handoff || null)
+    : { boundary: null, pendingBotSwap: false };
+  const prevNonAuthor = replayed.boundary;
+  const pendingBotSwap = !state && replayed.pendingBotSwap;
   const prevStateAt = prevNonAuthor?.created_at || '';
   const prevStateIndex = prevNonAuthor
     ? timelineEvents.findIndex(item => item.event === 'labeled' && item.id === prevNonAuthor.id)
@@ -627,16 +774,15 @@ async function sync({
     if (review.submitted_at !== prevStateAt || prevStateIndex < 0) return false;
     return timelineEvents.findIndex(item => item.event === 'reviewed' && item.id === review.id) > prevStateIndex;
   };
-  const inRequestScope = review => (state === AUTHOR
+  const afterExplicitBoundary = review => (state === AUTHOR || !state
     ? afterPrevState(review)
-    : review.commit_id === pr.head.sha);
+    : superseded || afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
   const opinions = latestFormalOpinions(reviews, pr.head.sha);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (!inRequestScope(review)) continue;
-    if (state && state !== AUTHOR && !superseded
-        && !afterBoundary(review) && !_racingReviews?.has(review.id)) continue;
+    if (state !== AUTHOR && !pendingBotSwap && review.commit_id !== pr.head.sha) continue;
+    if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
 
@@ -649,7 +795,7 @@ async function sync({
     // cannot advance the workflow.
     return [...await comments(),
       ...threadReplies.filter(reply => reply.in_reply_to_id)
-        .map(reply => ({ ...reply, thread: true, reviewIds: reviewIdsOf(reply) })),
+        .map(reply => ({ ...reply, thread: true, ...reviewIdsOf(reply) })),
       ...reviewList.filter(review => review.state === 'COMMENTED').map(review =>
         ({ ...review, created_at: review.submitted_at }))].filter(reply =>
       reply.user?.login && reply.user.login === pr.user?.login && reply.body?.trim()
@@ -661,7 +807,7 @@ async function sync({
   if (requests.length) {
     const trustedFormalReviews = [];
     for (const review of reviews) {
-      if (!FORMAL_STATES.includes(review.state) || !inRequestScope(review)) continue;
+      if (!FORMAL_STATES.includes(review.state) || !afterExplicitBoundary(review)) continue;
       if (await canDecide(review.user.login)) trustedFormalReviews.push(review);
     }
     const dismissedAt = new Map();
@@ -714,42 +860,56 @@ async function sync({
     state, superseded, needsMaintainer, fresh, activeCurrentReviews,
     unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
   });
-  const seenDismissals = next === AUTHOR && !_expected
+  const seenDismissals = next === AUTHOR && _depth < MAX_RECHECK_DEPTH
     ? new Set((await timeline()).filter(item => item.event === 'review_dismissed').map(dismissalKey))
     : null;
   const written = next ? await setStatus(next) : null;
-  if (!written || _expected) return;
-  // Re-check once for reviews, withdrawals or author replies that arrived after
-  // our history read and before addLabels(), bound strictly to this handoff.
-  const seenReviews = new Set(allReviews.map(review => review.id));
-  if (next === REVIEWABLE || next === MAINTAINER) {
-    const latestReviews = await github.paginate(github.rest.pulls.listReviews,
-      { owner, repo, pull_number: number, per_page: 100 });
-    const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
-      && review.user?.login && review.user.login !== pr.user?.login
-      && review.commit_id === pr.head.sha && review.submitted_at
-      && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
-    if (racingReviews.size) {
-      await sync({ github, context, core, number, now, _expected: written, _racingReviews: racingReviews });
+  if (!written) return;
+  if (_depth >= MAX_RECHECK_DEPTH) {
+    warnManualRecovery('reached the bounded retry limit', next, written);
+    return;
+  }
+  // Re-check for reviews, withdrawals or author replies that arrived after our
+  // history read and before addLabels(), bound strictly to this written handoff.
+  try {
+    const seenReviews = new Set(allReviews.map(review => review.id));
+    if (next === REVIEWABLE || next === MAINTAINER) {
+      const latestReviews = await github.paginate(github.rest.pulls.listReviews,
+        { owner, repo, pull_number: number, per_page: 100 });
+      const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
+        && review.user?.login && review.user.login !== pr.user?.login
+        && review.commit_id === pr.head.sha && review.submitted_at
+        && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
+      if (racingReviews.size) {
+        await sync({ github, context, core, number, now,
+          _expected: written, _depth: _depth + 1, _racingReviews: racingReviews });
+      }
+    } else if (next === AUTHOR) {
+      const seenReplies = new Set(allAuthorReplies.map(replyKey));
+      const latestReviews = await github.paginate(github.rest.pulls.listReviews,
+        { owner, repo, pull_number: number, per_page: 100 });
+      const latestReplies = await readAuthorReplies(latestReviews);
+      const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
+      const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
+        && review.state === 'APPROVED' && review.user?.login && review.user.login !== pr.user?.login
+        && review.commit_id === pr.head.sha && review.submitted_at).map(r => r.id));
+      const racingDismissals = new Set((await timeline(true))
+        .filter(item => item.event === 'review_dismissed'
+          && item.dismissed_review?.state?.toUpperCase() === 'CHANGES_REQUESTED'
+          && !seenDismissals.has(dismissalKey(item)))
+        .map(dismissalKey));
+      if (racingReplies.size || racingReviews.size || racingDismissals.size) {
+        await sync({ github, context, core, number, now,
+          _expected: written, _depth: _depth + 1,
+          _racingReplies: racingReplies, _racingReviews: racingReviews, _racingDismissals: racingDismissals });
+      }
     }
-  } else if (next === AUTHOR) {
-    const seenReplies = new Set(allAuthorReplies.map(replyKey));
-    const latestReviews = await github.paginate(github.rest.pulls.listReviews,
-      { owner, repo, pull_number: number, per_page: 100 });
-    const latestReplies = await readAuthorReplies(latestReviews);
-    const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
-    const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
-      && review.state === 'APPROVED' && review.user?.login && review.user.login !== pr.user?.login
-      && review.commit_id === pr.head.sha && review.submitted_at).map(r => r.id));
-    const racingDismissals = new Set((await timeline(true))
-      .filter(item => item.event === 'review_dismissed'
-        && item.dismissed_review?.state?.toUpperCase() === 'CHANGES_REQUESTED'
-        && !seenDismissals.has(dismissalKey(item)))
-      .map(dismissalKey));
-    if (racingReplies.size || racingReviews.size || racingDismissals.size) {
-      await sync({ github, context, core, number, now, _expected: written,
-        _racingReplies: racingReplies, _racingReviews: racingReviews, _racingDismissals: racingDismissals });
+  } catch (error) {
+    if (!error?._recheckWarned) {
+      warnManualRecovery('failed', next, written);
+      if (error && typeof error === 'object') error._recheckWarned = true;
     }
+    throw error;
   }
 }
 
