@@ -45,6 +45,7 @@
 #include "urma_api.h"
 #include "urma_types.h"
 #include "brpc/urma/urma_bonding.h"
+#include "brpc/urma/urma_connection.h"
 #include "brpc/urma/urma_endpoint.h"
 
 DECLARE_int32(task_group_ntags);
@@ -251,6 +252,7 @@ struct BufferPool {
     std::vector<void*> free_lists[kShardCount];
     std::vector<char> in_use;  // 0/1 per buffer
     butil::atomic<size_t> outstanding{0};
+    butil::atomic<bool> accepting{true};
 
     size_t buffer_count() const {
         return in_use.size();
@@ -272,7 +274,8 @@ size_t PreferredShard() {
 }
 
 void* PoolAllocate(size_t size) {
-    if (BAIDU_UNLIKELY(g_skip_urma_init)) {
+    if (BAIDU_UNLIKELY(g_skip_urma_init ||
+                       !g_pool->accepting.load(butil::memory_order_acquire))) {
         return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
     }
     // Only serve the configured buffer size; callers always ask for that.
@@ -284,6 +287,10 @@ void* PoolAllocate(size_t size) {
     for (size_t i = 0; i < kShardCount; ++i) {
         auto shard = (start + i) % kShardCount;
         BAIDU_SCOPED_LOCK(g_pool->mutexes[shard]);
+        if (BAIDU_UNLIKELY(
+                !g_pool->accepting.load(butil::memory_order_relaxed))) {
+            break;
+        }
         auto& fl = g_pool->free_lists[shard];
         if (fl.empty()) {
             continue;
@@ -298,8 +305,10 @@ void* PoolAllocate(size_t size) {
         g_pool->outstanding.fetch_add(1, butil::memory_order_relaxed);
         return buf;
     }
-    LOG_EVERY_SECOND(WARNING)
-        << "URMA buffer pool exhausted; falling back to malloc";
+    if (g_pool->accepting.load(butil::memory_order_relaxed)) {
+        LOG_EVERY_SECOND(WARNING)
+            << "URMA buffer pool exhausted; falling back to malloc";
+    }
     return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
 }
 
@@ -414,6 +423,32 @@ urma_target_seg_t* GetPoolSegFor(void* buf) {
 
 static void GlobalRelease() {
     g_urma_available.store(false, butil::memory_order_release);
+    if (!UrmaEndpoint::GlobalRelease()) {
+        LOG(WARNING) << "Retain URMA services until resource shutdown completes";
+        return;
+    }
+    if (g_pool) {
+        // Gate new pool allocations and synchronize with every shard before
+        // checking outstanding blocks or unregistering/unmapping the pool.
+        g_pool->accepting.store(false, butil::memory_order_release);
+        for (size_t s = 0; s < kShardCount; ++s) {
+            g_pool->mutexes[s].lock();
+        }
+        const bool has_outstanding =
+            g_pool->outstanding.load(butil::memory_order_acquire) != 0;
+        for (size_t s = kShardCount; s > 0; --s) {
+            g_pool->mutexes[s - 1].unlock();
+        }
+        if (has_outstanding) {
+            LOG(WARNING) << "Retain URMA memory while registered blocks are live";
+            return;
+        }
+    }
+    if (g_pool_seg && urma_unregister_seg(g_pool_seg) != URMA_SUCCESS) {
+        LOG(WARNING) << "Retain URMA memory while registered blocks are live";
+        return;
+    }
+    g_pool_seg = nullptr;
     if (g_mem_alloc_orig) {
         butil::iobuf::blockmem_allocate = g_mem_alloc_orig;
         g_mem_alloc_orig = nullptr;
@@ -425,11 +460,6 @@ static void GlobalRelease() {
     if (g_default_block_size_orig != 0) {
         butil::SetDefaultBlockSize(g_default_block_size_orig);
         g_default_block_size_orig = 0;
-    }
-    UrmaEndpoint::GlobalRelease();
-    if (g_pool_seg) {
-        urma_unregister_seg(g_pool_seg);
-        g_pool_seg = nullptr;
     }
     if (g_pool_base) {
         munmap(g_pool_base, g_pool_size);
@@ -465,6 +495,16 @@ static void GlobalRelease() {
 // ============================================================================
 
 static bool GlobalUrmaInitializeImpl() {
+    if (ConfigureUrmaConnectionMode() != 0) {
+        LOG(ERROR) << "Invalid urma_resource_mode: expected exclusive or pooled";
+        return false;
+    }
+    if (GetUrmaConnectionMode() != UrmaConnectionMode::EXCLUSIVE) {
+        LOG(ERROR) << "Unsupported urma_resource_mode: only exclusive is "
+                      "supported in this build";
+        errno = ENOTSUP;
+        return false;
+    }
     if (BAIDU_UNLIKELY(g_skip_urma_init)) {
         g_urma_available.store(true, butil::memory_order_release);
         return true;
@@ -605,20 +645,20 @@ static bool GlobalUrmaInitializeImpl() {
         return false;
     }
 
-    // Hijack IOBuf allocation so every IOBuf block is backed by a registered
-    // segment. This makes the send path trivial: any IOBuf can be posted
-    // directly as an urma_sge_t pointing at g_pool_seg.
+    if (UrmaEndpoint::GlobalInitialize() != 0) {
+        LOG(ERROR) << "Fail to initialize URMA endpoint resources";
+        return false;
+    }
+
+    // Hijack IOBuf allocation only after every fallible initialization step has
+    // succeeded so init rollback in GlobalRelease() cannot race with live pool
+    // allocations. Once installed, every IOBuf block is backed by g_pool_seg.
     g_mem_alloc_orig = butil::iobuf::blockmem_allocate;
     g_mem_dealloc_orig = butil::iobuf::blockmem_deallocate;
     g_default_block_size_orig = butil::GetDefaultBlockSize();
     butil::iobuf::blockmem_allocate = PoolAllocate;
     butil::iobuf::blockmem_deallocate = PoolDeallocate;
     butil::SetDefaultBlockSize(g_pool_buffer_size);
-
-    if (UrmaEndpoint::GlobalInitialize() != 0) {
-        LOG(ERROR) << "Fail to initialize URMA endpoint resources";
-        return false;
-    }
 
     g_urma_available.store(true, butil::memory_order_release);
     // Do not register GlobalRelease with atexit. IOBuf keeps blocks in
