@@ -292,7 +292,6 @@ start_from_non_worker(bthread_t* __restrict tid,
         auto g = tls_task_group_nosignal();
         if (nullptr == g) {
             g = c->choose_one_group(tag);
-            tls_task_group_nosignal() = g;
         } else {
             // tls_task_group_nosignal is not tag-aware: mixing different
             // tags with BTHREAD_NOSIGNAL on the same non-worker thread is
@@ -302,7 +301,13 @@ start_from_non_worker(bthread_t* __restrict tid,
                 "BTHREAD_NOSIGNAL on the same thread is not supported, "
                 "expected tag=" << g->tag() << " but got tag=" << tag;
         }
-        return g->start_background<true>(tid, attr, fn, arg);
+        const int rc = g->start_background<true>(tid, attr, fn, arg);
+        if (rc == 0) {
+            // Cache only a successfully queued batch. Failed admission must
+            // not pin a fresh caller to this tag without any task to flush.
+            tls_task_group_nosignal() = g;
+        }
+        return rc;
     }
     return c->choose_one_group(tag)->start_background<true>(tid, attr, fn, arg);
 }
