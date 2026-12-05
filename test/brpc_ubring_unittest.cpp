@@ -843,17 +843,96 @@ TEST(UBRingConfigurationTest, time_flags_include_units_and_expected_defaults) {
                   USEC_TO_NSEC);
 }
 
-// The ubsm SDK is not available in unit tests, so the object-size query is
-// injected here. This covers the check that runs before ubsmem_shmem_map in
-// both the remote-map and local-mmap paths.
-TEST(UbsShmSizeValidationTest, declared_length_must_not_exceed_actual_size) {
-    brpc::ubring::SHM shm = {nullptr, 8 * 1024 * 1024, 0, {0}, 0};
-    ASSERT_LT(strlen("/brpc_ubs_size"), sizeof(shm.name));
-    strcpy(shm.name, "/brpc_ubs_size");
+// The ubsm SDK is not available in unit tests, so the object-size query and
+// map entry points are injected here. This covers the check that runs before
+// mapping in both the remote-map and local-mmap paths.
+namespace {
+const size_t kUbsDeclaredLen = 8 * 1024 * 1024;
+const size_t kUbsActualLen = 4 * 1024 * 1024;
+size_t g_ubs_map_calls = 0;
+size_t g_ubs_mapped_len = 0;
 
-    EXPECT_EQ(SHM_ERR, brpc::ubring::CheckUbsShmSize(&shm, 4 * 1024 * 1024));
+int UbsLookupActualSize(const char*, ubsmem_shmem_info_t* info) {
+    info->size = kUbsDeclaredLen;
+    return UBSM_OK;
+}
+
+int UbsLookupUndersized(const char*, ubsmem_shmem_info_t* info) {
+    info->size = kUbsActualLen;
+    return UBSM_OK;
+}
+
+int UbsLookupError(const char*, ubsmem_shmem_info_t*) {
+    return UBSM_ERR_NOT_FOUND;
+}
+
+int UbsMapRecording(void*, size_t length, int, int, const char*, off_t, void** local_ptr) {
+    ++g_ubs_map_calls;
+    g_ubs_mapped_len = length;
+    *local_ptr = reinterpret_cast<void*>(0x1);
+    return UBSM_OK;
+}
+
+void ResetUbsMapFake() {
+    g_ubs_map_calls = 0;
+    g_ubs_mapped_len = 0;
+}
+
+brpc::ubring::SHM NewUbsShm() {
+    brpc::ubring::SHM shm = {nullptr, kUbsDeclaredLen, 0, {0}, 0};
+    strcpy(shm.name, "/brpc_ubs_size");
+    return shm;
+}
+}  // namespace
+
+TEST(UbsShmSizeValidationTest, declared_length_must_not_exceed_actual_size) {
+    brpc::ubring::SHM shm = NewUbsShm();
+    EXPECT_EQ(SHM_ERR, brpc::ubring::CheckUbsShmSize(&shm, kUbsActualLen));
     EXPECT_EQ(0, brpc::ubring::CheckUbsShmSize(&shm, shm.len));
     EXPECT_EQ(0, brpc::ubring::CheckUbsShmSize(&shm, shm.len + SHM_ALLOC_UNIT_SIZE));
+}
+
+TEST(UbsShmSizeValidationTest, rejects_undersized_object_before_mapping) {
+    const brpc::ubring::UbsShmMapOps ops = {UbsLookupUndersized, UbsMapRecording};
+    ResetUbsMapFake();
+
+    brpc::ubring::SHM remote_shm = NewUbsShm();
+    EXPECT_EQ(SHM_ERR, brpc::ubring::UbsShmRemoteMallocWithOps(&remote_shm, &ops));
+    EXPECT_EQ(nullptr, remote_shm.addr);
+
+    brpc::ubring::SHM local_shm = NewUbsShm();
+    EXPECT_EQ(SHM_ERR, brpc::ubring::UbsShmLocalMmapWithOps(&local_shm, PROT_READ, &ops));
+    EXPECT_EQ(nullptr, local_shm.addr);
+    EXPECT_EQ(0u, g_ubs_map_calls);
+}
+
+TEST(UbsShmSizeValidationTest, rejects_unavailable_or_failed_size_query) {
+    ResetUbsMapFake();
+    brpc::ubring::UbsShmMapOps ops = {nullptr, UbsMapRecording};
+    brpc::ubring::SHM remote_shm = NewUbsShm();
+    EXPECT_EQ(SHM_ERR, brpc::ubring::UbsShmRemoteMallocWithOps(&remote_shm, &ops));
+    EXPECT_EQ(nullptr, remote_shm.addr);
+
+    ops.lookup = UbsLookupError;
+    brpc::ubring::SHM local_shm = NewUbsShm();
+    EXPECT_EQ(SHM_ERR, brpc::ubring::UbsShmLocalMmapWithOps(&local_shm, PROT_READ, &ops));
+    EXPECT_EQ(nullptr, local_shm.addr);
+    EXPECT_EQ(0u, g_ubs_map_calls);
+}
+
+TEST(UbsShmSizeValidationTest, maps_after_size_check) {
+    const brpc::ubring::UbsShmMapOps ops = {UbsLookupActualSize, UbsMapRecording};
+    ResetUbsMapFake();
+
+    brpc::ubring::SHM remote_shm = NewUbsShm();
+    EXPECT_EQ(0, brpc::ubring::UbsShmRemoteMallocWithOps(&remote_shm, &ops));
+    EXPECT_NE(nullptr, remote_shm.addr);
+
+    brpc::ubring::SHM local_shm = NewUbsShm();
+    EXPECT_EQ(0, brpc::ubring::UbsShmLocalMmapWithOps(&local_shm, PROT_READ, &ops));
+    EXPECT_NE(nullptr, local_shm.addr);
+    EXPECT_EQ(2u, g_ubs_map_calls);
+    EXPECT_EQ(kUbsDeclaredLen, g_ubs_mapped_len);
 }
 
 // Newly created segments must not be accessible to other users of the host.
