@@ -219,6 +219,8 @@ struct ServerOptions {
     // bthreads before server runs, mainly for initializing bthread locals.
     // You have to set both `bthread_init_fn' and `bthread_init_count' to
     // enable the feature.
+    // NOTE: enabled_protocols is validated before these callbacks run, so
+    // protocols they register via RegisterProtocol() are too late.
     bool (*bthread_init_fn)(void* args); // default: nullptr (do nothing)
     void* bthread_init_args;             // default: nullptr
     size_t bthread_init_count;           // default: 0
@@ -291,7 +293,9 @@ struct ServerOptions {
     RtmpService* rtmp_service;
 
     // Only enable these protocols, separated by spaces.
-    // All names inside must be valid, check protocols name in global.cpp
+    // All names inside must be valid, check protocols name in global.cpp.
+    // Protocols must be registered (RegisterProtocol) before Start(); a
+    // protocol registered from bthread_init_fn is too late to be validated.
     // When this field is non-empty, only the listed protocols are served.
     // rdma_handshake is always served as it is a transport level handshake
     // dispatching no request; naming it here is allowed and changes nothing.

@@ -774,7 +774,9 @@ int Server::ValidateEnabledProtocols(const ServerOptions& options) const {
     }
     std::vector<std::string> features;
     std::vector<std::string> fixes;
-    bool can_serve_http = true;
+    // Acceptors keep the handlers of the first Start(), so http/h2 cannot be
+    // added by restarting this Server.
+    bool can_serve_http = (_am == nullptr);
     if (_builtin_service_count > 0) {
         // Builtin services added by a previous Start() stay registered, so the
         // configuration cannot get rid of them anymore.
@@ -1080,23 +1082,27 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
                    << FLAGS_task_group_ntags << ")";
         return -1;
     }
-    // Validate `enabled_protocols' before copy_and_fill_server_options below
-    // adopts the pointers in the user-provided options, so that a rejected
-    // configuration does not transfer their ownership to this server.
-    if (ValidateEnabledProtocols(real_opt) != 0) {
-        return -1;
-    }
     // Acceptors keep the handlers built from the options of the first Start(),
     // so a different `enabled_protocols' cannot be applied by restarting.
+    // Check it before ValidateEnabledProtocols() which may suggest changing
+    // the list.
     if (_am != nullptr &&
         !SameEnabledProtocols(real_opt.enabled_protocols,
                               _built_enabled_protocols)) {
         LOG(ERROR) << "ServerOptions.enabled_protocols cannot be changed from `"
                    << _built_enabled_protocols << "' to `"
                    << real_opt.enabled_protocols
-                   << "' after the Server is started, create a new Server "
-                   << "instead";
+                   << "' after the Server is started, restore `"
+                   << _built_enabled_protocols
+                   << "' or create a new Server to apply `"
+                   << real_opt.enabled_protocols << '\'';
         errno = EINVAL;
+        return -1;
+    }
+    // Validate `enabled_protocols' before copy_and_fill_server_options below
+    // adopts the pointers in the user-provided options, so that a rejected
+    // configuration does not transfer their ownership to this server.
+    if (ValidateEnabledProtocols(real_opt) != 0) {
         return -1;
     }
     // Validate ALPN (and set `_raw_alpns') before the options are adopted and
@@ -2136,9 +2142,15 @@ void Server::RemoveMethodsOf(google::protobuf::Service* service) {
             continue;
         }
         if (mp->http_url) {
-            butil::StringSplitter at_sp(mp->http_url->c_str(), '@');
+            // http_url is "PATH1 @PATH2 @PATH3". Paths may contain '@', so
+            // split on the space separator and strip the leading '@' of the
+            // following paths instead of splitting on '@'.
+            butil::StringSplitter at_sp(mp->http_url->c_str(), ' ');
             for (; at_sp; ++at_sp) {
                 butil::StringPiece path(at_sp.field(), at_sp.length());
+                if (!path.empty() && path[0] == '@') {
+                    path.remove_prefix(1);
+                }
                 path.trim_spaces();
                 butil::StringSplitter slash_sp(
                     path.data(), path.data() + path.size(), '/');

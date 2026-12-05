@@ -722,7 +722,13 @@ TEST_F(ServerTest, restart_rejects_changed_enabled_protocols) {
     ASSERT_EQ(0, server.Join());
 
     opt.enabled_protocols = "hulu_pbrpc";
-    ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
+    {
+        LogSinkScope log_scope;
+        ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
+        ASSERT_NE(std::string::npos,
+                  log_scope.sink().find("cannot be changed"));
+        ASSERT_NE(std::string::npos, log_scope.sink().find("restore `"));
+    }
     ASSERT_EQ(EINVAL, errno);
 
     // Restarting with the same protocols is still allowed.
@@ -736,6 +742,22 @@ TEST_F(ServerTest, restart_rejects_changed_enabled_protocols) {
     ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+// After the first Start() the whitelist cannot be changed, so the diagnostic
+// must ask for the original list or a new Server instead of suggesting http.
+TEST_F(ServerTest, restart_change_message_does_not_suggest_http) {
+    brpc::Server server;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+
+    brpc::ServerOptions opt;
+    opt.enabled_protocols = "baidu_std";
+    LogSinkScope log_scope;
+    ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
+    ASSERT_NE(std::string::npos, log_scope.sink().find("cannot be changed"));
+    ASSERT_EQ(std::string::npos, log_scope.sink().find("add `http'"));
 }
 
 // http (or h2) in the whitelist keeps builtin services reachable, and naming
@@ -878,6 +900,9 @@ TEST_F(ServerTest, alpn_can_name_always_served_rdma_handshake) {
     ASSERT_EQ(std::string::npos,
               log_scope.sink().find(
                   "is not in ServerOptions.enabled_protocols"));
+    // The ALPN name passed the validation, the start fails on the missing
+    // certificate.
+    ASSERT_NE(std::string::npos, log_scope.sink().find("default_cert is empty"));
 }
 
 // ALPN must not negotiate a protocol whose handler is not installed.
@@ -1032,6 +1057,23 @@ TEST_F(ServerTest, can_retry_start_after_protocols_rejection) {
     opt.enabled_protocols = "baidu_std";
     ASSERT_EQ(-1, server.Start("127.0.0.1:0", &opt));
     opt.has_builtin_services = false;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+
+// RemoveService() must remove mappings whose path contains '@', otherwise the
+// emptied restful map still blocks a pure RPC start.
+TEST_F(ServerTest, removed_restful_mapping_with_at_sign_does_not_require_http) {
+    brpc::Server server;
+    EchoServiceImpl echo_svc;
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE,
+                                   "/v1/users/@me => Echo"));
+    ASSERT_EQ(0, server.RemoveService(&echo_svc));
+
+    brpc::ServerOptions opt;
+    opt.has_builtin_services = false;
+    opt.enabled_protocols = "baidu_std";
     ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
