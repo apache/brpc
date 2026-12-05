@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 #include <atomic>
+#include <memory>
 #include <unordered_map>
 #include "brpc/server.h"
 
@@ -28,10 +29,20 @@
 #include "brpc/channel.h"
 #include "brpc/callback.h"
 #include "brpc/details/controller_private_accessor.h"
+#include "brpc/details/method_status.h"
 #include "brpc/socket.h"
 #include "brpc/stream_impl.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "echo.pb.h"
+
+namespace brpc {
+namespace policy {
+void SendRpcResponse(int64_t correlation_id, Controller* cntl,
+                     RpcPBMessages* messages, const Server* server,
+                     MethodStatus* method_status, int64_t received_us,
+                     std::shared_ptr<Span> span);
+}  // namespace policy
+}  // namespace brpc
 
 class AfterAcceptStream {
 public:
@@ -878,6 +889,44 @@ TEST_F(StreamingRpcTest, block) {
     ASSERT_FALSE(handler.failed());
     ASSERT_EQ(0, handler.idle_times());
     ASSERT_EQ(N + N + N, handler._expected_next_value);
+}
+
+TEST_F(StreamingRpcTest, host_socket_fails_before_response_stream_binding) {
+#if !BRPC_WITH_GLOG
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "crash_on_fatal_log", "true").empty());
+#endif
+    brpc::Server server;
+    auto cntl = std::make_unique<brpc::Controller>();
+    brpc::ControllerPrivateAccessor accessor(cntl.get());
+    accessor.set_server(&server);
+
+    brpc::SocketId socket_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &socket_id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+    accessor.move_in_server_receiving_sock(socket);
+
+    auto* settings = new brpc::StreamSettings;
+    settings->set_stream_id(1);
+    settings->add_extra_stream_ids(2);
+    accessor.set_remote_stream_settings(settings);
+    brpc::StreamIds accepted;
+    ASSERT_EQ(0, brpc::StreamAccept(accepted, *cntl, nullptr));
+    ASSERT_EQ(2u, accepted.size());
+
+    brpc::MethodStatus status;
+    ASSERT_TRUE(status.OnRequested());
+    ASSERT_EQ(0, accessor.get_sending_socket()->SetFailed());
+    brpc::policy::SendRpcResponse(1, cntl.release(), nullptr, &server, &status,
+                                  butil::cpuwide_time_us(), nullptr);
+
+    EXPECT_EQ(1, status._nerror_bvar.get_value());
+    for (brpc::StreamId id : accepted) {
+        brpc::StreamUniquePtr stream;
+        EXPECT_NE(0, brpc::Stream::Address(id, &stream));
+    }
 }
 
 TEST_F(StreamingRpcTest, auto_close_if_host_socket_closed) {
