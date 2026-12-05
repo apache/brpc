@@ -534,6 +534,15 @@ public:
     // Returns pointer to the character, nullptr on empty
     const void* fetch1();
 
+    // Peek n bytes without consuming them. Return a pointer into the backing
+    // block when contiguous, otherwise copy into aux_buffer (at least n bytes).
+    // A pointer into the block borrows its storage. It is valid only until
+    // the IOBuf is modified (including append) or the cutter advances or
+    // is destroyed.
+    // Return nullptr on insufficient data, leaving aux_buffer unchanged.
+    // For n == 0, return aux_buffer without accessing the buffer.
+    const void* fetch(void* aux_buffer, size_t n) const;
+
     // Pop n bytes from front side
     // Returns bytes popped.
     size_t pop_front(size_t n);
@@ -541,13 +550,18 @@ public:
     // Uncut bytes
     size_t remaining_bytes() const;
 
+    // Return true if the next n bytes can be read contiguously from fetch1().
+    // Does not consume unread data, but may remove exhausted references.
+    // For n == 0, return true without accessing the buffer.
+    bool has_contiguous_bytes(size_t n);
+
 private:
     size_t slower_copy_to(void* data, size_t n);
     bool load_next_ref();
 
 private:
     void* _data;
-    void* _data_end;
+    mutable void* _data_end;
     IOBuf::Block* _block;
     IOBuf* _buf;
 };
