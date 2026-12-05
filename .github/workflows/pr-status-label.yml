@@ -1,0 +1,101 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Trusted default-branch code only; never checks out PR code. Uses GITHUB_TOKEN.
+name: PR status label
+
+on:
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows:
+      - PR label signal
+      - PR activity signal
+      - Build and Test on Linux
+      - Build on Macos
+      - FlatBuffers ON
+      - License Check
+      - PR workflow checks
+    types: [completed]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number; leave empty for a batch of up to 20 PRs (including stale closed PRs)'
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  collect:
+    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      numbers: ${{ steps.prs.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        id: prs
+        env:
+          PR_WORKFLOW_IDLE_DAYS: ${{ vars.PR_WORKFLOW_IDLE_DAYS || '90' }}
+        with:
+          script: |
+            const { collect } = require('./.github/scripts/pr-status-label.cjs');
+            core.setOutput('numbers', JSON.stringify(await collect({
+              github, context, idleDays: process.env.PR_WORKFLOW_IDLE_DAYS,
+            })));
+
+  sync:
+    needs: collect
+    if: needs.collect.outputs.numbers != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: read
+      statuses: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        number: ${{ fromJSON(needs.collect.outputs.numbers) }}
+    concurrency:
+      group: pr-status-label-${{ matrix.number }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ matrix.number }}
+        with:
+          script: |
+            const { sync } = require('./.github/scripts/pr-status-label.cjs');
+            await sync({ github, context, core, number: Number(process.env.PR_NUMBER) });

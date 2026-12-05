@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Fork review events have a read-only token. This only wakes reconciliation;
+# PR associations and review activity are re-read from GitHub API history.
+# No artifact, PR content, or PR code is trusted.
+name: PR activity signal
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, unlabeled, closed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: (github.event_name != 'pull_request' || github.event.action != 'unlabeled' || startsWith(github.event.label.name, 'status/')) && (github.event_name != 'pull_request_review_comment' || github.event.comment.in_reply_to_id != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Review activity received; status synchronization re-reads the review.'
