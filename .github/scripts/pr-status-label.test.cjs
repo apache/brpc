@@ -1782,7 +1782,6 @@ test('undoing an accidental conflicting label restores the still-active manual h
   assert.deepEqual(await f.run(), [MAINTAINER]);
 });
 
-
 test('failed superseded-head requeue retains the accepted head for recovery instead of reviving old requests', async () => {
   const failed = fixture({ labels: [PROGRESS], eventName: 'schedule',
     comments: [botRecord(progressMarker(OLD))],
@@ -1797,7 +1796,6 @@ test('failed superseded-head requeue retains the accepted head for recovery inst
   assert.deepEqual(await repair.run(), [REVIEWABLE]);
   assert.equal(repair.comments.length, 0);
 });
-
 
 test('undoing nested conflicting labels does not restore a boundary from an already-undone label', async () => {
   const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
@@ -1816,4 +1814,51 @@ test('undoing nested conflicting labels does not restore a boundary from an alre
     { id: 202, in_reply_to_id: 201, user: { login: 'author' }, body: 'Addressed B.', created_at: '2026-11-28T04:00:00Z' },
   ] });
   assert.deepEqual(await f.run(), [AUTHOR]);
+});
+
+test('successful and ambiguous writes wait for a new label event rather than using an older one', async () => {
+  for (const oldActor of ['maintainer', 'github-actions[bot]']) {
+    for (const ambiguous of [false, true]) {
+      let injected = false;
+      const f = fixture(signalOptions([review('COMMENTED')], { timeline: [
+        labelEvent(MAINTAINER, '00:10', { id: 1, actor: { login: oldActor } }),
+        { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: oldActor }, created_at: '2026-11-28T00:20:00Z' },
+        labelEvent(PROGRESS, '01:00', { id: 3 }),
+      ], onAdd(_pr, { reviews }) {
+        if (injected) return;
+        injected = true;
+        reviews.push(review('CHANGES_REQUESTED', { id: 22, user: { login: 'other' }, submitted_at: '2026-11-28T05:59:59Z' }));
+        if (ambiguous) throw Object.assign(new Error('Committed but response lost'), { status: 502 });
+      } }));
+      const paginate = f.github.paginate;
+      let staleReads = 0;
+      f.github.paginate = async (method, args) => {
+        const result = await paginate(method, args);
+        if (method === f.github.rest.issues.listEventsForTimeline && injected && staleReads++ < 2) {
+          return result.filter(item => item.id <= 3);
+        }
+        return result;
+      };
+      assert.deepEqual(await f.run(), [AUTHOR]);
+      assert.equal(f.warnings.length, 0);
+    }
+  }
+});
+
+test('persistently stale successful label reads report an affected recovery window', async () => {
+  const f = fixture(signalOptions([review('COMMENTED')], { timeline: [
+    labelEvent(MAINTAINER, '00:10', { id: 1, actor: { login: 'maintainer' } }),
+    { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'maintainer' }, created_at: '2026-11-28T00:20:00Z' },
+    labelEvent(PROGRESS, '01:00', { id: 3 }),
+  ] }));
+  const paginate = f.github.paginate;
+  f.github.paginate = async (method, args) => {
+    const result = await paginate(method, args);
+    if (method === f.github.rest.issues.listEventsForTimeline
+        && f.writes.some(write => write[0] === 'add')) return result.filter(item => item.id <= 3);
+    return result;
+  };
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+  assert.equal(f.warnings.length, 1);
+  assert.match(f.warnings[0], /PR #1.*status\/awaiting-maintainer.*window/);
 });

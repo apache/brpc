@@ -246,3 +246,9 @@ Accepted-head records are retained until a replacement label is confirmed. If a
 bot swap fails after removing a superseded review label, recovery uses that
 record and source label-event ID to classify the current head rather than
 reviving requests on the replaced head.
+
+Both successful and ambiguous label writes require a newer label-event ID than
+the one observed before the write. The receiver retries the timeline read at
+most three times; stale manual or bot events cannot bind the recheck. If the new
+event remains unavailable, the recovery warning identifies the PR, state and
+affected window for manual inspection. Live API timing remains unverified.

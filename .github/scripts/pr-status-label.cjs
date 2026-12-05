@@ -114,6 +114,7 @@ function buildThreadReviewLookup(threadReplies, authorLogin) {
 const replyKey = reply => `${reply.thread ? 't' : reply.submitted_at ? 'r' : 'c'}:${reply.id ?? reply.created_at}`;
 const dismissalKey = item => `${item.id ?? ''}:${item.created_at || ''}:${item.dismissed_review?.review_id ?? ''}`;
 const MAX_RECHECK_DEPTH = 3;
+const MAX_LABEL_EVENT_READS = 3;
 
 function replayHandoffHistory(timelineEvents, handoff) {
   const handoffIndex = handoff
@@ -693,11 +694,19 @@ async function sync({
         return null;
       }
       if (!statusOf(landed).includes(next)) return null;
-      const applied = await latestLabel(next, true);
-      if (!applied || (addError && applied.actor?.login === BOT && applied.id <= beforeAddId)) {
+      let applied = null;
+      for (let attempt = 0; attempt < MAX_LABEL_EVENT_READS; attempt++) {
+        const candidate = await latestLabel(next, true);
+        if (candidate?.id > beforeAddId) {
+          applied = candidate;
+          break;
+        }
+      }
+      if (!applied) {
         warnManualRecovery(addError
           ? 'failed with ambiguous addLabels outcome (write may have landed)'
-          : 'skipped (label event not visible yet)', next);
+          : 'could not confirm a new label event after bounded reads', next,
+        { handoffId: 'unconfirmed', createdAt: new Date().toISOString() });
         if (addError) {
           if (typeof addError === 'object') addError._recheckWarned = true;
           throw addError;
