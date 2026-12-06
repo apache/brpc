@@ -1,5 +1,9 @@
 r31658后，brpc能随机地把一部分请求写入一些文件中，并通过rpc_replay工具回放。目前支持的协议有：baidu_std, hulu_pbrpc, sofa_pbrpc, http, nshead。
 
+# 回放工具的版本兼容性
+
+bRPC 1.18.0 更改了协议编号，该版本的采样文件和 `rpc_replay` 只能配套使用。1.19.0 恢复了原有编号，其 `rpc_replay` 兼容 1.17.0 及更早版本的采样文件。见 [#3793](https://github.com/apache/brpc/pull/3793)。
+
 # 获取工具
 
 先按照[Getting Started](getting_started.md)编译好brpc，再去tools/rpc_replay编译。
