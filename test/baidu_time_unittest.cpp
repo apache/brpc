@@ -21,6 +21,8 @@
 #include "butil/build_config.h"
 
 #if defined(OS_LINUX)
+#include <pthread.h>                         // pthread_getaffinity_np, pthread_setaffinity_np
+#include <sched.h>                           // cpu_set_t, sched_getcpu
 #include <syscall.h>                         // SYS_clock_gettime
 #include <unistd.h>                          // syscall
 #endif
@@ -381,55 +383,105 @@ TEST(BaiduTimeTest, cpu_frequency_scale_accuracy_and_monotonicity) {
     }
 }
 
+#if BUTIL_USE_CPU_FREQUENCY && (defined(__x86_64__) || defined(__amd64__)) && defined(OS_LINUX)
+class ScopedCpuPin {
+public:
+    ScopedCpuPin() : _pinned(false) {
+        CPU_ZERO(&_saved_mask);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(_saved_mask), &_saved_mask) != 0) {
+            return;
+        }
+        int target_cpu = sched_getcpu();
+        if (target_cpu < 0 || target_cpu >= CPU_SETSIZE ||
+            !CPU_ISSET(static_cast<size_t>(target_cpu), &_saved_mask)) {
+            target_cpu = -1;
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+                if (CPU_ISSET(static_cast<size_t>(cpu), &_saved_mask)) {
+                    target_cpu = cpu;
+                    break;
+                }
+            }
+        }
+        if (target_cpu < 0) {
+            return;
+        }
+        cpu_set_t single;
+        CPU_ZERO(&single);
+        CPU_SET(static_cast<size_t>(target_cpu), &single);
+        if (pthread_setaffinity_np(pthread_self(), sizeof(single), &single) == 0) {
+            _pinned = true;
+        }
+    }
+
+    ~ScopedCpuPin() {
+        if (_pinned) {
+            pthread_setaffinity_np(pthread_self(), sizeof(_saved_mask), &_saved_mask);
+        }
+    }
+
+private:
+    cpu_set_t _saved_mask;
+    bool _pinned;
+};
+#endif
+
 TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
 #if defined(__aarch64__)
     int64_t hw_cntfrq = 0;
     __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(hw_cntfrq));
 #endif
+    {
+#if BUTIL_USE_CPU_FREQUENCY && (defined(__x86_64__) || defined(__amd64__)) && defined(OS_LINUX)
+        // Pin the thread to one CPU on x86_64 Linux when reading raw TSC via
+        // WITH_CPU_FREQUENCY so cross-core TSC skew on VMs/multi-socket hosts
+        // cannot cause spurious backward readings across migrations.
+        ScopedCpuPin cpu_pin;
+#endif
 #if BUTIL_USE_CPU_FREQUENCY
 #if defined(__aarch64__)
-    if (hw_cntfrq > 0) {
-        // When CNTFRQ_EL0 is positive, read_invariant_cpu_frequency() must
-        // populate invariant_cpu_freq with that exact frequency.
-        ASSERT_EQ(hw_cntfrq, butil::detail::invariant_cpu_freq);
-    } else {
-        // When CNTFRQ_EL0 returns 0 (e.g., older QEMU / uninitialized
-        // firmware), production code must fall back to monotonic_time_ns().
-        ASSERT_EQ(0, butil::detail::invariant_cpu_freq);
-        ASSERT_EQ(static_cast<uint64_t>(0), butil::detail::invariant_cpu_freq_mult);
-        ASSERT_EQ(0U, butil::detail::invariant_cpu_freq_shift);
-        const int64_t mono_before = butil::monotonic_time_ns();
-        const int64_t t_cpu = butil::cpuwide_time_ns();
-        const int64_t mono_after = butil::monotonic_time_ns();
-        ASSERT_GE(t_cpu, mono_before);
-        ASSERT_LE(t_cpu, mono_after);
-    }
-#endif
-    if (butil::detail::invariant_cpu_freq > 0) {
-        ASSERT_GT(butil::detail::invariant_cpu_freq_mult, static_cast<uint64_t>(0));
-        // 1. Direct cycle-bracket check: regardless of OS scheduling or whether
-        // invariant_cpu_freq is CNTFRQ_EL0 (ARM64) or /proc/cpuinfo (x86),
-        // cpuwide_time_ns() must lie between the legacy division conversion of
-        // two bracketing clock_cycles() reads (within [0, +2] ns rounding).
-        const uint64_t ufreq = static_cast<uint64_t>(butil::detail::invariant_cpu_freq);
-        for (int i = 0; i < 1000; ++i) {
-            const uint64_t c0 = butil::detail::clock_cycles();
+        if (hw_cntfrq > 0) {
+            // When CNTFRQ_EL0 is positive, read_invariant_cpu_frequency() must
+            // populate invariant_cpu_freq with that exact frequency.
+            ASSERT_EQ(hw_cntfrq, butil::detail::invariant_cpu_freq);
+        } else {
+            // When CNTFRQ_EL0 returns 0 (e.g., older QEMU / uninitialized
+            // firmware), production code must fall back to monotonic_time_ns().
+            ASSERT_EQ(0, butil::detail::invariant_cpu_freq);
+            ASSERT_EQ(static_cast<uint64_t>(0), butil::detail::invariant_cpu_freq_mult);
+            ASSERT_EQ(0U, butil::detail::invariant_cpu_freq_shift);
+            const int64_t mono_before = butil::monotonic_time_ns();
             const int64_t t_cpu = butil::cpuwide_time_ns();
-            const uint64_t c1 = butil::detail::clock_cycles();
-            const int64_t ns0 = static_cast<int64_t>(
-                (c0 % ufreq) * 1000000000ULL / ufreq + (c0 / ufreq) * 1000000000ULL);
-            const int64_t ns1 = static_cast<int64_t>(
-                (c1 % ufreq) * 1000000000ULL / ufreq + (c1 / ufreq) * 1000000000ULL);
-            ASSERT_GE(t_cpu, ns0);
-            ASSERT_LE(t_cpu - 2, ns1);
+            const int64_t mono_after = butil::monotonic_time_ns();
+            ASSERT_GE(t_cpu, mono_before);
+            ASSERT_LE(t_cpu, mono_after);
         }
-    }
 #endif
-    int64_t prev = butil::cpuwide_time_ns();
-    for (int i = 0; i < 10000; ++i) {
-        const int64_t cur = butil::cpuwide_time_ns();
-        ASSERT_GE(cur, prev);
-        prev = cur;
+        if (butil::detail::invariant_cpu_freq > 0) {
+            ASSERT_GT(butil::detail::invariant_cpu_freq_mult, static_cast<uint64_t>(0));
+            // 1. Direct cycle-bracket check: regardless of OS scheduling or whether
+            // invariant_cpu_freq is CNTFRQ_EL0 (ARM64) or /proc/cpuinfo (x86),
+            // cpuwide_time_ns() must lie between the legacy division conversion of
+            // two bracketing clock_cycles() reads (within [0, +2] ns rounding).
+            const uint64_t ufreq = static_cast<uint64_t>(butil::detail::invariant_cpu_freq);
+            for (int i = 0; i < 1000; ++i) {
+                const uint64_t c0 = butil::detail::clock_cycles();
+                const int64_t t_cpu = butil::cpuwide_time_ns();
+                const uint64_t c1 = butil::detail::clock_cycles();
+                const int64_t ns0 = static_cast<int64_t>(
+                    (c0 % ufreq) * 1000000000ULL / ufreq + (c0 / ufreq) * 1000000000ULL);
+                const int64_t ns1 = static_cast<int64_t>(
+                    (c1 % ufreq) * 1000000000ULL / ufreq + (c1 / ufreq) * 1000000000ULL);
+                ASSERT_GE(t_cpu, ns0);
+                ASSERT_LE(t_cpu - 2, ns1);
+            }
+        }
+#endif
+        int64_t prev = butil::cpuwide_time_ns();
+        for (int i = 0; i < 10000; ++i) {
+            const int64_t cur = butil::cpuwide_time_ns();
+            ASSERT_GE(cur, prev);
+            prev = cur;
+        }
     }
 
     int64_t freq = butil::detail::invariant_cpu_freq;
