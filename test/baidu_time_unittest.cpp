@@ -361,6 +361,24 @@ TEST(BaiduTimeTest, cpu_frequency_scale_accuracy_and_monotonicity) {
             }
         }
     }
+
+    // 4. Signed INT64_MAX saturation boundary: with freq = 1500000000 and
+    // cycles = 3 * 2^62 - 1, exact floor division equals INT64_MAX while the
+    // rounded-up fixed-point product shifts to 2^63 and must saturate to
+    // INT64_MAX rather than wrapping negative.
+    {
+        uint64_t mult = 0;
+        uint32_t shift = 0;
+        butil::detail::compute_cpu_frequency_scale(1500000000LL, &mult, &shift);
+        const uint64_t boundary_cycles = (3ULL << 62) - 1ULL;
+        ASSERT_EQ(INT64_MAX, butil::detail::cycles_to_ns(boundary_cycles, mult, shift));
+        ASSERT_EQ(INT64_MAX, butil::detail::cycles_to_ns(boundary_cycles + 1ULL, mult, shift));
+        ASSERT_EQ(INT64_MAX, butil::detail::cycles_to_ns(UINT64_MAX, mult, shift));
+
+        // Also verify saturation when (cycles * mult) >> shift exceeds UINT64_MAX.
+        butil::detail::compute_cpu_frequency_scale(24000000LL, &mult, &shift);
+        ASSERT_EQ(INT64_MAX, butil::detail::cycles_to_ns(UINT64_MAX, mult, shift));
+    }
 }
 
 TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {

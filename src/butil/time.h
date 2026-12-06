@@ -279,7 +279,7 @@ inline uint64_t clock_cycles() {
 // for all cycles < 2^shift (every int64_t-representable timestamp when
 // freq <= 10^9, and >80 years at 3.6 GHz when freq > 10^9), and <= 2 ns
 // across the full uint64_t cycles range (when freq > 10^9, shift == 63, and
-// cycles >= 2^63).
+// cycles >= 2^63). Results exceeding INT64_MAX saturate to INT64_MAX.
 inline void compute_cpu_frequency_scale(int64_t freq, uint64_t* mult, uint32_t* shift) {
     if (freq <= 0) {
         *mult = 0;
@@ -309,7 +309,11 @@ inline void compute_cpu_frequency_scale(int64_t freq, uint64_t* mult, uint32_t* 
 
 inline int64_t cycles_to_ns(uint64_t cycles, uint64_t mult, uint32_t shift) {
 #if defined(__SIZEOF_INT128__)
-    return static_cast<int64_t>((static_cast<__uint128_t>(cycles) * mult) >> shift);
+    const __uint128_t ns = (static_cast<__uint128_t>(cycles) * mult) >> shift;
+    if (ns > static_cast<__uint128_t>(INT64_MAX)) {
+        return INT64_MAX;
+    }
+    return static_cast<int64_t>(ns);
 #else
     (void)shift;
     if (mult == 0) {
@@ -317,7 +321,16 @@ inline int64_t cycles_to_ns(uint64_t cycles, uint64_t mult, uint32_t shift) {
     }
     const uint64_t sec = cycles / mult;
     const uint64_t remain = cycles % mult;
-    return static_cast<int64_t>(remain * 1000000000ULL / mult + sec * 1000000000ULL);
+    const uint64_t max_sec = static_cast<uint64_t>(INT64_MAX) / 1000000000ULL;
+    if (sec > max_sec) {
+        return INT64_MAX;
+    }
+    const uint64_t sec_ns = sec * 1000000000ULL;
+    const uint64_t rem_ns = remain * 1000000000ULL / mult;
+    if (rem_ns > static_cast<uint64_t>(INT64_MAX) - sec_ns) {
+        return INT64_MAX;
+    }
+    return static_cast<int64_t>(sec_ns + rem_ns);
 #endif
 }
 
