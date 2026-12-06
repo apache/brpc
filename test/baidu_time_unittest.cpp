@@ -243,10 +243,16 @@ TEST(BaiduTimeTest, clock_cycles_monotonic_and_serialized) {
     uint64_t published_tsc = 0;
     std::atomic<int> turn{0};  // 0: producer's turn, 1: consumer's turn, -1: stop
     const int kHandoffs = 2000;
+    const int kSpinBeforeYield = 64;
     std::thread producer([&]() {
         for (int i = 0; i < kHandoffs; ++i) {
             int t = 1;
+            int spins = 0;
             while ((t = turn.load(std::memory_order_acquire)) == 1) {
+                if (++spins >= kSpinBeforeYield) {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
             }
             if (t < 0) {
                 break;
@@ -256,7 +262,12 @@ TEST(BaiduTimeTest, clock_cycles_monotonic_and_serialized) {
         }
     });
     for (int i = 0; i < kHandoffs; ++i) {
+        int spins = 0;
         while (turn.load(std::memory_order_acquire) != 1) {
+            if (++spins >= kSpinBeforeYield) {
+                std::this_thread::yield();
+                spins = 0;
+            }
         }
         const uint64_t after_acquire_tsc = butil::detail::clock_cycles();
         const uint64_t before_release_tsc = published_tsc;
