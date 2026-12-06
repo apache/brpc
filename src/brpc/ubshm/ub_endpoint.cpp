@@ -1148,6 +1148,13 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                     continue;
                 }
 
+#ifdef UNIT_TEST
+                std::function<void(UBShmEndpoint*)>& poller_hook =
+                    PollerHookForTest();
+                if (poller_hook) {
+                    poller_hook(ep);
+                }
+#endif
                 if (poller_sid.events & EPOLLIN) {
                     PollIn(ep, owner.get(), ring, poller_sid.events);
                 }
@@ -1202,6 +1209,13 @@ void UBShmEndpoint::PollingModeRelease(bthread_tag_t tag) {
         bthread_join(pollers[i].tid, nullptr);
     }
 }
+
+#ifdef UNIT_TEST
+std::function<void(UBShmEndpoint*)>& PollerHookForTest() {
+    static std::function<void(UBShmEndpoint*)> hook;
+    return hook;
+}
+#endif
 
 void UBShmEndpoint::PollerRegisterEvent(PollerSidOp::OpType op,
                                         uint32_t events) {

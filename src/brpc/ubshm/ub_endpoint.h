@@ -306,6 +306,14 @@ private:
                              uint32_t events = EPOLLET);
 };
 
+#ifdef UNIT_TEST
+// Called by the poller after it resolved an endpoint and took a reference on
+// its ring, before it polls it. A test can let the poller stop there to use the
+// ring of the endpoint from another thread, e.g. to release the endpoint while
+// the poller is inside it.
+std::function<void(UBShmEndpoint*)>& PollerHookForTest();
+#endif
+
 }  // namespace ubring
 }  // namespace brpc
 
