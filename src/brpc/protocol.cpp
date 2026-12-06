@@ -136,6 +136,13 @@ void SerializeRequestDefault(butil::IOBuf* buf, Controller* cntl,
     if (!request) {
         return cntl->SetFailed(EREQUEST, "`request' is NULL");
     }
+    // The generated SerializedRequestBase shares this descriptor and has reflection.
+    if (request->GetDescriptor() == SerializedRequest::descriptor()) {
+        // RPC dumps contain the wire payload, including any compression.
+        const auto* serialized = static_cast<const SerializedRequest*>(request);
+        buf->append(serialized->serialized_data());
+        return;
+    }
     if (!request->IsInitialized()) {
         return cntl->SetFailed(
             EREQUEST, "Missing required fields in request: %s",
