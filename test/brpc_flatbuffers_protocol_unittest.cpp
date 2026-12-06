@@ -2268,7 +2268,7 @@ brpc::ParseResult ParseProbeCanary(butil::IOBuf*, brpc::Socket*, bool,
 void ProcessProbeCanary(brpc::InputMessageBase*) {}
 
 TEST(FlatBuffersProbeOrderTest, ProbedRightAfterBaiduStd) {
-    // PROTOCOL_ITP (20) is numbered below fb_rpc (30) and has no builtin
+    // PROTOCOL_ITP is numbered below fb_rpc and has no builtin
     // implementation, so a canary there shows whether fb_rpc was probed in
     // number order. The canary rejects everything and stays registered.
     static const bool registered = [] {
