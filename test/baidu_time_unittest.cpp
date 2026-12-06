@@ -382,11 +382,28 @@ TEST(BaiduTimeTest, cpu_frequency_scale_accuracy_and_monotonicity) {
 }
 
 TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
+#if defined(__aarch64__)
+    int64_t hw_cntfrq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(hw_cntfrq));
+#endif
 #if BUTIL_USE_CPU_FREQUENCY
 #if defined(__aarch64__)
-    // On AArch64, CNTFRQ_EL0 is architectural so read_invariant_cpu_frequency()
-    // must populate a positive frequency rather than silently falling back.
-    ASSERT_GT(butil::detail::invariant_cpu_freq, 0);
+    if (hw_cntfrq > 0) {
+        // When CNTFRQ_EL0 is positive, read_invariant_cpu_frequency() must
+        // populate invariant_cpu_freq with that exact frequency.
+        ASSERT_EQ(hw_cntfrq, butil::detail::invariant_cpu_freq);
+    } else {
+        // When CNTFRQ_EL0 returns 0 (e.g., older QEMU / uninitialized
+        // firmware), production code must fall back to monotonic_time_ns().
+        ASSERT_EQ(0, butil::detail::invariant_cpu_freq);
+        ASSERT_EQ(static_cast<uint64_t>(0), butil::detail::invariant_cpu_freq_mult);
+        ASSERT_EQ(0U, butil::detail::invariant_cpu_freq_shift);
+        const int64_t mono_before = butil::monotonic_time_ns();
+        const int64_t t_cpu = butil::cpuwide_time_ns();
+        const int64_t mono_after = butil::monotonic_time_ns();
+        ASSERT_GE(t_cpu, mono_before);
+        ASSERT_LE(t_cpu, mono_after);
+    }
 #endif
     if (butil::detail::invariant_cpu_freq > 0) {
         ASSERT_GT(butil::detail::invariant_cpu_freq_mult, static_cast<uint64_t>(0));
@@ -419,42 +436,42 @@ TEST(BaiduTimeTest, cpuwide_time_with_cpu_frequency) {
     bool has_authoritative_freq = (freq > 0);
 #if defined(__aarch64__)
 #if !BUTIL_USE_CPU_FREQUENCY
-    if (freq <= 0) {
+    if (freq <= 0 && hw_cntfrq > 0) {
         // Exercise the hardware CNTFRQ_EL0 rate even when built with default
         // WITH_CPU_FREQUENCY=OFF.
-        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-        has_authoritative_freq = (freq > 0);
+        freq = hw_cntfrq;
+        has_authoritative_freq = true;
     }
 #endif
-    ASSERT_GT(freq, 0);
-#else
+#endif
     if (freq <= 0) {
         freq = 24000000LL;
     }
-#endif
     uint64_t mult = 0;
     uint32_t shift = 0;
     butil::detail::compute_cpu_frequency_scale(freq, &mult, &shift);
 
 #if defined(__aarch64__)
-    // 2. Authoritative hardware timer rate check on AArch64 (works whether
-    // WITH_CPU_FREQUENCY is ON or OFF): bracket CNTFRQ_EL0-scaled clock_cycles()
-    // with monotonic_time_ns() across a 20ms sleep.
-    const int64_t mono_before_start = butil::monotonic_time_ns();
-    const int64_t cnt_start_ns =
-        butil::detail::cycles_to_ns(butil::detail::clock_cycles(), mult, shift);
-    const int64_t mono_after_start = butil::monotonic_time_ns();
-    usleep(20000);  // 20ms
-    const int64_t mono_before_end = butil::monotonic_time_ns();
-    const int64_t cnt_end_ns =
-        butil::detail::cycles_to_ns(butil::detail::clock_cycles(), mult, shift);
-    const int64_t mono_after_end = butil::monotonic_time_ns();
+    if (has_authoritative_freq) {
+        // 2. Authoritative hardware timer rate check on AArch64 (works whether
+        // WITH_CPU_FREQUENCY is ON or OFF): bracket CNTFRQ_EL0-scaled clock_cycles()
+        // with monotonic_time_ns() across a 20ms sleep.
+        const int64_t mono_before_start = butil::monotonic_time_ns();
+        const int64_t cnt_start_ns =
+            butil::detail::cycles_to_ns(butil::detail::clock_cycles(), mult, shift);
+        const int64_t mono_after_start = butil::monotonic_time_ns();
+        usleep(20000);  // 20ms
+        const int64_t mono_before_end = butil::monotonic_time_ns();
+        const int64_t cnt_end_ns =
+            butil::detail::cycles_to_ns(butil::detail::clock_cycles(), mult, shift);
+        const int64_t mono_after_end = butil::monotonic_time_ns();
 
-    const int64_t cnt_elapsed = cnt_end_ns - cnt_start_ns;
-    const int64_t min_mono_elapsed = mono_before_end - mono_after_start;
-    const int64_t max_mono_elapsed = mono_after_end - mono_before_start;
-    EXPECT_GE(cnt_elapsed + 1000000L, min_mono_elapsed);
-    EXPECT_LE(cnt_elapsed - 1000000L, max_mono_elapsed);
+        const int64_t cnt_elapsed = cnt_end_ns - cnt_start_ns;
+        const int64_t min_mono_elapsed = mono_before_end - mono_after_start;
+        const int64_t max_mono_elapsed = mono_after_end - mono_before_start;
+        EXPECT_GE(cnt_elapsed + 1000000L, min_mono_elapsed);
+        EXPECT_LE(cnt_elapsed - 1000000L, max_mono_elapsed);
+    }
 #endif
 
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__amd64__) || defined(__loongarch64)
