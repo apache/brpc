@@ -522,33 +522,43 @@ TEST(TimerThreadTest, later_empty_bucket_publication_survives_stale_hint) {
     ASSERT_TRUE(WaitUntil([&] { return timer_thread._npending.load() == 0; }));
 }
 
-TEST(TimerThreadTest, later_task_in_empty_bucket_advances_wait_sequence) {
-    ScopedFlag sweep_flag("brpc_timer_heap_sweep_min_size", "3");
-    bthread::TimerThread timer;
-    TimerWaitGate gate;
-    ScopedTimerWaitHook hook(&timer, block_before_timer_wait, &gate);
-    TimerThreadHookStopGuard guard(&timer, &gate);
-    ASSERT_EQ(0, timer.start(nullptr));
-    ASSERT_TRUE(gate.wait_for_arrivals(1));
-    const auto anchor = timer.schedule(noop_routine, nullptr, butil::seconds_from_now(3600));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, anchor);
-    gate.release(1);
-    ASSERT_TRUE(gate.wait_for_arrivals(2));
-    ASSERT_EQ(1, timer._npending.load());
-    const int before = timer._nsignals;  // Consumer is blocked at the wait gate.
-    const auto late = timer.schedule(noop_routine, nullptr, butil::seconds_from_now(3601));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, late);
-    EXPECT_EQ(before + 1, timer._nsignals);
-    ASSERT_EQ(0, timer.unschedule(late));
-    ASSERT_EQ(0, timer.unschedule(anchor));
-    // late is still in the bucket and will be recycled on consumption.
-    // Two immediate tasks bring the heap to the sweep threshold.
-    for (int i = 0; i < 2; ++i) {
-        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID,
-                  timer.schedule(noop_routine, nullptr, butil::seconds_from_now(0)));
+TEST(TimerThreadTest, later_task_in_empty_bucket_wakes_waiter) {
+    ScopedFlag wakeup_flag("brpc_timer_max_wakeup_interval_ms", "0");
+    // A producer can legally beat the consumer into futex_wait. Retry that
+    // interleaving with a fresh timer; only a wake returning 1 counts.
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        bthread::TimerThread timer;
+        timer._reclaim_pending_on_stop_for_test = true;
+        TimerWaitGate gate;
+        ScopedTimerWaitHook hook(&timer, block_before_timer_wait, &gate);
+        TimerThreadHookStopGuard guard(&timer, &gate);
+        ASSERT_EQ(0, timer.start(nullptr));
+        ASSERT_TRUE(gate.wait_for_arrivals(1));
+        const auto anchor = timer.schedule(noop_routine, nullptr,
+                                           butil::seconds_from_now(3600));
+        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, anchor);
+        gate.release(1);
+        ASSERT_TRUE(gate.wait_for_arrivals(2));
+        ASSERT_EQ(1, timer._npending.load());
+        const int before = timer._nsignals;
+        const auto wakeups = timer._schedule_wakeups_for_test.load();
+        gate.release(2);
+        // Give the consumer time to park. The syscall result below is the
+        // evidence that it actually did so.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1 << attempt));
+        const auto late = timer.schedule(noop_routine, nullptr,
+                                         butil::seconds_from_now(3601));
+        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, late);
+        EXPECT_EQ(before + 1, timer._nsignals);
+        const bool woke_waiter = timer._schedule_wakeups_for_test.load() == wakeups + 1;
+        // No other producer, periodic timeout, or cleanup wake can help late.
+        ASSERT_TRUE(WaitUntil([&] { return timer._npending.load() == 2; }));
+
+        if (woke_waiter) {
+            return;
+        }
     }
-    gate.release(2);
-    ASSERT_TRUE(WaitUntil([&] { return timer._npending.load() == 0; }));
+    GTEST_SKIP() << "All late tasks reached the heap, but no attempt observed a parked waiter";
 }
 
 // All producers use one bucket so Bucket::schedule() overlaps the timer

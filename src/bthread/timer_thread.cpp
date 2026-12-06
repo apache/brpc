@@ -124,6 +124,7 @@ public:
     // Pull all scheduled tasks.
     // This function is called in timer thread.
     Task* consume_tasks();
+    Task* take_all_tasks();
 
 #if defined(UNIT_TEST)
     void force_empty_hint_once_for_test() {
@@ -182,6 +183,8 @@ TimerThread::TimerThread()
     , _before_bucket_scan_hook_arg(nullptr)
     , _before_wait_hook(nullptr)
     , _before_wait_hook_arg(nullptr)
+    , _reclaim_pending_on_stop_for_test(false)
+    , _schedule_wakeups_for_test(0)
     , _last_timed_out_wait_ns_for_test(-1)
 #endif
 {
@@ -226,6 +229,10 @@ TimerThread::Task* TimerThread::Bucket::consume_tasks() {
     if (!_has_tasks.load(butil::memory_order_acquire)) {
         return nullptr;
     }
+    return take_all_tasks();
+}
+
+TimerThread::Task* TimerThread::Bucket::take_all_tasks() {
     BAIDU_SCOPED_LOCK(_mutex);
     if (_task_head) {
         Task* head = _task_head;
@@ -308,7 +315,14 @@ TimerThread::TaskId TimerThread::schedule(
             }
         }
         if (should_wake) {
-            futex_wake_private(&_nsignals, 1);
+            const int nwoken = futex_wake_private(&_nsignals, 1);
+#if defined(UNIT_TEST)
+            if (nwoken > 0) {
+                _schedule_wakeups_for_test.fetch_add(nwoken, butil::memory_order_relaxed);
+            }
+#else
+            (void)nwoken;
+#endif
         }
     }
     return result.task_id;
@@ -582,6 +596,26 @@ void TimerThread::run() {
 #endif
         last_sleep_time = butil::gettimeofday_us();
     }
+#if defined(UNIT_TEST)
+    if (_reclaim_pending_on_stop_for_test) {
+        // The fixture has stopped publishing. Only this thread owns the heap
+        // and any tasks still linked in its buckets.
+        const auto reclaim = [this](Task* task) {
+            unschedule(task->task_id);
+            task->try_delete();
+        };
+        for (Task* task : tasks) {
+            reclaim(task);
+        }
+        for (size_t i = 0; i < _options.num_buckets; ++i) {
+            for (Task* task = _buckets[i].take_all_tasks(); task != nullptr;) {
+                Task* next = task->next;
+                reclaim(task);
+                task = next;
+            }
+        }
+    }
+#endif
     BT_VLOG << "Ended TimerThread=" << pthread_self();
 }
 
