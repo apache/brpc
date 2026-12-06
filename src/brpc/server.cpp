@@ -2152,14 +2152,21 @@ void Server::RemoveMethodsOf(google::protobuf::Service* service) {
                     path.remove_prefix(1);
                 }
                 path.trim_spaces();
-                butil::StringSplitter slash_sp(
-                    path.data(), path.data() + path.size(), '/');
-                if (slash_sp == nullptr) {
-                    LOG(ERROR) << "Invalid http_url=" << *mp->http_url;
-                    break;
+                // The root path has no first component, it is always stored in
+                // the global restful map.
+                butil::StringPiece v_svc_name;
+                if (path != "/") {
+                    butil::StringSplitter slash_sp(
+                        path.data(), path.data() + path.size(), '/');
+                    if (slash_sp == nullptr) {
+                        LOG(ERROR) << "Invalid http_url=" << *mp->http_url;
+                        break;
+                    }
+                    v_svc_name.set(slash_sp.field(), slash_sp.length());
                 }
-                butil::StringPiece v_svc_name(slash_sp.field(), slash_sp.length());
-                const ServiceProperty* vsp = FindServicePropertyByName(v_svc_name);
+                const ServiceProperty* vsp = v_svc_name.empty()
+                                            ? nullptr
+                                            : FindServicePropertyByName(v_svc_name);
                 if (vsp == nullptr) {
                     if (_global_restful_map) {
                         std::string path_str;

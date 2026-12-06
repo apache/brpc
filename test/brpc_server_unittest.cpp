@@ -1079,6 +1079,25 @@ TEST_F(ServerTest, removed_restful_mapping_with_at_sign_does_not_require_http) {
     ASSERT_EQ(0, server.Join());
 }
 
+// The root path is stored in the global restful map with a removable key, so
+// removing the service allows a pure RPC start afterwards.
+TEST_F(ServerTest, removed_root_restful_mapping_does_not_require_http) {
+    brpc::Server server;
+    EchoServiceImpl echo_svc;
+    // The root path is serialized before another path, check that both are
+    // removed.
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE,
+                                   "/ => Echo, /v1/echo => Echo"));
+    ASSERT_EQ(0, server.RemoveService(&echo_svc));
+
+    brpc::ServerOptions opt;
+    opt.has_builtin_services = false;
+    opt.enabled_protocols = "baidu_std";
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+
 // ClearServices() must clear the global restful map as well, otherwise the
 // emptied server is still treated as having restful services.
 TEST_F(ServerTest, cleared_restful_services_do_not_require_http) {
