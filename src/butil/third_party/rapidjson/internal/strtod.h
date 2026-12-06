@@ -151,6 +151,14 @@ inline bool StrtodDiyFp(const char* decimals, size_t length, size_t decimalPosit
 
     const int dExp = (int)decimalPosition - (int)i + exp;
 
+    if (dExp < -348) {
+        // Out of the range of the cached powers of ten. The value is smaller than
+        // 2^64 * 1e-349, i.e. far below the smallest positive double, so it rounds to
+        // zero. Return early to keep GetCachedPower10() in range.
+        *result = 0.0;
+        return true;
+    }
+
     int actualExp;
     DiyFp cachedPower = GetCachedPower10(dExp, &actualExp);
     if (actualExp != dExp) {

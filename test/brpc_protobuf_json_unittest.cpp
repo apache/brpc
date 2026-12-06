@@ -26,6 +26,8 @@
 #include "butil/string_printf.h"
 #include "butil/strings/string_util.h"
 #include "butil/third_party/rapidjson/rapidjson.h"
+#include "butil/third_party/rapidjson/document.h"
+#include "butil/third_party/rapidjson/internal/pow10.h"
 #include "butil/time.h"
 #include "butil/memory/scope_guard.h"
 #include "gperftools_helper.h"
@@ -498,6 +500,90 @@ TEST_F(ProtobufJsonTest, json_to_pb_expected_failed_case) {
     ret = json2pb::JsonToProtoMessage(info3, &data9, &error);
     ASSERT_FALSE(ret);
     ASSERT_STREQ("Invalid value `23' for optional field `Content.uid' which SHOULD be string, Missing required field: Ext.databyte", error.data());
+}
+
+// rapidjson must never read outside of its tables, not even for an index that only an
+// overflowing int exponent (e.g. "0.00000000001e-2147483639") or a very long fraction
+// can produce.
+TEST_F(ProtobufJsonTest, rapidjson_number_parsing_stays_in_bounds) {
+    using BUTIL_RAPIDJSON_NAMESPACE::internal::Pow10;
+    ASSERT_EQ(1e0, Pow10(0));
+    ASSERT_EQ(1e308, Pow10(308));
+    // Out of the table: the value is meaningless, but it must stay in bounds.
+    ASSERT_EQ(0.0, Pow10(-1));
+    ASSERT_EQ(0.0, Pow10(309));
+
+    BUTIL_RAPIDJSON_NAMESPACE::Document doc;
+    doc.Parse("0.00000000001e-2147483639");
+    ASSERT_FALSE(doc.HasParseError());
+    // A value that underflows to zero, not an out-of-range table entry.
+    ASSERT_EQ(0.0, doc.GetDouble());
+
+    // The full precision path uses another table of powers of ten.
+    const std::string tiny = "0." + std::string(400, '0') + "1";
+    BUTIL_RAPIDJSON_NAMESPACE::Document doc2;
+    doc2.Parse<BUTIL_RAPIDJSON_NAMESPACE::kParseFullPrecisionFlag>(tiny.c_str());
+    ASSERT_FALSE(doc2.HasParseError());
+    ASSERT_EQ(0.0, doc2.GetDouble());
+}
+
+// A double whose decimal exponent overflows int must not make rapidjson index its
+// Pow10 table out of range. Otherwise a single json request can crash the server or
+// read memory outside of the table.
+TEST_F(ProtobufJsonTest, json_to_pb_extreme_double_exponent) {
+    // exp + expFrac of "0.00000000001e-2147483639" is below INT_MIN.
+    {
+        test::EchoRequest req;
+        std::string error;
+        ASSERT_FALSE(json2pb::JsonToProtoMessage(
+            "{\"message\":0.00000000001e-2147483639}", &req, &error));
+        ASSERT_NE(std::string::npos, error.find("SHOULD be string")) << error;
+    }
+
+    // Same with a long run of leading zeros in the fraction, which makes expFrac large.
+    {
+        test::EchoRequest req;
+        std::string error;
+        const std::string json = "{\"message\":0." + std::string(10000, '0') +
+                                 "1e-2147483639}";
+        ASSERT_FALSE(json2pb::JsonToProtoMessage(json, &req, &error));
+        ASSERT_NE(std::string::npos, error.find("SHOULD be string")) << error;
+    }
+
+    // Such values underflow to 0 instead of being misinterpreted as a huge exponent.
+    {
+        JsonContextBody body;
+        std::string error;
+        const std::string json = "{\"judge\":false, \"spur\":0." +
+                                 std::string(1000, '0') + "1e-2147483639}";
+        ASSERT_TRUE(json2pb::JsonToProtoMessage(json, &body, &error)) << error;
+        ASSERT_EQ(0.0, body.spur());
+    }
+
+    // A long fraction compensated by a positive exponent still converts correctly.
+    {
+        JsonContextBody body;
+        std::string error;
+        const std::string json = "{\"judge\":false, \"spur\":0." +
+                                 std::string(400, '0') + "1e+700}";
+        ASSERT_TRUE(json2pb::JsonToProtoMessage(json, &body, &error)) << error;
+        ASSERT_EQ(1e299, body.spur());
+    }
+
+    // Normal exponents keep working, and an exponent out of double's range is rejected.
+    {
+        JsonContextBody body;
+        std::string error;
+        ASSERT_TRUE(json2pb::JsonToProtoMessage(
+            "{\"judge\":false, \"spur\":1e100}", &body, &error)) << error;
+        ASSERT_EQ(1e100, body.spur());
+        ASSERT_TRUE(json2pb::JsonToProtoMessage(
+            "{\"judge\":false, \"spur\":1e-100}", &body, &error)) << error;
+        ASSERT_EQ(1e-100, body.spur());
+        ASSERT_FALSE(json2pb::JsonToProtoMessage(
+            "{\"judge\":false, \"spur\":1e2147483639}", &body, &error));
+        ASSERT_NE(std::string::npos, error.find("Invalid json")) << error;
+    }
 }
 
 const int DEEP_RECURSION_TEST_DEPTH = 140000;
