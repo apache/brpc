@@ -210,6 +210,51 @@ TEST_F(CouchbaseUnitTest, CollectionIdSuccessBodyShorterThanExtras) {
   EXPECT_EQ(next_response.size(), res.rawBuffer().size());
 }
 
+// popVersion has the same obligation as popCollectionId: consume exactly the
+// message its header declares. A response whose extras_length exceeds
+// total_body_length used to make it pop past the end of its own message, so the
+// next popped response in the batch started mid-message.
+TEST_F(CouchbaseUnitTest, VersionResponseWithInconsistentBodyLength) {
+  const std::string next_response(64, 'A');
+
+  brpc::policy::CouchbaseResponseHeader header = {};
+  header.magic = brpc::policy::CB_MAGIC_RESPONSE;
+  header.command = brpc::policy::CB_BINARY_VERSION;
+  header.status = 0;
+  header.extras_length = 4;       // claims extras...
+  header.total_body_length = 0;   // ...but declares an empty body
+
+  brpc::CouchbaseOperations::CouchbaseResponse res;
+  res.rawBuffer().append(&header, sizeof(header));
+  res.rawBuffer().append(next_response);
+
+  std::string version = "untouched";
+  EXPECT_FALSE(res.popVersion(&version));
+  EXPECT_EQ("untouched", version);
+  EXPECT_EQ(next_response.size(), res.rawBuffer().size());
+}
+
+// A caller that passes no output string still owns the value bytes.
+TEST_F(CouchbaseUnitTest, VersionSuccessWithoutOutputConsumesValue) {
+  const std::string next_response(64, 'A');
+  const std::string body("7.2.0");
+
+  brpc::policy::CouchbaseResponseHeader header = {};
+  header.magic = brpc::policy::CB_MAGIC_RESPONSE;
+  header.command = brpc::policy::CB_BINARY_VERSION;
+  header.status = 0;
+  header.extras_length = 0;
+  header.total_body_length = static_cast<uint32_t>(body.size());
+
+  brpc::CouchbaseOperations::CouchbaseResponse res;
+  res.rawBuffer().append(&header, sizeof(header));
+  res.rawBuffer().append(body);
+  res.rawBuffer().append(next_response);
+
+  EXPECT_TRUE(res.popVersion(NULL));
+  EXPECT_EQ(next_response.size(), res.rawBuffer().size());
+}
+
 TEST_F(CouchbaseUnitTest, EdgeCases) {
   brpc::CouchbaseOperations::CouchbaseRequest req;
   req.addRequest("", "value", 0, 0, 0);

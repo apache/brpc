@@ -673,18 +673,26 @@ bool MemcacheResponse::PopCounter(
     LOG_IF(ERROR, header.key_length != 0) << "INCR/DECR response must not have key";
     const int value_size = (int)header.total_body_length - (int)header.extras_length
         - (int)header.key_length;
+    if (value_size < 0) {
+        // extras_length + key_length overrun the declared body. Drop exactly the
+        // bytes this response owns, like PopStore does: popping extras_length +
+        // key_length instead would reach past the end of this message and eat
+        // the head of the next response of a pipelined batch.
+        _buf.pop_front(sizeof(header) + header.total_body_length);
+        butil::string_printf(&_err, "value_size=%d is negative", value_size);
+        return false;
+    }
     _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
 
     if (header.status != (uint16_t)STATUS_SUCCESS) {
-        if (value_size < 0) {
-            butil::string_printf(&_err, "value_size=%d is negative", value_size);
-        } else {
-            _err.clear();
-            _buf.cutn(&_err, value_size);
-        }
+        _err.clear();
+        _buf.cutn(&_err, value_size);
         return false;
     }
     if (value_size != 8) {
+        // The body is not a counter value but it still belongs to this
+        // response; drop it so the next response starts at the head of _buf.
+        _buf.pop_front(value_size);
         butil::string_printf(&_err, "value_size=%d is not 8", value_size);
         return false;
     }
@@ -793,11 +801,14 @@ bool MemcacheResponse::PopVersion(std::string* version) {
     LOG_IF(ERROR, header.key_length != 0) << "VERSION response must not have key";
     const int value_size = (int)header.total_body_length - (int)header.extras_length
         - (int)header.key_length;
-    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     if (value_size < 0) {
+        // See PopCounter: drop the message the header declares, not
+        // extras_length + key_length.
+        _buf.pop_front(sizeof(header) + header.total_body_length);
         butil::string_printf(&_err, "value_size=%d is negative", value_size);
         return false;
     }
+    _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
     if (header.status != (uint16_t)STATUS_SUCCESS) {
         _err.clear();
         _buf.cutn(&_err, value_size);
@@ -806,6 +817,10 @@ bool MemcacheResponse::PopVersion(std::string* version) {
     if (version) {
         version->clear();
         _buf.cutn(version, value_size);
+    } else {
+        // The caller does not want the version string, but the bytes still
+        // belong to this response.
+        _buf.pop_front(value_size);
     }
     _err.clear();
     return true;
