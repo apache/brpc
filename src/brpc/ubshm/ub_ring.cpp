@@ -23,6 +23,7 @@
 #include "bthread/bthread.h"
 #include "butil/logging.h"
 #include "butil/scoped_lock.h"
+#include "brpc/socket.h"
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
@@ -79,8 +80,7 @@ UBRing::ScopedIo::~ScopedIo() {
     }
 }
 
-UBRing::UBRing()
-{}
+UBRing::UBRing(SocketId owner_sid) : _owner_sid(owner_sid) {}
 UBRing::~UBRing()
 {}
 
@@ -175,7 +175,7 @@ RETURN_CODE UBRing::UbrTrxClose() {
         trx->ubr_tx.local_tx_event_q.addr);
     if (local_tx->flag == UBR_STATE_CONNECTED) {
         local_tx->flag = UBR_STATE_CLOSED;
-        trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED);
+        trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
     }
     auto* remote_rx = reinterpret_cast<UbrEventQMsg*>(
         trx->ubr_tx.remote_rx_event_q.addr);
@@ -228,7 +228,8 @@ RETURN_CODE UBRing::UbrAddCloseTimer() {
             .it_interval = {.tv_sec = 0, .tv_nsec = event_q_timer_interval_ns},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    if (!TimerStart(&time_spec, UbrTrxCloseCallback, _trx, &_trx->close_timer)) {
+    if (!TimerStart(&time_spec, UbrTrxCloseCallback, _trx, &_trx->close_timer,
+                    OnTimerError)) {
         LOG(ERROR) << "Start ubr close timer failed, trx local name=" << _trx->local_shm.name;
         return UBRING_ERR;
     }
@@ -280,11 +281,16 @@ RETURN_CODE UBRing::UbrAddHBTimer() {
             .it_interval = {.tv_sec = FLAGS_ub_hb_timer_interval_s, .tv_nsec = 0},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    if (!TimerStart(&time_spec, UbrTrxHBCallback, _trx, &_trx->heartbeat_timer)) {
+    if (!TimerStart(&time_spec, UbrTrxHBCallback, _trx, &_trx->heartbeat_timer,
+                    OnTimerError)) {
         LOG(ERROR) << "Start ubr heartbeat timer failed.";
         return UBRING_ERR;
     }
     return UBRING_OK;
+}
+
+void UBRing::OnTimerError(void* arg) {
+    UbrPassiveClearTrx(static_cast<UbrTrx*>(arg));
 }
 
 RETURN_CODE UBRing::UbrPassiveClearTrx(UbrTrx* trx) {
@@ -305,8 +311,10 @@ void* UBRing::UbrTrxHBCallback(void* args) {
         return nullptr;
     }
 
-    if (trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED ||
-        trx->ubr_rx.trx_state.load() != UBR_STATE_CONNECTED) {
+    if (trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+            UBR_STATE_CONNECTED ||
+        trx->ubr_rx.trx_state.load(butil::memory_order_relaxed) !=
+            UBR_STATE_CONNECTED) {
         LOG_EVERY_SECOND(INFO) << "Heartbeat cannot be started, wait connected state.";
         return nullptr;
     }
@@ -759,7 +767,8 @@ RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
         LOG(ERROR) << "The trx local_shm to be checked is NULL.";
         return UBRING_ERR;
     }
-    if (UNLIKELY(_trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+                 UBR_STATE_CONNECTED)) {
         return UBRING_ERR;
     }
     if (_trx->data_format == UBR_DATA_FORMAT_IPC_V2) {
@@ -809,7 +818,8 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
         return UBRING_ERR;
     }
 
-    if (UNLIKELY(_trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+                 UBR_STATE_CONNECTED)) {
         LOG(ERROR) << "The trx is not connected state.";
         return UBRING_ERR;
     }
@@ -1125,8 +1135,8 @@ RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
 
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED);
-    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED);
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     _trx->data_format = format;
     ATOMIC_STORE(_trx->initializing, false);
     return UBRING_OK;
@@ -1183,6 +1193,7 @@ int UBRing::UbrAllocateServerShm(SHM* remote_trx_shm, SHM* local_trx_shm,
     if (UBRingManager::AcquireUbrTrxFromMgr(&_trx) != UBRING_OK) {
         return -1;
     }
+    _trx->owner_sid = _owner_sid;
     _trx->type = TCP_TRX;
     if (RegisterShmName(&_trx->remote_shm, remote_trx_shm->name) != UBRING_OK ||
         RegisterShmName(&_trx->local_shm, local_trx_shm->name) != UBRING_OK) {
@@ -1218,6 +1229,7 @@ int UBRing::UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name)
         return -1;
     }
 
+    _trx->owner_sid = _owner_sid;
     _trx->type = TCP_TRX;
     RETURN_CODE rc = ApplyAndMapLocalShm(local_trx_shm, shm_name);
     if (UNLIKELY(rc != UBRING_OK)) {
@@ -1277,8 +1289,8 @@ RETURN_CODE UBRing::ActivateClientFormat()
     // already started the timers; preserve that legacy ordering.
     ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED);
-    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED);
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     ATOMIC_STORE(_trx->initializing, false);
     return UBRING_OK;
 }
@@ -1476,8 +1488,8 @@ RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
     if (trx->ubr_rx.local_rx_event_q.addr != nullptr) {
         ((UbrEventQMsg*)trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CLOSED;
     }
-    trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED);
-    trx->ubr_rx.trx_state.store(UBR_STATE_CLOSED);
+    trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
+    trx->ubr_rx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
 
     return UBRING_OK;
 }
@@ -1492,7 +1504,13 @@ RETURN_CODE UBRing::ClearTrxResource(UbrTrx* trx, UbrCloseType close_type)
     if (close_type == UBR_SEND_CLOSE) {
         UnlinkLocalShm(trx);
     }
-    return UbrAddAsynClearTimer(trx);
+    const SocketId owner_sid = trx->owner_sid;
+    rc = UbrAddAsynClearTimer(trx);
+    // Closing the socket releases the ring's transaction reference.
+    if (close_type != UBR_SEND_CLOSE && owner_sid != INVALID_SOCKET_ID) {
+        Socket::SetFailed(owner_sid);
+    }
+    return rc;
 }
 
 RETURN_CODE UBRing::UbrTrxCloseCheck(UbrTrx *trx)

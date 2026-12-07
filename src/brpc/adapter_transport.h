@@ -56,6 +56,7 @@ public:
     void QueueMessage(InputMessageClosure& input_msg,
                       int* num_bthread_created, bool last_msg) override;
     void Debug(std::ostream& os) override;
+    void OnTcpMessage() override;
 
     int handshake_phase() const {
         return _handshake.phase(butil::memory_order_acquire);

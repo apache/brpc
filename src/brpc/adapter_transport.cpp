@@ -29,74 +29,17 @@ namespace {
 
 class AdapterConnect : public AppConnect {
 public:
-    explicit AdapterConnect(const std::shared_ptr<AppConnect>& app_connect)
-        : _app_connect(app_connect) {}
-
-    static std::shared_ptr<AppConnect> Wrap(
-        const std::shared_ptr<AppConnect>& app_connect) {
-        if (std::dynamic_pointer_cast<AdapterConnect>(app_connect)) {
-            return app_connect;
-        }
-        return std::make_shared<AdapterConnect>(app_connect);
-    }
-
-    static std::shared_ptr<AppConnect> Unwrap(
-        const std::shared_ptr<AppConnect>& app_connect) {
-        const std::shared_ptr<AdapterConnect> adapter =
-            std::dynamic_pointer_cast<AdapterConnect>(app_connect);
-        return adapter ? adapter->_app_connect : app_connect;
-    }
-
     void StartConnect(const Socket* socket,
                       void (*done)(int, void*), void* data) override {
-        ApplicationConnectTask* task = new ApplicationConnectTask{
-            socket, _app_connect, done, data};
-        if (AdapterTransport::StartClientUpgrade(
-                socket, OnUpgradeComplete, task) != 0) {
+        if (AdapterTransport::StartClientUpgrade(socket, done, data) != 0) {
             const int error = errno != 0 ? errno : EAGAIN;
             AdapterTransport::Get(const_cast<Socket*>(socket))
                 ->handshake_session()->MarkFailed();
-            delete task;
             done(error, data);
         }
     }
 
-    void StopConnect(Socket* socket) override {
-        if (_app_connect) {
-            _app_connect->StopConnect(socket);
-        }
-    }
-
-private:
-    struct ApplicationConnectTask {
-        const Socket* socket;
-        std::shared_ptr<AppConnect> app_connect;
-        void (*done)(int, void*);
-        void* data;
-    };
-
-    static void OnApplicationComplete(int error, void* arg) {
-        std::unique_ptr<ApplicationConnectTask> task(
-            static_cast<ApplicationConnectTask*>(arg));
-        task->done(error, task->data);
-    }
-
-    static void OnUpgradeComplete(int error, void* arg) {
-        ApplicationConnectTask* task =
-            static_cast<ApplicationConnectTask*>(arg);
-        if (error == 0 && task->socket->Failed()) {
-            error = EFAILEDSOCKET;
-        }
-        if (error != 0 || !task->app_connect) {
-            std::unique_ptr<ApplicationConnectTask> owned(task);
-            task->done(error, task->data);
-            return;
-        }
-        task->app_connect->StartConnect(
-            task->socket, OnApplicationComplete, task);
-    }
-
-    std::shared_ptr<AppConnect> _app_connect;
+    void StopConnect(Socket*) override {}
 };
 
 struct ClientHandshakeTask {
@@ -158,12 +101,15 @@ int AdapterTransport::StartClientUpgradeImpl(
 }
 
 ParseResult AdapterTransport::ProcessUpgradeReadable(butil::IOBuf* source) {
-    if (_handshake.phase(butil::memory_order_acquire) ==
-        handshake::ESTABLISHED) {
+    const int phase = handshake_phase();
+    if (phase == handshake::ESTABLISHED || phase == handshake::FALLBACK_TCP) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
     ParseResult result(PARSE_ERROR_NOT_ENOUGH_DATA);
     if (_socket->parsing_context() != nullptr) {
+        if (phase != handshake::ACK_WAIT && phase != handshake::EXTENSION_WAIT) {
+            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+        }
         handshake::ServerHandshakeContext* context =
             static_cast<handshake::ServerHandshakeContext*>(
                 _socket->parsing_context());
@@ -253,19 +199,24 @@ int AdapterTransport::Reset(int32_t expected_nref) {
 }
 
 std::shared_ptr<AppConnect> AdapterTransport::Connect() {
-    if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
-        return AdapterConnect::Wrap(_default_connect);
+    const bool internal =
+        dynamic_cast<AdapterConnect*>(_default_connect.get()) != nullptr;
+    if (_default_connect && !internal) {
+        _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
+        if (_upgrade) {
+            FallbackToTcp();
+        }
+        return _default_connect;
     }
-    SocketUser* const client_messenger =
-        static_cast<SocketUser*>(get_client_side_messenger());
-    if (client_messenger != nullptr &&
-        _socket->user() == client_messenger) {
-        // This socket keeps the unwrapped AppConnect across health-check
-        // resets, so its read path must not depend on another handshake.
+    if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
+        return internal ? _default_connect : std::make_shared<AdapterConnect>();
+    }
+    if (_socket->user() != nullptr &&
+        _socket->user() == get_client_side_messenger()) {
         _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
     }
-    return AdapterConnect::Unwrap(_tcp_transport.Connect());
+    return nullptr;
 }
 
 Transport* AdapterTransport::ActiveTransport() {
@@ -324,6 +275,12 @@ void AdapterTransport::Debug(std::ostream& os) {
     }
     os << "\nhandshake_state=" << state
        << "\nhandshake_version=" << _handshake.protocol_version();
+}
+
+void AdapterTransport::OnTcpMessage() {
+    if (handshake_phase() == handshake::UNINITIALIZED) {
+        FallbackToTcp();
+    }
 }
 
 void AdapterTransport::FallbackToTcp() {

@@ -18,10 +18,14 @@
 #ifndef BRPC_HANDSHAKE_UBSHM_HANDSHAKE_H
 #define BRPC_HANDSHAKE_UBSHM_HANDSHAKE_H
 
+#include <cstdint>
 #include "brpc/handshake/handshake_adapter.h"
 
 namespace brpc {
 namespace handshake {
+namespace ubshm_wire {
+constexpr uint16_t HELLO_VERSION = 3;
+}  // namespace ubshm_wire
 
 // Returns the adapter used by the common transport-handshake policy parser.
 // The concrete server executor is private to the implementation.
@@ -31,8 +35,6 @@ const HandshakeRegistration& GetUBShmHandshakeRegistration();
 }  // namespace brpc
 
 #if BRPC_WITH_UBRING
-
-#include <cstdint>
 #include <string>
 
 #include <gflags/gflags.h>
@@ -82,7 +84,9 @@ public:
         : _local_len(0), _server_reply(false), _remote(),
           _local_format(local_format) {}
 
-    int ProtocolVersion() const override { return 3; }
+    int ProtocolVersion() const override {
+        return handshake::ubshm_wire::HELLO_VERSION;
+    }
     const handshake::FrameSpec& HelloFrameSpec() const override;
     const handshake::FrameSpec& AckFrameSpec() const override;
     handshake::StepResult BuildHello(

@@ -52,7 +52,6 @@ static const size_t MAGIC_LEN = 2;
 static const size_t HELLO_LEN = 64;
 static const size_t ACK_LEN = 4;
 #if BRPC_WITH_UBRING
-static const uint16_t HELLO_VERSION = 3;
 static const uint16_t IMPL_VERSION = 1;
 #endif  // BRPC_WITH_UBRING
 static const FrameSpec& HelloFrameSpec() {
@@ -341,7 +340,7 @@ private:
 
 class UBShmFallbackProtocol : public FallbackHandshakeProtocol {
 public:
-    int ProtocolVersion() const override { return 2; }
+    int ProtocolVersion() const override { return ubshm_wire::HELLO_VERSION; }
     const FrameSpec& HelloFrameSpec() const override {
         return ubshm_wire::HelloFrameSpec();
     }

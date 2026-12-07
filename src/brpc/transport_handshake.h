@@ -142,13 +142,6 @@ public:
     StepResult ParseHello(const std::string&) override {
         return STEP_FALLBACK;
     }
-    StepResult ParseAck(const std::string& payload, bool* enabled) override {
-        bool ignored = false;
-        const StepResult result = HandshakeProtocol::ParseAck(
-            payload, &ignored);
-        *enabled = false;
-        return result;
-    }
 };
 
 // Owns one connection-upgrade attempt, invokes the protocol field codec and

@@ -206,6 +206,9 @@ int InputMessengerProcessor::ProcessNewMessage(ssize_t bytes, bool read_eof,
             }
         }
 
+        if (_stream_type == STREAM_TCP_FD) {
+            _socket->_transport->OnTcpMessage();
+        }
         _socket->AddInputMessages(1);
         // Calculate average size of messages
         const size_t cur_size = _read_buf.length();

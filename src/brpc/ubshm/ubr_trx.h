@@ -20,6 +20,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/uio.h>
+#include "butil/atomicops.h"
+#include "brpc/socket_id.h"
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/common/common.h"
 #include "brpc/ubshm/common/thread_lock.h"
@@ -113,7 +115,7 @@ typedef struct TagUbrTx {
     UbrMsgFormat local_msg_space;
     uint32_t hb_retry_cnt;
     uint32_t ep_last_cap;
-    std::atomic<EventQState> trx_state{UBR_STATE_NONE};
+    butil::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrTx;
 
 typedef struct TagUbrRx {
@@ -128,7 +130,7 @@ typedef struct TagUbrRx {
     uint32_t deal_msg_max_cnt;
     uint32_t ep_eof_pos;
     uint32_t ipc_v2_read_offset;
-    std::atomic<EventQState> trx_state{UBR_STATE_NONE};
+    butil::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrRx;
 
 enum UbrShmNameState {
@@ -141,6 +143,7 @@ typedef struct TagUbrTrx {
     UbrTx ubr_tx;
     UbrRx ubr_rx;
     uint64_t ubr_id;
+    SocketId owner_sid = INVALID_SOCKET_ID;
     uint32_t trx_mgr_index;
     UbrTrxType type;
     UbrDataFormat data_format;

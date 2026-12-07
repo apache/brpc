@@ -60,6 +60,7 @@
 #include "brpc/input_messenger.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"
 #include "brpc/policy/baidu_rpc_protocol.h"
+#include "brpc/policy/transport_handshake_protocol.h"
 #include "brpc/server.h"
 #include "brpc/ubshm_transport.h"
 #include "butil/fd_guard.h"
@@ -1655,6 +1656,30 @@ TEST_F(UBShmEndpointTest, global_release_leaves_active_transactions_running) {
 }
 
 #if defined(OS_MACOSX)
+TEST_F(UBShmEndpointTest, periodic_timer_rearm_failure_releases_descriptor) {
+    using namespace brpc::ubring;
+    const uint32_t active = GetActiveTimerNum();
+    bthread::CountdownEvent failed;
+    const itimerspec spec{{0, 1000000}, {0, 1000000}};
+    FailNextMacTimerRearmForTest();
+    const TimerId timer = TimerStart(&spec, [](void*) -> void* {
+        ADD_FAILURE() << "The periodic timer ran after its rearm failed";
+        return nullptr;
+    }, &failed, nullptr, [](void* arg) {
+        static_cast<bthread::CountdownEvent*>(arg)->signal();
+    });
+    ASSERT_TRUE(timer);
+    EXPECT_EQ(0, failed.timed_wait(butil::seconds_from_now(3)));
+    // Wait for the callback epilogue to retire the timer without canceling it.
+    const int64_t deadline = butil::monotonic_time_us() + 1000000;
+    while (GetActiveTimerNum() != active &&
+           butil::monotonic_time_us() < deadline) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(active, GetActiveTimerNum());
+    DeleteTimerSafe(timer);
+}
+
 TEST_F(UBShmEndpointTest, periodic_timer_uses_interval_after_first_expiration) {
     using namespace brpc::ubring;
     struct Context {
@@ -2312,6 +2337,45 @@ TEST_F(UBShmHandshakeTest, shared_memory_rpc_waits_for_final_tcp_ack) {
     client_transport->DeactivateUpgrade();
 }
 
+TEST_F(UBShmServerTest, tcp_rpc_prevents_subsequent_upgrade) {
+    ASSERT_NO_FATAL_FAILURE(StartServer());
+    ASSERT_NO_FATAL_FAILURE(ConnectPeer());
+    ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 101));
+    auto* adapter = brpc::AdapterTransport::Get(server_socket.get());
+    ASSERT_EQ(brpc::handshake::FALLBACK_TCP, adapter->handshake_phase());
+
+    butil::IOBuf late_hello;
+    late_hello.append("UB", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_TRY_OTHERS, brpc::policy::ParseTransportHandshake(
+        &late_hello, server_socket.get(), false, nullptr).error());
+    EXPECT_EQ("UB", late_hello.to_string());
+}
+
+TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
+    using namespace brpc::ubring;
+    const int delay = FLAGS_ub_flying_io_timeout_s;
+    FLAGS_ub_flying_io_timeout_s = 1;
+    BRPC_SCOPE_EXIT { FLAGS_ub_flying_io_timeout_s = delay; };
+    ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("passive_close_", 6));
+    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+        &local, name.c_str(), server_hello.len, format));
+    uint32_t ack = butil::HostToNet32(1);
+    ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
+    ASSERT_TRUE(WaitForUBCondition([&] {
+        return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
+    }));
+
+    auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
+    ASSERT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(ep->_ub_ring->_trx));
+    EXPECT_TRUE(server_socket->Failed());
+    server_socket.reset();
+    ASSERT_TRUE(WaitForUBCondition([] {
+        std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+        return UBRingManager::g_ubr_mgr.trx_num <= 1;
+    }));
+    client_transport->DeactivateUpgrade();
+}
+
 TEST_F(UBShmServerTest, upgraded_client_receives_shared_memory_rpc_responses) {
     ASSERT_NO_FATAL_FAILURE(StartServer());
     {
@@ -2895,6 +2959,37 @@ TEST_F(UbsCleanupTest, allocation_waits_for_old_cleanup_before_reusing_a_name) {
     UbsShmCallback(list);
     EXPECT_TRUE(state.shm_exists);
     EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&new_shm));
+}
+
+TEST_F(UbsCleanupTest, cleanup_of_one_name_does_not_block_another) {
+    using namespace brpc::ubring;
+    SHM old_shm = Mapping();
+    ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&old_shm));
+    ASSERT_EQ(1u, list->size);
+    state.block_unmap.store(true);
+    state.unmap_error.store(UBSM_OK);
+    state.shm_exists = false;
+    std::thread retry([&] { UbsShmCallback(list); });
+
+    const int entered = state.entered.timed_wait(butil::seconds_from_now(2));
+    EXPECT_EQ(0, entered);
+    SHM unrelated = Mapping(true);
+    int rc = UBRING_ERR;
+    bthread::CountdownEvent allocated;
+    std::thread allocate([&] {
+        rc = UbsShmLocalMalloc(&unrelated);
+        allocated.signal();
+    });
+    EXPECT_EQ(0, allocated.timed_wait(butil::seconds_from_now(2)));
+    state.block_unmap.store(false);
+    state.resume.signal();
+    allocate.join();
+    retry.join();
+    EXPECT_EQ(UBRING_OK, rc);
+    if (rc == UBRING_OK) {
+        EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&unrelated));
+    }
+    EXPECT_EQ(0u, list->size);
 }
 
 TEST_F(UbsCleanupTest, allocation_does_not_replace_an_existing_sdk_object) {

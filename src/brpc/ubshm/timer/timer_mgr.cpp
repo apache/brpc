@@ -25,6 +25,7 @@
 #include <atomic>
 #include <sys/resource.h>
 #include "brpc/ubshm/timer/timer_mgr.h"
+#include "butil/atomicops.h"
 #include "butil/scoped_lock.h"
 #include "butil/time.h"
 
@@ -32,16 +33,24 @@ namespace brpc {
 namespace ubring {
 
 int32_t g_epoll_fd = -1;
-std::atomic<uint32_t> g_total_timer_num(0);
+static butil::atomic<uint32_t> g_total_timer_num(0);
 TimerFdCtx *g_timer_fd_ctx_map = nullptr;
 uint32_t g_max_system_fd = 0;
 static pthread_t g_epoll_execute_thread = 0;
-static std::atomic<int32_t> g_timer_module_initialized(0);
+static butil::atomic<bool> g_timer_module_initialized(false);
 static pthread_mutex_t g_timer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_timer_idle = PTHREAD_COND_INITIALIZER;
 static thread_local TimerFdCtx* g_running_timer = nullptr;
 
 #if defined(OS_MACOSX)
+#if defined(UNIT_TEST)
+static butil::atomic<bool> g_fail_next_rearm(false);
+
+void FailNextMacTimerRearmForTest() {
+    g_fail_next_rearm.store(true, butil::memory_order_relaxed);
+}
+#endif
+
 static int CreateMacTimerFd() {
     int pipefd[2];
     if (pipe(pipefd) == -1) {
@@ -53,6 +62,13 @@ static int CreateMacTimerFd() {
 
 static int ArmMacTimer(int fd, uint32_t generation, int64_t delay_ns,
                        bool one_shot) {
+#if defined(UNIT_TEST)
+    if (!one_shot &&
+        g_fail_next_rearm.exchange(false, butil::memory_order_relaxed)) {
+        errno = EIO;
+        return -1;
+    }
+#endif
     struct kevent event;
     EV_SET(&event, fd, EVFILT_TIMER,
            EV_ADD | EV_ENABLE | (one_shot ? EV_ONESHOT : 0),
@@ -77,7 +93,7 @@ static void CloseTimerLocked(uint32_t fd) {
     ctx.cb = nullptr;
     ctx.args = nullptr;
     ctx.periodical = 0;
-    g_total_timer_num.fetch_sub(1);
+    g_total_timer_num.fetch_sub(1, butil::memory_order_relaxed);
     pthread_cond_broadcast(&g_timer_idle);
 }
 
@@ -111,10 +127,10 @@ static RETURN_CODE StartTimeEpoll(void) {
         return UBRING_ERR;
     }
 
-    g_timer_module_initialized = 1;
+    g_timer_module_initialized.store(true, butil::memory_order_release);
     int ret = pthread_create(&g_epoll_execute_thread, nullptr, TimerEpoll, nullptr);
     if (UNLIKELY(ret != 0)) {
-        g_timer_module_initialized = 0;
+        g_timer_module_initialized.store(false, butil::memory_order_release);
         close(g_epoll_fd);
         g_epoll_fd = -1;
         LOG(ERROR) << "Failed to create thread err=" << ret;
@@ -129,11 +145,11 @@ static RETURN_CODE TimerCtxMapCompletion(void) {
 }
 
 RETURN_CODE TimerInit(void) {
-    if (g_timer_module_initialized > 0) {
+    if (g_timer_module_initialized.load(butil::memory_order_acquire)) {
         return UBRING_OK;
     }
 
-    g_total_timer_num.store(0);
+    g_total_timer_num.store(0, butil::memory_order_relaxed);
 
     struct rlimit rlim;
     if (getrlimit(RLIMIT_NOFILE, &rlim) != UBRING_OK) {
@@ -166,7 +182,7 @@ RETURN_CODE TimerInit(void) {
         }
         return UBRING_ERR;
     }
-    g_timer_module_initialized = 1;
+    g_timer_module_initialized.store(true, butil::memory_order_release);
     return UBRING_OK;
 }
 
@@ -183,6 +199,7 @@ static void DispatchTimer(uint32_t fd, uint32_t generation,
         pthread_mutex_unlock(&g_timer_mutex);
         return;
     }
+    auto cb = ctx.cb;
 #if defined(OS_LINUX)
     if (consume_event) {
         uint64_t expirations;
@@ -192,21 +209,31 @@ static void DispatchTimer(uint32_t fd, uint32_t generation,
         }
     }
 #elif defined(OS_MACOSX)
+    void (*on_error)(void*) = nullptr;
     // Use a one-shot for the initial delay and a repeating event thereafter.
     if (ctx.pending_interval_ns != 0) {
         if (ArmMacTimer(fd, generation, ctx.pending_interval_ns, false) != 0) {
             PLOG(ERROR) << "Failed to arm periodic UBSHM timer, fd=" << fd;
+            cb = nullptr;
+            ctx.periodical = 0;
+            on_error = ctx.on_error;
         }
         ctx.pending_interval_ns = 0;
     }
 #endif
-    auto cb = ctx.cb;
     void* cb_args = ctx.args;
     ctx.status = TIMER_CONTEXT_CALLBACK_ONGOING;
     pthread_mutex_unlock(&g_timer_mutex);
 
     g_running_timer = &ctx;
-    cb(cb_args);
+#if defined(OS_MACOSX)
+    if (on_error != nullptr) {
+        on_error(cb_args);
+    }
+#endif
+    if (cb != nullptr) {
+        cb(cb_args);
+    }
     g_running_timer = nullptr;
 
     pthread_mutex_lock(&g_timer_mutex);
@@ -228,7 +255,7 @@ void *TimerEpoll(void *args) {
 #endif
 
     while (1) {
-        if (g_timer_module_initialized <= 0) {
+        if (!g_timer_module_initialized.load(butil::memory_order_acquire)) {
             LOG(ERROR) << "The Timer module is not initialized.";
             break;
         }
@@ -289,7 +316,8 @@ void DeleteTimerSafe(TimerId timer) {
 static void CloseUnregisteredTimer(int fd);
 
 TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
-                   TimerId* registered_timer) {
+                   TimerId* registered_timer,
+                   void (*on_error)(void*)) {
     BAIDU_SCOPED_LOCK(g_timer_mutex);
     if (g_epoll_fd == -1) {
         LOG(ERROR) << "Timer epoll/kqueue encountered internal error.";
@@ -297,6 +325,7 @@ TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
     }
 
 #if defined(OS_LINUX)
+    (void)on_error;
     int timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 #elif defined(OS_MACOSX)
     int timer_fd = CreateMacTimerFd();
@@ -331,6 +360,7 @@ TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 
     int32_t ret = epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, timer_fd, &event);
 #elif defined(OS_MACOSX)
+    ctx.on_error = on_error;
     ctx.pending_interval_ns = butil::timespec_to_nanoseconds(time->it_interval);
     const int64_t delay_ns = butil::timespec_to_nanoseconds(time->it_value);
     const int32_t ret = delay_ns == 0
@@ -343,7 +373,7 @@ TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
         return {};
     }
 
-    std::atomic_fetch_add(&g_total_timer_num, 1U);
+    g_total_timer_num.fetch_add(1, butil::memory_order_relaxed);
 
 #if defined(OS_LINUX)
     ret = timerfd_settime(timer_fd, 0, time, nullptr);
@@ -352,7 +382,7 @@ TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
             LOG(ERROR) << "Failed to delete the timer fd=" << timer_fd << " with errno=" << errno;
         }
         CloseUnregisteredTimer(timer_fd);
-        std::atomic_fetch_sub(&g_total_timer_num, 1U);
+        g_total_timer_num.fetch_sub(1, butil::memory_order_relaxed);
         LOG(ERROR) << "Failed to set timer";
         return {};
     }
@@ -366,7 +396,7 @@ TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
 }
 
 uint32_t GetActiveTimerNum(void) {
-    return std::atomic_load(&g_total_timer_num);
+    return g_total_timer_num.load(butil::memory_order_relaxed);
 }
 
 static void CloseUnregisteredTimer(int fd) {
@@ -392,8 +422,8 @@ void TimerModuleDestroy(void) {
     }
     close(g_epoll_fd);
     g_epoll_fd = -1;
-    g_total_timer_num = 0;
-    g_timer_module_initialized = 0;
+    g_total_timer_num.store(0, butil::memory_order_relaxed);
+    g_timer_module_initialized.store(false, butil::memory_order_release);
     int32_t ret = pthread_join(g_epoll_execute_thread, nullptr);
     if (ret != EOK) {
         LOG(ERROR) << "Failed to join pthread, during destroying timer module. ret=" << ret;

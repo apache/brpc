@@ -157,7 +157,7 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm,
 
     CHECK(_ub_ring == nullptr);
     // TODO: Pooling management
-    _ub_ring = new UBRing();
+    _ub_ring = new UBRing(_socket_id);
 
     SocketOptions options;
     options.user = this;
@@ -194,7 +194,7 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
 
     CHECK(_ub_ring == nullptr);
     // TODO: Pooling management
-    _ub_ring = new UBRing();
+    _ub_ring = new UBRing(_socket_id);
 
     SocketOptions options;
     options.user = this;
@@ -382,7 +382,7 @@ decltype(&bthread_start_background) StartPollingThread = bthread_start_backgroun
 #endif
 
 void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock) {
-    running.store(false, std::memory_order_relaxed);
+    running.store(false, butil::memory_order_relaxed);
     // A poller may request shutdown. An external caller joins the group.
     const bthread_t self = bthread_self();
     if (self != INVALID_BTHREAD) {
@@ -430,10 +430,10 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         errno = EBUSY;
         return -1;
     }
-    if (running.load(std::memory_order_relaxed)) {
+    if (running.load(butil::memory_order_relaxed)) {
         return 0;
     }
-    running.store(true, std::memory_order_relaxed);
+    running.store(true, butil::memory_order_relaxed);
     group.startup_result->store(PollerGroup::PENDING,
                                 butil::memory_order_relaxed);
     struct FnArgs {
@@ -459,7 +459,7 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         if (poller->init_fn) {
             poller->init_fn();
         }
-        while (running->load(std::memory_order_relaxed)) {
+        while (running->load(butil::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == PollerSidOp::ADD) {
                     cq_sids.emplace(op);

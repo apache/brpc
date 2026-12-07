@@ -25,6 +25,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
@@ -48,6 +49,7 @@
 #include "brpc/handshake/handshake_io.h"
 #include "brpc/handshake/handshake_adapter.h"
 #include "brpc/handshake/rdma_handshake_constants.h"
+#include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/input_messenger.h"
 #include "brpc/nshead.h"
 #include "brpc/policy/nshead_protocol.h"
@@ -651,7 +653,7 @@ static std::string MakeUBShmHello() {
     std::string frame(64, '\0');
     memcpy(&frame[0], "UB", 2);
     const uint16_t msg_len = butil::HostToNet16(64);
-    const uint16_t hello_ver = butil::HostToNet16(2);
+    const uint16_t hello_ver = butil::HostToNet16(ubshm_wire::HELLO_VERSION);
     const uint16_t impl_ver = butil::HostToNet16(1);
     memcpy(&frame[2], &msg_len, sizeof(msg_len));
     memcpy(&frame[4], &hello_ver, sizeof(hello_ver));
@@ -1392,7 +1394,24 @@ TEST(TransportHandshakeTest,
     ASSERT_EQ(FALLBACK_TCP,
               AdapterTransport::Get(socket.get())->handshake_phase());
     ASSERT_EQ(nullptr, socket->parsing_context());
+    EXPECT_EQ(ubshm_wire::HELLO_VERSION,
+              AdapterTransport::Get(socket.get())->handshake_session()
+                  ->protocol_version());
     socket->SetFailed();
+}
+
+TEST(TransportHandshakeTest, plain_tcp_server_rejects_enabled_ubshm_ack) {
+    HandshakeSocketPair pair;
+    ASSERT_NO_FATAL_FAILURE(pair.Init());
+    butil::IOBuf source;
+    source.append(MakeUBShmHello());
+    const uint32_t ack = butil::HostToNet32(1);
+    source.append(&ack, sizeof(ack));
+
+    EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG, policy::ParseTransportHandshake(
+        &source, pair.socket.get(), false, nullptr).error());
+    EXPECT_EQ(FAILED, AdapterTransport::Get(pair.socket.get())->handshake_phase());
+    EXPECT_EQ(nullptr, pair.socket->parsing_context());
 }
 
 TEST(TransportHandshakeTest,
@@ -1478,6 +1497,55 @@ TEST(TransportHandshakeTest, urma_socket_preserves_rdma_tcp_fallback) {
 #endif
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
+TEST(TransportHandshakeTest, custom_app_connect_writes_before_socket_data) {
+    class RawConnect : public TestAppConnect {
+    public:
+        void StartConnect(const Socket* socket, void (*done)(int, void*),
+                          void* data) override {
+            const ssize_t n = write(socket->fd(), "A", 1);
+            done(n == 1 ? 0 : EIO, data);
+        }
+    };
+    const SocketMode modes[] = {
+#if BRPC_WITH_RDMA
+        SOCKET_MODE_RDMA,
+#endif
+#if BRPC_WITH_UBRING
+        SOCKET_MODE_UBRING,
+#endif
+    };
+    for (SocketMode mode : modes) {
+        SocketOptions options;
+        ASSERT_EQ(0, butil::str2endpoint("127.0.0.1:0", &options.remote_side));
+        butil::fd_guard listener(butil::tcp_listen(options.remote_side));
+        ASSERT_GE(listener, 0);
+        ASSERT_EQ(0, butil::get_local_side(listener, &options.remote_side));
+        options.user = get_or_new_client_side_messenger();
+        options.socket_mode = mode;
+        options.app_connect = std::make_shared<RawConnect>();
+        SocketId id;
+        ASSERT_EQ(0, Socket::Create(options, &id));
+        SocketUniquePtr socket;
+        ASSERT_EQ(0, Socket::Address(id, &socket));
+        BRPC_SCOPE_EXIT { socket->SetFailed(); };
+        butil::IOBuf request;
+        request.append("B", 1);
+        ASSERT_EQ(0, socket->Write(&request));
+
+        pollfd ready{listener, POLLIN, 0};
+        ASSERT_EQ(1, poll(&ready, 1, 2000));
+        butil::fd_guard peer(accept(listener, nullptr, nullptr));
+        ASSERT_GE(peer, 0);
+        const timeval timeout{2, 0};
+        ASSERT_EQ(0, setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO,
+                                &timeout, sizeof(timeout)));
+        char bytes[2];
+        ASSERT_EQ(2, recv(peer, bytes, sizeof(bytes), MSG_WAITALL));
+        EXPECT_EQ("AB", std::string(bytes, sizeof(bytes)));
+        EXPECT_EQ(FALLBACK_TCP, AdapterTransport::Get(socket.get())->handshake_phase());
+    }
+}
+
 TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
     const SocketMode modes[] = {
 #if BRPC_WITH_RDMA
@@ -1499,7 +1567,7 @@ TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
         SocketUniquePtr first;
         ASSERT_EQ(0, Socket::Address(first_id, &first));
         ASSERT_NE(nullptr, first->_app_connect);
-        ASSERT_NE(original.get(), first->_app_connect.get());
+        ASSERT_EQ(original.get(), first->_app_connect.get());
 
         options.app_connect = first->_app_connect;
         SocketId second_id;
@@ -1508,7 +1576,6 @@ TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
         ASSERT_EQ(0, Socket::Address(second_id, &second));
         ASSERT_EQ(first->_app_connect.get(), second->_app_connect.get());
 
-        AdapterTransport::Get(first.get())->FallbackToTcp();
         ASSERT_EQ(0, first->SetFailed());
         first.reset();
         ASSERT_EQ(0, original->stopped.timed_wait(
@@ -1517,7 +1584,6 @@ TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
         EXPECT_EQ(0, original->StopCount(second_id));
 
         original->stopped.reset(1);
-        AdapterTransport::Get(second.get())->FallbackToTcp();
         ASSERT_EQ(0, second->SetFailed());
         second.reset();
         ASSERT_EQ(0, original->stopped.timed_wait(
@@ -1530,17 +1596,14 @@ TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
 
 #if BRPC_WITH_RDMA
 TEST(TransportHandshakeTest, inherited_adapter_connect_is_not_wrapped_twice) {
-    auto original = std::make_shared<TestAppConnect>();
     SocketOptions options;
     options.user = get_or_new_client_side_messenger();
     options.need_on_edge_trigger = true;
     options.socket_mode = SOCKET_MODE_RDMA;
-    options.app_connect = original;
     HandshakeSocketPair first;
     ASSERT_NO_FATAL_FAILURE(first.Init(options));
     const auto wrapped = AdapterTransport::Get(first.socket.get())->Connect();
     ASSERT_NE(nullptr, wrapped);
-    EXPECT_NE(original.get(), wrapped.get());
 
     options.app_connect = wrapped;
     HandshakeSocketPair second;

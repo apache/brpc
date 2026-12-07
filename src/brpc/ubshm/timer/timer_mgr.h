@@ -65,6 +65,7 @@ typedef struct {
     bool canceled;
 #if defined(OS_MACOSX)
     int64_t pending_interval_ns;
+    void (*on_error)(void*);
 #endif
 } TimerFdCtx;
 
@@ -72,8 +73,13 @@ RETURN_CODE TimerInit(void);
 void TimerModuleDestroy(void);
 void *TimerEpoll(void *args);
 // Publish the timer ID before the callback can run when requested.
+// On macOS, a periodic timer calls on_error if it cannot rearm.
 TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
-                   TimerId* registered_timer = nullptr);
+                   TimerId* registered_timer = nullptr,
+                   void (*on_error)(void*) = nullptr);
+#if defined(OS_MACOSX) && defined(UNIT_TEST)
+void FailNextMacTimerRearmForTest();
+#endif
 uint32_t GetActiveTimerNum(void);
 
 // Wait for an active callback before closing its descriptor. Self-cancellation

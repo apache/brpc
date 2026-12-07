@@ -410,6 +410,13 @@ public:
     explicit RdmaFallbackProtocol(int version) : _version(version) {}
 
     int ProtocolVersion() const override { return _version; }
+    StepResult ParseAck(const std::string& payload, bool* enabled) override {
+        bool ignored = false;
+        const StepResult result = HandshakeProtocol::ParseAck(
+            payload, &ignored);
+        *enabled = false;
+        return result;
+    }
     const FrameSpec& HelloFrameSpec() const override {
         return rdma::RdmaHelloFrameSpec(_version);
     }

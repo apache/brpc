@@ -24,6 +24,9 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <gflags/gflags.h>
 #include "butil/memory/scope_guard.h"
 #include "butil/scoped_lock.h"
@@ -187,9 +190,50 @@ static bool TryUbsCleanup(ShmListNode* task) {
     return true;
 }
 
+namespace {
+
+class UbsNameLock {
+public:
+    explicit UbsNameLock(const char* name) : _name(name) {
+        {
+            std::lock_guard<std::mutex> lock(_registry_mutex);
+            auto& entry = _locks[_name];
+            if (!entry) {
+                entry = std::make_shared<std::mutex>();
+            }
+            _mutex = entry;
+        }
+        _mutex->lock();
+    }
+
+    ~UbsNameLock() {
+        _mutex->unlock();
+        std::lock_guard<std::mutex> lock(_registry_mutex);
+        if (_mutex.use_count() == 2) {
+            _locks.erase(_name);
+        }
+        _mutex.reset();
+    }
+
+private:
+    const std::string _name;
+    std::shared_ptr<std::mutex> _mutex;
+    static std::mutex _registry_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<std::mutex>> _locks;
+
+    DISALLOW_COPY_AND_ASSIGN(UbsNameLock);
+};
+
+std::mutex UbsNameLock::_registry_mutex;
+std::unordered_map<std::string, std::shared_ptr<std::mutex>> UbsNameLock::_locks;
+
+}  // namespace
+
+// The caller holds the name lock. The list lock protects only the queue.
 static RETURN_CODE ReleaseUbsShmLocked(ShmList* list, SHM* shm,
                                        ShmListNode* task) {
     if (list != nullptr) {
+        LOCK_GUARD(list->shm_lock);
         for (ShmListNode* node = list->head; node != nullptr; node = node->next) {
             if (node->shm.addr == task->shm.addr &&
                 node->shm.len == task->shm.len &&
@@ -205,6 +249,7 @@ static RETURN_CODE ReleaseUbsShmLocked(ShmList* list, SHM* shm,
     if (TryUbsCleanup(task)) {
         free(task);
     } else if (list != nullptr) {
+        LOCK_GUARD(list->shm_lock);
         task->next = nullptr;
         task->prev = list->tail;
         if (list->tail != nullptr) {
@@ -235,12 +280,8 @@ static RETURN_CODE ReleaseUbsShm(SHM* shm, bool deallocate) {
     task->shm = *shm;
     task->unmap = shm->addr != nullptr;
     task->deallocate = deallocate;
-    ShmList* list = g_shm_list;
-    if (list != nullptr) {
-        LOCK_GUARD(list->shm_lock);
-        return ReleaseUbsShmLocked(list, shm, task);
-    }
-    return ReleaseUbsShmLocked(nullptr, shm, task);
+    UbsNameLock lock(shm->name);
+    return ReleaseUbsShmLocked(g_shm_list, shm, task);
 }
 
 RETURN_CODE UbsShmLocalMalloc(SHM* shm) {
@@ -248,10 +289,13 @@ RETURN_CODE UbsShmLocalMalloc(SHM* shm) {
     if (list == nullptr) {
         return UBRING_ERR;
     }
-    LOCK_GUARD(list->shm_lock);
-    for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
-        if (strcmp(task->shm.name, shm->name) == 0) {
-            return SHM_ERR_EXIST;
+    UbsNameLock name_lock(shm->name);
+    {
+        LOCK_GUARD(list->shm_lock);
+        for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
+            if (strcmp(task->shm.name, shm->name) == 0) {
+                return SHM_ERR_EXIST;
+            }
         }
     }
     // Reserve rollback storage before creating a named SDK resource.
@@ -298,7 +342,7 @@ RETURN_CODE UbsShmFree(SHM *shm)
         return SHM_ERR_INPUT_INVALID;
     }
 
-    // free
+    UbsNameLock lock(shm->name);
     int ret = ubsmem_shmem_deallocate(shm->name);
     if (ret != UBSM_OK) {
         if (ret == UBSM_ERR_IN_USING) {
@@ -338,6 +382,7 @@ RETURN_CODE UbsShmRemoteMallocWithOps(SHM *shm, const UbsShmMapOps *ops)
 
 RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
 {
+    UbsNameLock lock(shm->name);
     const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
     return UbsShmRemoteMallocWithOps(shm, &ops);
 }
@@ -360,6 +405,7 @@ RETURN_CODE UbsShmLocalMmapWithOps(SHM *shm, int prot, const UbsShmMapOps *ops)
 
 RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
 {
+    UbsNameLock lock(shm->name);
     const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
     return UbsShmLocalMmapWithOps(shm, prot, &ops);
 }
@@ -511,24 +557,42 @@ void* UbsShmCallback(void* args) {
     if (list == nullptr) {
         return nullptr;
     }
-    LOCK_GUARD(list->shm_lock);
-    for (ShmListNode* task = list->head; task != nullptr;) {
-        ShmListNode* next = task->next;
-        if (TryUbsCleanup(task)) {
-            if (task->prev != nullptr) {
-                task->prev->next = next;
-            } else {
-                list->head = next;
+    std::unordered_set<std::string> names;
+    {
+        LOCK_GUARD(list->shm_lock);
+        for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
+            names.emplace(task->shm.name);
+        }
+    }
+    for (const std::string& name : names) {
+        UbsNameLock name_lock(name.c_str());
+        std::vector<ShmListNode*> tasks;
+        {
+            LOCK_GUARD(list->shm_lock);
+            for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
+                if (name == task->shm.name) {
+                    tasks.push_back(task);
+                }
             }
-            if (next != nullptr) {
-                next->prev = task->prev;
+        }
+        for (ShmListNode* task : tasks) {
+            if (!TryUbsCleanup(task)) {
+                continue;
+            }
+            LOCK_GUARD(list->shm_lock);
+            if (task->prev != nullptr) {
+                task->prev->next = task->next;
+            } else {
+                list->head = task->next;
+            }
+            if (task->next != nullptr) {
+                task->next->prev = task->prev;
             } else {
                 list->tail = task->prev;
             }
             --list->size;
             free(task);
         }
-        task = next;
     }
     return nullptr;
 }
