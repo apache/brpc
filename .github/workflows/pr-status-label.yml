@@ -31,20 +31,19 @@ on:
       - License Check
       - PR workflow checks
     types: [completed]
-  schedule:
-    - cron: '17,47 * * * *'
+  # Historical batch scans are paused while runner capacity is assessed.
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number; leave empty for a batch of up to 20 PRs (including stale closed PRs)'
-        required: false
+        description: 'PR number to reconcile; historical batch scans are paused'
+        required: true
         type: string
 
 permissions: {}
 
 jobs:
   collect:
-    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
     permissions:
       contents: read
       pull-requests: read

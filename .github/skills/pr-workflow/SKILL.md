@@ -212,27 +212,25 @@ human judgment about which head is being reviewed; the Action does not guess.
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
-- Every half hour, and on manual dispatch, a rotating batch of at most 20 PRs
-  (including a label-filtered batch of up to 5 closed or merged PRs that still
-  carry workflow labels) is checked for lifecycle cleanup, missing/conflicting
-  states, stale readiness and activity newer than the current handoff. This
-  recovers missed notifications without replaying older work over an explicit
-  handoff.
-  Unchanged PRs receive no comment. Batch scans skip PRs without workflow labels
-  last updated over 90 days ago. Set the
-  repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
-  change this threshold. Existing workflow labels, new events and an explicitly
-  requested PR bypass the age filter; age is based on update time, not creation.
+- Historical batch scans are paused while GitHub-hosted runner capacity is
+  assessed. There is no scheduled scan, and manual dispatch requires a specific
+  PR number. Lifecycle cleanup and reconciliation use new events or an explicit
+  request for that PR. Missed notifications are not periodically recovered while
+  scans are paused.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
-writes are serialized with `queue: max` (up to 100 pending jobs); API-history
-reconciliation also recovers missed activity during batch scans. Services that
+writes are serialized with `queue: max` (up to 100 pending jobs). Services that
 publish reviews using `GITHUB_TOKEN` do not generate downstream events; they
 should perform their authorized handoff for prompt updates rather than waiting
-for a batch scan. Semantic review, AI scheduling,
+for automatic recovery. Semantic review, AI scheduling,
 review-service timeout detection, approval and merging stay with reviewers and
 maintainers, not this Action. There is no per-PR AI triage command or LLM scan.
+
+Event-driven handoffs remain enabled and share runner capacity with build CI.
+Before restoring periodic reconciliation, measure actual job runtime and queue
+delay. A four-hour interval would allow up to 6 scans and 126 runner jobs per day
+at a full 20-PR batch; that is a future option, not the current configuration.
 
 After an automatic label write, the receiver checks the resulting head and status
 labels. If a concurrent manual handoff added another state, it removes only its
