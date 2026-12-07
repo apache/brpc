@@ -32,7 +32,14 @@ permissions: {}
 
 jobs:
   notify:
-    if: (github.event_name != 'pull_request' || github.event.action != 'unlabeled' || startsWith(github.event.label.name, 'status/')) && (github.event_name != 'pull_request_review_comment' || github.event.comment.in_reply_to_id != null)
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.action != 'unlabeled' ||
+       startsWith(github.event.label.name, 'status/')) &&
+      (github.event_name != 'pull_request_review_comment' ||
+       (github.event.comment.in_reply_to_id != null &&
+        github.event.comment.user.login == github.event.pull_request.user.login &&
+        contains(github.event.pull_request.labels.*.name, 'status/awaiting-author')))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -43,7 +43,21 @@ permissions: {}
 
 jobs:
   collect:
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
+    # Reject no-op events before allocating a runner. The script still verifies
+    # current API facts; event payload labels are only a scheduling hint.
+    if: >-
+      ${{
+        (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') &&
+        (github.event_name != 'issue_comment' ||
+          (github.event.issue.pull_request &&
+           github.event.comment.user.login == github.event.issue.user.login &&
+           contains(github.event.issue.labels.*.name, 'status/awaiting-author'))) &&
+        (github.event_name != 'workflow_run' ||
+          (contains(fromJSON('["pull_request","pull_request_review","pull_request_review_comment"]'), github.event.workflow_run.event) &&
+           !(github.event.workflow_run.conclusion == 'skipped' &&
+             (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' ||
+              github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml'))))
+      }}
     permissions:
       contents: read
       pull-requests: read
