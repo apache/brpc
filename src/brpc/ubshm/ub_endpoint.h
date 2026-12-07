@@ -307,11 +307,14 @@ private:
 };
 
 #ifdef UNIT_TEST
+typedef void (*PollerHook)(UBShmEndpoint*);
+
 // Called by the poller after it resolved an endpoint and took a reference on
 // its ring, before it polls it. A test can let the poller stop there to use the
 // ring of the endpoint from another thread, e.g. to release the endpoint while
-// the poller is inside it.
-std::function<void(UBShmEndpoint*)>& PollerHookForTest();
+// the poller is inside it. It is an atomic pointer because the poller reads it
+// while a test installs or clears it.
+butil::atomic<PollerHook>& PollerHookForTest();
 #endif
 
 }  // namespace ubring

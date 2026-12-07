@@ -1278,7 +1278,7 @@ TEST_F(UBShmEndpointOneTrxTest, poller_survives_endpoint_teardown) {
                          bthread_self_tag(), nullptr, nullptr, nullptr));
     });
     poller.join();
-    brpc::ubring::PollerHookForTest() = brpc::ubring::WaitInPoller;
+    brpc::ubring::PollerHookForTest().store(brpc::ubring::WaitInPoller);
 
     // First release an endpoint while the poller holds its ring: the poller
     // stops in the hook until this thread lets it continue, so Reset() really
@@ -1333,7 +1333,7 @@ TEST_F(UBShmEndpointOneTrxTest, poller_survives_endpoint_teardown) {
     churn.join();
     EXPECT_EQ(0, failures);
     EXPECT_TRUE(brpc::ubring::WaitForTrxRelease());
-    brpc::ubring::PollerHookForTest() = nullptr;
+    brpc::ubring::PollerHookForTest().store(nullptr);
 }
 
 #else

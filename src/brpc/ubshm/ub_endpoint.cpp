@@ -1149,9 +1149,9 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                 }
 
 #ifdef UNIT_TEST
-                std::function<void(UBShmEndpoint*)>& poller_hook =
-                    PollerHookForTest();
-                if (poller_hook) {
+                PollerHook poller_hook =
+                    PollerHookForTest().load(butil::memory_order_acquire);
+                if (poller_hook != nullptr) {
                     poller_hook(ep);
                 }
 #endif
@@ -1211,8 +1211,8 @@ void UBShmEndpoint::PollingModeRelease(bthread_tag_t tag) {
 }
 
 #ifdef UNIT_TEST
-std::function<void(UBShmEndpoint*)>& PollerHookForTest() {
-    static std::function<void(UBShmEndpoint*)> hook;
+butil::atomic<PollerHook>& PollerHookForTest() {
+    static butil::atomic<PollerHook> hook{nullptr};
     return hook;
 }
 #endif
