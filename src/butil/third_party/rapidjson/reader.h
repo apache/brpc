@@ -1054,15 +1054,12 @@ private:
                     }
                 }
                 else {  // positive exp
-                    // exp + expFrac must not overflow int, and exp is multiplied by 10
-                    // below, so cap the accepted exponent as well. Rejecting exponents
-                    // above (INT_MAX - 9) / 10 can not lose a representable value: it
-                    // would take more than INT_MAX fraction digits to compensate.
+                    // exp + expFrac must not overflow int, so compare the sum computed in
+                    // 64 bits: expFrac can be very negative for a long fraction.
                     int64_t maxExp = 308 - expFrac;
-                    if (maxExp > 214748363) {
-                        maxExp = 214748363;
-                    }
                     while (s.Peek() >= '0' && s.Peek() <= '9') {
+                        if (exp > 214748363)  // exp * 10 + 9 would overflow int
+                            RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
                         exp = exp * 10 + (s.Take() - '0');
                         if (exp > maxExp)
                             RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());

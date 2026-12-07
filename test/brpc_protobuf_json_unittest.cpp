@@ -519,6 +519,13 @@ TEST_F(ProtobufJsonTest, rapidjson_number_parsing_stays_in_bounds) {
     // A value that underflows to zero, not an out-of-range table entry.
     ASSERT_EQ(0.0, doc.GetDouble());
 
+    // Exponents around INT_MAX must not overflow the exponent either.
+    for (const char* number : {"1e-2147483647", "1e-2147483648", "1e-2147483649"}) {
+        doc.Parse(number);
+        ASSERT_FALSE(doc.HasParseError()) << number;
+        ASSERT_EQ(0.0, doc.GetDouble()) << number;
+    }
+
     // The full precision path uses another table of powers of ten.
     const std::string tiny = "0." + std::string(400, '0') + "1";
     BUTIL_RAPIDJSON_NAMESPACE::Document doc2;
