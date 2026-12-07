@@ -60,6 +60,8 @@
 #include "brpc/socket_map.h"
 #include "brpc/controller.h"
 #include "brpc/compress.h"
+#include "brpc/rpc_dump.h"
+#include "brpc/serialized_request.h"
 #include "brpc/policy/public_pbrpc_protocol.h"
 #include "echo.pb.h"
 #include "v1.pb.h"
@@ -3079,6 +3081,46 @@ TEST_F(ServerTest, master_services_are_not_served_on_internal_port) {
 
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+TEST_F(ServerTest, replay_hulu_and_sofa_request_bodies) {
+    EchoServiceImpl service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+
+    const auto* method = service.GetDescriptor()->FindMethodByName("Echo");
+    ASSERT_NE(nullptr, method);
+    test::EchoRequest request;
+    request.set_message(EXP_REQUEST);
+    for (auto protocol : {brpc::PROTOCOL_HULU_PBRPC, brpc::PROTOCOL_SOFA_PBRPC}) {
+        brpc::ChannelOptions options;
+        options.protocol = protocol;
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+        for (auto compression : {brpc::COMPRESS_TYPE_NONE, brpc::COMPRESS_TYPE_GZIP}) {
+            SCOPED_TRACE(::testing::Message() << "protocol=" << protocol
+                                              << " compression=" << compression);
+            brpc::SerializedRequest recorded;
+            ASSERT_TRUE(brpc::SerializeAsCompressedData(
+                request, &recorded.serialized_data(), compression));
+            brpc::Controller cntl;
+            auto* sample = new brpc::SampledRequest;
+            cntl.reset_sampled_request(sample);
+            sample->meta.set_protocol_type(protocol);
+            sample->meta.set_compress_type(compression);
+            if (protocol == brpc::PROTOCOL_HULU_PBRPC) {
+                sample->meta.set_service_name(method->service()->name());
+                sample->meta.set_method_index(method->index());
+            } else {
+                sample->meta.set_method_name(method->full_name());
+            }
+            test::EchoResponse response;
+            channel.CallMethod(nullptr, &cntl, &recorded, &response, nullptr);
+            EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            EXPECT_EQ(EXP_RESPONSE, response.message());
+        }
+    }
 }
 
 void TestGenericCall(brpc::Channel& channel, brpc::ContentType content_type,
