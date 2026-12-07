@@ -819,7 +819,7 @@ int Stream::SetHostSocket(Socket* host_socket) {
     SocketUniquePtr ptr;
     host_socket->ReAddress(&ptr);
     if (ptr->AddStream(id()) != 0) {
-        CHECK(false) << id() << " fail to add stream to host socket";
+        // The host socket can fail while the stream is being established.
         return -1;
     }
 
