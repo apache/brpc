@@ -210,6 +210,61 @@ TEST_F(CouchbaseUnitTest, CollectionIdSuccessBodyShorterThanExtras) {
   EXPECT_EQ(next_response.size(), res.rawBuffer().size());
 }
 
+// popCounter carries the same obligation. It is private and currently has no
+// caller because popIncrement/popDecrement are commented out in couchbase.h, so
+// these two cases pin the behaviour down before they are re-enabled. The test
+// build already compiles with -fno-access-control, so the method is reachable.
+TEST_F(CouchbaseUnitTest, CounterResponseWithInconsistentBodyLength) {
+  const std::string next_response(64, 'A');
+
+  brpc::policy::CouchbaseResponseHeader header = {};
+  header.magic = brpc::policy::CB_MAGIC_RESPONSE;
+  header.command = brpc::policy::CB_BINARY_INCREMENT;
+  header.status = 0;
+  header.extras_length = 8;       // claims extras...
+  header.total_body_length = 0;   // ...but declares an empty body
+
+  brpc::CouchbaseOperations::CouchbaseResponse res;
+  res.rawBuffer().append(&header, sizeof(header));
+  res.rawBuffer().append(next_response);
+
+  uint64_t new_value = 7;
+  uint64_t cas_value = 7;
+  EXPECT_FALSE(res.popCounter(brpc::policy::CB_BINARY_INCREMENT, &new_value,
+                              &cas_value));
+  EXPECT_EQ(7u, new_value);
+  EXPECT_EQ(7u, cas_value);
+  // Only the malformed message is dropped; the next response is untouched.
+  EXPECT_EQ(next_response.size(), res.rawBuffer().size());
+}
+
+// A success response whose body is not the mandatory 8-byte counter value is
+// rejected, but those bytes still belong to this message.
+TEST_F(CouchbaseUnitTest, CounterBodyThatIsNotACounterIsDropped) {
+  const std::string next_response(64, 'A');
+  const std::string body(4, 'B');
+
+  brpc::policy::CouchbaseResponseHeader header = {};
+  header.magic = brpc::policy::CB_MAGIC_RESPONSE;
+  header.command = brpc::policy::CB_BINARY_INCREMENT;
+  header.status = 0;
+  header.extras_length = 0;
+  header.total_body_length = static_cast<uint32_t>(body.size());
+
+  brpc::CouchbaseOperations::CouchbaseResponse res;
+  res.rawBuffer().append(&header, sizeof(header));
+  res.rawBuffer().append(body);
+  res.rawBuffer().append(next_response);
+
+  uint64_t new_value = 7;
+  uint64_t cas_value = 7;
+  EXPECT_FALSE(res.popCounter(brpc::policy::CB_BINARY_INCREMENT, &new_value,
+                              &cas_value));
+  EXPECT_EQ(7u, new_value);
+  EXPECT_EQ(7u, cas_value);
+  EXPECT_EQ(next_response.size(), res.rawBuffer().size());
+}
+
 // popVersion has the same obligation as popCollectionId: consume exactly the
 // message its header declares. A response whose extras_length exceeds
 // total_body_length used to make it pop past the end of its own message, so the
