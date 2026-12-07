@@ -138,6 +138,32 @@ static uint64_t AquireFlagIfWrDelayComp(const uint64_t flag)
     return flag | UBSM_FLAG_WR_DELAY_COMP;
 }
 
+RETURN_CODE CheckUbsShmSize(const SHM *shm, size_t actual_len)
+{
+    if (actual_len < shm->len) {
+        LOG(ERROR) << "Ubs shm=" << shm->name << " actual length=" << actual_len
+                   << " is shorter than requested length=" << shm->len << ".";
+        return SHM_ERR;
+    }
+    return UBRING_OK;
+}
+
+static RETURN_CODE CheckUbsShmActualSize(const SHM *shm,
+                                        int (*lookup)(const char *, ubsmem_shmem_info_t *))
+{
+    if (lookup == nullptr) {
+        LOG(ERROR) << "Ubs SDK cannot query shm size, refuse to map shm=" << shm->name;
+        return SHM_ERR;
+    }
+    ubsmem_shmem_info_t info = {};
+    int ret = lookup(shm->name, &info);
+    if (ret != UBSM_OK) {
+        LOG(ERROR) << "Ubs lookup shm=" << shm->name << " failed, ret=" << ret;
+        return SHM_ERR;
+    }
+    return CheckUbsShmSize(shm, info.size);
+}
+
 // Each task owns a copy of the mapping and its remaining operations.
 static bool TryUbsCleanup(ShmListNode* task) {
     if (task->unmap) {
@@ -294,9 +320,13 @@ RETURN_CODE UbsShmLocalFree(SHM* shm) {
     return ReleaseUbsShm(shm, true);
 }
 
-RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
+RETURN_CODE UbsShmRemoteMallocWithOps(SHM *shm, const UbsShmMapOps *ops)
 {
-    int ret = ubsmem_shmem_map(nullptr, shm->len, PROT_READ | PROT_WRITE, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
+    if (CheckUbsShmActualSize(shm, ops->lookup) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
+    int ret = ops->map(nullptr, shm->len, PROT_READ | PROT_WRITE, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
         return SHM_ERR;
@@ -306,9 +336,19 @@ RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
     return UBRING_OK;
 }
 
-RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
+RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
 {
-    int ret = ubsmem_shmem_map(nullptr, shm->len, prot, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
+    const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
+    return UbsShmRemoteMallocWithOps(shm, &ops);
+}
+
+RETURN_CODE UbsShmLocalMmapWithOps(SHM *shm, int prot, const UbsShmMapOps *ops)
+{
+    if (CheckUbsShmActualSize(shm, ops->lookup) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
+    int ret = ops->map(nullptr, shm->len, prot, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
         return SHM_ERR;
@@ -316,6 +356,12 @@ RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
 
     LOG(INFO) << "Ubs mmap remote shm=" << shm->name << " length=" << shm->len << " success.";
     return UBRING_OK;
+}
+
+RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
+{
+    const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
+    return UbsShmLocalMmapWithOps(shm, prot, &ops);
 }
 
 RETURN_CODE UbsShmRemoteFree(SHM* shm) {

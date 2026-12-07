@@ -90,6 +90,8 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/run_tests.sh DESTINATION ${CMAKE_CURRENT_B
 SET(TEST_BUTIL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/abalist_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/aligned_memory_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arena_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/rapidjson_allocator_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/at_exit_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/atomicops_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/baidu_thread_local_unittest.cpp
@@ -387,6 +389,10 @@ if(BUILD_FUZZ_TESTS)
         fuzz_baidu_rpc fuzz_mongo fuzz_memcache
         fuzz_couchbase fuzz_streaming fuzz_http_parser fuzz_amf
         fuzz_rtmp)
+
+    if(WITH_THRIFT)
+        list(APPEND FUZZ_TARGETS fuzz_thrift)
+    endif()
 
 
     foreach(target ${FUZZ_TARGETS})

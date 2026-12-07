@@ -44,6 +44,10 @@ UBRING_MK_UBSM(int, ubsmem_shmem_allocate,(const char *region_name, const char *
 
 UBRING_MK_UBSM(int, ubsmem_shmem_deallocate, (const char *name));
 
+// Optional: older SDK versions may not export the object-size query. Callers
+// must check for nullptr and refuse to map a length they cannot verify.
+UBRING_MK_UBSM_OPTIONAL(int, ubsmem_shmem_lookup, (const char *name, ubsmem_shmem_info_t *shm_info));
+
 UBRING_MK_UBSM(int, ubsmem_shmem_map, (void *addr, size_t length, int prot, int flags, const char *name, off_t offset,
     void **local_ptr));
 

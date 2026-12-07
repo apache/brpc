@@ -17,6 +17,7 @@
 
 #ifndef BRPC_SHM_UBS_H
 #define BRPC_SHM_UBS_H
+#include "brpc/ubshm/ubs_mem/ubs_mem_def.h"
 namespace brpc {
 namespace ubring {
 DECLARE_int32(ub_flying_io_timeout_s);
@@ -29,12 +30,26 @@ typedef enum TagUbsLogLevel {
     UBSM_LOG_CLOSED_LEVEL = 4
 } UbsLogLevel;
 
+// ubsm SDK entry points used to map a segment. Kept in a struct so unit tests
+// can substitute them when the SDK is unavailable.
+typedef struct {
+    int (*lookup)(const char *name, ubsmem_shmem_info_t *shm_info);
+    int (*map)(void *addr, size_t length, int prot, int flags,
+               const char *name, off_t offset, void **local_ptr);
+} UbsShmMapOps;
+
 RETURN_CODE UbsShmLocalMalloc(SHM *shm);
 RETURN_CODE UbsShmMunmap(SHM *shm);
 RETURN_CODE UbsShmFree(SHM *shm);
 RETURN_CODE UbsShmLocalFree(SHM *shm);
 RETURN_CODE UbsShmRemoteMalloc(SHM *shm);
 RETURN_CODE UbsShmRemoteFree(SHM *shm);
+// Map a segment after checking the declared length against the actual object
+// size. The ops variants allow unit tests to provide fake SDK entry points.
+RETURN_CODE UbsShmRemoteMallocWithOps(SHM *shm, const UbsShmMapOps *ops);
+RETURN_CODE UbsShmLocalMmapWithOps(SHM *shm, int prot, const UbsShmMapOps *ops);
+// Reject a segment whose declared length exceeds the actual object size.
+RETURN_CODE CheckUbsShmSize(const SHM *shm, size_t actual_len);
 RETURN_CODE UbsShmInit(void);
 RETURN_CODE UbsShmFini(void);
 RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot);
