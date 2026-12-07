@@ -168,6 +168,8 @@ static const struct {
     ProtocolType type;
     ProtocolType after;
 } kProbeAfter[] = {
+    // The UNKNOWN slot has no handler, so the handshake is probed first.
+    { PROTOCOL_RDMA_HANDSHAKE, PROTOCOL_UNKNOWN },
     { PROTOCOL_FLATBUFFERS_RPC, PROTOCOL_BAIDU_STD },
 };
 
