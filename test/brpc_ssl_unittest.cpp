@@ -453,6 +453,32 @@ TEST_F(SSLTest, verify_ipv6_peer_name_with_load_balancer) {
 }
 #endif  // USE_MESALINK
 
+TEST_F(SSLTest, h2_with_https_url) {
+    const int port = 8613;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.mutable_ssl_options()->default_cert.certificate = "cert1.crt";
+    server_options.mutable_ssl_options()->default_cert.private_key = "cert1.key";
+    EchoServiceImpl echo_svc;
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(port, &server_options));
+
+    // The URL alone enables TLS, with or without a load balancer.
+    // EchoServiceImpl asserts that the request it gets uses TLS.
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_H2;
+    const std::string url = "https://localhost:" + std::to_string(port);
+    for (const char* lb_name : {"rr", ""}) {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(url.c_str(), lb_name, &options));
+        SendMultipleRPC(&channel, 1);
+    }
+    EXPECT_EQ(2, echo_svc.count.load());
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+
 TEST_F(SSLTest, expected_peer_name_requires_peer_verification) {
     brpc::ChannelSSLOptions options;
     options.verify.expected_peer_name = "localhost";

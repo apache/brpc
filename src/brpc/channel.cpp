@@ -344,6 +344,12 @@ static int CreateSocketSSLContext(const ChannelOptions& options,
     return 0;
 }
 
+// TLS is enabled automatically for http and h2 channels to https:// addresses.
+static bool IsHttps(const ChannelOptions& options, const std::string& scheme) {
+    return scheme == "https" && (options.protocol == PROTOCOL_HTTP ||
+                                 options.protocol == PROTOCOL_H2);
+}
+
 static void SetHttpsPeerName(const std::string& host,
                              ChannelOptions* options) {
     ChannelSSLOptions* ssl = options->mutable_ssl_options();
@@ -396,7 +402,7 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
-    if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
+    if (IsHttps(_options, _scheme)) {
         SetHttpsPeerName(host, &_options);
     }
     const int port = server_addr_and_port.port;
@@ -452,7 +458,7 @@ int Channel::Init(const char* ns_url,
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
-    if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
+    if (IsHttps(_options, _scheme)) {
         SetHttpsPeerName(host, &_options);
     }
     butil::EndPoint client_endpoint;
