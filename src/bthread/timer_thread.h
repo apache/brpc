@@ -105,21 +105,6 @@ private:
     // tests through the -fno-access-control build flag.
     butil::atomic<int64_t> _npending;
     pthread_t _thread;       // all scheduled task will be run on this thread
-#if defined(UNIT_TEST)
-    // Test-only hooks, configured before start() for deterministic timer-loop
-    // interleavings in unit tests.
-    void (*_before_bucket_scan_hook)(void*);
-    void* _before_bucket_scan_hook_arg;
-    void (*_before_wait_hook)(void*);
-    void* _before_wait_hook_arg;
-    // For tests with quiescent producers and outstanding far-future tasks.
-    bool _reclaim_pending_on_stop_for_test;
-    // Number of futex waiters actually woken by schedule().
-    butil::atomic<int64_t> _schedule_wakeups_for_test;
-    // Requested duration of the last wait that returned ETIMEDOUT, or -1.
-    butil::atomic<int64_t> _last_timed_out_wait_ns_for_test;
-    void force_empty_bucket_hint_once_for_test(size_t bucket);
-#endif
 };
 
 // Get the global TimerThread which never quits.

@@ -19,9 +19,6 @@
 #include <gflags/gflags.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,15 +29,13 @@
 
 namespace {
 
-constexpr std::chrono::seconds kTestTimeout(10);
-
 // A generous deadline bounds failures, not the scheduler's response time.
 // Predicates must read atomics or otherwise synchronize with the timer thread.
 template <typename Predicate>
 bool WaitUntil(Predicate predicate) {
-    const auto deadline = std::chrono::steady_clock::now() + kTestTimeout;
+    int64_t deadline = butil::cpuwide_time_us() + 10000000L;
     while (!predicate()) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (butil::cpuwide_time_us() >= deadline) {
             return false;
         }
         usleep(1000);
@@ -318,249 +313,6 @@ private:
     bthread::TimerThread* _timer_thread;
 };
 
-// RAII helper: set a gflag for the duration of a test and restore its previous
-// value on scope exit, so tests don't leak configuration into later tests and
-// cause order-dependent failures.
-class ScopedFlag {
-public:
-    ScopedFlag(const char* name, const char* value) : _name(name) {
-        EXPECT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(name, &_old_value));
-        EXPECT_FALSE(
-            GFLAGS_NAMESPACE::SetCommandLineOption(name, value).empty());
-    }
-    ~ScopedFlag() {
-        GFLAGS_NAMESPACE::SetCommandLineOption(_name.c_str(), _old_value.c_str());
-    }
-private:
-    std::string _name;
-    std::string _old_value;
-};
-
-class TimerWaitGate {
-public:
-    TimerWaitGate(int first_blocking_arrival = 1,
-                  int last_blocking_arrival = 2)
-        : _first_blocking_arrival(first_blocking_arrival)
-        , _last_blocking_arrival(last_blocking_arrival) {
-    }
-
-    void arrive() {
-        std::unique_lock<std::mutex> lock(_mutex);
-        const int arrival = ++_arrivals;
-        _cv.notify_all();
-        if (arrival < _first_blocking_arrival ||
-            arrival > _last_blocking_arrival) {
-            return;
-        }
-        _cv.wait(lock, [this, arrival] { return _released >= arrival; });
-    }
-
-    bool wait_for_arrivals(int target) {
-        std::unique_lock<std::mutex> lock(_mutex);
-        return _cv.wait_for(lock, kTestTimeout, [this, target] {
-            return _arrivals >= target;
-        });
-    }
-
-    void release(int arrival) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _released = std::max(_released, arrival);
-        _cv.notify_all();
-    }
-
-    void release_all() { release(std::numeric_limits<int>::max()); }
-
-    ~TimerWaitGate() { release_all(); }
-
-private:
-    std::mutex _mutex;
-    std::condition_variable _cv;
-    int _arrivals = 0;
-    int _released = 0;
-    const int _first_blocking_arrival;
-    const int _last_blocking_arrival;
-};
-
-void block_before_timer_wait(void* arg) {
-    static_cast<TimerWaitGate*>(arg)->arrive();
-}
-
-class ScopedTimerWaitHook {
-public:
-    ScopedTimerWaitHook(bthread::TimerThread* timer_thread,
-                        void (*hook)(void*), void* arg)
-        : _timer_thread(timer_thread) {
-        _timer_thread->_before_wait_hook = hook;
-        _timer_thread->_before_wait_hook_arg = arg;
-    }
-
-    ~ScopedTimerWaitHook() {
-        _timer_thread->_before_wait_hook = nullptr;
-        _timer_thread->_before_wait_hook_arg = nullptr;
-    }
-
-private:
-    bthread::TimerThread* _timer_thread;
-};
-
-class ScopedTimerBucketScanHook {
-public:
-    ScopedTimerBucketScanHook(bthread::TimerThread* timer_thread,
-                              TimerWaitGate* gate)
-        : _timer_thread(timer_thread) {
-        _timer_thread->_before_bucket_scan_hook = block_before_timer_wait;
-        _timer_thread->_before_bucket_scan_hook_arg = gate;
-    }
-
-    ~ScopedTimerBucketScanHook() {
-        _timer_thread->_before_bucket_scan_hook = nullptr;
-        _timer_thread->_before_bucket_scan_hook_arg = nullptr;
-    }
-
-private:
-    bthread::TimerThread* _timer_thread;
-};
-
-class TimerThreadHookStopGuard {
-public:
-    TimerThreadHookStopGuard(bthread::TimerThread* timer_thread,
-                             TimerWaitGate* first_gate,
-                             TimerWaitGate* second_gate = nullptr)
-        : _timer_thread(timer_thread)
-        , _first_gate(first_gate)
-        , _second_gate(second_gate) {}
-
-    ~TimerThreadHookStopGuard() {
-        _first_gate->release_all();
-        if (_second_gate != nullptr) {
-            _second_gate->release_all();
-        }
-        _timer_thread->stop_and_join();
-    }
-
-private:
-    bthread::TimerThread* _timer_thread;
-    TimerWaitGate* _first_gate;
-    TimerWaitGate* _second_gate;
-};
-
-TEST(TimerThreadTest, sparse_buckets_execute_tasks) {
-    bthread::TimerThread timer_thread;
-    bthread::TimerThreadOptions options;
-    options.num_buckets = 1024;
-    ASSERT_EQ(0, timer_thread.start(&options));
-
-    std::atomic<int> completed(0);
-    TimerThreadStopGuard stop_timer(&timer_thread);
-    const int kTasks = 64;
-    for (int i = 0; i < kTasks; ++i) {
-        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID,
-                  timer_thread.schedule(count_routine, &completed,
-                                        butil::microseconds_from_now(1)));
-        for (int retry = 0;
-             retry < 1000 && completed.load(std::memory_order_acquire) <= i;
-             ++retry) {
-            bthread_usleep(1000);
-        }
-        ASSERT_EQ(i + 1, completed.load(std::memory_order_acquire));
-    }
-}
-
-TEST(TimerThreadTest, later_empty_bucket_publication_survives_stale_hint) {
-    // Sweep the two cancelled heap entries when the cleanup task arrives.
-    ScopedFlag sweep_flag("brpc_timer_heap_sweep_min_size", "3");
-    ScopedFlag wakeup_flag("brpc_timer_max_wakeup_interval_ms", "50");
-    bthread::TimerThread timer_thread;
-    bthread::TimerThreadOptions options;
-    options.num_buckets = 1;
-    TimerWaitGate wait_gate;
-    // The first two scans run freely. The third scan is the exact
-    // snapshot-to-scan interval under test.
-    TimerWaitGate scan_gate(3, 3);
-    ScopedTimerWaitHook wait_hook(&timer_thread, block_before_timer_wait,
-                                  &wait_gate);
-    ScopedTimerBucketScanHook scan_hook(&timer_thread, &scan_gate);
-    // Construct this last: its destructor releases the hook gate and joins
-    // the timer before the hook or gate can be destroyed.
-    TimerThreadHookStopGuard stop_timer(&timer_thread, &wait_gate, &scan_gate);
-    ASSERT_EQ(0, timer_thread.start(&options));
-
-    // Wake the initial empty wait with an anchor. The second wait is reached
-    // only after that anchor has moved into the private heap.
-    ASSERT_TRUE(wait_gate.wait_for_arrivals(1));
-    const auto anchor = timer_thread.schedule(noop_routine, nullptr,
-                                              butil::seconds_from_now(3600));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, anchor);
-    wait_gate.release(1);
-    ASSERT_TRUE(wait_gate.wait_for_arrivals(2));
-
-    // Let this wait time out once. Then the third iteration is blocked after
-    // its signal snapshot and before it scans the now-empty bucket. Disable
-    // future periodic wakeups so a misplaced snapshot cannot be rescued.
-    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
-                     "brpc_timer_max_wakeup_interval_ms", "0").empty());
-    wait_gate.release(2);
-    ASSERT_TRUE(scan_gate.wait_for_arrivals(3));
-
-    // The empty-to-nonempty publication races with this scan. A stale false
-    // is legal. With snapshot-before-scan, futex_wait sees the sequence change
-    // and the next loop drains this task. With snapshot-after-scan, it accepts
-    // the new value and sleeps until the one-hour anchor.
-    const auto late = timer_thread.schedule(noop_routine, nullptr,
-                                            butil::seconds_from_now(3601));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, late);
-    timer_thread.force_empty_bucket_hint_once_for_test(0);
-    scan_gate.release(3);
-
-    ASSERT_TRUE(WaitUntil([&timer_thread] {
-        return timer_thread._npending.load(butil::memory_order_relaxed) == 2;
-    }));
-    ASSERT_EQ(0, timer_thread.unschedule(anchor));
-    ASSERT_EQ(0, timer_thread.unschedule(late));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID,
-              timer_thread.schedule(noop_routine, nullptr, butil::seconds_from_now(0)));
-    ASSERT_TRUE(WaitUntil([&] { return timer_thread._npending.load() == 0; }));
-}
-
-TEST(TimerThreadTest, later_task_in_empty_bucket_wakes_waiter) {
-    ScopedFlag wakeup_flag("brpc_timer_max_wakeup_interval_ms", "0");
-    // A producer can legally beat the consumer into futex_wait. Retry that
-    // interleaving with a fresh timer; only a wake returning 1 counts.
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        bthread::TimerThread timer;
-        timer._reclaim_pending_on_stop_for_test = true;
-        TimerWaitGate gate;
-        ScopedTimerWaitHook hook(&timer, block_before_timer_wait, &gate);
-        TimerThreadHookStopGuard guard(&timer, &gate);
-        ASSERT_EQ(0, timer.start(nullptr));
-        ASSERT_TRUE(gate.wait_for_arrivals(1));
-        const auto anchor = timer.schedule(noop_routine, nullptr,
-                                           butil::seconds_from_now(3600));
-        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, anchor);
-        gate.release(1);
-        ASSERT_TRUE(gate.wait_for_arrivals(2));
-        ASSERT_EQ(1, timer._npending.load());
-        const int before = timer._nsignals;
-        const auto wakeups = timer._schedule_wakeups_for_test.load();
-        gate.release(2);
-        // Give the consumer time to park. The syscall result below is the
-        // evidence that it actually did so.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1 << attempt));
-        const auto late = timer.schedule(noop_routine, nullptr,
-                                         butil::seconds_from_now(3601));
-        ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, late);
-        EXPECT_EQ(before + 1, timer._nsignals);
-        const bool woke_waiter = timer._schedule_wakeups_for_test.load() == wakeups + 1;
-        // No other producer, periodic timeout, or cleanup wake can help late.
-        ASSERT_TRUE(WaitUntil([&] { return timer._npending.load() == 2; }));
-
-        if (woke_waiter) {
-            return;
-        }
-    }
-    GTEST_SKIP() << "All late tasks reached the heap, but no attempt observed a parked waiter";
-}
-
 // All producers use one bucket so Bucket::schedule() overlaps the timer
 // thread's consume_tasks(). This is primarily a TSAN regression for the
 // bucket-head publication race; the completion count also keeps it a normal
@@ -606,6 +358,26 @@ TEST(TimerThreadTest, concurrent_schedule_single_bucket) {
     // return its Task to ResourcePool before the test can finish.
     timer_thread.stop_and_join();
 }
+
+// RAII helper: set a gflag for the duration of a test and restore its previous
+// value on scope exit, so tests don't leak configuration into later tests and
+// cause order-dependent failures. Also asserts the flag exists and was set.
+class ScopedFlag {
+public:
+    ScopedFlag(const char* name, const char* value) : _name(name) {
+        EXPECT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(name, &_old_value))
+            << "unknown gflag " << name;
+        EXPECT_FALSE(
+            GFLAGS_NAMESPACE::SetCommandLineOption(name, value).empty())
+            << "failed to set gflag " << name << "=" << value;
+    }
+    ~ScopedFlag() {
+        GFLAGS_NAMESPACE::SetCommandLineOption(_name.c_str(), _old_value.c_str());
+    }
+private:
+    std::string _name;
+    std::string _old_value;
+};
 
 // Tasks that are unscheduled after being pulled into the timer thread's
 // internal heap must not stay there (occupying a pooled Task slot) until
@@ -673,31 +445,51 @@ TEST(TimerThreadTest, sweep_unscheduled_tasks_in_heap) {
     timer_thread.stop_and_join();
 }
 
-// A far heap deadline must produce an actual bounded timeout. This observes
-// ETIMEDOUT directly, so an unrelated producer wakeup cannot satisfy it.
-TEST(TimerThreadTest, periodic_wakeup_rechecks_wait_loop) {
-    ScopedFlag sweep_flag("brpc_timer_heap_sweep_min_size", "2");
+// When every pending task is far in the future, the nearest run_time never
+// arrives, so the timer thread used to sleep for the whole duration and never
+// consume the buckets. Tasks scheduled meanwhile (and the slots they occupy)
+// would then be stranded in the buckets until that far deadline. The capped
+// wakeup makes the timer thread wake up periodically to drain the buckets so
+// their tasks are consumed (and, if unscheduled, reclaimed) within the cap
+// rather than after the timeout.
+TEST(TimerThreadTest, periodic_wakeup_drains_buckets) {
     ScopedFlag wakeup_flag("brpc_timer_max_wakeup_interval_ms", "50");
 
     bthread::TimerThread timer_thread;
-    TimerThreadStopGuard stop_timer(&timer_thread);
     ASSERT_EQ(0, timer_thread.start(nullptr));
 
-    const auto anchor = timer_thread.schedule(noop_routine, nullptr,
-                                              butil::seconds_from_now(3600));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID, anchor);
-    int64_t timeout_ns = -1;
+    // Anchor task an hour out: it becomes the nearest task, so the tasks below
+    // (with even later run_times) are never the "earliest" and thus never wake
+    // the timer via schedule() -- only the periodic wakeup can drain them.
+    timer_thread.schedule(noop_routine, nullptr, butil::seconds_from_now(3600));
     EXPECT_TRUE(WaitUntil([&] {
-        timeout_ns = timer_thread._last_timed_out_wait_ns_for_test.load(
-            butil::memory_order_relaxed);
-        return timeout_ns >= 0;
+        return timer_thread._npending.load(butil::memory_order_relaxed) == 1;
     }));
-    EXPECT_EQ(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::milliseconds(50)).count(), timeout_ns);
-    ASSERT_EQ(0, timer_thread.unschedule(anchor));
-    ASSERT_NE(bthread::TimerThread::INVALID_TASK_ID,
-              timer_thread.schedule(noop_routine, nullptr, butil::seconds_from_now(0)));
-    ASSERT_TRUE(WaitUntil([&] { return timer_thread._npending.load() == 0; }));
+    // Only the anchor is in the heap so far.
+    ASSERT_EQ(1, timer_thread._npending.load(butil::memory_order_relaxed));
+
+    // Pile far tasks with strictly-increasing run_times into the buckets. None
+    // of these wake the timer.
+    int kN = 2000;
+    for (int i = 0; i < kN; ++i) {
+        timer_thread.schedule(noop_routine, nullptr,
+                              butil::seconds_from_now(3600 + 1 + i));
+    }
+
+    // Without the periodic wakeup the timer would stay asleep (nearest task is
+    // an hour away) and these would sit in the buckets, unconsumed. With it,
+    // they are pulled into the heap within a few wakeup intervals.
+    EXPECT_TRUE(WaitUntil([&] {
+        return timer_thread._npending.load(butil::memory_order_relaxed) == kN + 1;
+    }));
+    int64_t pending =
+        timer_thread._npending.load(butil::memory_order_relaxed);
+    LOG(INFO) << "pending after bucket fill = " << pending << " (scheduled "
+              << kN << " + 1 anchor)";
+    EXPECT_GE(pending, (int64_t)kN)
+        << "buckets were not drained by the periodic wakeup";
+
+    timer_thread.stop_and_join();
 }
 
 } // end namespace

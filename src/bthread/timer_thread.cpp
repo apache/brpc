@@ -18,8 +18,6 @@
 // bthread - An M:N threading library to make applications more concurrent.
 
 
-#include <cerrno>
-
 #include <gflags/gflags.h>
 #include "butil/scoped_lock.h"
 #include "butil/logging.h"
@@ -101,11 +99,7 @@ public:
     Bucket()
         : _nearest_run_time(std::numeric_limits<int64_t>::max())
         , _task_head(nullptr)
-        , _has_tasks(false)
-#if defined(UNIT_TEST)
-        , _force_empty_hint_once(false)
-#endif
-    {
+        , _has_tasks(false) {
     }
 
     ~Bucket() {}
@@ -113,7 +107,6 @@ public:
     struct ScheduleResult {
         TimerThread::TaskId task_id;
         bool earlier;
-        bool became_nonempty;
     };
     
     // Schedule a task into this bucket.
@@ -124,24 +117,12 @@ public:
     // Pull all scheduled tasks.
     // This function is called in timer thread.
     Task* consume_tasks();
-    Task* take_all_tasks();
-
-#if defined(UNIT_TEST)
-    void force_empty_hint_once_for_test() {
-        _force_empty_hint_once.store(true, butil::memory_order_relaxed);
-    }
-#endif
 
 private:
     FastPthreadMutex _mutex;
     int64_t _nearest_run_time;
     Task* _task_head;
     butil::atomic<bool> _has_tasks;
-#if defined(UNIT_TEST)
-    // Makes the next consume_tasks() take the sparse fast path. This models a
-    // legal stale empty-hint observation without exposing test state in builds.
-    butil::atomic<bool> _force_empty_hint_once;
-#endif
 };
 
 // Utilies for making and extracting TaskId.
@@ -177,17 +158,7 @@ TimerThread::TimerThread()
     , _nearest_run_time(std::numeric_limits<int64_t>::max())
     , _nsignals(0)
     , _npending(0)
-    , _thread(0)
-#if defined(UNIT_TEST)
-    , _before_bucket_scan_hook(nullptr)
-    , _before_bucket_scan_hook_arg(nullptr)
-    , _before_wait_hook(nullptr)
-    , _before_wait_hook_arg(nullptr)
-    , _reclaim_pending_on_stop_for_test(false)
-    , _schedule_wakeups_for_test(0)
-    , _last_timed_out_wait_ns_for_test(-1)
-#endif
-{
+    , _thread(0) {
 }
 
 TimerThread::~TimerThread() {
@@ -221,18 +192,9 @@ int TimerThread::start(const TimerThreadOptions* options_in) {
 }
 
 TimerThread::Task* TimerThread::Bucket::consume_tasks() {
-#if defined(UNIT_TEST)
-    if (_force_empty_hint_once.exchange(false, butil::memory_order_relaxed)) {
-        return nullptr;
-    }
-#endif
     if (!_has_tasks.load(butil::memory_order_acquire)) {
         return nullptr;
     }
-    return take_all_tasks();
-}
-
-TimerThread::Task* TimerThread::Bucket::take_all_tasks() {
     BAIDU_SCOPED_LOCK(_mutex);
     if (_task_head) {
         Task* head = _task_head;
@@ -244,19 +206,13 @@ TimerThread::Task* TimerThread::Bucket::take_all_tasks() {
     return nullptr;
 }
 
-#if defined(UNIT_TEST)
-void TimerThread::force_empty_bucket_hint_once_for_test(size_t bucket) {
-    _buckets[bucket].force_empty_hint_once_for_test();
-}
-#endif
-
 TimerThread::Bucket::ScheduleResult
 TimerThread::Bucket::schedule(void (*fn)(void*), void* arg,
                               const timespec& abstime) {
     butil::ResourceId<Task> slot_id;
     Task* task = butil::get_resource<Task>(&slot_id);
     if (task == nullptr) {
-        ScheduleResult result = { INVALID_TASK_ID, false, false };
+        ScheduleResult result = { INVALID_TASK_ID, false };
         return result;
     }
     task->next = nullptr;
@@ -271,10 +227,8 @@ TimerThread::Bucket::schedule(void (*fn)(void*), void* arg,
     const TaskId id = make_task_id(slot_id, version);
     task->task_id = id;
     bool earlier = false;
-    bool became_nonempty = false;
     {
         BAIDU_SCOPED_LOCK(_mutex);
-        became_nonempty = (_task_head == nullptr);
         task->next = _task_head;
         _task_head = task;
         _has_tasks.store(true, butil::memory_order_release);
@@ -283,7 +237,7 @@ TimerThread::Bucket::schedule(void (*fn)(void*), void* arg,
             earlier = true;
         }
     }
-    ScheduleResult result = { id, earlier, became_nonempty };
+    ScheduleResult result = { id, earlier };
     return result;
 }
 
@@ -297,32 +251,19 @@ TimerThread::TaskId TimerThread::schedule(
     const Bucket::ScheduleResult result = 
         _buckets[butil::fmix64(pthread_numeric_id()) % _options.num_buckets]
         .schedule(fn, arg, abstime);
-    if (result.earlier || result.became_nonempty) {
-        bool should_wake = result.became_nonempty;
+    if (result.earlier) {
+        bool earlier = false;
         const int64_t run_time = butil::timespec_to_microseconds(abstime);
         {
             BAIDU_SCOPED_LOCK(_mutex);
-            if (result.earlier && run_time < _nearest_run_time) {
+            if (run_time < _nearest_run_time) {
                 _nearest_run_time = run_time;
-                should_wake = true;
-            }
-            // An empty-to-nonempty transition is a publication event even
-            // when its task is later than the heap minimum. The timer
-            // snapshots this sequence before polling buckets, preventing a
-            // stale empty-hint read from being followed by an indefinite wait.
-            if (should_wake) {
                 ++_nsignals;
+                earlier = true;
             }
         }
-        if (should_wake) {
-            const int nwoken = futex_wake_private(&_nsignals, 1);
-#if defined(UNIT_TEST)
-            if (nwoken > 0) {
-                _schedule_wakeups_for_test.fetch_add(nwoken, butil::memory_order_relaxed);
-            }
-#else
-            (void)nwoken;
-#endif
+        if (earlier) {
+            futex_wake_private(&_nsignals, 1);
         }
     }
     return result.task_id;
@@ -435,14 +376,9 @@ void TimerThread::run() {
     }
     
     while (!_stop.load(butil::memory_order_relaxed)) {
-        // Clear _nearest_run_time and snapshot _nsignals before consuming
-        // tasks from buckets. A producer that publishes an empty bucket after
-        // this snapshot increments _nsignals, preventing the futex wait below
-        // from missing that publication. A producer that publishes before the
-        // snapshot is ordered before the bucket hint load by this mutex.
+        // Clear _nearest_run_time before consuming tasks from buckets.
         // This helps us to be aware of earliest task of the new tasks before we
         // would run the consumed tasks.
-        int expected_nsignals = 0;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             // This check of _stop ensures we won't miss the reset of _nearest_run_time
@@ -451,14 +387,7 @@ void TimerThread::run() {
                 break;
             }
             _nearest_run_time = std::numeric_limits<int64_t>::max();
-            expected_nsignals = _nsignals;
         }
-
-#if defined(UNIT_TEST)
-        if (_before_bucket_scan_hook != nullptr) {
-            _before_bucket_scan_hook(_before_bucket_scan_hook_arg);
-        }
-#endif
         
         // Pull tasks from buckets.
         for (size_t i = 0; i < _options.num_buckets; ++i) {
@@ -551,6 +480,7 @@ void TimerThread::run() {
         // _nearest_run_time to prevent us from waiting on a non-earliest
         // task. We also use the _nsignal to make sure that if new task 
         // is earlier than the realtime that we wait for, we'll wake up.
+        int expected_nsignals = 0;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             if (next_run_time > _nearest_run_time) {
@@ -559,6 +489,7 @@ void TimerThread::run() {
                 continue;
             } else {
                 _nearest_run_time = next_run_time;
+                expected_nsignals = _nsignals;
             }
         }
         timespec* ptimeout = nullptr;
@@ -580,42 +511,9 @@ void TimerThread::run() {
             ptimeout = &next_timeout;
         }
         busy_seconds += (now - last_sleep_time) / 1000000.0;
-#if defined(UNIT_TEST)
-        if (_before_wait_hook != nullptr) {
-            _before_wait_hook(_before_wait_hook_arg);
-        }
-#endif
-#if defined(UNIT_TEST)
-        const int wait_rc = futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
-        if (ptimeout != nullptr && wait_rc < 0 && errno == ETIMEDOUT) {
-            _last_timed_out_wait_ns_for_test.store(
-                butil::timespec_to_nanoseconds(*ptimeout), butil::memory_order_relaxed);
-        }
-#else
         futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
-#endif
         last_sleep_time = butil::gettimeofday_us();
     }
-#if defined(UNIT_TEST)
-    if (_reclaim_pending_on_stop_for_test) {
-        // The fixture has stopped publishing. Only this thread owns the heap
-        // and any tasks still linked in its buckets.
-        const auto reclaim = [this](Task* task) {
-            unschedule(task->task_id);
-            task->try_delete();
-        };
-        for (Task* task : tasks) {
-            reclaim(task);
-        }
-        for (size_t i = 0; i < _options.num_buckets; ++i) {
-            for (Task* task = _buckets[i].take_all_tasks(); task != nullptr;) {
-                Task* next = task->next;
-                reclaim(task);
-                task = next;
-            }
-        }
-    }
-#endif
     BT_VLOG << "Ended TimerThread=" << pthread_self();
 }
 
