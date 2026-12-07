@@ -1188,6 +1188,28 @@ private:
 using brpc::ubring::UBShmEndpointTest;
 using brpc::ubring::UBShmEndpointOneTrxTest;
 
+namespace brpc {
+extern SocketVarsCollector* g_vars;
+}
+
+TEST_F(UBShmEndpointTest, already_failed_socket_skips_window_wait) {
+    using namespace brpc::ubring;
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(_socket_id, &socket));
+    brpc::UBShmTransport transport;
+    transport.Init(socket.get(), brpc::SocketOptions());
+    BRPC_SCOPE_EXIT { transport.Release(); };
+    SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
+    ASSERT_EQ(0, transport.PrepareUpgradeResources(&local, "failed_writer"));
+    transport.ActivateUpgrade();
+
+    ASSERT_EQ(0, socket->SetFailed());
+    const int64_t waits = brpc::g_vars->nwaitepollout.get_value();
+    EXPECT_EQ(1, transport.WaitEpollOut(socket->_epollout_butex, false,
+                                        butil::milliseconds_from_now(0)));
+    EXPECT_EQ(waits, brpc::g_vars->nwaitepollout.get_value());
+}
+
 TEST(UBShmExitDeathTest, stops_pollers_before_static_storage_is_destroyed) {
     const std::string saved = GTEST_FLAG_GET(death_test_style);
     GTEST_FLAG_SET(death_test_style, "threadsafe");

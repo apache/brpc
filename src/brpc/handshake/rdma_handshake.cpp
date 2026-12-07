@@ -618,9 +618,8 @@ static StepResult RunRdmaFallbackServerHandshake(
 class RdmaServerHandshakeTransport : public HandshakeTransport {
 public:
     RdmaServerHandshakeTransport(
-        RdmaTransport* transport, Socket* socket, butil::IOBuf* source)
-        : _transport(transport), _socket(socket), _source(source),
-          _protocol(nullptr) {}
+        RdmaTransport* transport, Socket* socket)
+        : _transport(transport), _socket(socket), _protocol(nullptr) {}
 
     void OnProtocolSelected(HandshakeProtocol* protocol) override {
         _protocol = static_cast<rdma::RdmaHandshakeAdapter*>(protocol);
@@ -663,14 +662,9 @@ public:
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 
-    StepResult ValidateEstablished() override {
-        return _source->empty() ? STEP_OK : STEP_ERROR;
-    }
-
 private:
     RdmaTransport* _transport;
     Socket* _socket;
-    butil::IOBuf* _source;
     rdma::RdmaHandshakeAdapter* _protocol;
 };
 
@@ -686,7 +680,7 @@ StepResult RdmaServerHandshakeAdapter::RunRdmaServerHandshake(
     for (size_t i = 0; i < protocols.size(); ++i) {
         protocol_ptrs.push_back(protocols[i].get());
     }
-    RdmaServerHandshakeTransport participant(transport, socket, source);
+    RdmaServerHandshakeTransport participant(transport, socket);
     auto* session = GetSession(socket);
     return session->RunServer(
         session->socket_io(), protocol_ptrs, source, &participant, false);

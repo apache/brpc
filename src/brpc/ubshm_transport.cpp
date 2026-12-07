@@ -121,36 +121,29 @@ ssize_t UBShmTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
     return _ub_ep->CutFromIOBufList(buf, ndata);
 }
 
-int UBShmTransport::WaitEpollOut(butil::atomic<int> *_epollout_butex,
-                                    bool pollin, const timespec duetime) {
-    if (_ub_state == UB_ON) {
-        const int expected_val = _epollout_butex->load(butil::memory_order_acquire);
-        CHECK(_ub_ep != nullptr);
-        if (!_ub_ep->IsWritable()) {
-            g_vars->nwaitepollout << 1;
-            _ub_ep->PollerRegisterEpollOut(pollin);
-            const int wait_rc =
-                bthread::butex_wait(_epollout_butex, expected_val, &duetime);
-            if (wait_rc < 0) {
-                if (errno != EAGAIN && errno != ETIMEDOUT) {
-                    const int saved_errno = errno;
-                    PLOG(WARNING) << "Fail to wait ub window of " << _socket;
-                    _socket->SetFailed(saved_errno, "Fail to wait ub window of %s: %s",
-                                       _socket->description().c_str(),
-                                       berror(saved_errno));
-                }
-                if (_socket->Failed()) {
-                    // NOTE:
-                    // Different from TCP, we cannot find the UB channel
-                    // failed by writing to it. Thus we must check if it
-                    // is already failed here.
-                    return 1;
-                }
-            }
-            _ub_ep->PollerUnRegisterEpollOut(pollin);
+int UBShmTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
+                                bool pollin, const timespec duetime) {
+    if (_ub_state != UB_ON) {
+        return 0;
+    }
+    const int expected_val = epollout_butex->load(butil::memory_order_acquire);
+    if (_socket->Failed()) {
+        return 1;
+    }
+    CHECK(_ub_ep != nullptr);
+    if (!_ub_ep->IsWritable()) {
+        g_vars->nwaitepollout << 1;
+        _ub_ep->PollerRegisterEpollOut(pollin);
+        const int wait_rc =
+            bthread::butex_wait(epollout_butex, expected_val, &duetime);
+        const int saved_errno = errno;
+        _ub_ep->PollerUnRegisterEpollOut(pollin);
+        if (wait_rc < 0 && saved_errno != EAGAIN && saved_errno != ETIMEDOUT) {
+            _socket->SetFailed(saved_errno, "Fail to wait ub window of %s: %s",
+                               _socket->description().c_str(), berror(saved_errno));
         }
     }
-    return 0;
+    return _socket->Failed() ? 1 : 0;
 }
 
 void UBShmTransport::ProcessEvent(bthread_attr_t attr) {

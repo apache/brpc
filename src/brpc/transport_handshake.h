@@ -123,7 +123,6 @@ public:
     virtual void OnEstablished() = 0;
     virtual void OnFallback() = 0;
     virtual void OnFailed() = 0;
-    virtual StepResult ValidateEstablished() { return STEP_OK; }
 };
 
 // Participant for a server that recognizes an upgrade protocol only to

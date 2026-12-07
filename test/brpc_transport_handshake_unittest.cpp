@@ -447,7 +447,7 @@ class TestHandshakeTransport : public HandshakeTransport {
 public:
     explicit TestHandshakeTransport(std::string* calls = nullptr)
         : prepare_result(STEP_OK), negotiate_result(STEP_OK),
-          validate_result(STEP_OK), tcp_active(false),
+          tcp_active(false),
           high_speed_active(false), failed(false), _calls(calls) {}
 
     StepResult PrepareResources() override {
@@ -464,14 +464,9 @@ public:
     }
     void OnFallback() override { tcp_active = true; }
     void OnFailed() override { failed = true; }
-    StepResult ValidateEstablished() override {
-        Append("validate ");
-        return validate_result;
-    }
 
     StepResult prepare_result;
     StepResult negotiate_result;
-    StepResult validate_result;
     bool tcp_active;
     bool high_speed_active;
     bool failed;
@@ -485,25 +480,16 @@ private:
     std::string* _calls;
 };
 
-class TestServerHandshakeTransport : public TestHandshakeTransport {
-public:
-    butil::IOBuf* source = nullptr;
-    StepResult ValidateEstablished() override {
-        return source->empty() ? STEP_OK : STEP_ERROR;
-    }
-};
-
 class TestServerHandshakeAdapter : public HandshakeAdapter {
 public:
     MemoryHandshakeIO io;
     mutable HandshakeSession session;
     TestHandshakeProtocol protocol;
-    TestServerHandshakeTransport transport;
+    TestHandshakeTransport transport;
 
 protected:
     StepResult RunServerStep(butil::IOBuf* source, Socket*) override {
         std::vector<HandshakeProtocol*> protocols(1, &protocol);
-        transport.source = source;
         return session.RunServer(io, protocols, source, &transport, false);
     }
     HandshakeSession* GetSession(Socket*) const override {
@@ -1183,7 +1169,7 @@ TEST_F(HandshakeSessionTest, server_resumes_at_buffered_ack) {
     source.append("1", 1);
     ASSERT_EQ(STEP_OK,
               session.RunServer(io, protocols, &source, &transport, false));
-    ASSERT_EQ("parse prepare negotiate build parse_ack validate activate",
+    ASSERT_EQ("parse prepare negotiate build parse_ack activate",
               calls);
     ASSERT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
 }

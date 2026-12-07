@@ -1192,7 +1192,7 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
             poller->init_fn();
         }
 
-        while (running->load(std::memory_order_relaxed)) {
+        while (running->load(butil::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == CqSidOp::ADD) {
                     cq_sids.emplace(op.sid);

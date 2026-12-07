@@ -467,9 +467,8 @@ class UBShmServerHandshakeTransport : public HandshakeTransport {
 public:
     UBShmServerHandshakeTransport(
         UBShmTransport* transport, ubring::UBShmHandshakeAdapter* protocol,
-        Socket* socket, butil::IOBuf* source)
-        : _transport(transport), _protocol(protocol), _socket(socket),
-          _source(source) {}
+        Socket* socket)
+        : _transport(transport), _protocol(protocol), _socket(socket) {}
 
     void OnProtocolSelected(HandshakeProtocol*) override {
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
@@ -528,15 +527,10 @@ public:
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 
-    StepResult ValidateEstablished() override {
-        return _source->empty() ? STEP_OK : STEP_ERROR;
-    }
-
 private:
     UBShmTransport* _transport;
     ubring::UBShmHandshakeAdapter* _protocol;
     Socket* _socket;
-    butil::IOBuf* _source;
 };
 
 StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
@@ -551,7 +545,7 @@ StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
     wire.ConfigureServerReply(local_shm_len);
     std::vector<HandshakeProtocol*> protocols(1, &wire);
     UBShmServerHandshakeTransport participant(
-        transport, &wire, socket, source);
+        transport, &wire, socket);
     auto* session = GetSession(socket);
     const StepResult result = session->RunServer(
         session->socket_io(), protocols, source, &participant, false);

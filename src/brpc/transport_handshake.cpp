@@ -437,11 +437,9 @@ StepResult HandshakeSession::RunServer(
     if (!peer_enabled) {
         return FinishWithFallback(this, transport);
     }
-    if (!_local_enabled) {
+    // After a positive ACK, the TCP stream carries no application bytes.
+    if (!_local_enabled || (input != nullptr && !input->empty())) {
         errno = EPROTO;
-        return FinishWithFailure(this, transport);
-    }
-    if (transport->ValidateEstablished() != STEP_OK) {
         return FinishWithFailure(this, transport);
     }
 

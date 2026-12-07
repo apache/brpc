@@ -29,6 +29,7 @@
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/memory/scope_guard.h"
+#include "butil/memory/singleton_on_pthread_once.h"
 #include "butil/scoped_lock.h"
 #include "butil/time.h"
 #include "brpc/ubshm/common/thread_lock.h"
@@ -192,12 +193,23 @@ static bool TryUbsCleanup(ShmListNode* task) {
 
 namespace {
 
+struct UbsNameLockRegistry {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<std::mutex>> locks;
+};
+
+// The SDK retry thread may still run during static destruction.
+UbsNameLockRegistry& NameLockRegistry() {
+    return *butil::get_leaky_singleton<UbsNameLockRegistry>();
+}
+
 class UbsNameLock {
 public:
     explicit UbsNameLock(const char* name) : _name(name) {
         {
-            std::lock_guard<std::mutex> lock(_registry_mutex);
-            auto& entry = _locks[_name];
+            auto& registry = NameLockRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            auto& entry = registry.locks[_name];
             if (!entry) {
                 entry = std::make_shared<std::mutex>();
             }
@@ -208,9 +220,10 @@ public:
 
     ~UbsNameLock() {
         _mutex->unlock();
-        std::lock_guard<std::mutex> lock(_registry_mutex);
+        auto& registry = NameLockRegistry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
         if (_mutex.use_count() == 2) {
-            _locks.erase(_name);
+            registry.locks.erase(_name);
         }
         _mutex.reset();
     }
@@ -218,14 +231,9 @@ public:
 private:
     const std::string _name;
     std::shared_ptr<std::mutex> _mutex;
-    static std::mutex _registry_mutex;
-    static std::unordered_map<std::string, std::shared_ptr<std::mutex>> _locks;
 
     DISALLOW_COPY_AND_ASSIGN(UbsNameLock);
 };
-
-std::mutex UbsNameLock::_registry_mutex;
-std::unordered_map<std::string, std::shared_ptr<std::mutex>> UbsNameLock::_locks;
 
 }  // namespace
 
