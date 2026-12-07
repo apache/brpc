@@ -210,6 +210,9 @@ TEST(NamingServiceTest, domain_with_ipv6_address) {
     ASSERT_EQ(-1, dns.GetServers("[::1]:99999999999999999999999999", &servers));
     ASSERT_EQ(-1, dns.GetServers("[::1", &servers));
     ASSERT_EQ(-1, dns.GetServers("[::1]:", &servers));
+    ASSERT_EQ(-1, dns.GetServers("[::1]: 1234", &servers));
+    ASSERT_EQ(-1, dns.GetServers("[::1]:\t1234", &servers));
+    ASSERT_EQ(-1, dns.GetServers("[::1]:+1234", &servers));
     ASSERT_EQ(-1, dns.GetServers("[::1]1234", &servers));
     ASSERT_EQ(-1, dns.GetServers("[::1]:99999", &servers));
     ASSERT_EQ(-1, dns.GetServers("[not-an-ip]:1234", &servers));
@@ -227,6 +230,7 @@ TEST(NamingServiceTest, invalid_port) {
     ASSERT_EQ(-1, dns.GetServers("baidu.com:", &servers));
     ASSERT_EQ(-1, dns.GetServers("baidu.com:123a", &servers));
     ASSERT_EQ(-1, dns.GetServers("baidu.com:99999", &servers));
+    ASSERT_EQ(-1, dns.GetServers("127.0.0.1: 1234", &servers));
 }
 
 TEST(NamingServiceTest, wrong_name) {

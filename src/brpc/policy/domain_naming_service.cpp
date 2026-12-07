@@ -73,12 +73,13 @@ int DomainNamingService::GetServers(const char* dns_name,
     int port = _default_port;
     if (dns_name[i] == ':') {
         ++i;
-        char* end = nullptr;
-        const long parsed_port = strtol(dns_name + i, &end, 10);
-        if (end == dns_name + i) {
+        // strtol() accepts leading spaces and signs, ParseURL() does not.
+        if (dns_name[i] < '0' || dns_name[i] > '9') {
             LOG(ERROR) << "No port after colon in `" << dns_name << '\'';
             return -1;
         }
+        char* end = nullptr;
+        const long parsed_port = strtol(dns_name + i, &end, 10);
         if (parsed_port < 0 || parsed_port > 65535) {
             LOG(ERROR) << "Invalid port=" << parsed_port << " in `" << dns_name << '\'';
             return -1;

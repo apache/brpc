@@ -479,6 +479,17 @@ TEST_F(SSLTest, h2_with_https_url) {
     ASSERT_EQ(0, server.Join());
 }
 
+TEST_F(SSLTest, https_url_with_invalid_host) {
+    for (brpc::ProtocolType protocol : {brpc::PROTOCOL_HTTP, brpc::PROTOCOL_H2}) {
+        brpc::Channel channel;
+        // succeed_without_server is on by default, so it's the URL that fails
+        // the initialization rather than the lack of servers.
+        brpc::ChannelOptions options;
+        options.protocol = protocol;
+        EXPECT_EQ(-1, channel.Init("https://[::1]: 8613", "rr", &options));
+    }
+}
+
 TEST_F(SSLTest, expected_peer_name_requires_peer_verification) {
     brpc::ChannelSSLOptions options;
     options.verify.expected_peer_name = "localhost";

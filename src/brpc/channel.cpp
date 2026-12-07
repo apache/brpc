@@ -453,12 +453,17 @@ int Channel::Init(const char* ns_url,
         return -1;
     }
     int raw_port = -1;
-    ParseURL(ns_url, &_scheme, &_service_name, &raw_port);
+    const int parse_rc = ParseURL(ns_url, &_scheme, &_service_name, &raw_port);
     const std::string host = _service_name;
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
     if (IsHttps(_options, _scheme)) {
+        if (parse_rc != 0) {
+            // Without the host, the server's identity can't be verified.
+            LOG(ERROR) << "Fail to parse host of `" << ns_url << '\'';
+            return -1;
+        }
         SetHttpsPeerName(host, &_options);
     }
     butil::EndPoint client_endpoint;
