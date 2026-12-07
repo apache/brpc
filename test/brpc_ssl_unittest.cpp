@@ -19,6 +19,8 @@
 
 // Date: Sun Jul 13 15:04:18 CST 2014
 
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -373,12 +375,16 @@ static void CreateIPv6Certificate(butil::TempFile* cert_file) {
         PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
     ASSERT_TRUE(cert);
     ASSERT_TRUE(key);
-    const int san_index = X509_get_ext_by_NID(cert.get(), NID_subject_alt_name, -1);
-    ASSERT_GE(san_index, 0);
-    X509_EXTENSION_free(X509_delete_ext(cert.get(), san_index));
+    // Besides the SAN, remove the key usage: it lacks keyCertSign, which
+    // BoringSSL requires of a self-signed certificate.
+    for (int nid : {NID_subject_alt_name, NID_key_usage}) {
+        const int index = X509_get_ext_by_NID(cert.get(), nid, -1);
+        ASSERT_GE(index, 0);
+        X509_EXTENSION_free(X509_delete_ext(cert.get(), index));
+    }
     char ip_san[] = "IP:::1";
     std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
-        X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, ip_san),
+        X509V3_EXT_nconf_nid(nullptr, nullptr, NID_subject_alt_name, ip_san),
         X509_EXTENSION_free);
     ASSERT_TRUE(san);
     ASSERT_EQ(1, X509_add_ext(cert.get(), san.get(), -1));
@@ -393,9 +399,26 @@ static void CreateIPv6Certificate(butil::TempFile* cert_file) {
     ASSERT_EQ(0, cert_file->save_bin(data, static_cast<size_t>(size)));
 }
 
+// Returns false only if IPv6 or its loopback address is unavailable. Other
+// errors are left to the server to report.
+static bool HasIPv6Loopback() {
+    butil::fd_guard fd(socket(AF_INET6, SOCK_STREAM, 0));
+    if (fd < 0) {
+        return errno != EAFNOSUPPORT;
+    }
+    struct sockaddr_in6 addr = {};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    return bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 ||
+           errno != EADDRNOTAVAIL;
+}
+
 TEST_F(SSLTest, verify_ipv6_peer_name_with_load_balancer) {
     if (!brpc::SupportsPeerNameVerification()) {
         return;
+    }
+    if (!HasIPv6Loopback()) {
+        GTEST_SKIP() << "IPv6 loopback is unavailable";
     }
     butil::TempFile cert_file;
     ASSERT_NO_FATAL_FAILURE(CreateIPv6Certificate(&cert_file));
