@@ -228,10 +228,11 @@ review-service timeout detection, approval and merging stay with reviewers and
 maintainers, not this Action. There is no per-PR AI triage command or LLM scan.
 
 Runner admission filters ignore upstream push workflows, ordinary issue comments
-and comments outside an author's awaiting-author handoff before starting the
-collector. Thread-reply signals likewise require an author response while
-awaiting author. These payload checks only reduce scheduling; the trusted script
-still re-reads current API facts before deciding or writing a state.
+and non-author PR conversation comments before starting the collector.
+Thread-reply signals likewise require an author response. Author comments are
+admitted regardless of payload status labels, so replies that race an automatic
+awaiting-author handoff are not suppressed. The trusted script still re-reads
+current API facts before deciding or writing a state.
 
 Event-driven handoffs remain enabled and share runner capacity with build CI.
 Before restoring periodic reconciliation, measure actual job runtime and queue

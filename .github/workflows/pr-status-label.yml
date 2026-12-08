@@ -44,14 +44,14 @@ permissions: {}
 jobs:
   collect:
     # Reject no-op events before allocating a runner. The script still verifies
-    # current API facts; event payload labels are only a scheduling hint.
+    # current API facts; payload labels must not suppress author replies that
+    # race an awaiting-author handoff.
     if: >-
       ${{
         (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') &&
         (github.event_name != 'issue_comment' ||
           (github.event.issue.pull_request &&
-           github.event.comment.user.login == github.event.issue.user.login &&
-           contains(github.event.issue.labels.*.name, 'status/awaiting-author'))) &&
+           github.event.comment.user.login == github.event.issue.user.login)) &&
         (github.event_name != 'workflow_run' ||
           (contains(fromJSON('["pull_request","pull_request_review","pull_request_review_comment"]'), github.event.workflow_run.event) &&
            !(github.event.workflow_run.conclusion == 'skipped' &&
