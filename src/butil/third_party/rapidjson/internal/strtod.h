@@ -15,6 +15,8 @@
 #ifndef RAPIDJSON_STRTOD_
 #define RAPIDJSON_STRTOD_
 
+#include <limits>
+
 #include "../rapidjson.h"
 #include "ieee754.h"
 #include "biginteger.h"
@@ -151,11 +153,18 @@ inline bool StrtodDiyFp(const char* decimals, size_t length, size_t decimalPosit
 
     const int dExp = (int)decimalPosition - (int)i + exp;
 
+    // The cached powers of ten cover decimal exponents in [-348, 340] only. The table
+    // lookup below is guarded by an assert, which is a no-op in release builds, so check
+    // the range here before indexing the table.
     if (dExp < -348) {
-        // Out of the range of the cached powers of ten. The value is smaller than
-        // 2^64 * 1e-349, i.e. far below the smallest positive double, so it rounds to
-        // zero. Return early to keep GetCachedPower10() in range.
+        // The value is smaller than 2^64 * 1e-349, i.e. far below the smallest positive
+        // double, so it rounds to zero.
         *result = 0.0;
+        return true;
+    }
+    if (dExp > 340) {
+        // The value is at least 10^340, i.e. above the largest double.
+        *result = std::numeric_limits<double>::infinity();
         return true;
     }
 

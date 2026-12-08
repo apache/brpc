@@ -532,6 +532,13 @@ TEST_F(ProtobufJsonTest, rapidjson_number_parsing_stays_in_bounds) {
     doc2.Parse<BUTIL_RAPIDJSON_NAMESPACE::kParseFullPrecisionFlag>(tiny.c_str());
     ASSERT_FALSE(doc2.HasParseError());
     ASSERT_EQ(0.0, doc2.GetDouble());
+
+    // And the same table must not be indexed for values above the largest double.
+    const std::string huge = "1" + std::string(40, '0') + "e308";
+    BUTIL_RAPIDJSON_NAMESPACE::Document doc3;
+    doc3.Parse<BUTIL_RAPIDJSON_NAMESPACE::kParseFullPrecisionFlag>(huge.c_str());
+    ASSERT_FALSE(doc3.HasParseError());
+    ASSERT_EQ(std::numeric_limits<double>::infinity(), doc3.GetDouble());
 }
 
 // A double whose decimal exponent overflows int must not make rapidjson index its

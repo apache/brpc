@@ -1058,8 +1058,11 @@ private:
                     // 64 bits: expFrac can be very negative for a long fraction.
                     int64_t maxExp = 308 - expFrac;
                     while (s.Peek() >= '0' && s.Peek() <= '9') {
-                        if (exp > 214748363)  // exp * 10 + 9 would overflow int
+                        // exp * 10 + digit must not overflow int.
+                        if (exp > 214748364 ||
+                            (exp == 214748364 && s.Peek() > '7')) {
                             RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
+                        }
                         exp = exp * 10 + (s.Take() - '0');
                         if (exp > maxExp)
                             RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
