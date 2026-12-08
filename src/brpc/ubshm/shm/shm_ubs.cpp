@@ -369,7 +369,15 @@ RETURN_CODE UbsShmFree(SHM *shm)
 }
 
 RETURN_CODE UbsShmLocalFree(SHM* shm) {
-    return ReleaseUbsShm(shm, true);
+    if (shm->name[0] == '\0' && shm->addr == nullptr) {
+        return UBRING_OK;
+    }
+    const RETURN_CODE rc = ReleaseUbsShm(shm, true);
+    if (rc == UBRING_OK) {
+        // Cleanup completed or the retry queue took ownership of the name.
+        shm->name[0] = '\0';
+    }
+    return rc;
 }
 
 RETURN_CODE UbsShmRemoteMallocWithOps(SHM *shm, const UbsShmMapOps *ops)

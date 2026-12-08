@@ -375,7 +375,11 @@ protected:
         // Acceptor removes the connection in BeforeRecycle; release our pin
         // before waiting for removal, and do not use the raw pointer afterwards.
         _wait_socket.reset();
-        return WaitUntil([this] { return GetSocketFromServer(0) == nullptr; });
+        std::vector<SocketId> sids;
+        return WaitUntil([&] {
+            _server._am->ListConnections(&sids, 1);
+            return sids.empty();
+        });
     }
 
     SocketUniquePtr _wait_socket;

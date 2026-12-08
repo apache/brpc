@@ -170,18 +170,18 @@ RETURN_CODE UBRing::UbrTrxClose() {
     auto* remote_tx = reinterpret_cast<UbrEventQMsg*>(
         trx->ubr_rx.remote_tx_event_q.addr);
     if (remote_tx != nullptr) {
-        remote_tx->flag = UBR_STATE_CLOSING;
+        remote_tx->StoreFlag(UBR_STATE_CLOSING);
     }
     auto* local_tx = reinterpret_cast<UbrEventQMsg*>(
         trx->ubr_tx.local_tx_event_q.addr);
-    if (local_tx->flag == UBR_STATE_CONNECTED) {
-        local_tx->flag = UBR_STATE_CLOSED;
+    if (local_tx->LoadFlag() == UBR_STATE_CONNECTED) {
+        local_tx->StoreFlag(UBR_STATE_CLOSED);
         trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
     }
     auto* remote_rx = reinterpret_cast<UbrEventQMsg*>(
         trx->ubr_tx.remote_rx_event_q.addr);
     if (remote_rx != nullptr) {
-        remote_rx->flag = UBR_STATE_CLOSED;
+        remote_rx->StoreFlag(UBR_STATE_CLOSED);
     }
 
     const uint32_t disconnect_timeout_s = FLAGS_ub_disconnect_timeout_s;
@@ -190,7 +190,7 @@ RETURN_CODE UBRing::UbrTrxClose() {
         trx->ubr_rx.local_rx_event_q.addr);
     bool timed_out = false;
     while (ATOMIC_LOAD(trx->close_state) == UBR_CLOSE_FIRST &&
-           local_rx != nullptr && local_rx->flag != UBR_STATE_CLOSED) {
+           local_rx != nullptr && local_rx->LoadFlag() != UBR_STATE_CLOSED) {
         if (HasTimedOut(start_time, disconnect_timeout_s) != UBRING_OK) {
             timed_out = true;
             break;
@@ -260,13 +260,14 @@ void* UBRing::UbrTrxCloseCallback(void* args) {
 
     auto* local_rx_event_q = (UbrEventQMsg *)trx->ubr_rx.local_rx_event_q.addr;
     auto* local_tx_event_q = (UbrEventQMsg *)trx->ubr_tx.local_tx_event_q.addr;
-    if (local_rx_event_q->flag != UBR_STATE_CLOSED || local_tx_event_q->flag == UBR_STATE_CLOSED) {
+    if (local_rx_event_q->LoadFlag() != UBR_STATE_CLOSED ||
+        local_tx_event_q->LoadFlag() == UBR_STATE_CLOSED) {
         return nullptr;
     }
     UbrEventQMsg* remote_rx_event_q =
         (UbrEventQMsg*)trx->ubr_tx.remote_rx_event_q.addr;
     if (remote_rx_event_q != nullptr) {
-        remote_rx_event_q->flag = UBR_STATE_CLOSED;
+        remote_rx_event_q->StoreFlag(UBR_STATE_CLOSED);
     }
     ClearTrxResource(trx, UBR_CALL_BACK_CLOSE);
     return nullptr;
@@ -396,6 +397,11 @@ void UBRing::FinishTrxCleanup(UbrTrx* trx) {
     }
 }
 
+static uint32_t AvailableSlots(uint32_t capacity, uint32_t write_pos,
+                               uint32_t tail) {
+    return write_pos > tail ? capacity - (write_pos - tail) : tail - write_pos;
+}
+
 int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
 {
     if (_trx == nullptr || _trx->data_format != UBR_DATA_FORMAT_LEGACY_64) {
@@ -414,9 +420,9 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
     auto *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     auto *data_msg = (UbrMsgFormat *)_trx->ubr_tx.remote_data_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
+    const uint32_t tail = data_status_msg->LoadTail();
+    const uint32_t remain_chunk_num = AvailableSlots(cap, write_pos, tail);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt(buf_len);
     if (need_msg_chunk_num >= cap) {
         LOG(ERROR) << "Ubr send failed, payload length=" << buf_len
@@ -439,11 +445,12 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
         msg->header[UBR_MSG_LEN_INDEX] = is_last_pkt ? (uint8_t)remain_buf_len : UBR_MSG_PAYLOAD_LEN;
         msg->header[UBR_MSG_CUR_INDEX] = 0;
         memcpy(msg->payload.inner, (const uint8_t *)buf + total_send_len, msg->header[UBR_MSG_LEN_INDEX]);
-        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
-        _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % cap;
+        Copy64Byte((int8_t *)&data_msg[write_pos], (int8_t *)msg);
+        write_pos = (write_pos + 1) % cap;
         total_send_len += msg->header[UBR_MSG_LEN_INDEX];
         remain_buf_len -= msg->header[UBR_MSG_LEN_INDEX];
     }
+    _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
     return (int)total_send_len;
 }
 
@@ -560,9 +567,10 @@ ssize_t UBRing::UbrIpcV2Writev(const struct iovec* iov, int iovcnt)
 
     UbrDataStatusQMsg* status = reinterpret_cast<UbrDataStatusQMsg*>(
         _trx->ubr_tx.local_data_status_q.addr);
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
     IpcV2TxView tx(
         reinterpret_cast<IpcV2Slot*>(_trx->ubr_tx.remote_data_q.addr),
-        &status->tail, _trx->ubr_tx.capacity, &_trx->ubr_tx.write_pos);
+        &status->tail, _trx->ubr_tx.capacity, &write_pos);
     size_t written = 0;
     const IpcV2RingResult result = tx.TryWritev(iov, iovcnt, written);
     if (result == IPC_V2_RING_RETRY) {
@@ -577,6 +585,7 @@ ssize_t UBRing::UbrIpcV2Writev(const struct iovec* iov, int iovcnt)
         return -1;
     }
     if (written != 0) {
+        _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
         ++_trx->ubr_tx.out_io_id;
         reinterpret_cast<UbrEventQMsg*>(
             _trx->ubr_tx.remote_rx_event_q.addr)->io_id =
@@ -661,6 +670,7 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
     size_t fulled = 0;
     uint8_t is_last_pkt = 0;
     uint8_t cur_pkt_len = 0;
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
     _trx->ubr_tx.out_io_id++;
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->io_id = _trx->ubr_tx.out_io_id;
     while (buf_len > 0) {
@@ -684,11 +694,12 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
             }
         }
 
-        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
-        _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % _trx->ubr_tx.capacity;
+        Copy64Byte((int8_t *)&data_msg[write_pos], (int8_t *)msg);
+        write_pos = (write_pos + 1) % _trx->ubr_tx.capacity;
         total_send_len += (ssize_t)cur_pkt_len;
         buf_len -= (int)cur_pkt_len;
     }
+    _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
     return total_send_len;
 }
 
@@ -800,6 +811,14 @@ RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
     return UBRING_OK;
 }
 
+static RETURN_CODE CheckWritableEdge(UbrTx& tx, uint32_t available,
+                                     uint32_t ep_event) {
+    const uint32_t previous =
+        tx.ep_last_cap.exchange(available, butil::memory_order_relaxed);
+    return available == 0 || ((ep_event & EPOLLET) && previous >= available)
+        ? MPA_MUXER_NOT_READY : UBRING_OK;
+}
+
 RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
 {
     ScopedIo io(_trx);
@@ -832,21 +851,11 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
     }
 
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
-    uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
-    if (remain_chunk_num == 0) {
-        _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-        return MPA_MUXER_NOT_READY;
-    }
-
-    if ((ep_event & EPOLLET) && (_trx->ubr_tx.ep_last_cap >= remain_chunk_num)) {
-        _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-        return MPA_MUXER_NOT_READY;
-    }
-    _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-    return UBRING_OK;
+    UbrTx& tx = _trx->ubr_tx;
+    const uint32_t write_pos = tx.write_pos.load(butil::memory_order_acquire);
+    const uint32_t tail = data_status_msg->LoadTail();
+    return CheckWritableEdge(tx, AvailableSlots(tx.capacity, write_pos, tail),
+                             ep_event);
 }
 
 RETURN_CODE UBRing::IsIpcV2Readable(uint32_t ep_event)
@@ -885,44 +894,31 @@ RETURN_CODE UBRing::IsIpcV2Readable(uint32_t ep_event)
 
 RETURN_CODE UBRing::IsIpcV2Writeable(uint32_t ep_event)
 {
-    if (_trx->ubr_tx.remote_data_q.addr == nullptr ||
-        _trx->ubr_tx.local_data_status_q.addr == nullptr ||
-        _trx->ubr_tx.capacity < 2 ||
-        _trx->ubr_tx.write_pos >= _trx->ubr_tx.capacity) {
+    UbrTx& tx = _trx->ubr_tx;
+    const uint32_t write_pos = tx.write_pos.load(butil::memory_order_acquire);
+    if (tx.remote_data_q.addr == nullptr ||
+        tx.local_data_status_q.addr == nullptr ||
+        tx.capacity < 2 || write_pos >= tx.capacity) {
         return UBRING_ERR;
     }
-    IpcV2Slot* slots = reinterpret_cast<IpcV2Slot*>(
-        _trx->ubr_tx.remote_data_q.addr);
+    const auto* slots = reinterpret_cast<const IpcV2Slot*>(tx.remote_data_q.addr);
     const uint32_t current_state = __atomic_load_n(
-        &slots[_trx->ubr_tx.write_pos].header.state, __ATOMIC_ACQUIRE);
+        &slots[write_pos].header.state, __ATOMIC_ACQUIRE);
     if (current_state != IPC_V2_SLOT_EMPTY &&
         current_state != IPC_V2_SLOT_READY) {
         return UBRING_ERR;
     }
-    UbrDataStatusQMsg* status = reinterpret_cast<UbrDataStatusQMsg*>(
-        _trx->ubr_tx.local_data_status_q.addr);
-    const uint32_t tail = __atomic_load_n(&status->tail, __ATOMIC_ACQUIRE);
-    if (tail >= _trx->ubr_tx.capacity) {
+    const auto* status =
+        reinterpret_cast<const UbrDataStatusQMsg*>(tx.local_data_status_q.addr);
+    const uint32_t tail = status->LoadTail();
+    if (tail >= tx.capacity) {
         return UBRING_ERR;
     }
-    const uint32_t capacity = _trx->ubr_tx.capacity;
-    const uint64_t available = _trx->ubr_tx.write_pos > tail
-        ? static_cast<uint64_t>(tail) + capacity - _trx->ubr_tx.write_pos
-        : tail - _trx->ubr_tx.write_pos;
-    const uint32_t remain_slots = static_cast<uint32_t>(available);
-    if (remain_slots == 0) {
-        _trx->ubr_tx.ep_last_cap = 0;
-        return MPA_MUXER_NOT_READY;
-    }
-    if (current_state != IPC_V2_SLOT_EMPTY) {
+    const uint32_t available = AvailableSlots(tx.capacity, write_pos, tail);
+    if (available != 0 && current_state != IPC_V2_SLOT_EMPTY) {
         return UBRING_ERR;
     }
-    if ((ep_event & EPOLLET) && _trx->ubr_tx.ep_last_cap >= remain_slots) {
-        _trx->ubr_tx.ep_last_cap = remain_slots;
-        return MPA_MUXER_NOT_READY;
-    }
-    _trx->ubr_tx.ep_last_cap = remain_slots;
-    return UBRING_OK;
+    return CheckWritableEdge(tx, available, ep_event);
 }
 
 RETURN_CODE UBRing::UbrSetTimeout(UbrTaskStep task_type, int timeout)
@@ -949,10 +945,12 @@ RETURN_CODE UBRing::UbrTrxFreeShm(UbrTrx *trx)
         if (state != UBR_SHM_NAME_RELEASING &&
             ATOMIC_COMPARE_EXCHANGE_STRONG(trx->local_name_state, state,
                                           UBR_SHM_NAME_RELEASING)) {
-            const RETURN_CODE rc = trx->local_shm.len == 0 ? UBRING_OK
+            // Device event lookup still reads the transaction's name.
+            SHM local_shm = trx->local_shm;
+            const RETURN_CODE rc = local_shm.len == 0 ? UBRING_OK
                 : state == UBR_SHM_NAME_RELEASED
-                    ? ShmRemoteFree(&trx->local_shm)
-                    : ShmLocalFree(&trx->local_shm);
+                    ? ShmRemoteFree(&local_shm) : ShmLocalFree(&local_shm);
+            trx->local_shm.addr = local_shm.addr;
             trx->local_shm_released = rc == UBRING_OK ||
                 rc == SHM_ERR_NOT_FOUND;
             ATOMIC_STORE(trx->local_name_state, trx->local_shm_released
@@ -1092,8 +1090,10 @@ RETURN_CODE UBRing::InitializeServerLegacyFormat()
     PrewriteUbrRx(&_trx->ubr_rx);
     PrewriteUbrTx(&_trx->ubr_tx);
 
-    ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->tail = remote_data_msg_cap - 1;
-    ((UbrDataStatusQMsg *)(_trx->ubr_rx.remote_data_status_q.addr))->tail = local_data_msg_cap - 1;
+    reinterpret_cast<UbrDataStatusQMsg*>(_trx->ubr_tx.local_data_status_q.addr)
+        ->StoreTail(remote_data_msg_cap - 1);
+    reinterpret_cast<UbrDataStatusQMsg*>(_trx->ubr_rx.remote_data_status_q.addr)
+        ->StoreTail(local_data_msg_cap - 1);
     return UBRING_OK;
 }
 
@@ -1134,8 +1134,10 @@ RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
     ((UbrDataStatusQMsg *)(_trx->ubr_rx.remote_data_status_q.addr))->timeout =
         FLAGS_ub_connect_timeout_s;
 
-    ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_tx.remote_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.local_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
     _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     _trx->data_format = format;
@@ -1179,8 +1181,8 @@ int UBRing::UbrPrepareIpcV2Format()
     }
 
     _trx->ubr_tx.capacity = tx_queue.capacity;
-    _trx->ubr_tx.write_pos = 0;
-    _trx->ubr_tx.ep_last_cap = 0;
+    _trx->ubr_tx.write_pos.store(0, butil::memory_order_relaxed);
+    _trx->ubr_tx.ep_last_cap.store(0, butil::memory_order_relaxed);
     _trx->ubr_rx.capacity = rx_queue.capacity;
     _trx->ubr_rx.read_pos = 0;
     _trx->ubr_rx.ep_eof_pos = 0;
@@ -1290,8 +1292,10 @@ RETURN_CODE UBRing::ActivateClientFormat()
     }
     // Only publish the connected states here. UbrMapRemoteShmAddTimer has
     // already started the timers; preserve that legacy ordering.
-    ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.remote_tx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.local_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
     _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     ATOMIC_STORE(_trx->initializing, false);
@@ -1437,9 +1441,9 @@ RETURN_CODE UBRing::WritevHasEnoughSpace(size_t buf_len)
 {
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
+    const uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
+    const uint32_t tail = data_status_msg->LoadTail();
+    const uint32_t remain_chunk_num = AvailableSlots(cap, write_pos, tail);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt((uint32_t)buf_len);
     if (need_msg_chunk_num >= cap) {
         LOG(ERROR) << "Ubr write failed, payload length=" << buf_len
@@ -1476,8 +1480,8 @@ RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
     }
 
     UbrEventQMsg* local_tx_event_q = (UbrEventQMsg *)trx->ubr_tx.local_tx_event_q.addr;
-    if (local_tx_event_q->flag == UBR_STATE_CONNECTED) {
-        local_tx_event_q->flag = UBR_STATE_CLOSING;
+    if (local_tx_event_q->LoadFlag() == UBR_STATE_CONNECTED) {
+        local_tx_event_q->StoreFlag(UBR_STATE_CLOSING);
     }
 
     DeleteTimerSafe(trx->close_timer);
@@ -1485,11 +1489,12 @@ RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
     trx->close_timer = {};
     trx->heartbeat_timer = {};
 
-    if (local_tx_event_q->flag == UBR_STATE_CLOSING) {
-        local_tx_event_q->flag = UBR_STATE_CLOSED;
+    if (local_tx_event_q->LoadFlag() == UBR_STATE_CLOSING) {
+        local_tx_event_q->StoreFlag(UBR_STATE_CLOSED);
     }
     if (trx->ubr_rx.local_rx_event_q.addr != nullptr) {
-        ((UbrEventQMsg*)trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CLOSED;
+        reinterpret_cast<UbrEventQMsg*>(trx->ubr_rx.local_rx_event_q.addr)
+            ->StoreFlag(UBR_STATE_CLOSED);
     }
     trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
     trx->ubr_rx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);

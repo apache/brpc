@@ -33,7 +33,7 @@ RDMA 和 UBSHM 各自声明 hello 帧规格及升级入口，由静态表统一�
 
 ## 协议兼容
 
-- RDMA 保持 v2/v3 wire format 和协议数值 ID `1`。公共握手使用枚举
+- RDMA 保持 v2/v3 wire format 和协议数值 ID `31`。公共握手使用枚举
   `PROTOCOL_RDMA_HANDSHAKE`，注册名称为 `rdma_handshake`。
 - UBSHM 使用 64 字节 v3 hello、4 字节网络序格式扩展和 4 字节 ACK。
   IPC 后端选择 `IPC_V2`，UBS 后端选择 `LEGACY_64`；格式相同则升级，否则

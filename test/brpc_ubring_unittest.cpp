@@ -415,7 +415,7 @@ TEST(IpcV2FormatPreparationTest, prepares_layout_without_activation) {
     ASSERT_EQ(0, ring.UbrPrepareIpcV2Format());
     EXPECT_EQ(UBR_DATA_FORMAT_IPC_V2, ring.data_format());
     EXPECT_EQ(3u, trx.ubr_tx.capacity);
-    EXPECT_EQ(0u, trx.ubr_tx.write_pos);
+    EXPECT_EQ(0u, trx.ubr_tx.write_pos.load());
     EXPECT_EQ(2u, trx.ubr_rx.capacity);
     EXPECT_EQ(0u, trx.ubr_rx.read_pos);
     EXPECT_EQ(0u, trx.ubr_rx.ipc_v2_read_offset);
@@ -523,6 +523,8 @@ TEST(IpcV2UbrDispatchTest, writev_readv_and_notifications) {
     using namespace brpc::ubring;
     IpcV2UbrTestContext context;
     ASSERT_TRUE(context.PrepareAndConnect());
+    EXPECT_EQ(UBRING_OK, context.ring.IsUbrTrxWriteable(EPOLLET));
+    EXPECT_EQ(MPA_MUXER_NOT_READY, context.ring.IsUbrTrxWriteable(EPOLLET));
     EXPECT_EQ(UBRING_OK, context.ring.IsUbrTrxWriteable(0));
 
     std::string source(IpcV2Slot::PAYLOAD_SIZE + 19, '\0');
@@ -537,6 +539,7 @@ TEST(IpcV2UbrDispatchTest, writev_readv_and_notifications) {
               context.ring.UbrTrxWritev(source_iov, 2));
     EXPECT_EQ(1u, context.trx.ubr_tx.out_io_id);
     EXPECT_EQ(1u, context.remote_rx_event.io_id);
+    EXPECT_EQ(MPA_MUXER_NOT_READY, context.ring.IsUbrTrxWriteable(EPOLLET));
 
     uint32_t peer_read_pos = 0;
     uint32_t peer_read_offset = 0;
@@ -552,6 +555,7 @@ TEST(IpcV2UbrDispatchTest, writev_readv_and_notifications) {
                                peer_batch_end));
     EXPECT_TRUE(peer_batch_end);
     EXPECT_EQ(source, peer_output);
+    EXPECT_EQ(UBRING_OK, context.ring.IsUbrTrxWriteable(EPOLLET));
 
     char empty_value = 0;
     struct iovec empty_destination = {&empty_value, 1};
@@ -1699,6 +1703,10 @@ TEST_F(UBShmEndpointTest, periodic_timer_rearm_failure_releases_descriptor) {
         bthread_usleep(1000);
     }
     EXPECT_EQ(active, GetActiveTimerNum());
+    const int rc = fcntl(timer.fd, F_GETFD);
+    const int saved_errno = errno;
+    EXPECT_EQ(-1, rc);
+    EXPECT_EQ(EBADF, saved_errno);
     DeleteTimerSafe(timer);
 }
 
@@ -3047,8 +3055,22 @@ TEST_F(UbsCleanupTest, allocation_waits_for_old_cleanup_before_reusing_a_name) {
     ASSERT_EQ(UBRING_OK, UbsShmLocalMalloc(&new_shm));
     EXPECT_EQ(2, state.generation);
     UbsShmCallback(list);
+    EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
     EXPECT_TRUE(state.shm_exists);
     EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&new_shm));
+}
+
+TEST_F(UbsCleanupTest, released_local_handle_cannot_free_reused_name) {
+    using namespace brpc::ubring;
+    state.unmap_error.store(0);
+    SHM old_shm = Mapping();
+    ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
+    SHM replacement = Mapping();
+    ASSERT_EQ(UBRING_OK, UbsShmLocalMalloc(&replacement));
+    EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
+    EXPECT_TRUE(state.shm_exists);
+    EXPECT_EQ(1, state.deallocates.load());
+    EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&replacement));
 }
 
 TEST_F(UbsCleanupTest, cleanup_of_one_name_does_not_block_another) {

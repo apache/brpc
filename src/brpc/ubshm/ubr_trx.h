@@ -92,11 +92,27 @@ typedef struct TagUbrDataStatusQMsg {
     uint32_t tail;
     uint32_t timeout;
     uint8_t heart_beat;
+
+    uint32_t LoadTail() const {
+        return __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+    }
+
+    void StoreTail(uint32_t pos) {
+        __atomic_store_n(&tail, pos, __ATOMIC_RELEASE);
+    }
 } UbrDataStatusQMsg;
 
 typedef struct TagUbrEventQMsg {
     uint64_t io_id;
     EventQState flag;
+
+    EventQState LoadFlag() const {
+        return __atomic_load_n(&flag, __ATOMIC_ACQUIRE);
+    }
+
+    void StoreFlag(EventQState state) {
+        __atomic_store_n(&flag, state, __ATOMIC_RELEASE);
+    }
 } UbrEventQMsg;
 
 typedef struct TagUbrAddrInfo {
@@ -110,11 +126,11 @@ typedef struct TagUbrTx {
     UbrAddrInfo local_data_status_q;
     UbrAddrInfo local_tx_event_q;
     uint64_t out_io_id;
-    uint32_t write_pos;
+    butil::atomic<uint32_t> write_pos{0};
     uint32_t capacity;
     UbrMsgFormat local_msg_space;
     uint32_t hb_retry_cnt;
-    uint32_t ep_last_cap;
+    butil::atomic<uint32_t> ep_last_cap{0};
     butil::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrTx;
 
