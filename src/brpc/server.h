@@ -73,6 +73,14 @@ struct SocketSSLContext;
 struct ServerOptions {
     ServerOptions();  // Constructed with default options.
 
+    // NOTE: an early rejection of Server::Start() (e.g. an invalid
+    // enabled_protocols) happens before the options are adopted, so it keeps
+    // the existing ownership of every field: the caller still owns what it
+    // owned before the call, and the Server keeps whatever it took over from
+    // a previous Start(). Fields documented as owned by Server are freed by
+    // the Server destructor once the options are adopted, even if Start()
+    // fails later, e.g. when the port cannot be bound.
+
     // connections without data transmission for so many seconds will be closed
     // Default: -1 (disabled)
     int idle_timeout_sec;
@@ -211,6 +219,8 @@ struct ServerOptions {
     // bthreads before server runs, mainly for initializing bthread locals.
     // You have to set both `bthread_init_fn' and `bthread_init_count' to
     // enable the feature.
+    // NOTE: enabled_protocols is validated before these callbacks run, so
+    // protocols they register via RegisterProtocol() are too late.
     bool (*bthread_init_fn)(void* args); // default: nullptr (do nothing)
     void* bthread_init_args;             // default: nullptr
     size_t bthread_init_count;           // default: 0
@@ -283,11 +293,17 @@ struct ServerOptions {
     RtmpService* rtmp_service;
 
     // Only enable these protocols, separated by spaces.
-    // All names inside must be valid, check protocols name in global.cpp
-    // http/h2 and rdma_handshake are served whatever this field says:
-    // the builtin services are only reachable over http/h2, and
-    // rdma_handshake is a transport level handshake dispatching no request.
-    // Naming them here is allowed and changes nothing.
+    // All names inside must be valid, check protocols name in global.cpp.
+    // Protocols must be registered (RegisterProtocol) before Start(); a
+    // protocol registered from bthread_init_fn is too late to be validated.
+    // When this field is non-empty, only the listed protocols are served.
+    // rdma_handshake is always served as it is a transport level handshake
+    // dispatching no request; naming it here is allowed and changes nothing.
+    // Builtin and restful services as well as http_master_service are served
+    // through http/h2, so if any of them is enabled, http or h2 must be listed
+    // as well, otherwise Server::Start() fails.
+    // The value is applied by the first Start() of a Server; restarting it
+    // with a different value fails, use a new Server instead.
     // Default: empty (all protocols)
     std::string enabled_protocols;
 
@@ -711,7 +727,13 @@ friend struct RevertServerStatus;
     // ensured to be called only once
     int InitializeOnce();
 
-    int InitALPNOptions(const ServerSSLOptions* options);
+    int InitALPNOptions(const ServerSSLOptions* options,
+                        const std::string& enabled_protocols);
+
+    // Fails if ServerOptions.enabled_protocols has unknown names, or excludes
+    // both http and h2 while features served through http/h2 (builtin
+    // services, restful services and http_master_service) are enabled.
+    int ValidateEnabledProtocols(const ServerOptions& options) const;
 
     // Create acceptor with handlers of protocols.
     Acceptor* BuildAcceptor();
@@ -829,6 +851,15 @@ friend struct RevertServerStatus;
     bool _failed_to_set_ignore_eovercrowded;
     Acceptor* _am;
     Acceptor* _internal_am;
+    // ServerOptions.enabled_protocols used to build `_am'. Acceptors cache
+    // their protocol handlers, so a different value cannot be applied by
+    // restarting this Server.
+    std::string _built_enabled_protocols;
+
+    // True while StartInternal() is running, so that services added during it
+    // (e.g. from bthread_init_fn) are still checked against the protocols to
+    // serve.
+    bool _in_start;
 
     // Declared whatever BRPC_WITH_FLATBUFFERS is, so the layout does not
     // depend on it. Always null when the option is OFF.
