@@ -403,3 +403,9 @@ if(BUILD_FUZZ_TESTS)
             INSTALL_RPATH "$ORIGIN/lib")
     endforeach()
 endif()
+
+# Scheduling-sensitive integration stress test: build/run explicitly, not via CTest.
+add_executable(brpc_server_stop_rst_stress EXCLUDE_FROM_ALL
+    brpc_server_stop_rst_stress.cpp)
+target_link_libraries(brpc_server_stop_rst_stress PRIVATE
+    brpc-shared-debug ${DYNAMIC_LIB})

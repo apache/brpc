@@ -117,6 +117,39 @@ protected:
     };
 };
 
+// Recycle during OnCreated must not make Create return a reused slot's ID.
+struct CreateRaceContext {
+    brpc::VRefId original = brpc::INVALID_VREF_ID;
+    brpc::VRefId replacement = brpc::INVALID_VREF_ID;
+    int nested_create_rc = -1;
+};
+
+class CreateRaceObject : public brpc::VersionedRefWithId<CreateRaceObject> {
+public:
+    explicit CreateRaceObject(Forbidden f) : VersionedRefWithId(f) {}
+
+    int OnCreated(CreateRaceContext* ctx) {
+        if (ctx != nullptr) {
+            ctx->original = id();
+            SetFailed();
+            ctx->nested_create_rc = Create(&ctx->replacement, nullptr);
+        }
+        return 0;
+    }
+
+    void BeforeRecycled() {}
+};
+
+TEST_F(SocketTest, create_keeps_reference_until_id_is_returned) {
+    CreateRaceContext ctx;
+    brpc::VRefId returned = brpc::INVALID_VREF_ID;
+    ASSERT_EQ(0, CreateRaceObject::Create(&returned, &ctx));
+    ASSERT_EQ(0, ctx.nested_create_rc);
+    EXPECT_EQ(ctx.original, returned);
+    EXPECT_NE(ctx.replacement, returned);
+    EXPECT_EQ(0, CreateRaceObject::SetFailedById(ctx.replacement));
+}
+
 brpc::Socket* global_sock = nullptr;
 
 class CheckRecycle : public brpc::SocketUser {
