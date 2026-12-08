@@ -180,7 +180,8 @@ private:
     static void* ProcessHandshakeAtServer(void* arg);
 
     // Publish per-connection resources once. DeallocateResources logically
-    // closes without detaching; destruction/quiescent Reset releases ownership.
+    // closes and detaches _connection so hardware resources reclaim once the
+    // last in-flight handle exits.
     int AllocateResources(UrmaConnectionRole role);
     void DeallocateResources();
 
@@ -231,14 +232,19 @@ private:
     butil::atomic<State> _state{UNINIT};
     int _handshake_version{0};  // 0 = unnegotiated; 2 = v2; 3 = v3
     butil::atomic<int64_t> _pending_received_bytes{0};
+    // Lock order: _dispatch_mutex -> _connection_mutex.
+    // _connection_mutex is a leaf lock protecting _connection,
+    // _published_connection, and _connection_closed; never hold it across
+    // ProcessNewMessage, Close, SetFailed, or provider calls.
     mutable butil::Mutex _dispatch_mutex;
+    mutable butil::Mutex _connection_mutex;
 
-    // Write once before release-publication; never detach on failure/fallback.
-    // Socket references pin this owner. Only destruction or quiescent Reset
-    // may release it.
+    // Owned connection handle. Published once per handshake and detached in
+    // DeallocateResources/Reset; Socket-pinned hot paths after URMA_ON use
+    // BorrowConnection while concurrent observers (e.g. DebugInfo) pin it.
     UrmaConnectionHandle _connection;
     std::atomic<UrmaConnection*> _published_connection{nullptr};
-    // Protected by _dispatch_mutex; prevents publication after logical close.
+    // Protected by _connection_mutex; prevents publication after logical close.
     bool _connection_closed{false};
     InputMessengerProcessor _input_processor;
 

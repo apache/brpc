@@ -81,10 +81,18 @@ std::map<urma_target_jetty_t *, int> target_jetty_map;
 std::atomic<uint32_t> next_jetty_id{1};
 // Deterministic teardown fault injection, exported only by the link-time mock.
 std::atomic<int> fail_jetty_delete{0};
+std::atomic<int> fail_jetty_delete_status{EBUSY};
+std::atomic<int> fail_jfc_delete_consumed{0};
+std::atomic<int> jfc_delete_calls{0};
+std::atomic<int> jfc_invalid_delete_calls{0};
 std::atomic<bool> fail_jetty_import{false};
 std::atomic<bool> pause_jetty_delete{false};
 std::atomic<bool> jetty_delete_entered{false};
+std::atomic<bool> pause_first_jetty_create{false};
+std::atomic<bool> hold_first_jetty_create{false};
+std::atomic<bool> jetty_create_paused{false};
 std::atomic<int> fail_send_after{-1};
+std::atomic<int> fail_send_eagain_after{-1};
 std::atomic<bool> pause_send{false};
 std::atomic<bool> send_entered{false};
 std::atomic<bool> pause_send_copy{false};
@@ -359,14 +367,37 @@ urma_jfc_t *urma_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg) {
     return jfc;
 }
 
+void brpc_urma_mock_fail_jfc_delete_consumed(int count) {
+    fail_jfc_delete_consumed.store(count);
+}
+void brpc_urma_mock_reset_jfc_delete_stats() {
+    jfc_delete_calls.store(0);
+    jfc_invalid_delete_calls.store(0);
+}
+int brpc_urma_mock_jfc_delete_calls() {
+    return jfc_delete_calls.load();
+}
+int brpc_urma_mock_jfc_invalid_delete_calls() {
+    return jfc_invalid_delete_calls.load();
+}
+
 urma_status_t urma_delete_jfc(urma_jfc_t *jfc) {
+    jfc_delete_calls.fetch_add(1);
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (!jfc || jfc_state_map.find(jfc) == jfc_state_map.end()) {
+        jfc_invalid_delete_calls.fetch_add(1);
         return URMA_EINVAL;
     }
     delete jfc_state_map[jfc];
     jfc_state_map.erase(jfc);
     delete jfc;
+    int consumed_failures = fail_jfc_delete_consumed.load();
+    while (consumed_failures > 0) {
+        if (fail_jfc_delete_consumed.compare_exchange_weak(
+                consumed_failures, consumed_failures - 1)) {
+            return URMA_FAIL;
+        }
+    }
     return URMA_SUCCESS;
 }
 
@@ -463,7 +494,27 @@ urma_status_t urma_get_async_event(urma_context_t *ctx,
 
 void urma_ack_async_event(urma_async_event_t *event) {}
 
+void brpc_urma_mock_pause_next_jetty_create(bool pause) {
+    if (pause) {
+        jetty_create_paused.store(false);
+        hold_first_jetty_create.store(true);
+        pause_first_jetty_create.store(true);
+    } else {
+        pause_first_jetty_create.store(false);
+        hold_first_jetty_create.store(false);
+    }
+}
+bool brpc_urma_mock_jetty_create_paused() {
+    return jetty_create_paused.load();
+}
+
 urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
+    if (pause_first_jetty_create.exchange(false)) {
+        jetty_create_paused.store(true);
+        while (hold_first_jetty_create.load()) {
+            usleep(1000);
+        }
+    }
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
         return nullptr;
@@ -481,6 +532,11 @@ urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
 }
 
 void brpc_urma_mock_fail_jetty_delete(int count) {
+    fail_jetty_delete_status.store(EBUSY);
+    fail_jetty_delete.store(count);
+}
+void brpc_urma_mock_fail_jetty_delete_status(int count, int status) {
+    fail_jetty_delete_status.store(status);
     fail_jetty_delete.store(count);
 }
 void brpc_urma_mock_pause_jetty_delete(bool pause) {
@@ -497,7 +553,7 @@ urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
     int failures = fail_jetty_delete.load();
     while (failures > 0) {
         if (fail_jetty_delete.compare_exchange_weak(failures, failures - 1)) {
-            return static_cast<urma_status_t>(EBUSY);
+            return static_cast<urma_status_t>(fail_jetty_delete_status.load());
         }
     }
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
@@ -575,6 +631,9 @@ urma_status_t urma_modify_jetty(urma_jetty_t *jetty, urma_jetty_attr_t *attr) {
 void brpc_urma_mock_fail_send_after(int successful_wrs) {
     fail_send_after.store(successful_wrs);
 }
+void brpc_urma_mock_fail_send_eagain_after(int successful_wrs) {
+    fail_send_eagain_after.store(successful_wrs);
+}
 void brpc_urma_mock_pause_send(bool pause) {
     if (pause) send_entered.store(false);
     pause_send.store(pause);
@@ -630,6 +689,19 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                         if (bad_wr) *bad_wr = current;
                         errno = EIO;
                         return URMA_EINVAL;
+                    }
+                    break;
+                }
+            }
+            int eagain_remaining = fail_send_eagain_after.load();
+            while (eagain_remaining >= 0) {
+                if (fail_send_eagain_after.compare_exchange_weak(
+                        eagain_remaining, eagain_remaining - 1)) {
+                    if (eagain_remaining == 0) {
+                        if (bad_wr) *bad_wr = current;
+                        // Intentionally leave errno untouched to mirror real
+                        // providers that return URMA_EAGAIN via rc only.
+                        return URMA_EAGAIN;
                     }
                     break;
                 }

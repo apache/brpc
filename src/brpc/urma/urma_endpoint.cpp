@@ -73,19 +73,22 @@ UrmaEndpoint::~UrmaEndpoint() {
 
 void UrmaEndpoint::Reset() {
     DeallocateResources();
-    // Destroy hardware/resources outside the parsing lock.
+    // Destroy any retired resources outside all endpoint locks.
     UrmaConnectionHandle retired_connection;
-    BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    // Socket::Revive waits for old Socket users before Transport::Reset.
-    // Never invoke Reset concurrently with a borrowed connection user.
-    _published_connection.store(nullptr, std::memory_order_release);
-    retired_connection.swap(_connection);
-    _connection_closed = false;
-    _state = UNINIT;
-    _handshake_version = 0;
-    _pending_received_bytes.store(0, butil::memory_order_relaxed);
-    _input_processor.Reset();
-    _read_butex->store(0, butil::memory_order_relaxed);
+    {
+        BAIDU_SCOPED_LOCK(_dispatch_mutex);
+        {
+            BAIDU_SCOPED_LOCK(_connection_mutex);
+            _published_connection.store(nullptr, std::memory_order_release);
+            retired_connection.swap(_connection);
+            _connection_closed = false;
+        }
+        _state = UNINIT;
+        _handshake_version = 0;
+        _pending_received_bytes.store(0, butil::memory_order_relaxed);
+        _input_processor.Reset();
+        _read_butex->store(0, butil::memory_order_relaxed);
+    }
 }
 
 // ============================================================================
@@ -298,31 +301,37 @@ int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
     if (provider->CreateConnection(options, &connection) != 0) {
         return -1;
     }
-    BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    if (_connection_closed) {
-        errno = ECANCELED;
-        return -1;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        if (_connection_closed) {
+            errno = ECANCELED;
+            return -1;
+        }
+        if (_connection) {
+            errno = EALREADY;
+            return -1;
+        }
+        _connection.swap(connection);
+        _published_connection.store(_connection.get(),
+                                    std::memory_order_release);
     }
-    if (_connection) {
-        errno = EALREADY;
-        return -1;
-    }
-    _connection.swap(connection);
-    _published_connection.store(_connection.get(), std::memory_order_release);
     return 0;
 }
 
 void UrmaEndpoint::DeallocateResources() {
-    UrmaConnection* connection;
+    UrmaConnectionHandle closing;
     {
-        BAIDU_SCOPED_LOCK(_dispatch_mutex);
+        BAIDU_SCOPED_LOCK(_connection_mutex);
         _connection_closed = true;
-        connection = BorrowConnection();
+        _published_connection.store(nullptr, std::memory_order_release);
+        closing.swap(_connection);
     }
-    // Logical close only. Keeping the binding lets Socket-pinned callbacks
-    // safely borrow it even when they race failure or TCP fallback.
-    if (connection) {
-        connection->Close();
+    // Close and drop the endpoint's ownership outside locks. Any in-flight
+    // callback or DebugInfo observer retains its own handle until it exits,
+    // allowing hardware resources and JFCE fds to reclaim immediately on TCP
+    // fallback or handshake failure.
+    if (closing) {
+        closing->Close();
     }
 }
 
@@ -376,9 +385,9 @@ int UrmaEndpoint::WaitWritable(butil::atomic<int>* butex, int expected,
 }
 
 UrmaConnectionHandle UrmaEndpoint::PinConnection() const {
-    // Synchronize copying _connection with Reset() under _dispatch_mutex.
-    // Normal RX/TX uses BorrowConnection to avoid touching the refcount.
-    BAIDU_SCOPED_LOCK(_dispatch_mutex);
+    // Synchronize copying _connection with DeallocateResources/Reset under
+    // the leaf _connection_mutex.
+    BAIDU_SCOPED_LOCK(_connection_mutex);
     return _connection;
 }
 
@@ -386,10 +395,16 @@ bool UrmaEndpoint::AppendReceivedBytes(SocketUniquePtr& socket,
                                        const UrmaConnection* expected_connection,
                                        butil::IOBuf data) {
     BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    const State state = _state.load(butil::memory_order_acquire);
-    if (!expected_connection || _connection_closed || state == FAILED ||
-        state == FALLBACK_TCP || socket->Failed() ||
-        expected_connection != BorrowConnection()) {
+    bool accept = false;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        const State state = _state.load(butil::memory_order_acquire);
+        accept = expected_connection != nullptr && !_connection_closed &&
+                 state != FAILED && state != FALLBACK_TCP &&
+                 !socket->Failed() &&
+                 expected_connection == _connection.get();
+    }
+    if (!accept) {
         return false;
     }
     const size_t bytes = data.size();
@@ -400,9 +415,17 @@ bool UrmaEndpoint::AppendReceivedBytes(SocketUniquePtr& socket,
 
 void UrmaEndpoint::ProcessReceivedBytes(SocketUniquePtr& socket,
                                         InputMessageClosure* last_msg) {
+    // Declare local_last_msg outside _dispatch_mutex so its destructor runs
+    // the trailing RPC message after releasing _dispatch_mutex.
+    InputMessageClosure local_last_msg;
     BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    if (_connection_closed ||
-        _state.load(butil::memory_order_acquire) != ESTABLISHED ||
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        if (_connection_closed) {
+            return;
+        }
+    }
+    if (_state.load(butil::memory_order_acquire) != ESTABLISHED ||
         socket->Failed()) {
         return;
     }
@@ -418,14 +441,9 @@ void UrmaEndpoint::ProcessReceivedBytes(SocketUniquePtr& socket,
     }
     const int64_t now = butil::cpuwide_time_us();
     const int64_t base_realtime = butil::gettimeofday_us() - now;
-    if (last_msg) {
-        _input_processor.ProcessNewMessage(
-            pending, false, now, base_realtime, *last_msg);
-    } else {
-        InputMessageClosure local_last_msg;
-        _input_processor.ProcessNewMessage(
-            pending, false, now, base_realtime, local_last_msg);
-    }
+    _input_processor.ProcessNewMessage(
+        pending, false, now, base_realtime,
+        last_msg ? *last_msg : local_last_msg);
 }
 
 bool UrmaEndpoint::OnReceivedBytes(SocketUniquePtr& socket,
@@ -460,12 +478,14 @@ void UrmaEndpoint::OnConnectionError(
     auto* ep = static_cast<UrmaTransport*>(socket->_transport.get())->_urma_ep;
     bool should_fail = false;
     if (ep && expected_connection) {
-        BAIDU_SCOPED_LOCK(ep->_dispatch_mutex);
+        // Lock only _connection_mutex (never _dispatch_mutex) so an error
+        // reported synchronously from an inline RPC handler cannot deadlock.
+        BAIDU_SCOPED_LOCK(ep->_connection_mutex);
         const State state = ep->_state.load(butil::memory_order_acquire);
         should_fail = !ep->_connection_closed &&
                       state != FALLBACK_TCP &&
                       state != FAILED &&
-                      expected_connection.get() == ep->BorrowConnection();
+                      expected_connection.get() == ep->_connection.get();
     }
     if (should_fail) {
         socket->SetFailed(error, "URMA connection failure");
@@ -807,7 +827,7 @@ void UrmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece) const {
     os << "state=" << GetStateStr()
        << " handshake_version=" << _handshake_version
        << " read_buf=" << _input_processor.read_buf().size();
-    auto* connection = BorrowConnection();
+    auto connection = PinConnection();
     if (connection) {
         connection->DebugInfo(os);
     }

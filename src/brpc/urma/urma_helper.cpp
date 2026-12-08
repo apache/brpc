@@ -313,17 +313,13 @@ void* PoolAllocate(size_t size) {
 }
 
 void PoolDeallocate(void* buf) {
-    if (BAIDU_UNLIKELY(g_skip_urma_init)) {
-        if (g_mem_dealloc_orig) {
-            g_mem_dealloc_orig(buf);
-        } else {
-            free(buf);
-        }
-        return;
-    }
+    // Always decide ownership by address range rather than g_skip_urma_init so
+    // any block allocated from the mmap-backed pool is returned to g_pool even
+    // if g_skip_urma_init is toggled afterward.
     auto* base = static_cast<char*>(g_pool_base);
     auto* p = static_cast<char*>(buf);
-    if (!base || p < base || p >= base + g_pool_size ||
+    if (!g_pool || !base || g_pool_buffer_size == 0 ||
+        p < base || p >= base + g_pool_size ||
         static_cast<size_t>(p - base) % g_pool_buffer_size != 0) {
         // Not a pool buffer -- hand back to the original allocator.
         if (g_mem_dealloc_orig) {
