@@ -464,6 +464,12 @@ public:
     // The file descriptor version, used to avoid ABA problem.
     uint64_t fd_version() const { return _fd_version.load(butil::memory_order_relaxed); }
 
+    // Match a live fd, acquiring the version published with the descriptor.
+    bool HasFileDescriptorVersion(uint64_t version) const {
+        return _fd.load(butil::memory_order_acquire) >= 0 &&
+               fd_version() == version;
+    }
+
     // ip/port of the local end of the connection
     butil::EndPoint local_side() const { return _local_side; }
 
@@ -924,7 +930,7 @@ private:
     butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
-    butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
+    butil::atomic<uint64_t> _fd_version;
 
     // Address of peer. Initialized by SocketOptions.remote_side.
     butil::EndPoint _remote_side;

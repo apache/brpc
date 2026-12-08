@@ -157,7 +157,7 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm,
 
     CHECK(_ub_ring == nullptr);
     // TODO: Pooling management
-    _ub_ring = new UBRing(_socket_id);
+    _ub_ring = new UBRing(_socket_id, _socket->fd_version());
 
     SocketOptions options;
     options.user = this;
@@ -194,7 +194,7 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
 
     CHECK(_ub_ring == nullptr);
     // TODO: Pooling management
-    _ub_ring = new UBRing(_socket_id);
+    _ub_ring = new UBRing(_socket_id, _socket->fd_version());
 
     SocketOptions options;
     options.user = this;

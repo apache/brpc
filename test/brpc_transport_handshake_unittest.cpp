@@ -550,7 +550,7 @@ TEST(TransportHandshakeTest, rejected_handshake_start_releases_socket_reference)
 
 TEST(TransportHandshakeTest, registered_protocol_keeps_legacy_name) {
     GlobalInitializeOrDie();
-    EXPECT_EQ(1, PROTOCOL_RDMA_HANDSHAKE);
+    EXPECT_EQ(31, PROTOCOL_RDMA_HANDSHAKE);
     EXPECT_EQ(PROTOCOL_RDMA_HANDSHAKE,
               StringToProtocolType("rdma_handshake"));
     EXPECT_STREQ("rdma_handshake",
@@ -1310,27 +1310,51 @@ TEST(TransportHandshakeTest, ubshm_probe_checks_the_encoded_size) {
 }
 
 TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
+    InputMessenger messenger;
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler({
+        policy::ParseTransportHandshake, policy::ProcessTransportHandshake,
+        nullptr, nullptr, "upgrade"}));
+    int delivered = 0;
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler({
+        policy::ParseNsheadMessage, [](InputMessageBase* msg) {
+            ++*static_cast<int*>(const_cast<void*>(msg->arg()));
+            msg->Destroy();
+        }, nullptr, &delivered, "nshead"}));
     HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init());
+    SocketOptions options;
+    options.user = &messenger;
+    ASSERT_NO_FATAL_FAILURE(pair.Init(options));
+    auto* adapter = AdapterTransport::Get(pair.socket.get());
+
     nshead_t header{};
     memcpy(&header.id, "UB", sizeof(header.id));
     header.version = butil::HostToNet16(64);
     header.magic_num = NSHEAD_MAGICNUM;
     header.body_len = 1;
-    butil::IOBuf source;
-    source.append(&header, sizeof(header));
-    source.append("x", 1);
 
+    auto& processor = pair.socket->fd_input_processor();
+    auto& source = processor.read_buf();
+    {
+        InputMessageClosure last_msg;
+        source.append(&header, 2);
+        ASSERT_EQ(0, processor.ProcessNewMessage(2, false, 0, 0, last_msg));
+        EXPECT_EQ(HELLO_WAIT, adapter->handshake_phase());
+        EXPECT_EQ(2UL, source.size());
+
+        source.append(reinterpret_cast<const char*>(&header) + 2,
+                      sizeof(header) - 2);
+        source.append("x", 1);
+        ASSERT_EQ(0, processor.ProcessNewMessage(
+            sizeof(header) - 1, false, 0, 0, last_msg));
+        EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
+        EXPECT_EQ(0, adapter->handshake_session()->protocol_version());
+        EXPECT_TRUE(source.empty());
+    }
+    EXPECT_EQ(1, delivered);
+    source.append(MakeUBShmHello());
     EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, policy::ParseTransportHandshake(
         &source, pair.socket.get(), false, nullptr).error());
-    EXPECT_EQ(sizeof(header) + header.body_len, source.size());
-    ParseResult parsed = policy::ParseNsheadMessage(
-        &source, pair.socket.get(), false, nullptr);
-    DestroyingPtr<InputMessageBase> message(parsed.message());
-    ASSERT_TRUE(parsed.is_ok());
-    ASSERT_TRUE(message);
-    EXPECT_TRUE(source.empty());
-    pair.socket->SetFailed();
+    EXPECT_EQ(64UL, source.size());
 }
 
 TEST(TransportHandshakeTest,

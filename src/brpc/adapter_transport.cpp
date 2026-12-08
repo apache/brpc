@@ -278,7 +278,9 @@ void AdapterTransport::Debug(std::ostream& os) {
 }
 
 void AdapterTransport::OnTcpMessage() {
-    if (handshake_phase() == handshake::UNINITIALIZED) {
+    const int phase = handshake_phase();
+    if (phase == handshake::UNINITIALIZED || phase == handshake::HELLO_WAIT) {
+        _handshake.set_protocol_version(0);
         FallbackToTcp();
     }
 }

@@ -80,7 +80,8 @@ UBRing::ScopedIo::~ScopedIo() {
     }
 }
 
-UBRing::UBRing(SocketId owner_sid) : _owner_sid(owner_sid) {}
+UBRing::UBRing(SocketId owner_sid, uint64_t owner_fd_version)
+    : _owner_sid(owner_sid), _owner_fd_version(owner_fd_version) {}
 UBRing::~UBRing()
 {}
 
@@ -1194,6 +1195,7 @@ int UBRing::UbrAllocateServerShm(SHM* remote_trx_shm, SHM* local_trx_shm,
         return -1;
     }
     _trx->owner_sid = _owner_sid;
+    _trx->owner_fd_version = _owner_fd_version;
     _trx->type = TCP_TRX;
     if (RegisterShmName(&_trx->remote_shm, remote_trx_shm->name) != UBRING_OK ||
         RegisterShmName(&_trx->local_shm, local_trx_shm->name) != UBRING_OK) {
@@ -1230,6 +1232,7 @@ int UBRing::UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name)
     }
 
     _trx->owner_sid = _owner_sid;
+    _trx->owner_fd_version = _owner_fd_version;
     _trx->type = TCP_TRX;
     RETURN_CODE rc = ApplyAndMapLocalShm(local_trx_shm, shm_name);
     if (UNLIKELY(rc != UBRING_OK)) {
@@ -1505,10 +1508,15 @@ RETURN_CODE UBRing::ClearTrxResource(UbrTrx* trx, UbrCloseType close_type)
         UnlinkLocalShm(trx);
     }
     const SocketId owner_sid = trx->owner_sid;
+    const uint64_t owner_fd_version = trx->owner_fd_version;
     rc = UbrAddAsynClearTimer(trx);
-    // Closing the socket releases the ring's transaction reference.
-    if (close_type != UBR_SEND_CLOSE && owner_sid != INVALID_SOCKET_ID) {
-        Socket::SetFailed(owner_sid);
+    // Health checks can revive a SocketId before the old ring finishes closing.
+    // Address pins the live socket while we verify its TCP connection.
+    SocketUniquePtr owner;
+    if (close_type != UBR_SEND_CLOSE && owner_sid != INVALID_SOCKET_ID &&
+        Socket::Address(owner_sid, &owner) == 0 &&
+        owner->HasFileDescriptorVersion(owner_fd_version)) {
+        owner->SetFailed();
     }
     return rc;
 }

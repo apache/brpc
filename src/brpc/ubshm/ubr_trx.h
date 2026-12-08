@@ -144,6 +144,7 @@ typedef struct TagUbrTrx {
     UbrRx ubr_rx;
     uint64_t ubr_id;
     SocketId owner_sid = INVALID_SOCKET_ID;
+    uint64_t owner_fd_version = 0;
     uint32_t trx_mgr_index;
     UbrTrxType type;
     UbrDataFormat data_format;
@@ -155,16 +156,16 @@ typedef struct TagUbrTrx {
     struct TagUbrTrx* cleanup_next;
     int64_t cleanup_deadline_us;
     // The ring, cleanup callback and device-event callback hold references.
-    AtomicInt ref_count{0};
+    butil::atomic<int> ref_count{0};
     // SDK events defer cleanup until queue initialization has completed.
-    AtomicBool initializing{false};
-    AtomicBool device_fault{false};
-    AtomicInt local_name_state{UBR_SHM_NAME_OWNED};
+    butil::atomic<bool> initializing{false};
+    butil::atomic<bool> device_fault{false};
+    butil::atomic<int> local_name_state{UBR_SHM_NAME_OWNED};
     bool local_shm_released;
     bool remote_shm_released;
-    AtomicInt close_cnt{0};
-    AtomicInt close_state{UBR_CLOSE_FIRST};
-    AtomicInt active_io{0};
+    butil::atomic<int> close_cnt{0};
+    butil::atomic<int> close_state{UBR_CLOSE_FIRST};
+    butil::atomic<int> active_io{0};
 } UbrTrx;
 
 typedef struct TagFileLock {

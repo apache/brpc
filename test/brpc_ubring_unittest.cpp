@@ -2038,6 +2038,7 @@ protected:
         brpc::ServerOptions options;
         options.socket_mode = mode;
         options.enabled_protocols = "baidu_std";
+        options.has_builtin_services = false;
         options.internal_port = -1;
         ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
     }
@@ -2395,6 +2396,73 @@ TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
         std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
         return UBRingManager::g_ubr_mgr.trx_num <= 1;
     }));
+    client_transport->DeactivateUpgrade();
+}
+
+TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
+    using namespace brpc::ubring;
+    GFLAGS_NAMESPACE::FlagSaver saved_flags;
+    FLAGS_ub_flying_io_timeout_s = 1;
+    ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("revived_owner_", 6));
+    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+        &local, name.c_str(), server_hello.len, format));
+    uint32_t ack = butil::HostToNet32(1);
+    ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
+    ASSERT_TRUE(WaitForUBCondition([&] {
+        return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
+    }));
+
+    auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
+    UbrTrx* trx = ep->_ub_ring->_trx;
+    DeleteTimerSafe(trx->close_timer);
+    struct {
+        bthread::CountdownEvent entered;
+        bthread::CountdownEvent resume;
+    } callback;
+    const itimerspec spec{{0, 0}, {0, 1000000}};
+    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
+        auto* ctx = static_cast<decltype(callback)*>(arg);
+        ctx->entered.signal();
+        ctx->resume.wait();
+        return nullptr;
+    }, &callback, &trx->close_timer);
+    ASSERT_TRUE(timer);
+    std::thread closer;
+    auto unblock = butil::MakeScopeGuard([&] {
+        callback.resume.signal();
+        if (closer.joinable()) {
+            closer.join();
+        }
+        DeleteTimerSafe(timer);
+    });
+    ASSERT_EQ(0, callback.entered.timed_wait(butil::seconds_from_now(2)));
+    closer = std::thread([&] {
+        EXPECT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(trx));
+    });
+    ASSERT_TRUE(WaitForUBCondition([&] {
+        return trx->close_state.load(butil::memory_order_relaxed) ==
+               UBR_CLOSE_SECOND;
+    }));
+
+    ASSERT_EQ(0, server_socket->SetFailed());
+    // Model the health-check reset and revive after the old close claims the ring.
+    server_socket->_is_hc_related_ref_held = true;
+    const int reset = server_socket->WaitAndReset(1);
+    server_socket->_is_hc_related_ref_held = false;
+    ASSERT_EQ(0, reset);
+    server_socket->Revive(1);
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard replacement(fds[0]);
+    butil::fd_guard replacement_peer(fds[1]);
+    ASSERT_EQ(0, server_socket->ResetFileDescriptor(replacement));
+    replacement.release();
+
+    callback.resume.signal();
+    closer.join();
+    unblock.dismiss();
+    EXPECT_FALSE(server_socket->Failed());
+    server_socket->SetFailed();
     client_transport->DeactivateUpgrade();
 }
 

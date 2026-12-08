@@ -33,7 +33,8 @@ extern uint32_t g_sleep_time[UBR_TASK_STEP_NUM];
 
 class UBRing : public butil::IReader {
 public:
-    explicit UBRing(SocketId owner_sid = INVALID_SOCKET_ID);
+    explicit UBRing(SocketId owner_sid = INVALID_SOCKET_ID,
+                    uint64_t owner_fd_version = 0);
     ~UBRing();
     DISALLOW_COPY_AND_ASSIGN(UBRing);
     
@@ -271,6 +272,7 @@ private:
     RETURN_CODE ReleaseTrx();
 
     const SocketId _owner_sid;
+    const uint64_t _owner_fd_version;
 
     UbrTrx* _trx{nullptr};
 };
