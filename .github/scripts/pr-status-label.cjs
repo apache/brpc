@@ -740,8 +740,10 @@ async function sync({
     const authorized = Boolean(handoff?.actor?.login === BOT && matching)
       || await canDecide(handoff?.actor?.login);
     superseded = !!matching && TRACKER.exec(matching.body.trim())[1] !== pr.head.sha;
-    const pending = !matching && authorized && now - Date.parse(boundary) < 10 * 60 * 1000;
-    needsMaintainer = !authorized || !matching && !pending;
+    // Without periodic recovery, a missing confirmation cannot be left behind
+    // waiting for a grace period to expire. The maintainer can reapply ready
+    // once the exact-head recording signal succeeds.
+    needsMaintainer = !authorized || !matching;
     if (!superseded && !needsMaintainer) {
       const passing = await checkMergeReadiness({
         github, owner, repo, number, headSha: pr.head.sha,

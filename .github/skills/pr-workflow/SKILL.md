@@ -153,10 +153,12 @@ a label. Other signal titles remain untrusted and are ignored. This check reads
 PR data without executing it; no artifact is used to authenticate a label.
 
 During a label swap, the recording job may run after the job that removes the
-previous label. An authorized readiness application gets up to ten minutes for
-its exact-head record to arrive; an unconfirmed application then returns to
-awaiting maintainer. A recorded old head gets no grace period. Never merge solely
-on an unconfirmed label.
+previous label. If the exact-head record has not arrived when reconciliation
+runs, readiness returns to awaiting maintainer immediately. A failed or delayed
+confirmation must not leave a ready label waiting for a timer that no longer
+runs. The maintainer can reapply ready once recording succeeds. This conservative
+handoff can require an extra manual step when the recording job loses the race.
+Never merge solely on an unconfirmed label.
 
 When review-in-progress is applied, the Action records the accepted head and the
 GitHub label-event ID as

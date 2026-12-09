@@ -636,17 +636,24 @@ test('scheduled reconciliation recovers a missed completion without resetting a 
   assert.deepEqual(await newer.run(), [PROGRESS]);
 });
 
-test('readiness records survive either order of a maintainer label swap', async () => {
+test('unconfirmed readiness returns to maintainer even before a delayed label signal', async () => {
   const f = fixture({ labels: [READY], action: 'unlabeled', eventLabel: MAINTAINER,
     now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
-  assert.deepEqual(await f.run(), [READY]);
-  assert.equal(f.writes.length, 0); // The exact-head recording job is still pending.
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+  // A late signal for the removed label must not restore readiness.
   f.context.payload.action = 'labeled';
   f.context.payload.label.name = READY;
   f.context.payload.workflow_run.display_title = `PR label #1 ${READY} sha=${HEAD} at=2026-11-28T04:00:00Z`;
-  assert.deepEqual(await f.run(), [READY]);
-  assert.equal(f.comments[0].body, marker(HEAD));
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
 
+test('failed signal verification invalidates readiness immediately', async () => {
+  const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    tamperedSignal: true, now: Date.parse('2026-11-28T01:01:00Z') });
+  assert.deepEqual(await f.run(), [MAINTAINER]);
+});
+
+test('readiness records survive a conflicting manual label swap', async () => {
   const swapped = fixture({ labels: [MAINTAINER, READY], action: 'labeled', eventLabel: READY });
   await swapped.run();
   assert.ok(swapped.comments.some(comment => comment.body === marker(HEAD, 2)));
@@ -656,8 +663,8 @@ test('readiness records survive either order of a maintainer label swap', async 
   assert.deepEqual(await swapped.run(), [READY]);
 });
 
-test('missing readiness confirmation expires and a recorded old head has no grace', async () => {
-  const expired = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:11:00Z'),
+test('missing readiness confirmation and a recorded old head invalidate readiness', async () => {
+  const expired = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
     timeline: [labelEvent(READY, '04:00')] });
   assert.deepEqual(await expired.run(), [MAINTAINER]);
   const superseded = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
