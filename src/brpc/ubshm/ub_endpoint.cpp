@@ -23,6 +23,7 @@
 #include <array>
 #include "butil/fd_utility.h"
 #include "butil/logging.h"                   // CHECK, LOG
+#include "butil/scoped_lock.h"
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
 #include "bthread/bthread.h"
 #include "brpc/errno.pb.h"
@@ -192,13 +193,10 @@ UBShmEndpoint::~UBShmEndpoint() {
 }
 
 void UBShmEndpoint::Reset() {
-    // DeallocateResources() closes the ring once its users are gone.
+    // DeallocateResources() closes the ring once its users are gone and drops
+    // the poller registration.
     DeallocateResources();
 
-    // Stop handing out the poller first: a sender that already read the socket
-    // id then finds no poller and drops its op.
-    _poller.store(nullptr, butil::memory_order_seq_cst);
-    _poller_sid.store(INVALID_SOCKET_ID, butil::memory_order_seq_cst);
     _negotiated_data_format = UBR_DATA_FORMAT_NONE;
     _state = UNINIT;
 }
@@ -902,14 +900,16 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm, const cha
         ReleasePollerSocket(poller_sid);
         return ret;
     }
-    // Publish the poller and the ring, in this order, before the ADD below
-    // reaches the poller: they are handed out from here on.
+    // Publish the registration and let the poller poll the endpoint. The lock
+    // keeps a concurrent PollerRegisterEvent() from seeing the new socket id
+    // before the ADD that creates its poller entry.
+    BAIDU_SCOPED_LOCK(_poller_mutex);
     _poller.store(&pollers[butil::fmix32(poller_sid) % pollers.size()],
                   butil::memory_order_seq_cst);
     _poller_sid.store(poller_sid, butil::memory_order_seq_cst);
     _ring_closed.store(false, butil::memory_order_seq_cst);
     _ub_ring.store(ring.release(), butil::memory_order_seq_cst);
-    PollerRegisterEvent(PollerSidOp::ADD, EPOLLIN);
+    EnqueuePollerOp(PollerSidOp::ADD, EPOLLIN);
     return 0;
 }
 
@@ -950,14 +950,16 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
         ReleasePollerSocket(poller_sid);
         return ret;
     }
-    // Publish the poller and the ring, in this order, before the ADD below
-    // reaches the poller: they are handed out from here on.
+    // Publish the registration and let the poller poll the endpoint. The lock
+    // keeps a concurrent PollerRegisterEvent() from seeing the new socket id
+    // before the ADD that creates its poller entry.
+    BAIDU_SCOPED_LOCK(_poller_mutex);
     _poller.store(&pollers[butil::fmix32(poller_sid) % pollers.size()],
                   butil::memory_order_seq_cst);
     _poller_sid.store(poller_sid, butil::memory_order_seq_cst);
     _ring_closed.store(false, butil::memory_order_seq_cst);
     _ub_ring.store(ring.release(), butil::memory_order_seq_cst);
-    PollerRegisterEvent(PollerSidOp::ADD, EPOLLIN);
+    EnqueuePollerOp(PollerSidOp::ADD, EPOLLIN);
     return ret;
 }
 
@@ -969,18 +971,28 @@ void UBShmEndpoint::ReleasePollerSocket(SocketId poller_sid) {
 }
 
 void UBShmEndpoint::DeallocateResources() {
-    // Stop handing the ring out first (see the protocol above AcquireRing()),
-    // so that no new user can start.
-    _ring_closed.store(true, butil::memory_order_seq_cst);
-    UBRing* ring = _ub_ring.exchange(nullptr, butil::memory_order_seq_cst);
-    if (ring == nullptr) {
-        return;
+    UBRing* ring = nullptr;
+    SocketId poller_sid = INVALID_SOCKET_ID;
+    {
+        // Holding _poller_mutex orders the REMOVE below after every ADD/MOD
+        // that a sender enqueued, and orders it before the registration is
+        // cleared, so a sender that captured this registration can no longer
+        // enqueue an op for it.
+        BAIDU_SCOPED_LOCK(_poller_mutex);
+        // Stop handing the ring out first (see the protocol above
+        // AcquireRing()), so that no new user can start.
+        _ring_closed.store(true, butil::memory_order_seq_cst);
+        ring = _ub_ring.exchange(nullptr, butil::memory_order_seq_cst);
+        if (ring == nullptr) {
+            return;
+        }
+        // Remove the socket id from the poller set so that the poller stops
+        // polling this endpoint as well.
+        EnqueuePollerOp(PollerSidOp::REMOVE, EPOLLET);
+        poller_sid = _poller_sid.exchange(INVALID_SOCKET_ID,
+                                          butil::memory_order_seq_cst);
+        _poller.store(nullptr, butil::memory_order_seq_cst);
     }
-    // Remove _poller_sid from the poller set so that the poller stops polling
-    // this endpoint as well.
-    PollerRegisterEvent(PollerSidOp::REMOVE);
-    const SocketId poller_sid =
-        _poller_sid.load(butil::memory_order_seq_cst);
     if (INVALID_SOCKET_ID != poller_sid) {
         SocketUniquePtr s;
         if (Socket::Address(poller_sid, &s) == 0) {
@@ -1242,22 +1254,27 @@ butil::atomic<PollerHook>& PollerHookForTest() {
 
 void UBShmEndpoint::PollerRegisterEvent(PollerSidOp::OpType op,
                                         uint32_t events) {
+    BAIDU_SCOPED_LOCK(_poller_mutex);
     // A sender may register EPOLLOUT after DeallocateResources() stopped
-    // handing out the ring. Such an op must not reach the poller: it can be
-    // queued behind the REMOVE of the teardown, which would put the socket id
-    // back into the poller set for ever.
+    // handing out the ring. Such an op must not reach the poller: it would be
+    // applied after the REMOVE of the teardown and put the socket id back into
+    // the poller set. The lock makes this check and the enqueue atomic with
+    // respect to DeallocateResources().
     if (op != PollerSidOp::REMOVE &&
         _ring_closed.load(butil::memory_order_seq_cst)) {
         return;
     }
+    EnqueuePollerOp(op, events);
+}
+
+void UBShmEndpoint::EnqueuePollerOp(PollerSidOp::OpType op, uint32_t events) {
     const SocketId sid = _poller_sid.load(butil::memory_order_seq_cst);
     if (INVALID_SOCKET_ID == sid) {
         return;
     }
     Poller* poller = _poller.load(butil::memory_order_seq_cst);
     if (poller == nullptr) {
-        // The endpoint has been released (Reset() clears the poller before the
-        // socket id) or is not published yet.
+        // The endpoint is released or not published yet.
         return;
     }
     poller->op_queue.Enqueue(PollerSidOp{sid, events, op});

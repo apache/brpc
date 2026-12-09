@@ -306,8 +306,17 @@ private:
     // the stale sid would be left in the original poller set for ever.
     butil::atomic<Poller*> _poller{nullptr};
 
+    // Serializes registering events with DeallocateResources(), which enqueues
+    // the REMOVE of the registration: an ADD/MOD that was captured before the
+    // release must not be enqueued after that REMOVE.
+    butil::Mutex _poller_mutex;
+
     void PollerRegisterEvent(PollerSidOp::OpType op,
                              uint32_t events = EPOLLET);
+
+    // Enqueues an op for the current registration. The caller holds
+    // _poller_mutex.
+    void EnqueuePollerOp(PollerSidOp::OpType op, uint32_t events);
 };
 
 #ifdef UNIT_TEST
