@@ -50,8 +50,10 @@ function fixture(options = {}) {
     }));
   const writes = [];
   const warnings = [];
+  const sleeps = [];
   let reads = 0;
   let reviewReads = 0;
+  let mergeReads = 0;
   let checkPages = 0;
   const checkShas = [];
   const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
@@ -194,9 +196,13 @@ function fixture(options = {}) {
           pageInfo: { hasNextPage: selected.length > start + 100, endCursor: String(start + 100) },
         } } };
       }
-      if (!query.includes('object(oid:')) return { repository: { pullRequest: {
-        headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
-      } } };
+      if (!query.includes('object(oid:')) {
+        const mergeStep = options.mergeSequence?.[Math.min(mergeReads++, options.mergeSequence.length - 1)]
+          || options.merge;
+        return { repository: { pullRequest: {
+          headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...mergeStep,
+        } } };
+      }
       checkShas.push(variables.sha);
       return { repository: { object: { statusCheckRollup: { contexts:
         options.checkPages?.[checkPages++] || {
@@ -206,10 +212,10 @@ function fixture(options = {}) {
       } } } };
     },
   };
-  return { pr, github, context, comments, reviews, timeline, writes, warnings, checkShas,
+  return { pr, github, context, comments, reviews, timeline, writes, warnings, sleeps, checkShas,
     async run() {
       await sync({ github, context, core: { info() {}, warning(msg) { warnings.push(msg); } },
-        number: 1, now: options.now });
+        number: 1, now: options.now, _sleep: async ms => { sleeps.push(ms); } });
       return pr.labels.map(label => label.name).sort();
     } };
 }
@@ -561,14 +567,35 @@ test('base pushes collect only ready PRs targeting that branch, including later 
   f.context.payload.ref = 'refs/heads/master';
   f.context.payload.deleted = true;
   assert.deepEqual(await collect(f), []);
+  f.context.payload.deleted = false;
+  f.context.payload.created = true;
+  assert.deepEqual(await collect(f), []);
 });
 
-test('base push reconciliation revokes invalid readiness and preserves passing readiness', async () => {
+test('base push reconciliation revokes invalid readiness, retries transient UNKNOWN, and preserves passing readiness', async () => {
   for (const [mergeStateStatus, expected] of [['DIRTY', MAINTAINER], ['CLEAN', READY]]) {
     const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
       labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus } });
     assert.deepEqual(await f.run(), [expected]);
+    assert.equal(f.sleeps.length, 0);
   }
+  const transientClean = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+    labels: [READY], comments: [botRecord(marker(HEAD))],
+    mergeSequence: [{ mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'CLEAN' }] });
+  assert.deepEqual(await transientClean.run(), [READY]);
+  assert.equal(transientClean.sleeps.length, 2);
+
+  const transientDirty = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+    labels: [READY], comments: [botRecord(marker(HEAD))],
+    mergeSequence: [{ mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'DIRTY' }] });
+  assert.deepEqual(await transientDirty.run(), [MAINTAINER]);
+  assert.equal(transientDirty.sleeps.length, 1);
+
+  const persistentUnknown = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+    labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus: 'UNKNOWN' } });
+  assert.deepEqual(await persistentUnknown.run(), [MAINTAINER]);
+  assert.equal(persistentUnknown.sleeps.length, 3);
+
   for (const change of [pr => { pr.base.ref = 'release/1.x'; },
     pr => { pr.labels = [{ name: PROGRESS }]; }]) {
     const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
@@ -667,37 +694,60 @@ test('targeted reconciliation recovers a missed completion without resetting a n
   assert.deepEqual(await newer.run(), [PROGRESS]);
 });
 
-test('unconfirmed readiness returns to maintainer even before a delayed label signal', async () => {
+test('readiness records survive either order of a maintainer label swap', async () => {
   const f = fixture({ labels: [READY], action: 'unlabeled', eventLabel: MAINTAINER,
     now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
-  assert.deepEqual(await f.run(), [MAINTAINER]);
-  // A late signal for the removed label must not restore readiness.
+  f.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
+  assert.deepEqual(await f.run(), [READY]);
+  assert.equal(f.writes.length, 0); // The exact-head recording job is still pending.
   f.context.payload.action = 'labeled';
   f.context.payload.label.name = READY;
+  f.context.payload.workflow_run.path = '.github/workflows/pr-label-signal.yml';
   f.context.payload.workflow_run.display_title = `PR label #1 ${READY} sha=${HEAD} at=2026-11-28T04:00:00Z`;
-  assert.deepEqual(await f.run(), [MAINTAINER]);
-});
+  assert.deepEqual(await f.run(), [READY]);
+  assert.equal(f.comments[0].body, marker(HEAD));
 
-test('failed signal verification invalidates readiness immediately', async () => {
-  const f = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
-    tamperedSignal: true, now: Date.parse('2026-11-28T01:01:00Z') });
-  assert.deepEqual(await f.run(), [MAINTAINER]);
-});
-
-test('readiness records survive a conflicting manual label swap', async () => {
   const swapped = fixture({ labels: [MAINTAINER, READY], action: 'labeled', eventLabel: READY });
   await swapped.run();
   assert.ok(swapped.comments.some(comment => comment.body === marker(HEAD, 2)));
   swapped.pr.labels = [{ name: READY }];
   swapped.context.payload.action = 'unlabeled';
   swapped.context.payload.label.name = MAINTAINER;
+  swapped.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
   assert.deepEqual(await swapped.run(), [READY]);
 });
 
-test('missing readiness confirmation and a recorded old head invalidate readiness', async () => {
-  const expired = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+test('failed signal verification or modified/deleted signal workflow invalidates readiness immediately', async () => {
+  const tamperedLabelRun = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    tamperedSignal: true, now: Date.parse('2026-11-28T01:01:00Z') });
+  assert.deepEqual(await tamperedLabelRun.run(), [MAINTAINER]);
+
+  const tamperedActivityRun = fixture({ labels: [READY], action: 'unlabeled', eventLabel: MAINTAINER,
+    tamperedSignal: true, now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
+  tamperedActivityRun.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
+  assert.deepEqual(await tamperedActivityRun.run(), [MAINTAINER]);
+
+  const deletedWorkflowRun = fixture({ labels: [READY], action: 'unlabeled', eventLabel: MAINTAINER,
+    contentByRef: { [HEAD]: 404, ['0'.repeat(40)]: signalBlob },
+    now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
+  deletedWorkflowRun.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
+  assert.deepEqual(await deletedWorkflowRun.run(), [MAINTAINER]);
+
+  // A ready label signal that itself failed confirmation (e.g. actor mismatch) fails closed immediately.
+  const failedReadySignal = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')],
+    payload: { sender: { login: 'other' } } });
+  assert.deepEqual(await failedReadySignal.run(), [MAINTAINER]);
+});
+
+test('missing readiness confirmation expires or fails on explicit dispatch, and recorded old head has no grace', async () => {
+  const expired = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:11:00Z'),
     timeline: [labelEvent(READY, '04:00')] });
+  expired.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
   assert.deepEqual(await expired.run(), [MAINTAINER]);
+  const manualDispatch = fixture({ eventName: 'workflow_dispatch', labels: [READY],
+    now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')] });
+  assert.deepEqual(await manualDispatch.run(), [MAINTAINER]);
   const superseded = fixture({ labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
     comments: [botRecord(marker(OLD))], timeline: [labelEvent(READY, '04:00')] });
   assert.deepEqual(await superseded.run(), [REVIEWABLE]);

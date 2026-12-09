@@ -50,7 +50,7 @@ jobs:
     # race an awaiting-author handoff.
     if: >-
       ${{
-        (github.event_name != 'push' || !github.event.deleted) &&
+        (github.event_name != 'push' || (!github.event.deleted && !github.event.created)) &&
         (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') &&
         (github.event_name != 'issue_comment' ||
           (github.event.issue.pull_request &&

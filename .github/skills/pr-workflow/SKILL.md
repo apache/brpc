@@ -153,12 +153,13 @@ a label. Other signal titles remain untrusted and are ignored. This check reads
 PR data without executing it; no artifact is used to authenticate a label.
 
 During a label swap, the recording job may run after the job that removes the
-previous label. If the exact-head record has not arrived when reconciliation
-runs, readiness returns to awaiting maintainer immediately. A failed or delayed
-confirmation must not leave a ready label waiting for a timer that no longer
-runs. The maintainer can reapply ready once recording succeeds. This conservative
-handoff can require an extra manual step when the recording job loses the race.
-Never merge solely on an unconfirmed label.
+previous label. An authorized readiness application on a PR with an unmodified
+signal workflow gets up to ten minutes for its exact-head record to arrive; if
+the label signal itself fails verification, the PR modifies or deletes the
+signal workflow, explicit manual reconciliation runs without a record, or the
+grace window expires, readiness returns to awaiting maintainer immediately. A
+recorded old head gets no grace period. Never merge solely on an unconfirmed
+label.
 
 When review-in-progress is applied, the Action records the accepted head and the
 GitHub label-event ID as
@@ -208,9 +209,11 @@ human judgment about which head is being reviewed; the Action does not guess.
 - A repository branch push selects only open, non-draft ready-to-merge PRs
   targeting that branch. GitHub filters these by base and label; other PRs are
   not scanned. Each selected PR uses the existing serialized sync job, rechecks
-  its current base and ready label, and evaluates current merge requirements.
-  Tag pushes and branch deletion do not trigger these checks. Upstream build
-  workflow completions for pushes remain ignored to avoid duplicate fan-out.
+  its current base and ready label, and evaluates current merge requirements
+  (retrying briefly if GitHub temporarily reports UNKNOWN mergeability while
+  recomputing after the push). Tag pushes, branch creation, and branch deletion
+  do not trigger these checks. Upstream build workflow completions for pushes
+  remain ignored to avoid duplicate fan-out.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
   readiness (GitHub reports BEHIND only when branch protection or a ruleset

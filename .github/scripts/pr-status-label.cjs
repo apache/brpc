@@ -44,8 +44,11 @@ const statusOf = pr => pr.labels.map(label => label.name)
 const active = pr => pr.state === 'open' && !pr.draft;
 const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
   && a.draft === b.draft && statusOf(a).join() === statusOf(b).join();
-const pushedBranch = event => !event.deleted && event.ref?.startsWith('refs/heads/')
+const pushedBranch = event => !event.deleted && !event.created && event.ref?.startsWith('refs/heads/')
   ? event.ref.slice('refs/heads/'.length) : null;
+const MERGEABILITY_POLLS = 4;
+const MERGEABILITY_DELAY_MS = 3000;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -440,15 +443,20 @@ async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBra
 
 // Read conditions without writing labels: review classification and merge
 // constraints must produce one decision, with unanswered feedback first.
-async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
-  const { repository: { pullRequest: merge } } = await github.graphql(`
-    query($owner:String!, $repo:String!, $number:Int!) {
-      repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-        headRefOid reviewDecision mergeStateStatus
-        potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
-      } }
-    }`, { owner, repo, number });
-  if (merge.headRefOid !== headSha) return null;
+async function checkMergeReadiness({ github, owner, repo, number, headSha, sleep = delay }) {
+  let merge;
+  for (let attempt = 0; attempt < MERGEABILITY_POLLS; attempt++) {
+    ({ repository: { pullRequest: merge } } = await github.graphql(`
+      query($owner:String!, $repo:String!, $number:Int!) {
+        repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+          headRefOid reviewDecision mergeStateStatus
+          potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
+        } }
+      }`, { owner, repo, number }));
+    if (merge.headRefOid !== headSha) return null;
+    if (merge.mergeStateStatus !== 'UNKNOWN' || attempt + 1 >= MERGEABILITY_POLLS) break;
+    await sleep(MERGEABILITY_DELAY_MS);
+  }
   // GitHub evaluates test-merge checks when that commit has any statuses;
   // otherwise the head is the source of required checks.
   const checkSha = merge.potentialMergeCommit?.statusCheckRollup?.contexts?.totalCount > 0
@@ -505,7 +513,7 @@ function decideNextStatus({
 }
 
 async function sync({
-  github, context, core, number, now = Date.now(),
+  github, context, core, number, now = Date.now(), _sleep = delay,
   _expected = null, _depth = 0, _racingReviews = null, _racingReplies = null, _racingDismissals = null,
 }) {
   if (!numberOf(number)) throw new Error('Invalid PR number');
@@ -742,13 +750,25 @@ async function sync({
     const authorized = Boolean(handoff?.actor?.login === BOT && matching)
       || await canDecide(handoff?.actor?.login);
     superseded = !!matching && TRACKER.exec(matching.body.trim())[1] !== pr.head.sha;
-    // Without periodic recovery, a missing confirmation cannot be left behind
-    // waiting for a grace period to expire. The maintainer can reapply ready
-    // once the exact-head recording signal succeeds.
-    needsMaintainer = !authorized || !matching;
+    // Fail closed immediately when the ready label signal itself failed
+    // confirmation, on explicit manual reconciliation, or when the PR cannot
+    // pass signal-definition verification (e.g. modified/deleted workflow).
+    // Only an unmodified PR during an in-flight label swap gets a brief grace
+    // window so the parallel label signal can finish recording its marker.
+    const readySignalFailed = run?.path === LABEL_WORKFLOW
+      && LABEL_SIGNAL.exec(run.display_title || run.name || '')?.[2] === READY;
+    const canConfirmSignal = !matching && authorized && !readySignalFailed
+      && context.eventName !== 'workflow_dispatch'
+      && now - Date.parse(boundary) < 10 * 60 * 1000
+      && await verifySignalDefinition({
+        github, owner, repo, pr,
+        run: { head_sha: pr.head.sha, created_at: boundary },
+        defaultBranch: event.repository?.default_branch,
+      });
+    needsMaintainer = !authorized || (!matching && !canConfirmSignal);
     if (!superseded && !needsMaintainer) {
       const passing = await checkMergeReadiness({
-        github, owner, repo, number, headSha: pr.head.sha,
+        github, owner, repo, number, headSha: pr.head.sha, sleep: _sleep,
       });
       if (passing === null) return;
       needsMaintainer = !passing;
