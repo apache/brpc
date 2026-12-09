@@ -205,6 +205,12 @@ human judgment about which head is being reviewed; the Action does not guess.
 - A withdrawal can return an automated author handoff to maintainer when it
   removes the corresponding trusted blocking opinion. Dismissing an unrelated
   approval does not clear feedback; manual author questions still need a reply.
+- A repository branch push selects only open, non-draft ready-to-merge PRs
+  targeting that branch. GitHub filters these by base and label; other PRs are
+  not scanned. Each selected PR uses the existing serialized sync job, rechecks
+  its current base and ready label, and evaluates current merge requirements.
+  Tag pushes and branch deletion do not trigger these checks. Upstream build
+  workflow completions for pushes remain ignored to avoid duplicate fan-out.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
   readiness (GitHub reports BEHIND only when branch protection or a ruleset

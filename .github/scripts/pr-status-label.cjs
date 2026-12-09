@@ -44,6 +44,8 @@ const statusOf = pr => pr.labels.map(label => label.name)
 const active = pr => pr.state === 'open' && !pr.draft;
 const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
   && a.draft === b.draft && statusOf(a).join() === statusOf(b).join();
+const pushedBranch = event => !event.deleted && event.ref?.startsWith('refs/heads/')
+  ? event.ref.slice('refs/heads/'.length) : null;
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -324,6 +326,27 @@ async function resolveWorkflowRunPrs({ github, context }) {
 
 async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   const event = context.payload;
+  if (context.eventName === 'push') {
+    const base = pushedBranch(event);
+    if (!base) return [];
+    const { owner, repo } = context.repo;
+    const numbers = [];
+    let cursor = null;
+    do {
+      const { repository: { pullRequests: prs } } = await github.graphql(`
+        query($owner:String!, $repo:String!, $base:String!, $labels:[String!], $cursor:String) {
+          repository(owner:$owner,name:$repo) {
+            pullRequests(states:OPEN,baseRefName:$base,labels:$labels,first:100,after:$cursor) {
+              nodes { number isDraft }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { owner, repo, base, labels: [READY], cursor });
+      numbers.push(...prs.nodes.filter(pr => !pr.isDraft).map(pr => pr.number));
+      cursor = prs.pageInfo.hasNextPage ? prs.pageInfo.endCursor : null;
+    } while (cursor);
+    return numbers;
+  }
   if (context.eventName === 'issue_comment') {
     return event.issue.pull_request ? [event.issue.number] : [];
   }
@@ -571,6 +594,10 @@ async function sync({
   };
 
   const pr = await readPr();
+  // The base or pending action may have changed while the push job was queued.
+  // Recheck selection so base updates never process unrelated author/review work.
+  if (context.eventName === 'push' && (!pushedBranch(event)
+      || pr.base?.ref !== pushedBranch(event) || !statusOf(pr).includes(READY))) return;
   if (!active(pr)) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const latest = await readPr();

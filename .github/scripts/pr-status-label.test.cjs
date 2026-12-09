@@ -183,6 +183,16 @@ function fixture(options = {}) {
       throw new Error('Unexpected API pagination');
     },
     async graphql(query, variables) {
+      if (query.includes('baseRefName:$base')) {
+        const selected = (options.openPrs || []).filter(pr => pr.state !== 'closed'
+          && pr.base?.ref === variables.base
+          && pr.labels?.some(label => variables.labels.includes(label.name)));
+        const start = Number(variables.cursor || 0);
+        return { repository: { pullRequests: {
+          nodes: selected.slice(start, start + 100).map(pr => ({ number: pr.number, isDraft: !!pr.draft })),
+          pageInfo: { hasNextPage: selected.length > start + 100, endCursor: String(start + 100) },
+        } } };
+      }
       if (query.includes('pullRequests(states:')) {
         const nodes = (options.closedPrs || [])
           .filter(item => (item.labels || []).some(label => variables.labels.includes(label.name)))
@@ -536,6 +546,43 @@ test('relay collection ignores titles and uses only GitHub PR associations', asy
     { number: 6 },
   ];
   assert.deepEqual(await collect(f), [4]);
+});
+
+test('base pushes collect only ready PRs targeting that branch, including later pages', async () => {
+  const readyPr = (number, extra = {}) => ({ number, base: { ref: 'master' },
+    labels: [{ name: READY }], ...extra });
+  const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' }, openPrs: [
+    ...Array.from({ length: 101 }, (_, i) => readyPr(i + 1)),
+    readyPr(200, { base: { ref: 'release/1.x' } }),
+    readyPr(201, { labels: [{ name: AUTHOR }] }),
+    readyPr(202, { state: 'closed' }), readyPr(203, { draft: true }),
+  ] });
+  assert.deepEqual(await collect(f), Array.from({ length: 101 }, (_, i) => i + 1));
+  f.context.payload.ref = 'refs/heads/release/1.x';
+  assert.deepEqual(await collect(f), [200]);
+  f.context.payload.ref = 'refs/heads/no-ready-prs';
+  assert.deepEqual(await collect(f), []);
+  f.context.payload.ref = 'refs/tags/v1.0';
+  assert.deepEqual(await collect(f), []);
+  f.context.payload.ref = 'refs/heads/master';
+  f.context.payload.deleted = true;
+  assert.deepEqual(await collect(f), []);
+});
+
+test('base push reconciliation revokes invalid readiness and preserves passing readiness', async () => {
+  for (const [mergeStateStatus, expected] of [['DIRTY', MAINTAINER], ['CLEAN', READY]]) {
+    const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+      labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus } });
+    assert.deepEqual(await f.run(), [expected]);
+  }
+  for (const change of [pr => { pr.base.ref = 'release/1.x'; },
+    pr => { pr.labels = [{ name: PROGRESS }]; }]) {
+    const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+      labels: [READY], reviews: [review('COMMENTED')], comments: [botRecord(marker(HEAD))],
+      onRead(pr) { change(pr); } });
+    await f.run();
+    assert.equal(f.writes.length, 0);
+  }
 });
 
 test('manual scan validates an explicit PR number and scans all small backlogs', async () => {
