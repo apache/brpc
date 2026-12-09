@@ -63,6 +63,7 @@ function fixture(options = {}) {
       number: 1, head: { sha: options.eventHead || HEAD },
       updated_at: options.eventAt || options.timeline?.filter(item => item.event === 'labeled'
         && item.label?.name === options.eventLabel).at(-1)?.created_at || '2026-11-28T01:00:00Z' },
+      inputs: options.eventName === 'workflow_dispatch' ? { pr_number: '1' } : undefined,
       label: { name: options.eventLabel },
       sender: { login: 'labeler' },
       repository: { id: 1, default_branch: 'master' }, workflow_run: {
@@ -116,8 +117,8 @@ function fixture(options = {}) {
     },
   };
   const pulls = {
-    async list(params) {
-      return { data: params?.state === 'closed' ? (options.closedPrs || []) : (options.openPrs || []) };
+    async list() {
+      return { data: options.openPrs || [] };
     },
     listCommits() {}, listReviews() {}, listReviewComments() {}, async get({ pull_number } = {}) {
       if (options.pullsByNumber && pull_number && Object.hasOwn(options.pullsByNumber, pull_number)) {
@@ -192,13 +193,6 @@ function fixture(options = {}) {
           nodes: selected.slice(start, start + 100).map(pr => ({ number: pr.number, isDraft: !!pr.draft })),
           pageInfo: { hasNextPage: selected.length > start + 100, endCursor: String(start + 100) },
         } } };
-      }
-      if (query.includes('pullRequests(states:')) {
-        const nodes = (options.closedPrs || [])
-          .filter(item => (item.labels || []).some(label => variables.labels.includes(label.name)))
-          .slice(0, 5)
-          .map(item => ({ number: item.number }));
-        return { repository: { pullRequests: { nodes } } };
       }
       if (!query.includes('object(oid:')) return { repository: { pullRequest: {
         headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
@@ -492,16 +486,16 @@ test('an old review completion does not replay over a newer accepted task', asyn
   assert.deepEqual(await f.run(), [PROGRESS]);
 });
 
-test('routine scans preserve an explicit handoff even when old reviews exist', async () => {
-  const f = fixture({ labels: [PROGRESS], reviews: [review('COMMENTED')], eventName: 'schedule',
+test('targeted reconciliation preserves an explicit handoff even when old reviews exist', async () => {
+  const f = fixture({ labels: [PROGRESS], reviews: [review('COMMENTED')], eventName: 'workflow_dispatch',
     timeline: [{ id: 1, event: 'labeled', label: { name: PROGRESS },
       created_at: '2026-11-28T03:00:00Z' }] });
   assert.deepEqual(await f.run(), [PROGRESS]);
   assert.equal(f.writes.length, 0);
 });
 
-test('batch repairs a missing state from current reviews and preserves blockers', async () => {
-  assert.deepEqual(await fixture({ eventName: 'schedule', reviews: [review('COMMENTED')] }).run(),
+test('reconciliation repairs a missing state from current reviews and preserves blockers', async () => {
+  assert.deepEqual(await fixture({ eventName: 'workflow_dispatch', reviews: [review('COMMENTED')] }).run(),
     [MAINTAINER]);
   assert.deepEqual(await fixture(signalOptions([review('APPROVED')], { labels: [BLOCKED] })).run(),
     [BLOCKED]);
@@ -585,42 +579,32 @@ test('base push reconciliation revokes invalid readiness and preserves passing r
   }
 });
 
-test('manual scan validates an explicit PR number and scans all small backlogs', async () => {
-  const f = fixture({ eventName: 'workflow_dispatch', openPrs: [{ number: 3 }, { number: 1 }],
-    payload: { pull_request: undefined } });
-  assert.deepEqual(await collect(f), [1, 3]);
-  f.context.payload.inputs = { pr_number: '12' };
+test('manual dispatch accepts only an explicit valid PR number', async () => {
+  const f = fixture({ eventName: 'workflow_dispatch', payload: {
+    pull_request: undefined, inputs: { pr_number: '12' } } });
   assert.deepEqual(await collect(f), [12]);
-  f.context.payload.inputs.pr_number = '-1';
-  await assert.rejects(collect(f), /positive integer/);
-});
-
-test('batch skips idle unenrolled PRs but retains active and enrolled work', async () => {
-  const now = Date.parse('2026-11-29T00:00:00Z');
-  const ago = days => new Date(now - days * 86400000).toISOString();
-  for (const eventName of ['schedule', 'workflow_dispatch']) {
-    const f = fixture({ eventName, payload: { pull_request: undefined }, openPrs: [
-      { number: 1, updated_at: ago(91), labels: [] },
-      { number: 2, updated_at: ago(90), labels: [] },
-      { number: 3, updated_at: ago(1), labels: [], created_at: ago(365) },
-      { number: 4, updated_at: ago(365), labels: [{ name: AUTHOR }] },
-      { number: 5, updated_at: ago(365), labels: [{ name: 'area/http' }] },
-    ] });
-    assert.deepEqual(await collect({ ...f, now }), [2, 3, 4]);
-    assert.deepEqual(await collect({ ...f, now, idleDays: '30' }), [3, 4]);
-    f.context.payload.inputs = { pr_number: '1' };
-    assert.deepEqual(await collect({ ...f, now }), [1]);
+  for (const invalid of ['-1', 'abc', '1.5']) {
+    f.context.payload.inputs.pr_number = invalid;
+    await assert.rejects(collect(f), /positive integer/);
   }
 });
 
-test('batch rejects invalid idle thresholds; PR events bypass the age filter', async () => {
-  const f = fixture({ eventName: 'schedule', payload: { pull_request: undefined } });
-  for (const idleDays of [0, -1, 1.5, 'invalid', '']) {
-    await assert.rejects(collect({ ...f, idleDays }), /positive integer/);
+test('legacy schedules and untargeted dispatches never read historical PRs', async () => {
+  for (const eventName of ['schedule', 'workflow_dispatch', 'unknown']) {
+    const f = fixture({ eventName, payload: { pull_request: undefined, inputs: undefined } });
+    f.github.paginate = async () => { throw new Error('Historical API read'); };
+    f.github.graphql = async () => { throw new Error('Historical API query'); };
+    assert.deepEqual(await collect(f), []);
   }
-  const event = fixture({ payload: { pull_request: { number: 1,
-    updated_at: '2020-01-01T00:00:00Z' } } });
-  assert.deepEqual(await collect(event), [1]);
+});
+
+test('already queued historical matrix jobs leave PR labels untouched', async () => {
+  for (const [eventName, inputs] of [['schedule', undefined],
+    ['workflow_dispatch', undefined], ['workflow_dispatch', { pr_number: '2' }]]) {
+    const f = fixture({ eventName, labels: [READY], payload: { inputs } });
+    assert.deepEqual(await f.run(), [READY]);
+    assert.equal(f.writes.length, 0);
+  }
 });
 
 const labelEvent = (name, at, extra = {}) => ({ id: 1, event: 'labeled', label: { name },
@@ -654,7 +638,7 @@ test('author self-review cannot complete an independent review but can answer fe
 test('queued or edited old author replies do not answer a newer handoff', async () => {
   const reply = { user: { login: 'author' }, body: 'Old clarification.',
     created_at: '2026-11-28T01:00:00Z', updated_at: '2026-11-28T04:00:00Z' };
-  for (const eventName of ['issue_comment', 'schedule']) {
+  for (const eventName of ['issue_comment', 'workflow_dispatch']) {
     const f = fixture({ eventName, labels: [AUTHOR], comments: [reply],
       payload: { comment: reply }, reviews: [review('CHANGES_REQUESTED'),
         review('APPROVED', { id: 11, user: { login: 'other' },
@@ -665,7 +649,7 @@ test('queued or edited old author replies do not answer a newer handoff', async 
 
 test('a fresh review-thread reply asks for verification and an old one does not', async () => {
   for (const [at, expected] of [['01:00', AUTHOR], ['04:00', MAINTAINER]]) {
-    const f = fixture({ eventName: 'schedule', labels: [AUTHOR],
+    const f = fixture({ eventName: 'workflow_dispatch', labels: [AUTHOR],
       reviews: [review('CHANGES_REQUESTED')], threadReplies: [
         { id: 123, user: { login: 'reviewer' }, pull_request_review_id: 10, body: 'Change this.' },
         { user: { login: 'author' }, body: 'Addressed here.', in_reply_to_id: 123,
@@ -675,10 +659,10 @@ test('a fresh review-thread reply asks for verification and an old one does not'
   }
 });
 
-test('scheduled reconciliation recovers a missed completion without resetting a newer review', async () => {
-  const f = fixture({ eventName: 'schedule', labels: [PROGRESS], reviews: [review('COMMENTED')] });
+test('targeted reconciliation recovers a missed completion without resetting a newer review', async () => {
+  const f = fixture({ eventName: 'workflow_dispatch', labels: [PROGRESS], reviews: [review('COMMENTED')] });
   assert.deepEqual(await f.run(), [MAINTAINER]);
-  const newer = fixture({ eventName: 'schedule', labels: [PROGRESS],
+  const newer = fixture({ eventName: 'workflow_dispatch', labels: [PROGRESS],
     reviews: [review('COMMENTED')], timeline: [labelEvent(PROGRESS, '03:00')] });
   assert.deepEqual(await newer.run(), [PROGRESS]);
 });
@@ -723,7 +707,7 @@ test('accepted review head is recorded and only its superseded handoff is requeu
   const accepted = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS });
   assert.deepEqual(await accepted.run(), [PROGRESS]);
   assert.equal(accepted.comments[0].body, progressMarker(HEAD));
-  for (const eventName of ['issue_comment', 'schedule', 'workflow_run']) {
+  for (const eventName of ['issue_comment', 'workflow_dispatch', 'workflow_run']) {
     const f = fixture({ labels: [PROGRESS], eventName, action: 'synchronize',
       comments: [botRecord(progressMarker(OLD))] });
     assert.deepEqual(await f.run(), [REVIEWABLE]);
@@ -735,7 +719,7 @@ test('accepted review head is recorded and only its superseded handoff is requeu
 });
 
 test('an approval on a revised head can withdraw the active automated changes request', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', reviews: [
     review('CHANGES_REQUESTED', { commit_id: OLD }),
     review('APPROVED', { id: 11, submitted_at: '2026-11-28T04:00:00Z' }),
   ] });
@@ -809,7 +793,7 @@ test('ASF activity signals collect closed PRs and execute cleanup', async () => 
 
 test('readiness confirmation is bound to its label application, including during conflicts', async () => {
   for (const labels of [[READY], [READY, MAINTAINER]]) {
-    const f = fixture({ labels, eventName: 'schedule', permission: 'triage',
+    const f = fixture({ labels, eventName: 'workflow_dispatch', permission: 'triage',
       comments: [botRecord(marker(HEAD, 1))], timeline: [
         labelEvent(READY, '01:00', { id: 1, actor: { login: 'old-maintainer' } }),
         labelEvent(READY, '03:00', { id: 2, actor: { login: 'triager' } }),
@@ -820,7 +804,7 @@ test('readiness confirmation is bound to its label application, including during
     }
     assert.deepEqual(await f.run(), [MAINTAINER]);
   }
-  const legacy = fixture({ labels: [READY], eventName: 'schedule', comments: [
+  const legacy = fixture({ labels: [READY], eventName: 'workflow_dispatch', comments: [
     botRecord(`<!-- pr-status-label:ready-to-merge sha=${HEAD} -->`),
   ] });
   assert.deepEqual(await legacy.run(), [MAINTAINER]);
@@ -831,7 +815,7 @@ test('superseded head classification consumes existing reviews before writing a 
     for (const [state, expected] of [
       ['CHANGES_REQUESTED', AUTHOR], ['COMMENTED', MAINTAINER], ['APPROVED', MAINTAINER],
     ]) {
-      const f = fixture({ labels: [oldState], eventName: 'schedule',
+      const f = fixture({ labels: [oldState], eventName: 'workflow_dispatch',
         comments: [botRecord(oldState === READY ? marker(OLD) : progressMarker(OLD))],
         reviews: [review(state)] });
       assert.deepEqual(await f.run(), [expected]);
@@ -1032,7 +1016,7 @@ test('fork workflow_run collection verifies commit associations and search candi
 });
 
 test('dismissed-only reviews on a superseded head requeue and deleted PR authors do not crash', async () => {
-  const f = fixture({ labels: [PROGRESS], eventName: 'schedule', author: null,
+  const f = fixture({ labels: [PROGRESS], eventName: 'workflow_dispatch', author: null,
     comments: [botRecord(progressMarker(OLD)),
       { user: null, body: 'Orphaned comment', created_at: '2026-11-28T04:00:00Z' }],
     reviews: [review('DISMISSED')] });
@@ -1045,23 +1029,13 @@ test('an approval on an older head cannot override a current-head changes reques
     review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
   ];
   assert.deepEqual(await fixture(signalOptions(reviews)).run(), [AUTHOR]);
-  const staying = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+  const staying = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', reviews: [
     ...reviews,
     review('COMMENTED', { id: 12, user: { login: 'other' }, submitted_at: '2026-11-28T04:00:00Z' }),
   ] });
   assert.deepEqual(await staying.run(), [AUTHOR]);
 });
 
-test('batch recovery scan directly filters closed PRs carrying workflow labels beyond page one', async () => {
-  const closedPrs = [
-    ...Array.from({ length: 35 }, (_, i) => ({ number: 100 + i, state: 'closed', labels: [{ name: 'area/http' }] })),
-    { number: 3, state: 'closed', labels: [{ name: READY }] },
-  ];
-  const f = fixture({ eventName: 'schedule', payload: { pull_request: undefined },
-    openPrs: [{ number: 10, updated_at: '2026-11-28T00:00:00Z', labels: [] }],
-    closedPrs });
-  assert.deepEqual(await collect({ ...f, now: Date.parse('2026-11-29T00:00:00Z') }), [3, 10]);
-});
 
 test('unknown mergeability does not preserve ready-to-merge', async () => {
   const f = fixture({ labels: [READY], merge: { mergeStateStatus: 'UNKNOWN' },
@@ -1079,7 +1053,7 @@ test('a reapplied label on the same head is not removed using a stale cached han
 });
 
 test('an automated ready-for-review request on the same head is not overwritten by an earlier review', async () => {
-  const f = fixture({ eventName: 'schedule', labels: [REVIEWABLE],
+  const f = fixture({ eventName: 'workflow_dispatch', labels: [REVIEWABLE],
     timeline: [labelEvent(REVIEWABLE, '03:00', { actor: { login: 'github-actions[bot]' } })],
     reviews: [review('APPROVED', { submitted_at: '2026-11-28T01:00:00Z' })] });
   assert.deepEqual(await f.run(), [REVIEWABLE]);
@@ -1108,7 +1082,7 @@ test('post-write recheck recovers activity that raced an automatic label write w
   } }));
   assert.deepEqual(await missedReply.run(), [MAINTAINER]);
 
-  const manualCutoff = fixture({ eventName: 'schedule', labels: [AUTHOR],
+  const manualCutoff = fixture({ eventName: 'workflow_dispatch', labels: [AUTHOR],
     timeline: [labelEvent(AUTHOR, '03:00', { actor: { login: 'maintainer' } })],
     reviews: [review('CHANGES_REQUESTED', { submitted_at: '2026-11-28T02:00:00Z' })],
     comments: [{ id: 50, user: { login: 'author' }, body: 'Old reply before manual send-back.',
@@ -1140,7 +1114,7 @@ test('post-write recheck aborts when a newer manual handoff replaces the written
 });
 
 test('a thread reply matches renewed changes requests added to the same thread before the reply', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews: [
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', reviews: [
     review('CHANGES_REQUESTED', { id: 10, submitted_at: '2026-11-28T02:00:00Z' }),
     review('CHANGES_REQUESTED', { id: 20, submitted_at: '2026-11-28T04:00:00Z' }),
   ], timeline: [labelEvent(AUTHOR, '04:05', { actor: { login: 'github-actions[bot]' } })],
@@ -1165,10 +1139,10 @@ test('earlier responses to reviewer A survive a later request from reviewer B ac
   const comments = [{ id: 50, user: { login: 'author' }, body: 'Answered A.',
     created_at: '2026-11-28T03:00:00Z' }];
   const timeline = [labelEvent(AUTHOR, '04:05', { actor: { login: 'github-actions[bot]' } })];
-  const waitingForB = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews, comments, timeline });
+  const waitingForB = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', reviews, comments, timeline });
   assert.deepEqual(await waitingForB.run(), [AUTHOR]);
 
-  const answeredBoth = fixture({ labels: [AUTHOR], eventName: 'schedule', reviews, comments, timeline,
+  const answeredBoth = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', reviews, comments, timeline,
     threadReplies: [
       { id: 201, pull_request_review_id: 11, user: { login: 'rev-b' }, body: 'Please change B.',
         created_at: '2026-11-28T04:00:00Z' },
@@ -1180,7 +1154,7 @@ test('earlier responses to reviewer A survive a later request from reviewer B ac
 
 test('pre-handoff changes requests do not replay over explicit maintainer or review handoffs', async () => {
   for (const state of [MAINTAINER, PROGRESS, REVIEWABLE]) {
-    const f = fixture({ labels: [state], eventName: 'schedule',
+    const f = fixture({ labels: [state], eventName: 'workflow_dispatch',
       timeline: [labelEvent(state, '03:00')],
       reviews: [
         review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1193,7 +1167,7 @@ test('pre-handoff changes requests do not replay over explicit maintainer or rev
 });
 
 test('manual awaiting-author handoff preserves earlier answers to pre-existing formal requests', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:00', { actor: { login: 'maintainer' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
@@ -1231,7 +1205,7 @@ test('post-write recheck after awaiting-author recovers racing approval and dism
 });
 
 test('standalone author root inline diff notes do not advance manual awaiting-author', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:00', { actor: { login: 'maintainer' } })],
     threadReplies: [
       { id: 301, user: { login: 'author' }, body: 'Self note on diff.', created_at: '2026-11-28T03:00:00Z' },
@@ -1278,7 +1252,7 @@ test('same-second multi-candidate label applications are rejected and confirmed 
 });
 
 test('a general comment posted while two requests were pending cannot retroactively answer one after the other approves', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:05', { actor: { login: 'github-actions[bot]' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1290,7 +1264,7 @@ test('a general comment posted while two requests were pending cannot retroactiv
 });
 
 test('old-head change requests predating a later non-author handoff do not block a newer awaiting-author handoff', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '02:00', { id: 1 }),
       labelEvent(AUTHOR, '03:05', { id: 2, actor: { login: 'github-actions[bot]' } }),
@@ -1316,7 +1290,7 @@ test('head-change rollback preserves a label manually reapplied on the new head'
 });
 
 test('same-second reviews use timeline order to distinguish post-handoff reviews from earlier ones', async () => {
-  const after = fixture({ labels: [PROGRESS], eventName: 'schedule',
+  const after = fixture({ labels: [PROGRESS], eventName: 'workflow_dispatch',
     reviews: [review('COMMENTED', { id: 10, submitted_at: '2026-11-28T01:00:00Z' })],
     timeline: [
       labelEvent(PROGRESS, '01:00', { id: 1 }),
@@ -1324,7 +1298,7 @@ test('same-second reviews use timeline order to distinguish post-handoff reviews
     ] });
   assert.deepEqual(await after.run(), [MAINTAINER]);
 
-  const before = fixture({ labels: [PROGRESS], eventName: 'schedule',
+  const before = fixture({ labels: [PROGRESS], eventName: 'workflow_dispatch',
     reviews: [review('COMMENTED', { id: 10, submitted_at: '2026-11-28T01:00:00Z' })],
     timeline: [
       { id: 10, event: 'reviewed', submitted_at: '2026-11-28T01:00:00Z' },
@@ -1334,7 +1308,7 @@ test('same-second reviews use timeline order to distinguish post-handoff reviews
 });
 
 test('thread reply to a later-dismissed request still counts when attributing a subsequent general comment', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } }),
       { id: 2, event: 'review_dismissed', created_at: '2026-11-28T05:00:00Z',
@@ -1353,7 +1327,7 @@ test('thread reply to a later-dismissed request still counts when attributing a 
 });
 
 test('same-head change requests predating a later non-author handoff do not block a newer awaiting-author handoff', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '02:00', { id: 1 }),
       labelEvent(AUTHOR, '03:05', { id: 2, actor: { login: 'github-actions[bot]' } }),
@@ -1379,7 +1353,7 @@ test('ordinary lifecycle activity cannot rewrite a previous label confirmation f
 });
 
 test('blocked, draft, closed and manual-unlabel history does not erase carried-over awaiting-author requests', async () => {
-  const blocked = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const blocked = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(AUTHOR, '01:10', { id: 1, actor: { login: 'github-actions[bot]' } }),
       { id: 2, event: 'unlabeled', label: { name: AUTHOR }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:00:00Z' },
@@ -1398,7 +1372,7 @@ test('blocked, draft, closed and manual-unlabel history does not erase carried-o
   assert.deepEqual(await blocked.run(), [AUTHOR]);
 
   for (const resetEvent of ['convert_to_draft', 'closed']) {
-    const reset = fixture({ labels: [AUTHOR], eventName: 'schedule',
+    const reset = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
       timeline: [
         labelEvent(MAINTAINER, '01:30', { id: 1, actor: { login: 'maintainer' } }),
         { id: 2, event: resetEvent, created_at: '2026-11-28T02:00:00Z' },
@@ -1415,7 +1389,7 @@ test('blocked, draft, closed and manual-unlabel history does not erase carried-o
     assert.deepEqual(await reset.run(), [AUTHOR]);
   }
 
-  const manualUnlabel = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const manualUnlabel = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '01:30', { id: 1, actor: { login: 'maintainer' } }),
       { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:00:00Z' },
@@ -1431,7 +1405,7 @@ test('blocked, draft, closed and manual-unlabel history does not erase carried-o
     ] });
   assert.deepEqual(await manualUnlabel.run(), [AUTHOR]);
 
-  const directSwap = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const directSwap = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
       { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
@@ -1450,7 +1424,7 @@ test('blocked, draft, closed and manual-unlabel history does not erase carried-o
 
 test('a post-write recheck transition into awaiting-author does not hide its racing request on later scans', async () => {
   const f = fixture({
-    eventName: 'schedule',
+    eventName: 'workflow_dispatch',
     reviews: [review('COMMENTED', { id: 9, user: { login: 'other' }, submitted_at: '2026-11-28T01:00:00Z' })],
     threadReplies: [
       { id: 901, pull_request_review_id: 9, user: { login: 'other' }, body: 'Nit.', created_at: '2026-11-28T01:00:00Z' },
@@ -1466,7 +1440,7 @@ test('a post-write recheck transition into awaiting-author does not hide its rac
   // Author replies only on the unrelated COMMENTED thread; a later independent
   // scan must still treat racing rev-a (05:59:59) as unanswered.
   const followUp = fixture({
-    labels: [AUTHOR], eventName: 'schedule',
+    labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: f.timeline,
     reviews: f.reviews,
     threadReplies: [
@@ -1478,7 +1452,7 @@ test('a post-write recheck transition into awaiting-author does not hide its rac
 });
 
 test('non-author handoff boundary excludes earlier requests from regular-comment attribution while preserving old-head ambiguity', async () => {
-  const afterHandoff = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+  const afterHandoff = fixture({ labels: [MAINTAINER], eventName: 'workflow_dispatch',
     timeline: [labelEvent(MAINTAINER, '02:00', { id: 1 })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
@@ -1487,7 +1461,7 @@ test('non-author handoff boundary excludes earlier requests from regular-comment
     comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed B.', created_at: '2026-11-28T03:30:00Z' }] });
   assert.deepEqual(await afterHandoff.run(), [MAINTAINER]);
 
-  const oldHeadAmbiguous = fixture({ eventName: 'schedule',
+  const oldHeadAmbiguous = fixture({ eventName: 'workflow_dispatch',
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: OLD, submitted_at: '2026-11-28T01:00:00Z' }),
       review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1558,7 +1532,7 @@ test('bounded post-write recheck handles chained races and warns with recovery w
 });
 
 test('same-second thread reply ordering allows direct replies and blocks later or ambiguous renewed requests', async () => {
-  const directSameSecond = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const directSameSecond = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '03:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1573,7 +1547,7 @@ test('same-second thread reply ordering allows direct replies and blocks later o
   assert.deepEqual(await directSameSecond.run(), [MAINTAINER]);
 
   // Reply 102 at 03:00:00 must not answer renewed request 11 (comment 103) submitted afterward in 03:00:00.
-  const renewedAfterReply = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const renewedAfterReply = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1587,7 +1561,7 @@ test('same-second thread reply ordering allows direct replies and blocks later o
   assert.deepEqual(await renewedAfterReply.run(), [AUTHOR]);
 
   // Ambiguous same-second sibling (e.g. drafted earlier with smaller ID, submitted at 03:00:00) stays unanswered.
-  const ambiguousSibling = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const ambiguousSibling = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1601,7 +1575,7 @@ test('same-second thread reply ordering allows direct replies and blocks later o
   assert.deepEqual(await ambiguousSibling.run(), [AUTHOR]);
 
   // A follow-up reply in a later second answers the renewed request cleanly.
-  const laterReply = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const laterReply = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [labelEvent(AUTHOR, '02:05', { id: 1, actor: { login: 'github-actions[bot]' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -1629,7 +1603,7 @@ test('multi-cycle automatic handoff chain carries an earlier manual boundary wit
     { id: 6, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T04:05:00Z' },
     labelEvent(AUTHOR, '04:05', { id: 7, actor: { login: 'github-actions[bot]' } }),
   ];
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline,
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', timeline,
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
       review('CHANGES_REQUESTED', { id: 11, user: { login: 'rev-b' }, submitted_at: '2026-11-28T03:00:00Z' }),
@@ -1644,7 +1618,7 @@ test('multi-cycle automatic handoff chain carries an earlier manual boundary wit
   assert.deepEqual(await f.run(), [MAINTAINER]);
 
   // Undoing an accidentally added MAINTAINER while AUTHOR remained active must not create a boundary.
-  const undoneConflict = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const undoneConflict = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(AUTHOR, '01:10', { id: 1, actor: { login: 'github-actions[bot]' } }),
       labelEvent(MAINTAINER, '02:00', { id: 2, actor: { login: 'maintainer' } }),
@@ -1680,7 +1654,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   assert.deepEqual(await committedThen502.run(), [AUTHOR]);
   assert.equal(committedThen502.warnings.length, 0);
   // A subsequent independent scan preserves AUTHOR rather than hiding the racing request.
-  const rerun = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const rerun = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: committedThen502.timeline, reviews: committedThen502.reviews });
   assert.deepEqual(await rerun.run(), [AUTHOR]);
 
@@ -1708,7 +1682,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   assert.equal(unwritten.warnings.length, 0);
 
   // Delayed bot swap (>60s) and unwritten addLabels repaired by a later scan preserve the manual boundary.
-  const delayedBotSwap = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const delayedBotSwap = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
       { id: 2, event: 'unlabeled', label: { name: MAINTAINER }, actor: { login: 'github-actions[bot]' }, created_at: '2026-11-28T03:05:00Z' },
@@ -1727,7 +1701,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   // End-to-end: failed addLabels leaves PR unlabeled; author answers rev-b before repair;
   // unlabeled repair scan must recover the 02:00 manual boundary and apply MAINTAINER directly,
   // and a subsequent scan must preserve MAINTAINER.
-  const failedSwap = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+  const failedSwap = fixture({ labels: [MAINTAINER], eventName: 'workflow_dispatch',
     timeline: [labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, submitted_at: '2026-11-28T01:00:00Z' }),
@@ -1738,7 +1712,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   await assert.rejects(failedSwap.run(), /Upstream timeout/);
   assert.deepEqual(failedSwap.pr.labels, []);
 
-  const unlabeledRepair = fixture({ labels: [], eventName: 'schedule',
+  const unlabeledRepair = fixture({ labels: [], eventName: 'workflow_dispatch',
     now: Date.parse('2026-11-28T06:05:00Z'),
     timeline: failedSwap.timeline,
     reviews: failedSwap.reviews,
@@ -1748,7 +1722,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
     ] });
   assert.deepEqual(await unlabeledRepair.run(), [MAINTAINER]);
 
-  const postRepairScan = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+  const postRepairScan = fixture({ labels: [MAINTAINER], eventName: 'workflow_dispatch',
     timeline: unlabeledRepair.timeline,
     reviews: unlabeledRepair.reviews,
     threadReplies: [
@@ -1759,7 +1733,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
 
   // Failed AUTHOR addition followed by a head push before repair must still preserve
   // unanswered old-head requests within the recovered boundary (a push alone is not a reply).
-  const failedAuthorAdd = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+  const failedAuthorAdd = fixture({ labels: [MAINTAINER], eventName: 'workflow_dispatch',
     timeline: [labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } })],
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, user: { login: 'rev-a' }, commit_id: OLD, submitted_at: '2026-11-28T01:00:00Z' }),
@@ -1771,18 +1745,18 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   await assert.rejects(failedAuthorAdd.run(), /Upstream timeout/);
   assert.deepEqual(failedAuthorAdd.pr.labels, []);
 
-  const repairAfterPush = fixture({ labels: [], eventName: 'schedule',
+  const repairAfterPush = fixture({ labels: [], eventName: 'workflow_dispatch',
     timeline: failedAuthorAdd.timeline,
     reviews: failedAuthorAdd.reviews });
   assert.deepEqual(await repairAfterPush.run(), [AUTHOR]);
 
-  const scanAfterPushRepair = fixture({ labels: [AUTHOR], eventName: 'schedule',
+  const scanAfterPushRepair = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch',
     timeline: repairAfterPush.timeline,
     reviews: repairAfterPush.reviews });
   assert.deepEqual(await scanAfterPushRepair.run(), [AUTHOR]);
 
   // Same after closed/reopen: closed cleanup is NOT a pending bot swap, so old-head requests do not resurrect.
-  const reopenedAfterClose = fixture({ labels: [], eventName: 'schedule',
+  const reopenedAfterClose = fixture({ labels: [], eventName: 'workflow_dispatch',
     timeline: [
       labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
       { id: 2, event: 'closed', created_at: '2026-11-28T04:00:00Z' },
@@ -1797,7 +1771,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
   // Close/reopen or draft/ready_for_review without intervening cleanup retains the physical label;
   // a subsequent active bot swap whose addLabels fails before a push still preserves old-head requests.
   for (const [pauseEvent, resumeEvent] of [['closed', 'reopened'], ['convert_to_draft', 'ready_for_review']]) {
-    const failedAfterResume = fixture({ labels: [MAINTAINER], eventName: 'schedule',
+    const failedAfterResume = fixture({ labels: [MAINTAINER], eventName: 'workflow_dispatch',
       timeline: [
         labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
         { id: 2, event: pauseEvent, created_at: '2026-11-28T02:30:00Z' },
@@ -1812,7 +1786,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
     await assert.rejects(failedAfterResume.run(), /Upstream timeout/);
     assert.deepEqual(failedAfterResume.pr.labels, []);
 
-    const repairAfterResumePush = fixture({ labels: [], eventName: 'schedule',
+    const repairAfterResumePush = fixture({ labels: [], eventName: 'workflow_dispatch',
       timeline: failedAfterResume.timeline,
       reviews: failedAfterResume.reviews });
     assert.deepEqual(await repairAfterResumePush.run(), [AUTHOR]);
@@ -1820,7 +1794,7 @@ test('ambiguous addLabels failures reconcile persisted handoffs, warn when unver
 });
 
 test('undoing an accidental conflicting label restores the still-active manual handoff boundary', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', timeline: [
     labelEvent(MAINTAINER, '02:00', { id: 1, actor: { login: 'maintainer' } }),
     labelEvent(PROGRESS, '02:10', { id: 2, actor: { login: 'maintainer' } }),
     { id: 3, event: 'unlabeled', label: { name: PROGRESS }, actor: { login: 'maintainer' }, created_at: '2026-11-28T02:11:00Z' },
@@ -1837,7 +1811,7 @@ test('undoing an accidental conflicting label restores the still-active manual h
 });
 
 test('failed superseded-head requeue retains the accepted head for recovery instead of reviving old requests', async () => {
-  const failed = fixture({ labels: [PROGRESS], eventName: 'schedule',
+  const failed = fixture({ labels: [PROGRESS], eventName: 'workflow_dispatch',
     comments: [botRecord(progressMarker(OLD))],
     reviews: [review('CHANGES_REQUESTED', { commit_id: OLD })],
     failBeforeAdd: Object.assign(new Error('Requeue failed'), { status: 502 }),
@@ -1845,14 +1819,14 @@ test('failed superseded-head requeue retains the accepted head for recovery inst
   await assert.rejects(failed.run(), /Requeue failed/);
   assert.deepEqual(failed.pr.labels, []);
   assert.equal(failed.comments[0].body, progressMarker(OLD));
-  const repair = fixture({ labels: [], eventName: 'schedule', comments: failed.comments,
+  const repair = fixture({ labels: [], eventName: 'workflow_dispatch', comments: failed.comments,
     timeline: failed.timeline, reviews: failed.reviews });
   assert.deepEqual(await repair.run(), [REVIEWABLE]);
   assert.equal(repair.comments.length, 0);
 });
 
 test('undoing nested conflicting labels does not restore a boundary from an already-undone label', async () => {
-  const f = fixture({ labels: [AUTHOR], eventName: 'schedule', timeline: [
+  const f = fixture({ labels: [AUTHOR], eventName: 'workflow_dispatch', timeline: [
     labelEvent(MAINTAINER, '02:00', { id: 1 }),
     labelEvent(PROGRESS, '02:10', { id: 2 }),
     labelEvent(READY, '02:11', { id: 3 }),

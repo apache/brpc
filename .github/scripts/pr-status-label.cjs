@@ -324,8 +324,10 @@ async function resolveWorkflowRunPrs({ github, context }) {
   return [...new Set(prs.map(pr => pr.number))];
 }
 
-async function collect({ github, context, idleDays = 90, now = Date.now() }) {
+async function collect({ github, context }) {
   const event = context.payload;
+  // Old queued/rerun workflows also load this default-branch script.
+  if (context.eventName === 'schedule') return [];
   if (context.eventName === 'push') {
     const base = pushedBranch(event);
     if (!base) return [];
@@ -353,48 +355,17 @@ async function collect({ github, context, idleDays = 90, now = Date.now() }) {
   if (context.eventName === 'workflow_run') {
     return resolveWorkflowRunPrs({ github, context });
   }
-  if (event.pull_request) return [event.pull_request.number];
-  const requested = event.inputs?.pr_number;
+  if (SIGNAL_EVENTS.includes(context.eventName) && event.pull_request) {
+    return [event.pull_request.number];
+  }
+  const requested = context.eventName === 'workflow_dispatch' ? event.inputs?.pr_number : null;
   if (requested) {
     const number = numberOf(requested);
     if (!number) throw new Error('pr_number must be a positive integer');
     return [number];
   }
-  const days = Number(idleDays);
-  if (!Number.isSafeInteger(days) || days <= 0) {
-    throw new Error('PR_WORKFLOW_IDLE_DAYS must be a positive integer');
-  }
-  const { owner, repo } = context.repo;
-  const cutoff = now - days * 86400000;
-  const prs = await github.paginate(github.rest.pulls.list,
-    { owner, repo, state: 'open', per_page: 100 });
-  // Query closed/merged PRs directly filtered by workflow labels so cleanup
-  // drains every stale closed PR regardless of how many others closed recently.
-  const closedData = await github.graphql(`
-    query($owner:String!, $repo:String!, $labels:[String!]) {
-      repository(owner:$owner, name:$repo) {
-        pullRequests(states:[CLOSED, MERGED], labels:$labels, first:5,
-          orderBy:{field:UPDATED_AT, direction:DESC}) {
-          nodes { number }
-        }
-      }
-    }`, { owner, repo, labels: STATUS });
-  const closed = (closedData?.repository?.pullRequests?.nodes || [])
-    .map(pr => pr.number).sort((a, b) => a - b);
-  // Keep enrolled PRs even when idle. Events and explicit requests above always
-  // bypass this batch-only filter; an old PR can resume through new activity.
-  const numbers = prs.filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name))
-    || !(Date.parse(pr.updated_at) < cutoff))
-    .map(pr => pr.number).sort((a, b) => a - b);
-  // Bound batch work, rotating through unchanged PRs rather than letting the
-  // same first page monopolize every scan. Events still synchronize their PR.
-  const openBudget = 20 - closed.length;
-  let openBatch = numbers;
-  if (numbers.length > openBudget) {
-    const start = (Math.floor(now / 1800000) * openBudget) % numbers.length;
-    openBatch = [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, openBudget);
-  }
-  return [...new Set([...closed, ...openBatch])];
+  // Historical batches are disabled in code as well as in workflow YAML.
+  return [];
 }
 
 function createPermissionChecker(github, owner, repo) {
@@ -541,6 +512,10 @@ async function sync({
   const { owner, repo } = context.repo;
   const args = { owner, repo, issue_number: number };
   const event = context.payload;
+  // A legacy collector may already have queued its matrix before deployment.
+  // Stop those historical sync jobs too, without reading or writing PR data.
+  if (context.eventName === 'schedule'
+      || (context.eventName === 'workflow_dispatch' && numberOf(event.inputs?.pr_number) !== number)) return;
   const canDecide = createPermissionChecker(github, owner, repo);
   const readPr = async () => (await github.rest.pulls.get({
     owner, repo, pull_number: number,
@@ -789,7 +764,7 @@ async function sync({
   if (superseded) boundary = '';
 
   // Every notification is only a wake-up. Durable API timestamps, bounded by
-  // the current handoff, prevent replay and let scheduled scans recover work.
+  // the current handoff, prevent replay without relying on scheduled scans.
   // Edits never change a review's submitted_at or a reply's created_at.
   preReadAt = new Date(now).toISOString();
   const allReviews = await github.paginate(github.rest.pulls.listReviews,

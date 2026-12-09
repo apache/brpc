@@ -222,9 +222,12 @@ human judgment about which head is being reviewed; the Action does not guess.
   over a generic return to maintainer.
 - Historical batch scans are paused while GitHub-hosted runner capacity is
   assessed. There is no scheduled scan, and manual dispatch requires a specific
-  PR number. Lifecycle cleanup and reconciliation use new events or an explicit
-  request for that PR. Missed notifications are not periodically recovered while
-  scans are paused.
+  PR number. The trusted script also rejects legacy schedule events and empty
+  dispatches, including their already-queued sync jobs. Old workflow definitions
+  cannot restore batch scans by loading the current script. The former batch
+  selector and idle-age configuration have been removed. Lifecycle cleanup and
+  reconciliation use new events or an explicit request for that PR. Missed
+  notifications are not periodically recovered while scans are paused.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
@@ -244,8 +247,8 @@ current API facts before deciding or writing a state.
 
 Event-driven handoffs remain enabled and share runner capacity with build CI.
 Before restoring periodic reconciliation, measure actual job runtime and queue
-delay. A four-hour interval would allow up to 6 scans and 126 runner jobs per day
-at a full 20-PR batch; that is a future option, not the current configuration.
+delay. Restoring a periodic recovery mechanism requires a separate change;
+there is no remaining batch entry point or idle-age setting to enable it.
 
 After an automatic label write, the receiver checks the resulting head and status
 labels. If a concurrent manual handoff added another state, it removes only its
