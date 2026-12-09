@@ -18,7 +18,9 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include "bthread/sys_futex.h"
 #include "bthread/timer_thread.h"
@@ -294,6 +296,70 @@ TEST(TimerThreadTest, schedule_and_unschedule_in_task) {
 }
 
 static void noop_routine(void*) {}
+
+void count_routine(void* arg) {
+    static_cast<std::atomic<int>*>(arg)->fetch_add(1,
+                                                   std::memory_order_release);
+}
+
+class TimerThreadStopGuard {
+public:
+    explicit TimerThreadStopGuard(bthread::TimerThread* timer_thread)
+        : _timer_thread(timer_thread) {}
+
+    ~TimerThreadStopGuard() {
+        _timer_thread->stop_and_join();
+    }
+
+private:
+    bthread::TimerThread* _timer_thread;
+};
+
+// All producers use one bucket so Bucket::schedule() overlaps the timer
+// thread's consume_tasks(). This is primarily a TSAN regression for the
+// bucket-head publication race; the completion count also keeps it a normal
+// concurrent scheduling test.
+TEST(TimerThreadTest, concurrent_schedule_single_bucket) {
+    bthread::TimerThread timer_thread;
+    bthread::TimerThreadOptions options;
+    options.num_buckets = 1;
+    ASSERT_EQ(0, timer_thread.start(&options));
+
+    const int kProducers = 4;
+    const int kTasksPerProducer = 100000;
+    const int kTotal = kProducers * kTasksPerProducer;
+    std::atomic<bool> start(false);
+    std::atomic<int> scheduled(0);
+    std::atomic<int> completed(0);
+    TimerThreadStopGuard stop_timer(&timer_thread);
+    std::vector<std::thread> producers;
+    producers.reserve(kProducers);
+    for (int i = 0; i < kProducers; ++i) {
+        producers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            for (int j = 0; j < kTasksPerProducer; ++j) {
+                if (timer_thread.schedule(count_routine, &completed,
+                                          butil::microseconds_from_now(1)) !=
+                    bthread::TimerThread::INVALID_TASK_ID) {
+                    scheduled.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& producer : producers) {
+        producer.join();
+    }
+
+    ASSERT_EQ(kTotal, scheduled.load(std::memory_order_relaxed));
+    ASSERT_TRUE(WaitUntil([&completed] {
+        return completed.load(std::memory_order_acquire) == kTotal;
+    }));
+    // join waits for the final callback to return and for run_and_delete() to
+    // return its Task to ResourcePool before the test can finish.
+    timer_thread.stop_and_join();
+}
 
 // RAII helper: set a gflag for the duration of a test and restore its previous
 // value on scope exit, so tests don't leak configuration into later tests and
