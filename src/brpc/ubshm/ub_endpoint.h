@@ -187,6 +187,10 @@ private:
     // Release resources
     void DeallocateResources();
 
+    // Releases the synthetic poller socket of a failed allocation. Nothing was
+    // registered for it, so DeallocateResources() will not do it.
+    void ReleasePollerSocket(SocketId poller_sid);
+
     // Mark the ring in use so that it is not destroyed while it is read or
     // written. Return false when the endpoint has no usable ring, i.e. it is
     // not allocated yet or it is being released. Each successful call must be
