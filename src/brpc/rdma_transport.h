@@ -61,7 +61,7 @@ public:
     CreateClientHandshakeAdapter();
     std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
     CreateServerHandshakeAdapters();
-    void ActivateUpgrade();
+    bool ActivateUpgrade();
     void DeactivateUpgrade();
     bool UpgradeActive() const { return _rdma_state == RDMA_ON; }
     bool UpgradeReady() const { return _rdma_ep != nullptr; }

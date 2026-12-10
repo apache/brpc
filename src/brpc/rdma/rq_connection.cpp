@@ -246,14 +246,15 @@ int RqConnection::Activate(const ParsedHello& peer, bool is_server,
 
 void RqConnection::Close(int error) {
     _closed.store(true, butil::memory_order_release);
+    const bool notify = error != 0 && RecordFailure();
     DeallocateResources();
     _sbuf.clear();
     _rbuf.clear();
     _rbuf_data.clear();
     _received.clear();
-    if (error) {
+    if (notify) {
         SocketUniquePtr socket;
-        if (Socket::Address(_sid, &socket) == 0) {
+        if (Socket::Address(_sid, &socket) == 0 && CanNotifySocketFailure()) {
             socket->SetFailed(error, "Private RQ connection closed: %s", berror(error));
         }
     }
@@ -264,12 +265,9 @@ void RqConnection::FailFromAsyncEvent() {
     if (Socket::Address(_sid, &socket) != 0) {
         return;
     }
-    // Address first so health-check Reset cannot pass its reference barrier
-    // between checking `_closed` and failing the Socket. Every Reset closes
-    // the old connection before reviving the same SocketId.
-    // Do not read the endpoint's `_connection` here. Async errors can also
-    // arrive during Initialize, before the handshake publishes that pointer.
-    if (!_closed.load(butil::memory_order_acquire)) {
+    // Holding the Socket reference prevents health-check reset. RecordFailure
+    // arbitrates with commit, including before the endpoint publishes this QP.
+    if (!_closed.load(butil::memory_order_acquire) && RecordFailure()) {
         socket->SetFailed(ERDMA, "RDMA QP/CQ asynchronous error");
     }
 }
