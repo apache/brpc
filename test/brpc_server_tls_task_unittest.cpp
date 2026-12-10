@@ -465,8 +465,13 @@ TEST_F(ManagedPoolTest, closed_pool_rejects_before_tid_publication_or_execution)
     for (bool urgent : {false, true}) {
         bthread_t tid = 12345;
         const bthread_attr_t attr = Attr();
-        EXPECT_EQ(ECANCELED, Start(urgent, &tid, &attr, CountRun, &runs));
-        EXPECT_EQ(12345u, tid);
+        const int rc = Start(urgent, &tid, &attr, CountRun, &runs);
+        EXPECT_EQ(ECANCELED, rc);
+        if (rc == 0) {
+            EXPECT_EQ(0, bthread_join(tid, nullptr));
+        } else {
+            EXPECT_EQ(12345u, tid);
+        }
     }
     EXPECT_EQ(0, runs.load(butil::memory_order_relaxed));
     EXPECT_EQ(0u, context->GetSnapshot().lease_count);
@@ -667,9 +672,13 @@ TEST_F(ManagedPoolTest, retired_binding_is_a_tombstone_not_a_legacy_pool) {
     const bthread_attr_t attr = Attr();
     bthread_t tid = 12345;
     butil::atomic<int> runs{0};
-    EXPECT_EQ(ECANCELED,
-              bthread_start_background(&tid, &attr, CountRun, &runs));
-    EXPECT_EQ(12345u, tid);
+    const int rc = bthread_start_background(&tid, &attr, CountRun, &runs);
+    EXPECT_EQ(ECANCELED, rc);
+    if (rc == 0) {
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+    } else {
+        EXPECT_EQ(12345u, tid);
+    }
     EXPECT_EQ(0, runs.load(butil::memory_order_relaxed));
 }
 
@@ -736,8 +745,13 @@ TEST(ServerTLSTaskBindingTest, initializing_public_roots_are_not_bootstrap_work)
     attr.keytable_pool = pool;
     butil::atomic<int> runs{0};
     bthread_t tid = 12345;
-    EXPECT_EQ(ECANCELED, bthread_start_urgent(&tid, &attr, CountRun, &runs));
-    EXPECT_EQ(12345u, tid);
+    const int rc = bthread_start_urgent(&tid, &attr, CountRun, &runs);
+    EXPECT_EQ(ECANCELED, rc);
+    if (rc == 0) {
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+    } else {
+        EXPECT_EQ(12345u, tid);
+    }
     EXPECT_EQ(0, runs.load(butil::memory_order_relaxed));
     EXPECT_EQ(0u, context->GetSnapshot().lease_count);
     context->BeginDrain();
