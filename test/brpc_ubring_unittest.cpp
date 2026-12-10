@@ -101,6 +101,7 @@ extern int (*ubsmem_shmem_allocate)(const char*, const char*, size_t, mode_t, ui
 extern int (*ubsmem_shmem_lookup)(const char*, ubsmem_shmem_info_t*);
 extern int (*ubsmem_shmem_map)(void*, size_t, int, int, const char*, off_t, void**);
 extern bool g_skip_ub_init;
+extern decltype(&bthread_start_background) StartPollingThread;
 extern int (*ubsmem_shmem_deallocate)(const char*);
 extern int (*ubsmem_shmem_unmap)(void*, size_t);
 }  // namespace ubring
@@ -1228,6 +1229,50 @@ TEST(UBShmExitDeathTest, stops_pollers_before_static_storage_is_destroyed) {
             _exit(2);
         }
         std::exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(UBShmExitDeathTest, poller_callbacks_can_stop_each_others_tags) {
+    const std::string saved = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    BRPC_SCOPE_EXIT { GTEST_FLAG_SET(death_test_style, saved); };
+    EXPECT_EXIT({
+        using namespace brpc::ubring;
+        FLAGS_ub_poller_num = 1;
+        UBShmEndpoint::_poller_groups =
+            std::vector<UBShmEndpoint::PollerGroup>(2);
+        StartPollingThread = [](bthread_t* tid, const bthread_attr_t* attr,
+                                void* (*fn)(void*), void* arg) {
+            // The fixture only needs the default bthread tag. Use separate
+            // UBSHM groups while placing both pollers on that tag.
+            bthread_attr_t default_attr = *attr;
+            default_attr.tag = BTHREAD_TAG_DEFAULT;
+            return bthread_start_background(tid, &default_attr, fn, arg);
+        };
+        bthread::CountdownEvent ready(2);
+        bthread::CountdownEvent stop;
+        bthread::CountdownEvent finished(2);
+        for (bthread_tag_t tag = 0; tag < 2; ++tag) {
+            const int rc = UBShmEndpoint::PollingModeInitialize(tag, [&, tag] {
+                ready.signal();
+                stop.wait();
+                UBShmEndpoint::PollingModeRelease(1 - tag);
+                finished.signal();
+                finished.wait();
+            }, nullptr, nullptr);
+            if (rc != 0) {
+                _exit(1);
+            }
+        }
+        if (ready.timed_wait(butil::seconds_from_now(5)) != 0) {
+            _exit(2);
+        }
+        stop.signal();
+        if (finished.timed_wait(butil::seconds_from_now(5)) != 0) {
+            _exit(3);
+        }
+        UBShmEndpoint::GlobalRelease();
+        _exit(0);
     }, ::testing::ExitedWithCode(0), "");
 }
 
