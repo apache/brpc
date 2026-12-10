@@ -19,8 +19,6 @@
 name: PR status label
 
 on:
-  push:
-    branches: ['**']
   issue_comment:
     types: [created, edited]
   workflow_run:
@@ -33,11 +31,14 @@ on:
       - License Check
       - PR workflow checks
     types: [completed]
-  # Historical batch scans are paused while runner capacity is assessed.
+  # Low-frequency targeted sweep (6 runs/day) only checks ready-to-merge PRs
+  # and stale closed PRs carrying status labels, capped at 10 PRs per run.
+  schedule:
+    - cron: '17 */4 * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number to reconcile; historical batch scans are paused'
+        description: 'PR number to reconcile (required; full backlog scans are disabled)'
         required: true
         type: string
 
@@ -50,7 +51,6 @@ jobs:
     # race an awaiting-author handoff.
     if: >-
       ${{
-        (github.event_name != 'push' || (!github.event.deleted && !github.event.created)) &&
         (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') &&
         (github.event_name != 'issue_comment' ||
           (github.event.issue.pull_request &&

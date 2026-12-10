@@ -50,10 +50,8 @@ function fixture(options = {}) {
     }));
   const writes = [];
   const warnings = [];
-  const sleeps = [];
   let reads = 0;
   let reviewReads = 0;
-  let mergeReads = 0;
   let checkPages = 0;
   const checkShas = [];
   const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
@@ -186,21 +184,25 @@ function fixture(options = {}) {
       throw new Error('Unexpected API pagination');
     },
     async graphql(query, variables) {
-      if (query.includes('baseRefName:$base')) {
-        const selected = (options.openPrs || []).filter(pr => pr.state !== 'closed'
-          && pr.base?.ref === variables.base
-          && pr.labels?.some(label => variables.labels.includes(label.name)));
+      if (query.includes('states:[CLOSED, MERGED]')) {
+        const closed = (options.closedPrs || []).filter(pr =>
+          pr.labels?.some(label => variables.all.includes(label.name)))
+          .slice(0, 5).map(pr => ({ number: pr.number }));
+        return { repository: { pullRequests: { nodes: closed } } };
+      }
+      if (query.includes('states:OPEN, labels:$ready')) {
+        const ready = (options.openPrs || []).filter(pr => pr.state !== 'closed'
+          && pr.labels?.some(label => variables.ready.includes(label.name)));
         const start = Number(variables.cursor || 0);
         return { repository: { pullRequests: {
-          nodes: selected.slice(start, start + 100).map(pr => ({ number: pr.number, isDraft: !!pr.draft })),
-          pageInfo: { hasNextPage: selected.length > start + 100, endCursor: String(start + 100) },
+          nodes: ready.slice(start, start + 100).map(pr => ({ number: pr.number })),
+          pageInfo: { hasNextPage: ready.length > start + 100, endCursor: String(start + 100) },
         } } };
       }
       if (!query.includes('object(oid:')) {
-        const mergeStep = options.mergeSequence?.[Math.min(mergeReads++, options.mergeSequence.length - 1)]
-          || options.merge;
         return { repository: { pullRequest: {
-          headRefOid: HEAD, reviewDecision: null, mergeStateStatus: 'CLEAN', ...mergeStep,
+          headRefOid: HEAD, baseRefOid: pr.base?.sha || '0'.repeat(40),
+          reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
         } } };
       }
       checkShas.push(variables.sha);
@@ -212,10 +214,10 @@ function fixture(options = {}) {
       } } } };
     },
   };
-  return { pr, github, context, comments, reviews, timeline, writes, warnings, sleeps, checkShas,
+  return { pr, github, context, comments, reviews, timeline, writes, warnings, checkShas,
     async run() {
       await sync({ github, context, core: { info() {}, warning(msg) { warnings.push(msg); } },
-        number: 1, now: options.now, _sleep: async ms => { sleeps.push(ms); } });
+        number: 1, now: options.now });
       return pr.labels.map(label => label.name).sort();
     } };
 }
@@ -548,62 +550,118 @@ test('relay collection ignores titles and uses only GitHub PR associations', asy
   assert.deepEqual(await collect(f), [4]);
 });
 
-test('base pushes collect only ready PRs targeting that branch, including later pages', async () => {
-  const readyPr = (number, extra = {}) => ({ number, base: { ref: 'master' },
-    labels: [{ name: READY }], ...extra });
-  const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' }, openPrs: [
-    ...Array.from({ length: 101 }, (_, i) => readyPr(i + 1)),
-    readyPr(200, { base: { ref: 'release/1.x' } }),
-    readyPr(201, { labels: [{ name: AUTHOR }] }),
-    readyPr(202, { state: 'closed' }), readyPr(203, { draft: true }),
-  ] });
-  assert.deepEqual(await collect(f), Array.from({ length: 101 }, (_, i) => i + 1));
-  f.context.payload.ref = 'refs/heads/release/1.x';
-  assert.deepEqual(await collect(f), [200]);
-  f.context.payload.ref = 'refs/heads/no-ready-prs';
-  assert.deepEqual(await collect(f), []);
-  f.context.payload.ref = 'refs/tags/v1.0';
-  assert.deepEqual(await collect(f), []);
-  f.context.payload.ref = 'refs/heads/master';
-  f.context.payload.deleted = true;
-  assert.deepEqual(await collect(f), []);
-  f.context.payload.deleted = false;
-  f.context.payload.created = true;
-  assert.deepEqual(await collect(f), []);
+test('scheduled sweep collects only ready-to-merge and stale closed PRs with a bounded cap and rotation', async () => {
+  const readyPr = number => ({ number, labels: [{ name: READY }] });
+  const empty = fixture({ eventName: 'schedule', openPrs: [
+    { number: 1, labels: [{ name: AUTHOR }] },
+    { number: 2, labels: [{ name: REVIEWABLE }] },
+  ], closedPrs: [{ number: 3, labels: [{ name: 'area/http' }] }] });
+  assert.deepEqual(await collect(empty), []);
+
+  const bounded = fixture({ eventName: 'schedule',
+    openPrs: [
+      ...Array.from({ length: 12 }, (_, i) => readyPr(i + 1)),
+      { number: 99, labels: [{ name: MAINTAINER }] },
+    ],
+    closedPrs: [
+      { number: 201, labels: [{ name: AUTHOR }] },
+      { number: 202, labels: [{ name: READY }] },
+    ] });
+  const slot0 = await collect({ ...bounded, now: 0 });
+  const slot1 = await collect({ ...bounded, now: 4 * 3600 * 1000 });
+  assert.equal(slot0.length, 10);
+  assert.equal(slot1.length, 10);
+  assert.deepEqual(slot0.slice(0, 2), [201, 202]);
+  assert.deepEqual(slot0.slice(2), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(slot1.slice(2), [9, 10, 11, 12, 1, 2, 3, 4]);
+
+  // Paginates beyond 100 READY PRs before rotating so older READY PRs are never starved.
+  const large = fixture({ eventName: 'schedule',
+    openPrs: Array.from({ length: 101 }, (_, i) => readyPr(i + 1)) });
+  const visited = new Set();
+  for (let slot = 0; slot < 11; slot++) {
+    const batch = await collect({ ...large, now: slot * 4 * 3600 * 1000 });
+    assert.equal(batch.length, 10);
+    for (const num of batch) visited.add(num);
+  }
+  assert.equal(visited.size, 101);
+  assert.ok(visited.has(101));
 });
 
-test('base push reconciliation revokes invalid readiness, retries transient UNKNOWN, and preserves passing readiness', async () => {
+test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, skips legacy non-ready PRs, and keeps post-write recheck', async () => {
   for (const [mergeStateStatus, expected] of [['DIRTY', MAINTAINER], ['CLEAN', READY]]) {
-    const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+    const f = fixture({ eventName: 'schedule',
       labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus } });
     assert.deepEqual(await f.run(), [expected]);
-    assert.equal(f.sleeps.length, 0);
   }
-  const transientClean = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+  // Expired unconfirmed readiness (including after a prior multi-status conflict) is revoked on sweep.
+  const expiredUnconfirmed = fixture({ eventName: 'schedule',
+    labels: [READY], now: Date.parse('2026-11-28T06:00:00Z'),
+    timeline: [labelEvent(READY, '04:00')] });
+  assert.deepEqual(await expiredUnconfirmed.run(), [MAINTAINER]);
+
+  // Closed PR carrying a stale workflow label is cleaned up on sweep.
+  const staleClosed = fixture({ eventName: 'schedule', state: 'closed',
+    labels: [AUTHOR, 'area/http'] });
+  assert.deepEqual(await staleClosed.run(), ['area/http']);
+
+  // Legacy queued scheduled jobs for active non-ready PRs are skipped without reads/writes.
+  const legacyNonReady = fixture({ eventName: 'schedule',
+    labels: [PROGRESS], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await legacyNonReady.run(), [PROGRESS]);
+  assert.equal(legacyNonReady.writes.length, 0);
+
+  // Post-write recheck after a scheduled sweep moves READY -> MAINTAINER must still run.
+  const racingRequest = fixture({ eventName: 'schedule',
+    labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus: 'DIRTY' },
+    onAdd(_pr, { reviews }) {
+      if (!reviews.length) {
+        reviews.push(review('CHANGES_REQUESTED', { id: 22, user: { login: 'other' },
+          submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    } });
+  assert.deepEqual(await racingRequest.run(), [AUTHOR]);
+
+  // If the base branch advances between mergeability check and label write, abort stale DIRTY removal.
+  const baseMovedBeforeWrite = fixture({ eventName: 'schedule',
+    labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus: 'DIRTY' },
+    onRead(pr, count) {
+      if (count === 2) pr.base.sha = 'c'.repeat(40);
+    } });
+  assert.deepEqual(await baseMovedBeforeWrite.run(), [READY]);
+  assert.equal(baseMovedBeforeWrite.writes.length, 0);
+
+  // If GraphQL reports a newer baseRefOid than the PR snapshot, abort without writing.
+  const baseMovedDuringCheck = fixture({ eventName: 'schedule',
     labels: [READY], comments: [botRecord(marker(HEAD))],
-    mergeSequence: [{ mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'CLEAN' }] });
-  assert.deepEqual(await transientClean.run(), [READY]);
-  assert.equal(transientClean.sleeps.length, 2);
+    merge: { baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' } });
+  assert.deepEqual(await baseMovedDuringCheck.run(), [READY]);
+  assert.equal(baseMovedDuringCheck.writes.length, 0);
 
-  const transientDirty = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
+  // Concurrent base-branch updates must not abort unrelated non-READY transitions.
+  const nonReadyBaseMove = fixture({ eventName: 'issue_comment', labels: [AUTHOR],
+    reviews: [review('CHANGES_REQUESTED')],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed.', created_at: '2026-11-28T03:00:00Z' }],
+    onRead(pr, count) {
+      if (count === 2) pr.base.sha = 'c'.repeat(40);
+    } });
+  assert.deepEqual(await nonReadyBaseMove.run(), [MAINTAINER]);
+
+  // If a scheduled sweep removes READY and addLabels fails (leaving PR unlabeled),
+  // rerunning the failed scheduled sync job must repair the PR instead of skipping it.
+  const failedScheduledSwap = fixture({ eventName: 'schedule',
     labels: [READY], comments: [botRecord(marker(HEAD))],
-    mergeSequence: [{ mergeStateStatus: 'UNKNOWN' }, { mergeStateStatus: 'DIRTY' }] });
-  assert.deepEqual(await transientDirty.run(), [MAINTAINER]);
-  assert.equal(transientDirty.sleeps.length, 1);
+    reviews: [review('APPROVED')],
+    merge: { mergeStateStatus: 'DIRTY' },
+    failBeforeAdd: Object.assign(new Error('Bad gateway'), { status: 502 }) });
+  await assert.rejects(failedScheduledSwap.run(), /Bad gateway/);
+  assert.deepEqual(failedScheduledSwap.pr.labels, []);
 
-  const persistentUnknown = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
-    labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus: 'UNKNOWN' } });
-  assert.deepEqual(await persistentUnknown.run(), [MAINTAINER]);
-  assert.equal(persistentUnknown.sleeps.length, 3);
-
-  for (const change of [pr => { pr.base.ref = 'release/1.x'; },
-    pr => { pr.labels = [{ name: PROGRESS }]; }]) {
-    const f = fixture({ eventName: 'push', payload: { ref: 'refs/heads/master' },
-      labels: [READY], reviews: [review('COMMENTED')], comments: [botRecord(marker(HEAD))],
-      onRead(pr) { change(pr); } });
-    await f.run();
-    assert.equal(f.writes.length, 0);
-  }
+  const rerunAfterFailure = fixture({ eventName: 'schedule',
+    labels: [], comments: failedScheduledSwap.comments,
+    timeline: failedScheduledSwap.timeline, reviews: failedScheduledSwap.reviews,
+    merge: { mergeStateStatus: 'DIRTY' } });
+  assert.deepEqual(await rerunAfterFailure.run(), [MAINTAINER]);
 });
 
 test('manual dispatch accepts only an explicit valid PR number', async () => {
@@ -616,8 +674,8 @@ test('manual dispatch accepts only an explicit valid PR number', async () => {
   }
 });
 
-test('legacy schedules and untargeted dispatches never read historical PRs', async () => {
-  for (const eventName of ['schedule', 'workflow_dispatch', 'unknown']) {
+test('untargeted dispatches and unknown events never read historical PRs', async () => {
+  for (const eventName of ['workflow_dispatch', 'unknown']) {
     const f = fixture({ eventName, payload: { pull_request: undefined, inputs: undefined } });
     f.github.paginate = async () => { throw new Error('Historical API read'); };
     f.github.graphql = async () => { throw new Error('Historical API query'); };
@@ -625,10 +683,9 @@ test('legacy schedules and untargeted dispatches never read historical PRs', asy
   }
 });
 
-test('already queued historical matrix jobs leave PR labels untouched', async () => {
-  for (const [eventName, inputs] of [['schedule', undefined],
-    ['workflow_dispatch', undefined], ['workflow_dispatch', { pr_number: '2' }]]) {
-    const f = fixture({ eventName, labels: [READY], payload: { inputs } });
+test('already queued untargeted dispatch matrix jobs leave PR labels untouched', async () => {
+  for (const inputs of [undefined, { pr_number: '2' }]) {
+    const f = fixture({ eventName: 'workflow_dispatch', labels: [READY], payload: { inputs } });
     assert.deepEqual(await f.run(), [READY]);
     assert.equal(f.writes.length, 0);
   }
@@ -717,7 +774,7 @@ test('readiness records survive either order of a maintainer label swap', async 
   assert.deepEqual(await swapped.run(), [READY]);
 });
 
-test('failed signal verification or modified/deleted signal workflow invalidates readiness immediately', async () => {
+test('modified or deleted signal workflow invalidates readiness immediately while a late old signal preserves reapplied readiness', async () => {
   const tamperedLabelRun = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
     tamperedSignal: true, now: Date.parse('2026-11-28T01:01:00Z') });
   assert.deepEqual(await tamperedLabelRun.run(), [MAINTAINER]);
@@ -733,11 +790,17 @@ test('failed signal verification or modified/deleted signal workflow invalidates
   deletedWorkflowRun.context.payload.workflow_run.path = '.github/workflows/pr-review-signal.yml';
   assert.deepEqual(await deletedWorkflowRun.run(), [MAINTAINER]);
 
-  // A ready label signal that itself failed confirmation (e.g. actor mismatch) fails closed immediately.
-  const failedReadySignal = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
-    now: Date.parse('2026-11-28T04:01:00Z'), timeline: [labelEvent(READY, '04:00')],
-    payload: { sender: { login: 'other' } } });
-  assert.deepEqual(await failedReadySignal.run(), [MAINTAINER]);
+  // After READY is reapplied on the same head, a late old READY signal must not revoke the newer READY label.
+  const lateOldSignal = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T03:00:00Z',
+    now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [
+      labelEvent(READY, '03:00', { id: 1 }),
+      { id: 2, event: 'unlabeled', label: { name: READY }, actor: { login: 'labeler' }, created_at: '2026-11-28T03:30:00Z' },
+      labelEvent(READY, '04:00', { id: 3 }),
+    ] });
+  assert.deepEqual(await lateOldSignal.run(), [READY]);
+  assert.equal(lateOldSignal.writes.length, 0);
 });
 
 test('missing readiness confirmation expires or fails on explicit dispatch, and recorded old head has no grace', async () => {

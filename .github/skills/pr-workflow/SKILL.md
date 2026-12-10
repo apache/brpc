@@ -155,11 +155,10 @@ PR data without executing it; no artifact is used to authenticate a label.
 During a label swap, the recording job may run after the job that removes the
 previous label. An authorized readiness application on a PR with an unmodified
 signal workflow gets up to ten minutes for its exact-head record to arrive; if
-the label signal itself fails verification, the PR modifies or deletes the
-signal workflow, explicit manual reconciliation runs without a record, or the
-grace window expires, readiness returns to awaiting maintainer immediately. A
-recorded old head gets no grace period. Never merge solely on an unconfirmed
-label.
+the PR modifies or deletes the signal workflow, explicit manual reconciliation
+runs without a record, or the grace window expires (including on the low-frequency
+scheduled sweep), readiness returns to awaiting maintainer. A recorded old head
+gets no grace period. Never merge solely on an unconfirmed label.
 
 When review-in-progress is applied, the Action records the accepted head and the
 GitHub label-event ID as
@@ -206,14 +205,6 @@ human judgment about which head is being reviewed; the Action does not guess.
 - A withdrawal can return an automated author handoff to maintainer when it
   removes the corresponding trusted blocking opinion. Dismissing an unrelated
   approval does not clear feedback; manual author questions still need a reply.
-- A repository branch push selects only open, non-draft ready-to-merge PRs
-  targeting that branch. GitHub filters these by base and label; other PRs are
-  not scanned. Each selected PR uses the existing serialized sync job, rechecks
-  its current base and ready label, and evaluates current merge requirements
-  (retrying briefly if GitHub temporarily reports UNKNOWN mergeability while
-  recomputing after the push). Tag pushes, branch creation, and branch deletion
-  do not trigger these checks. Upstream build workflow completions for pushes
-  remain ignored to avoid duplicate fan-out.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
   readiness (GitHub reports BEHIND only when branch protection or a ruleset
@@ -223,14 +214,14 @@ human judgment about which head is being reviewed; the Action does not guess.
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
-- Historical batch scans are paused while GitHub-hosted runner capacity is
-  assessed. There is no scheduled scan, and manual dispatch requires a specific
-  PR number. The trusted script also rejects legacy schedule events and empty
-  dispatches, including their already-queued sync jobs. Old workflow definitions
-  cannot restore batch scans by loading the current script. The former batch
-  selector and idle-age configuration have been removed. Lifecycle cleanup and
-  reconciliation use new events or an explicit request for that PR. Missed
-  notifications are not periodically recovered while scans are paused.
+- Full-backlog historical scans are disabled. A low-frequency scheduled sweep
+  runs every four hours (6 runs/day) and only selects open `status/ready-to-merge`
+  PRs (to catch base-branch conflicts or expired confirmation grace windows) and
+  closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
+  run (and 0 sync jobs when none match). Manual dispatch requires a specific PR
+  number, and the trusted script rejects untargeted dispatches and skips legacy
+  queued non-ready scheduled jobs. Other workflow states rely on event-driven
+  reconciliation or an explicit dispatch for that PR.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
@@ -248,10 +239,10 @@ admitted regardless of payload status labels, so replies that race an automatic
 awaiting-author handoff are not suppressed. The trusted script still re-reads
 current API facts before deciding or writing a state.
 
-Event-driven handoffs remain enabled and share runner capacity with build CI.
-Before restoring periodic reconciliation, measure actual job runtime and queue
-delay. Restoring a periodic recovery mechanism requires a separate change;
-there is no remaining batch entry point or idle-age setting to enable it.
+Event-driven handoffs and the 4-hour targeted ready/closed sweep share runner
+capacity with build CI, capping scheduled work to at most 6 runs and 66 jobs per
+day (and typically only a few jobs). Before expanding periodic coverage to other
+states, measure actual job runtime and queue delay.
 
 After an automatic label write, the receiver checks the resulting head and status
 labels. If a concurrent manual handoff added another state, it removes only its
