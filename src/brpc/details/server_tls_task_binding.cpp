@@ -19,7 +19,6 @@
 
 #include <errno.h>
 #include <map>
-#include <new>
 
 #include "bthread/task_lifecycle.h"
 #include "butil/scoped_lock.h"
@@ -75,10 +74,7 @@ int AdmitTask(bthread_keytable_pool_t* pool,
         context = it->second;
     }
 
-    TaskToken* const token = new (std::nothrow) TaskToken(context);
-    if (token == nullptr) {
-        return ENOMEM;
-    }
+    TaskToken* const token = new TaskToken(context);
 
     int rc = 0;
     const TaskToken* const parent = static_cast<const TaskToken*>(parent_token);
@@ -122,15 +118,8 @@ int RegisterServerTLSTaskPool(
         return ECANCELED;
     }
 
-    TaskPoolRegistry* registry = nullptr;
-    try {
-        // Construct process-lifetime registry storage before publishing the
-        // hook. If allocation fails, legacy tasks must not observe an installed
-        // hook whose first lookup could throw.
-        registry = GetTaskPoolRegistry();
-    } catch (const std::bad_alloc&) {
-        return ENOMEM;
-    }
+    // Construct process-lifetime registry storage before publishing the hook.
+    TaskPoolRegistry* const registry = GetTaskPoolRegistry();
 
     const int hook_rc =
         bthread::InstallTaskLifecycleHooks(&kTaskLifecycleHooks);
@@ -138,15 +127,11 @@ int RegisterServerTLSTaskPool(
         return hook_rc;
     }
 
-    try {
-        BAIDU_SCOPED_LOCK(registry->mutex);
-        if (registry->entries.find(pool) != registry->entries.end()) {
-            return EEXIST;
-        }
-        registry->entries.emplace(pool, context);
-    } catch (const std::bad_alloc&) {
-        return ENOMEM;
+    BAIDU_SCOPED_LOCK(registry->mutex);
+    if (registry->entries.find(pool) != registry->entries.end()) {
+        return EEXIST;
     }
+    registry->entries.emplace(pool, context);
     return 0;
 }
 
