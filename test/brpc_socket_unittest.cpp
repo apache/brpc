@@ -117,6 +117,52 @@ protected:
     };
 };
 
+// A failed object must survive OnCreated until Create has captured its ID.
+struct CreateRaceContext {
+    brpc::VRefId original = brpc::INVALID_VREF_ID;
+    brpc::VRefId replacement = brpc::INVALID_VREF_ID;
+    int nested_create_rc = -1;
+    int recycles = 0;
+    int recycles_in_callback = -1;
+};
+
+class CreateRaceObject : public brpc::VersionedRefWithId<CreateRaceObject> {
+public:
+    explicit CreateRaceObject(Forbidden f) : VersionedRefWithId(f) {}
+
+    int OnCreated(CreateRaceContext* ctx) {
+        _ctx = ctx;
+        if (ctx != nullptr) {
+            ctx->original = id();
+            SetFailed();
+            ctx->nested_create_rc = Create(&ctx->replacement, nullptr);
+            ctx->recycles_in_callback = ctx->recycles;
+        }
+        return 0;
+    }
+
+    void BeforeRecycled() {
+        if (_ctx != nullptr) {
+            ++_ctx->recycles;
+        }
+    }
+
+private:
+    CreateRaceContext* _ctx = nullptr;
+};
+
+TEST_F(SocketTest, create_keeps_reference_until_id_is_returned) {
+    CreateRaceContext ctx;
+    brpc::VRefId returned = brpc::INVALID_VREF_ID;
+    ASSERT_EQ(0, CreateRaceObject::Create(&returned, &ctx));
+    ASSERT_EQ(0, ctx.nested_create_rc);
+    EXPECT_EQ(ctx.original, returned);
+    EXPECT_NE(ctx.replacement, returned);
+    EXPECT_EQ(0, ctx.recycles_in_callback);
+    EXPECT_EQ(1, ctx.recycles);
+    EXPECT_EQ(0, CreateRaceObject::SetFailedById(ctx.replacement));
+}
+
 brpc::Socket* global_sock = nullptr;
 
 class CheckRecycle : public brpc::SocketUser {
