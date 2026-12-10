@@ -114,6 +114,17 @@ RETURN_CODE UBRing::UbrTrxMapShm(SHM *local_shm, SHM *remote_shm)
     return UBRING_OK;
 }
 
+bool UBRing::CommitHandshake() {
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    if (ATOMIC_LOAD(_trx->close_state) != UBR_CLOSE_FIRST ||
+        ATOMIC_LOAD(_trx->device_fault)) {
+        return false;
+    }
+    _trx->owner_sid = _owner_sid;
+    _trx->owner_fd_version = _owner_fd_version;
+    return true;
+}
+
 RETURN_CODE UBRing::UbrTrxAbort() {
     if (_trx == nullptr) {
         return UBRING_OK;
@@ -1196,8 +1207,6 @@ int UBRing::UbrAllocateServerShm(SHM* remote_trx_shm, SHM* local_trx_shm,
     if (UBRingManager::AcquireUbrTrxFromMgr(&_trx) != UBRING_OK) {
         return -1;
     }
-    _trx->owner_sid = _owner_sid;
-    _trx->owner_fd_version = _owner_fd_version;
     _trx->type = TCP_TRX;
     if (RegisterShmName(&_trx->remote_shm, remote_trx_shm->name) != UBRING_OK ||
         RegisterShmName(&_trx->local_shm, local_trx_shm->name) != UBRING_OK) {
@@ -1233,8 +1242,6 @@ int UBRing::UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name)
         return -1;
     }
 
-    _trx->owner_sid = _owner_sid;
-    _trx->owner_fd_version = _owner_fd_version;
     _trx->type = TCP_TRX;
     RETURN_CODE rc = ApplyAndMapLocalShm(local_trx_shm, shm_name);
     if (UNLIKELY(rc != UBRING_OK)) {
@@ -1512,6 +1519,7 @@ RETURN_CODE UBRing::ClearTrxResource(UbrTrx* trx, UbrCloseType close_type)
     if (close_type == UBR_SEND_CLOSE) {
         UnlinkLocalShm(trx);
     }
+    // The close claim prevents a pending handshake from binding an owner.
     const SocketId owner_sid = trx->owner_sid;
     const uint64_t owner_fd_version = trx->owner_fd_version;
     rc = UbrAddAsynClearTimer(trx);

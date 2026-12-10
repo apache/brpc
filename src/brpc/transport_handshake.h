@@ -120,7 +120,7 @@ public:
     }
     virtual StepResult PrepareResources() = 0;
     virtual StepResult NegotiateResources() = 0;
-    virtual void OnEstablished() = 0;
+    virtual bool OnEstablished() = 0;
     virtual void OnFallback() = 0;
     virtual void OnFailed() = 0;
 };
@@ -131,7 +131,7 @@ class FallbackHandshakeTransport : public HandshakeTransport {
 public:
     StepResult PrepareResources() override { return STEP_OK; }
     StepResult NegotiateResources() override { return STEP_OK; }
-    void OnEstablished() override {}
+    bool OnEstablished() override { return true; }
     void OnFallback() override {}
     void OnFailed() override {}
 };

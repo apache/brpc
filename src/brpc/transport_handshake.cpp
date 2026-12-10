@@ -84,6 +84,15 @@ static StepResult FinishWithFailure(HandshakeSession* session,
     return STEP_ERROR;
 }
 
+static StepResult FinishWithUpgrade(HandshakeSession* session,
+                                    HandshakeTransport* transport) {
+    if (!transport->OnEstablished()) {
+        return FinishWithFailure(session, transport);
+    }
+    session->MarkEstablished();
+    return STEP_OK;
+}
+
 static StepResult FinishWithFallback(HandshakeSession* session,
                                      HandshakeTransport* transport) {
     session->PublishFallback([transport]() { transport->OnFallback(); });
@@ -303,9 +312,7 @@ StepResult HandshakeSession::RunClient(
         }
 
         if (enabled) {
-            transport->OnEstablished();
-            MarkEstablished();
-            return STEP_OK;
+            return FinishWithUpgrade(this, transport);
         }
         result = transport->RetryAfterNegativeAck(hello_result);
         if (result == STEP_FALLBACK) {
@@ -443,9 +450,7 @@ StepResult HandshakeSession::RunServer(
         return FinishWithFailure(this, transport);
     }
 
-    transport->OnEstablished();
-    MarkEstablished();
-    return STEP_OK;
+    return FinishWithUpgrade(this, transport);
 }
 
 }  // namespace handshake

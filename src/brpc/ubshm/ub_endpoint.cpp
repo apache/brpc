@@ -81,6 +81,15 @@ void UBShmEndpoint::Reset(bool abort_upgrade) {
     _negotiated_data_format = UBR_DATA_FORMAT_NONE;
 }
 
+bool UBShmEndpoint::CommitUpgrade(UbrDataFormat format) {
+    if (!g_skip_ub_init && !_ub_ring->CommitHandshake()) {
+        errno = ECONNRESET;
+        return false;
+    }
+    SetNegotiatedDataFormat(format);
+    return true;
+}
+
 bool UBShmEndpoint::IsWritable() const {
     if (BAIDU_UNLIKELY(g_skip_ub_init)) {
         // Just for UT

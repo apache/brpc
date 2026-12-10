@@ -93,8 +93,12 @@ int UBShmTransport::PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
         remote_trx_shm, local_trx_shm, format);
 }
 
-void UBShmTransport::ActivateUpgrade() {
+bool UBShmTransport::ActivateUpgrade(ubring::UbrDataFormat format) {
+    if (!_ub_ep->CommitUpgrade(format)) {
+        return false;
+    }
     SetHighSpeedAvailable(true);
+    return true;
 }
 
 void UBShmTransport::DeactivateUpgrade() {

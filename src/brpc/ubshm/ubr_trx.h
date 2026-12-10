@@ -159,6 +159,7 @@ typedef struct TagUbrTrx {
     UbrTx ubr_tx;
     UbrRx ubr_rx;
     uint64_t ubr_id;
+    // Bound when the handshake commits, under the transaction manager lock.
     SocketId owner_sid = INVALID_SOCKET_ID;
     uint64_t owner_fd_version = 0;
     uint32_t trx_mgr_index;

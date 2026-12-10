@@ -458,9 +458,10 @@ public:
         Append("negotiate ");
         return negotiate_result;
     }
-    void OnEstablished() override {
+    bool OnEstablished() override {
         high_speed_active = true;
         Append("activate");
+        return true;
     }
     void OnFallback() override { tcp_active = true; }
     void OnFailed() override { failed = true; }

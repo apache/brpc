@@ -1205,7 +1205,7 @@ TEST_F(UBShmEndpointTest, already_failed_socket_skips_window_wait) {
     BRPC_SCOPE_EXIT { transport.Release(); };
     SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
     ASSERT_EQ(0, transport.PrepareUpgradeResources(&local, "failed_writer"));
-    transport.ActivateUpgrade();
+    ASSERT_TRUE(transport.ActivateUpgrade(UBR_DATA_FORMAT_IPC_V2));
 
     ASSERT_EQ(0, socket->SetFailed());
     const int64_t waits = brpc::g_vars->nwaitepollout.get_value();
@@ -2283,6 +2283,42 @@ protected:
         format = protocol.local_format();
     }
 
+    void WhilePassiveCloseIsPaused(const std::function<void()>& action) {
+        using namespace brpc::ubring;
+        auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
+        UbrTrx* trx = ep->_ub_ring->_trx;
+        DeleteTimerSafe(trx->close_timer);
+        struct {
+            bthread::CountdownEvent entered;
+            bthread::CountdownEvent resume;
+        } callback;
+        const itimerspec spec{{0, 0}, {0, 1000000}};
+        const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
+            auto* ctx = static_cast<decltype(callback)*>(arg);
+            ctx->entered.signal();
+            ctx->resume.wait();
+            return nullptr;
+        }, &callback, &trx->close_timer);
+        ASSERT_TRUE(timer);
+        std::thread closer;
+        BRPC_SCOPE_EXIT {
+            callback.resume.signal();
+            if (closer.joinable()) {
+                closer.join();
+            }
+            DeleteTimerSafe(timer);
+        };
+        ASSERT_EQ(0, callback.entered.timed_wait(butil::seconds_from_now(2)));
+        closer = std::thread([&] {
+            EXPECT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(trx));
+        });
+        ASSERT_TRUE(WaitForUBCondition([&] {
+            return trx->close_state.load(butil::memory_order_relaxed) ==
+                   UBR_CLOSE_SECOND;
+        }));
+        action();
+    }
+
     void TearDown() override {
         if (client_socket) {
             client_socket->SetFailed();
@@ -2420,55 +2456,22 @@ TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
         return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
     }));
 
-    auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
-    UbrTrx* trx = ep->_ub_ring->_trx;
-    DeleteTimerSafe(trx->close_timer);
-    struct {
-        bthread::CountdownEvent entered;
-        bthread::CountdownEvent resume;
-    } callback;
-    const itimerspec spec{{0, 0}, {0, 1000000}};
-    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
-        auto* ctx = static_cast<decltype(callback)*>(arg);
-        ctx->entered.signal();
-        ctx->resume.wait();
-        return nullptr;
-    }, &callback, &trx->close_timer);
-    ASSERT_TRUE(timer);
-    std::thread closer;
-    auto unblock = butil::MakeScopeGuard([&] {
-        callback.resume.signal();
-        if (closer.joinable()) {
-            closer.join();
-        }
-        DeleteTimerSafe(timer);
-    });
-    ASSERT_EQ(0, callback.entered.timed_wait(butil::seconds_from_now(2)));
-    closer = std::thread([&] {
-        EXPECT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(trx));
-    });
-    ASSERT_TRUE(WaitForUBCondition([&] {
-        return trx->close_state.load(butil::memory_order_relaxed) ==
-               UBR_CLOSE_SECOND;
+    butil::fd_guard replacement_peer;
+    ASSERT_NO_FATAL_FAILURE(WhilePassiveCloseIsPaused([&] {
+        ASSERT_EQ(0, server_socket->SetFailed());
+        // Model the health-check reset after the old close claims the ring.
+        server_socket->_is_hc_related_ref_held = true;
+        const int reset = server_socket->WaitAndReset(1);
+        server_socket->_is_hc_related_ref_held = false;
+        ASSERT_EQ(0, reset);
+        server_socket->Revive(1);
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard replacement(fds[0]);
+        replacement_peer.reset(fds[1]);
+        ASSERT_EQ(0, server_socket->ResetFileDescriptor(replacement));
+        replacement.release();
     }));
-
-    ASSERT_EQ(0, server_socket->SetFailed());
-    // Model the health-check reset and revive after the old close claims the ring.
-    server_socket->_is_hc_related_ref_held = true;
-    const int reset = server_socket->WaitAndReset(1);
-    server_socket->_is_hc_related_ref_held = false;
-    ASSERT_EQ(0, reset);
-    server_socket->Revive(1);
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard replacement(fds[0]);
-    butil::fd_guard replacement_peer(fds[1]);
-    ASSERT_EQ(0, server_socket->ResetFileDescriptor(replacement));
-    replacement.release();
-
-    callback.resume.signal();
-    closer.join();
-    unblock.dismiss();
     EXPECT_FALSE(server_socket->Failed());
     server_socket->SetFailed();
     client_transport->DeactivateUpgrade();
@@ -2611,6 +2614,35 @@ TEST_F(UBShmHandshakeTest, negative_ack_after_server_allocation_serves_tcp_witho
     EXPECT_EQ(nullptr, ep->_ub_ring);
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, ep->_poller_sid);
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 302));
+    client_transport->DeactivateUpgrade();
+}
+
+TEST_F(UBShmHandshakeTest, pending_passive_close_preserves_tcp_after_negative_ack) {
+    ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("pending_close_", 2));
+    const uint64_t fd_version = server_socket->fd_version();
+    ASSERT_NO_FATAL_FAILURE(WhilePassiveCloseIsPaused([&] {
+        ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, true, 303));
+        ASSERT_EQ(brpc::handshake::FALLBACK_TCP, adapter->handshake_phase());
+    }));
+
+    EXPECT_FALSE(server_socket->Failed());
+    EXPECT_TRUE(server_socket->HasFileDescriptorVersion(fd_version));
+    ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 304));
+    client_transport->DeactivateUpgrade();
+}
+
+TEST_F(UBShmHandshakeTest, positive_ack_cannot_commit_a_closing_ring) {
+    ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("closing_ack_", 2));
+    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+        &local, name.c_str(), server_hello.len, format));
+    ASSERT_NO_FATAL_FAILURE(WhilePassiveCloseIsPaused([&] {
+        uint32_t ack = butil::HostToNet32(1);
+        ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
+        ASSERT_TRUE(WaitForUBCondition([&] {
+            return adapter->handshake_phase() == brpc::handshake::FAILED;
+        }));
+        EXPECT_FALSE(brpc::UBShmTransport::Get(server_socket.get())->UpgradeActive());
+    }));
     client_transport->DeactivateUpgrade();
 }
 

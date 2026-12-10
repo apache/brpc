@@ -44,6 +44,7 @@ public:
 
     RETURN_CODE UbrTrxMapShm(SHM *local_shm, SHM *remote_shm);
 
+    bool CommitHandshake();
     RETURN_CODE UbrTrxClose();
     // Release an upgrade that has not reached the established state.
     RETURN_CODE UbrTrxAbort();

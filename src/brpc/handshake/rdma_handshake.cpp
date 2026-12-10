@@ -528,7 +528,10 @@ public:
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
+    bool OnEstablished() override {
+        _transport->ActivateUpgrade();
+        return true;
+    }
 
     void OnFallback() override { _transport->DeactivateUpgrade(); }
 
@@ -658,7 +661,10 @@ public:
         return STEP_FALLBACK;
     }
 
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
+    bool OnEstablished() override {
+        _transport->ActivateUpgrade();
+        return true;
+    }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 

@@ -387,10 +387,8 @@ public:
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    void OnEstablished() override {
-        _transport->GetUBShmEp()->SetNegotiatedDataFormat(
-            _protocol->local_format());
-        _transport->ActivateUpgrade();
+    bool OnEstablished() override {
+        return _transport->ActivateUpgrade(_protocol->local_format());
     }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
 
@@ -519,10 +517,8 @@ public:
     }
 
     StepResult NegotiateResources() override { return STEP_OK; }
-    void OnEstablished() override {
-        _transport->GetUBShmEp()->SetNegotiatedDataFormat(
-            _protocol->local_format());
-        _transport->ActivateUpgrade();
+    bool OnEstablished() override {
+        return _transport->ActivateUpgrade(_protocol->local_format());
     }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }

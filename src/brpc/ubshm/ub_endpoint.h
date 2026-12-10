@@ -69,6 +69,7 @@ public:
 
     // Reset the endpoint (for next use)
     void Reset(bool abort_upgrade = false);
+    bool CommitUpgrade(UbrDataFormat format);
     void SetNegotiatedDataFormat(UbrDataFormat format) {
         _negotiated_data_format = format;
     }
