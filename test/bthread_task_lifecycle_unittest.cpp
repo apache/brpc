@@ -22,10 +22,12 @@
 #include <mutex>
 #include <new>
 #include <utility>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 #include "bthread/bthread.h"
+#include "bthread/butex.h"
 #include "bthread/task_lifecycle.h"
 #include "bthread/task_group.h"
 #include "bthread/task_group_inl.h"
@@ -339,37 +341,99 @@ TEST(TaskLifecycleTest, release_logging_uses_successor_tls) {
     }
 }
 
+struct JoinWaitState {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool allow_exit = false;
+    bool joined = false;
+    int join_result = -1;
+    bthread_t target = INVALID_BTHREAD;
+};
+
+void* BlockUntilReleased(void* arg) {
+    JoinWaitState* state = static_cast<JoinWaitState*>(arg);
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->condition.wait(lock, [&] { return state->allow_exit; });
+    return nullptr;
+}
+
+void* JoinTarget(void* arg) {
+    JoinWaitState* state = static_cast<JoinWaitState*>(arg);
+    const int rc = bthread_join(state->target, nullptr);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->join_result = rc;
+    state->joined = true;
+    state->condition.notify_all();
+    return nullptr;
+}
+
 TEST(TaskLifecycleTest, join_wakes_before_task_lifecycle_release_finishes) {
     InstallMockHooks();
     ResetMock(BLOCK_TASK_RELEASE);
     PoolGuard pool;
     bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
     attr.keytable_pool = pool.get();
-    bthread_t tid = INVALID_BTHREAD;
-    bool started = false;
+    JoinWaitState state;
+    bthread_t joiner = INVALID_BTHREAD;
     auto unblock = butil::MakeScopeGuard([&] {
-        if (!started) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.allow_exit = true;
+            state.condition.notify_all();
         }
         {
             std::lock_guard<std::mutex> lock(g_state.mutex);
             g_state.allow_release = true;
             g_state.condition.notify_all();
         }
-        bthread_join(tid, nullptr);
-        WaitFor([] { return g_state.release_done; });
+        if (state.target != INVALID_BTHREAD) {
+            bthread_join(state.target, nullptr);
+            WaitFor([] { return g_state.release_done; });
+        }
+        if (joiner != INVALID_BTHREAD) {
+            bthread_join(joiner, nullptr);
+        }
     });
 
-    ASSERT_EQ(0, bthread_start_background(&tid, &attr, DoNothing, nullptr));
-    started = true;
+    ASSERT_EQ(0, bthread_start_background(
+        &state.target, &attr, BlockUntilReleased, &state));
+    // A pthread-stack joiner can run independently while the release hook
+    // deliberately blocks the worker executing the exit callback.
+    const bthread_attr_t joiner_attr = BTHREAD_ATTR_PTHREAD;
+    ASSERT_EQ(0, bthread_start_background(
+        &joiner, &joiner_attr, JoinTarget, &state));
+    bthread::TaskMeta* target_meta = bthread::TaskGroup::address_meta(state.target);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // A successful wake proves join() entered the target's butex wait.
+    // Its version is unchanged, so join() will wait again after this wake.
+    int woken = 0;
+    while ((woken = bthread::butex_wake(target_meta->version_butex)) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(1, woken);
+    // Allow the joiner to re-enter the wait before releasing the target.
+    // There is no public non-destructive queue inspection API, so this does
+    // not deterministically prove the joiner has requeued.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.allow_exit = true;
+        state.condition.notify_all();
+    }
     ASSERT_TRUE(WaitFor([] { return g_state.release_entered; }));
 
     // The release hook is reached only after the task version was published
     // and joiners were woken. The task id is already dead although its opaque
     // lifecycle token is deliberately still held by the hook.
     bthread_attr_t dead_attr;
-    EXPECT_NE(0, bthread_getattr(tid, &dead_attr));
-    ASSERT_EQ(0, bthread_join(tid, nullptr));
+    EXPECT_NE(0, bthread_getattr(state.target, &dead_attr));
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        ASSERT_TRUE(state.condition.wait_for(lock, std::chrono::seconds(5),
+                                             [&] { return state.joined; }));
+        EXPECT_EQ(0, state.join_result);
+    }
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
         EXPECT_EQ(1, g_state.active);
