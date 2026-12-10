@@ -53,6 +53,10 @@ TaskLifecycle::~TaskLifecycle() {
     Reset();
 }
 
+TaskLifecycle::TaskLifecycle(const TaskLifecycleHooks* hooks, void* token)
+    : _hooks(hooks), _token(token) {
+}
+
 TaskLifecycle::TaskLifecycle(TaskLifecycle&& other) noexcept
     : _hooks(other._hooks)
     , _token(other._token) {

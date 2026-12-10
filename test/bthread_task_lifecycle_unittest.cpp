@@ -27,6 +27,10 @@
 
 #include "bthread/bthread.h"
 #include "bthread/task_lifecycle.h"
+#include "bthread/task_group.h"
+#include "bthread/task_group_inl.h"
+#include "bthread/task_meta.h"
+#include "butil/logging.h"
 #include "bthread/unstable.h"
 #include "butil/memory/scope_guard.h"
 
@@ -36,7 +40,8 @@ enum MockMode {
     RETURN_TOKEN,
     RETURN_NULL_TOKEN,
     FAIL_AFTER_TOKEN,
-    BLOCK_TASK_RELEASE
+    BLOCK_TASK_RELEASE,
+    CHECK_RELEASE_TLS
 };
 
 struct MockState {
@@ -49,6 +54,8 @@ struct MockState {
     bool release_entered = false;
     bool allow_release = false;
     bool release_done = false;
+    bthread_t exiting_tid = INVALID_BTHREAD;
+    bthread_key_t release_key;
 };
 
 struct MockToken {
@@ -95,6 +102,18 @@ void MockRelease(void* opaque_token) {
     {
         std::unique_lock<std::mutex> lock(state->mutex);
         ++state->releases;
+        if (state->mode == CHECK_RELEASE_TLS) {
+            EXPECT_NE(state->exiting_tid, bthread_self());
+            bthread::TaskMeta* exited =
+                bthread::TaskGroup::address_meta(state->exiting_tid);
+            EXPECT_EQ(nullptr, exited->local_storage.keytable);
+            LOG(INFO) << "Simulated logging during task lifecycle release";
+            // Exercise the TLS allocation performed by logging even when the
+            // configured log sink does not itself allocate a KeyTable.
+            EXPECT_EQ(0, bthread_setspecific(state->release_key, state));
+            EXPECT_EQ(nullptr, exited->local_storage.keytable);
+            EXPECT_EQ(0, bthread_setspecific(state->release_key, nullptr));
+        }
         if (token->block_release) {
             state->release_entered = true;
             state->condition.notify_all();
@@ -293,6 +312,31 @@ TEST(TaskLifecycleTest, public_task_start_releases_root_lifecycle) {
     EXPECT_EQ(2, g_state.admits);
     EXPECT_EQ(2, g_state.releases);
     EXPECT_EQ(0, g_state.active);
+}
+void* RecordExitingTask(void*) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    g_state.exiting_tid = bthread_self();
+    return nullptr;
+}
+
+TEST(TaskLifecycleTest, release_logging_uses_successor_tls) {
+    InstallMockHooks();
+    for (bool pthread_stack : {false, true}) {
+        ResetMock(CHECK_RELEASE_TLS);
+        PoolGuard pool;
+        ASSERT_EQ(0, bthread_key_create(&g_state.release_key, nullptr));
+        auto delete_key = butil::MakeScopeGuard([&] {
+            EXPECT_EQ(0, bthread_key_delete(g_state.release_key));
+        });
+        bthread_attr_t attr = pthread_stack ?
+            BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
+        attr.keytable_pool = pool.get();
+        bthread_t tid;
+        ASSERT_EQ(0, bthread_start_background(
+            &tid, &attr, RecordExitingTask, nullptr));
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+        ASSERT_TRUE(WaitFor([] { return g_state.release_done; }));
+    }
 }
 
 TEST(TaskLifecycleTest, join_wakes_before_task_lifecycle_release_finishes) {

@@ -414,9 +414,8 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
         }
 
         // Detach the lifecycle from task-visible state before publishing task
-        // completion. Keep ownership in this exit-local object through the
-        // version store, joiner wake and optional tracer completion below.
-        TaskLifecycle exit_lifecycle(std::move(m->lifecycle));
+        // completion. Keep ownership in TaskMeta until _release_last_context
+        // runs after switching to another task's local storage.
         tls_bls_ptr = bthread::tls_bls_ptr();
         tls_bls_ptr->lifecycle = nullptr;
         m->local_storage.lifecycle = nullptr;
@@ -459,11 +458,6 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
         g->_control->_task_tracer.set_status(TASK_STATUS_UNKNOWN, m);
 #endif // BRPC_BTHREAD_TRACER
 
-        // Lifecycle release hooks are required to be non-yielding. Releasing
-        // here proves that the task crossed KeyTable cleanup and completion
-        // publication without reading TaskMeta lifecycle state afterward.
-        exit_lifecycle.Reset();
-
         g->_control->_nbthreads << -1;
         g->_control->tag_nbthreads(g->tag()) << -1;
         g->set_remained(_release_last_context, m);
@@ -477,7 +471,10 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
 
 void TaskGroup::_release_last_context(void* arg) {
     TaskMeta* m = static_cast<TaskMeta*>(arg);
-    CHECK(!m->lifecycle.valid());
+    // A release may enqueue waiters and log when a run queue is full. Run it
+    // only after switching local storage so that logging cannot attach a new
+    // KeyTable to the already-cleaned exiting task. Hooks must not yield.
+    m->lifecycle.Reset();
     if (m->stack_type() != STACK_TYPE_PTHREAD) {
         return_stack(m->release_stack()/*may be nullptr*/);
     } else {

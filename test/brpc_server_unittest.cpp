@@ -100,6 +100,8 @@ extern bool DeserializeRpcMessage(const butil::IOBuf& deserializer,
 }
 
 namespace {
+extern "C" void bthread_assign_data(void* data);
+
 void* RunClosure(void* arg) {
     google::protobuf::Closure* done = (google::protobuf::Closure*)arg;
     done->Run();
@@ -258,6 +260,186 @@ public:
     mutable butil::atomic<size_t> destroyed;
 };
 
+class BlockingTLSDataFactory : public brpc::DataFactory {
+public:
+    struct Data {
+        bool block_on_destroy;
+    };
+
+    BlockingTLSDataFactory()
+        : created(0), destroyed(0), release_task(nullptr), task_released(false) {}
+
+    void* CreateData() const override {
+        created.fetch_add(1, butil::memory_order_relaxed);
+        return new Data{false};
+    }
+
+    void DestroyData(void* opaque) const override {
+        std::unique_ptr<Data> data(static_cast<Data*>(opaque));
+        if (data->block_on_destroy) {
+            destructor_started.signal();
+            EXPECT_EQ(0, finish_destructor.timed_wait(
+                butil::seconds_from_now(30)));
+        } else if (release_task != nullptr) {
+            bool expected = false;
+            if (task_released.compare_exchange_strong(
+                    expected, true, butil::memory_order_acq_rel,
+                    butil::memory_order_relaxed)) {
+                release_task->signal();
+            }
+        }
+        destroyed.fetch_add(1, butil::memory_order_relaxed);
+    }
+
+    static void MarkBlocking(void* opaque) {
+        static_cast<Data*>(opaque)->block_on_destroy = true;
+    }
+
+    mutable butil::atomic<size_t> created;
+    mutable butil::atomic<size_t> destroyed;
+    bthread::CountdownEvent* release_task;
+    mutable butil::atomic<bool> task_released;
+    mutable bthread::CountdownEvent destructor_started;
+    mutable bthread::CountdownEvent finish_destructor;
+};
+
+struct ServerTLSChildTask {
+    bthread_key_t key = INVALID_BTHREAD_KEY;
+    const brpc::DataFactory* factory = nullptr;
+    void (*prepare_data)(void*) = nullptr;
+    bthread::CountdownEvent started;
+    bthread::CountdownEvent finish;
+
+    static void* Run(void* arg) {
+        ServerTLSChildTask* task = static_cast<ServerTLSChildTask*>(arg);
+        void* data = task->factory->CreateData();
+        const int rc = bthread_setspecific(task->key, data);
+        if (rc != 0) {
+            task->factory->DestroyData(data);
+        } else if (task->prepare_data != nullptr) {
+            task->prepare_data(data);
+        }
+        EXPECT_EQ(0, rc);
+        task->started.signal();
+        EXPECT_EQ(0, task->finish.timed_wait(butil::seconds_from_now(30)));
+        return nullptr;
+    }
+};
+
+class ServerTLSLifecycleService : public test::EchoService {
+public:
+    explicit ServerTLSLifecycleService(ServerTLSChildTask* child)
+        : _child(child), child_tid(INVALID_BTHREAD) {}
+
+    void Echo(google::protobuf::RpcController*,
+              const test::EchoRequest*,
+              test::EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        EXPECT_NE(nullptr, brpc::thread_local_data());
+        ASSERT_EQ(0, bthread_getattr(bthread_self(), &request_attr));
+        ASSERT_EQ(0, bthread_start_background(
+            &child_tid, &request_attr, ServerTLSChildTask::Run, _child));
+        response->set_message(EXP_RESPONSE);
+    }
+
+    ServerTLSChildTask* _child;
+    bthread_attr_t request_attr = BTHREAD_ATTR_NORMAL;
+    bthread_t child_tid;
+};
+
+class ServerTLSCaptureService : public test::EchoService {
+public:
+    void Echo(google::protobuf::RpcController*,
+              const test::EchoRequest*,
+              test::EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        EXPECT_NE(nullptr, brpc::thread_local_data());
+        ASSERT_EQ(0, bthread_getattr(bthread_self(), &request_attr));
+        response->set_message(EXP_RESPONSE);
+    }
+
+    bthread_attr_t request_attr = BTHREAD_ATTR_NORMAL;
+};
+
+struct ServerJoinArgs {
+    brpc::Server* server;
+    bthread::CountdownEvent started;
+    butil::atomic<bool> finished;
+    int result;
+
+    explicit ServerJoinArgs(brpc::Server* server_in)
+        : server(server_in), finished(false), result(-1) {}
+
+    static void* Run(void* arg) {
+        ServerJoinArgs* args = static_cast<ServerJoinArgs*>(arg);
+        args->started.signal();
+        args->result = args->server->Join();
+        args->finished.store(true, butil::memory_order_release);
+        return nullptr;
+    }
+};
+
+static void* CountUnexpectedServerTLSTask(void* arg) {
+    static_cast<butil::atomic<int>*>(arg)->fetch_add(
+        1, butil::memory_order_relaxed);
+    return nullptr;
+}
+
+struct ManagedLastMessageState {
+    explicit ManagedLastMessageState(brpc::Server::ThreadLocalOptions* options_in)
+        : options(options_in), getattr_rc(-1), tls_data(nullptr) {}
+
+    brpc::Server::ThreadLocalOptions* options;
+    bthread_keytable_pool_t* observed_pool = nullptr;
+    int getattr_rc;
+    void* tls_data;
+    bthread::CountdownEvent started;
+    bthread::CountdownEvent finish;
+};
+
+class ManagedLastMessage : public brpc::InputMessageBase {
+public:
+    explicit ManagedLastMessage(ManagedLastMessageState* state_in)
+        : state(state_in) {
+        _process = Process;
+    }
+
+    static void Process(brpc::InputMessageBase* base) {
+        ManagedLastMessage* message = static_cast<ManagedLastMessage*>(base);
+        bthread_assign_data(message->state->options);
+        message->state->tls_data = brpc::thread_local_data();
+        bthread_attr_t attr;
+        message->state->getattr_rc = bthread_getattr(bthread_self(), &attr);
+        if (message->state->getattr_rc == 0) {
+            message->state->observed_pool = attr.keytable_pool;
+        }
+        message->state->started.signal();
+        EXPECT_EQ(0, message->state->finish.timed_wait(
+            butil::seconds_from_now(30)));
+        message->Destroy();
+    }
+
+protected:
+    void DestroyImpl() override { delete this; }
+
+private:
+    ManagedLastMessageState* state;
+};
+
+struct DestroyInputClosureArgs {
+    brpc::InputMessageClosure* closure;
+
+    static void* Run(void* arg) {
+        DestroyInputClosureArgs* args =
+            static_cast<DestroyInputClosureArgs*>(arg);
+        delete args->closure;
+        args->closure = nullptr;
+        return nullptr;
+    }
+};
+
 class ServerTest : public ::testing::Test{
 protected:
     ServerTest() {};
@@ -377,6 +559,236 @@ TEST_F(ServerTest, failed_start_cleans_reserved_thread_local_data) {
               factory.destroyed.load(butil::memory_order_relaxed));
 }
 
+TEST_F(ServerTest, join_waits_for_server_tls_child_exit) {
+    BlockingTLSDataFactory factory;
+    ServerTLSChildTask child;
+    child.factory = &factory;
+    child.prepare_data = BlockingTLSDataFactory::MarkBlocking;
+    factory.release_task = &child.finish;
+    ServerTLSLifecycleService service(&child);
+    brpc::Server server;
+    ServerJoinArgs join_args(&server);
+    bool destructor_released = false;
+    bool child_joined = false;
+    pthread_t join_thread{};
+    bool join_thread_started = false;
+    bool join_thread_joined = false;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        if (!factory.task_released.exchange(true, butil::memory_order_acq_rel)) {
+            child.finish.signal();
+        }
+        if (!destructor_released) {
+            factory.finish_destructor.signal();
+        }
+        if (!child_joined && service.child_tid != INVALID_BTHREAD) {
+            bthread_join(service.child_tid, nullptr);
+        }
+        if (join_thread_started && !join_thread_joined) {
+            pthread_join(join_thread, nullptr);
+        }
+    });
+    ASSERT_EQ(0, server.AddService(
+        &service, brpc::SERVER_DOESNT_OWN_SERVICE));
+
+    brpc::ServerOptions options;
+    options.has_builtin_services = false;
+    options.thread_local_data_factory = &factory;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    child.key = server._tl_options.tls_key;
+
+    {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), nullptr));
+        brpc::Controller cntl;
+        test::EchoRequest request;
+        test::EchoResponse response;
+        request.set_message(EXP_REQUEST);
+        test::EchoService_Stub stub(&channel);
+        stub.Echo(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(EXP_RESPONSE, response.message());
+    }
+    ASSERT_EQ(0, child.started.timed_wait(butil::seconds_from_now(5)));
+
+    ASSERT_EQ(0, server.Stop(0));
+    butil::atomic<int> unexpected_runs(0);
+    bthread_t rejected_tid = INVALID_BTHREAD;
+    const int start_rc = bthread_start_background(
+        &rejected_tid, &service.request_attr,
+        CountUnexpectedServerTLSTask, &unexpected_runs);
+    if (start_rc == 0) {
+        ASSERT_EQ(0, bthread_join(rejected_tid, nullptr));
+    }
+    EXPECT_EQ(ECANCELED, start_rc);
+    EXPECT_EQ(0, unexpected_runs.load(butil::memory_order_relaxed));
+
+    ASSERT_EQ(0, pthread_create(
+        &join_thread, nullptr, ServerJoinArgs::Run, &join_args));
+    join_thread_started = true;
+    ASSERT_EQ(0, join_args.started.timed_wait(butil::seconds_from_now(5)));
+    ASSERT_EQ(0, factory.destructor_started.timed_wait(
+        butil::seconds_from_now(5)));
+    EXPECT_TRUE(factory.task_released.load(butil::memory_order_acquire));
+    EXPECT_FALSE(join_args.finished.load(butil::memory_order_acquire));
+    factory.finish_destructor.signal();
+    destructor_released = true;
+    ASSERT_EQ(0, bthread_join(service.child_tid, nullptr));
+    child_joined = true;
+    ASSERT_EQ(0, pthread_join(join_thread, nullptr));
+    join_thread_joined = true;
+    EXPECT_EQ(0, join_args.result);
+    EXPECT_TRUE(join_args.finished.load(butil::memory_order_acquire));
+    EXPECT_EQ(factory.created.load(butil::memory_order_relaxed),
+              factory.destroyed.load(butil::memory_order_relaxed));
+    EXPECT_EQ(2u, factory.destroyed.load(butil::memory_order_relaxed));
+}
+
+TEST_F(ServerTest, last_input_message_is_tracked_after_stop) {
+    CountingTLSDataFactory factory;
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.has_builtin_services = false;
+    options.thread_local_data_factory = &factory;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+
+    ManagedLastMessageState message_state(&server._tl_options);
+    ServerJoinArgs join_args(&server);
+    DestroyInputClosureArgs destroy_args{new brpc::InputMessageClosure};
+    brpc::SocketId socket_id = brpc::INVALID_SOCKET_ID;
+    pthread_t destroy_thread{};
+    pthread_t join_thread{};
+    bool destroy_thread_started = false;
+    bool destroy_thread_joined = false;
+    bool join_thread_started = false;
+    bool join_thread_joined = false;
+    bool message_released = false;
+    bool message_finish_released = false;
+    bool socket_failed = false;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        if (!socket_failed && socket_id != brpc::INVALID_SOCKET_ID) {
+            brpc::Socket::SetFailed(socket_id);
+        }
+        if (!message_finish_released) {
+            message_state.finish.signal();
+        }
+        if (destroy_thread_started && !destroy_thread_joined) {
+            pthread_join(destroy_thread, nullptr);
+        } else if (!destroy_thread_started && destroy_args.closure != nullptr) {
+            brpc::InputMessageBase* message = destroy_args.closure->release();
+            delete destroy_args.closure;
+            destroy_args.closure = nullptr;
+            if (message != nullptr) {
+                message->Destroy();
+            }
+        }
+        if (join_thread_started && !join_thread_joined) {
+            pthread_join(join_thread, nullptr);
+        }
+    });
+
+    brpc::SocketOptions socket_options;
+    socket_options.keytable_pool = server._keytable_pool;
+    ASSERT_EQ(0, brpc::Socket::Create(socket_options, &socket_id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+    ManagedLastMessage* message = new ManagedLastMessage(&message_state);
+    message->_socket = std::move(socket);
+    destroy_args.closure->reset(message);
+    ASSERT_EQ(0, brpc::Socket::SetFailed(socket_id));
+    socket_failed = true;
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, pthread_create(
+        &destroy_thread, nullptr, DestroyInputClosureArgs::Run, &destroy_args));
+    destroy_thread_started = true;
+    ASSERT_EQ(0, pthread_join(destroy_thread, nullptr));
+    destroy_thread_joined = true;
+    message_released = true;
+    ASSERT_EQ(0, message_state.started.timed_wait(
+        butil::seconds_from_now(5)));
+
+    ASSERT_EQ(0, pthread_create(
+        &join_thread, nullptr, ServerJoinArgs::Run, &join_args));
+    join_thread_started = true;
+    ASSERT_EQ(0, join_args.started.timed_wait(butil::seconds_from_now(5)));
+    bthread_usleep(50000);
+    EXPECT_FALSE(join_args.finished.load(butil::memory_order_acquire));
+    EXPECT_TRUE(message_released);
+    EXPECT_EQ(0, message_state.getattr_rc);
+    EXPECT_EQ(server._keytable_pool, message_state.observed_pool);
+    EXPECT_NE(nullptr, message_state.tls_data);
+
+    message_state.finish.signal();
+    message_finish_released = true;
+    ASSERT_EQ(0, pthread_join(join_thread, nullptr));
+    join_thread_joined = true;
+    EXPECT_EQ(0, join_args.result);
+    EXPECT_EQ(1u, factory.created.load(butil::memory_order_relaxed));
+    EXPECT_EQ(factory.created.load(butil::memory_order_relaxed),
+              factory.destroyed.load(butil::memory_order_relaxed));
+}
+
+TEST_F(ServerTest, restart_uses_a_new_server_tls_generation) {
+    CountingTLSDataFactory factory;
+    ServerTLSCaptureService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(
+        &service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions options;
+    options.has_builtin_services = false;
+    options.thread_local_data_factory = &factory;
+
+    auto call_echo = [&] {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), nullptr));
+        brpc::Controller cntl;
+        test::EchoRequest request;
+        test::EchoResponse response;
+        request.set_message(EXP_REQUEST);
+        test::EchoService_Stub stub(&channel);
+        stub.Echo(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(EXP_RESPONSE, response.message());
+    };
+
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    call_echo();
+    const bthread_attr_t first_attr = service.request_attr;
+    ASSERT_NE(nullptr, first_attr.keytable_pool);
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+
+    butil::atomic<int> unexpected_runs(0);
+    bthread_t rejected_tid = INVALID_BTHREAD;
+    const int first_rc = bthread_start_background(
+        &rejected_tid, &first_attr,
+        CountUnexpectedServerTLSTask, &unexpected_runs);
+    if (first_rc == 0) {
+        ASSERT_EQ(0, bthread_join(rejected_tid, nullptr));
+    }
+    EXPECT_EQ(ECANCELED, first_rc);
+
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    call_echo();
+    const bthread_attr_t second_attr = service.request_attr;
+    EXPECT_NE(first_attr.keytable_pool, second_attr.keytable_pool);
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+
+    rejected_tid = INVALID_BTHREAD;
+    const int second_rc = bthread_start_background(
+        &rejected_tid, &second_attr,
+        CountUnexpectedServerTLSTask, &unexpected_runs);
+    if (second_rc == 0) {
+        ASSERT_EQ(0, bthread_join(rejected_tid, nullptr));
+    }
+    EXPECT_EQ(ECANCELED, second_rc);
+    EXPECT_EQ(0, unexpected_runs.load(butil::memory_order_relaxed));
+    EXPECT_EQ(2u, factory.created.load(butil::memory_order_relaxed));
+    EXPECT_EQ(factory.created.load(butil::memory_order_relaxed),
+              factory.destroyed.load(butil::memory_order_relaxed));
+}
+
 TEST_F(ServerTest, failed_start_destruction_cleans_thread_local_data) {
     CountingTLSDataFactory factory;
     brpc::ServerOptions options;
@@ -429,6 +841,29 @@ struct BthreadInitHandoffArgs {
         , start_result(-1) {}
 };
 
+struct ManagedTLSInitArgs {
+    ManagedTLSInitArgs()
+        : child_start_rc(-1), child_runs(0), calls(0) {}
+
+    int child_start_rc;
+    butil::atomic<int> child_runs;
+    butil::atomic<int> calls;
+};
+
+static bool InitFnRejectingManagedChild(void* arg) {
+    ManagedTLSInitArgs* args = static_cast<ManagedTLSInitArgs*>(arg);
+    args->calls.fetch_add(1, butil::memory_order_relaxed);
+    bthread_attr_t attr;
+    EXPECT_EQ(0, bthread_getattr(bthread_self(), &attr));
+    bthread_t child_tid = INVALID_BTHREAD;
+    args->child_start_rc = bthread_start_background(
+        &child_tid, &attr, CountUnexpectedServerTLSTask, &args->child_runs);
+    if (args->child_start_rc == 0) {
+        EXPECT_EQ(0, bthread_join(child_tid, nullptr));
+    }
+    return true;
+}
+
 static bool InitFnWaitForTest(void* arg) {
     BthreadInitHandoffArgs* args = static_cast<BthreadInitHandoffArgs*>(arg);
     args->init_entered.signal();
@@ -462,6 +897,35 @@ TEST_F(ServerTest, bthread_init_handoff_is_synchronized) {
     ASSERT_EQ(0, args.start_result);
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+TEST_F(ServerTest, managed_tls_init_rejects_children_and_allows_retry) {
+    CountingTLSDataFactory factory;
+    ManagedTLSInitArgs init_args;
+    brpc::ServerOptions options;
+    options.thread_local_data_factory = &factory;
+    options.bthread_init_fn = InitFnRejectingManagedChild;
+    options.bthread_init_args = &init_args;
+    options.bthread_init_count = 1;
+
+    brpc::Server listener;
+    ASSERT_EQ(0, listener.Start("127.0.0.1:0", nullptr));
+    brpc::Server server;
+    ASSERT_EQ(-1, server.Start(listener.listen_address(), &options));
+    EXPECT_EQ(ECANCELED, init_args.child_start_rc);
+    EXPECT_EQ(0, init_args.child_runs.load(butil::memory_order_relaxed));
+    EXPECT_EQ(1, init_args.calls.load(butil::memory_order_relaxed));
+    EXPECT_EQ(factory.created.load(butil::memory_order_relaxed),
+              factory.destroyed.load(butil::memory_order_relaxed));
+
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    EXPECT_EQ(ECANCELED, init_args.child_start_rc);
+    EXPECT_EQ(0, init_args.child_runs.load(butil::memory_order_relaxed));
+    EXPECT_EQ(2, init_args.calls.load(butil::memory_order_relaxed));
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+    EXPECT_EQ(factory.created.load(butil::memory_order_relaxed),
+              factory.destroyed.load(butil::memory_order_relaxed));
 }
 
 TEST_F(ServerTest, failed_start_keeps_keytable_pool_for_init_bthreads) {

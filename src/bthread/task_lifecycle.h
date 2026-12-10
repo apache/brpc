@@ -44,6 +44,9 @@ int InstallTaskLifecycleHooks(const TaskLifecycleHooks* hooks);
 class TaskLifecycle {
 public:
     TaskLifecycle();
+    // Takes ownership of an already-admitted token from an internal producer.
+    // The token must belong to hooks, which must remain valid process-wide.
+    TaskLifecycle(const TaskLifecycleHooks* hooks, void* token);
     ~TaskLifecycle();
     TaskLifecycle(TaskLifecycle&& other) noexcept;
     TaskLifecycle& operator=(TaskLifecycle&& other) noexcept;

@@ -238,6 +238,10 @@ void ServerTLSContext::ReleaseLease(bool bootstrap_task) {
         if (bootstrap_task) {
             CHECK_GT(_bootstrap_task_count, 0UL);
             --_bootstrap_task_count;
+            if (_bootstrap_task_count == 0) {
+                _wake_sequence->fetch_add(1, butil::memory_order_release);
+                wake = true;
+            }
         }
         if (_phase == Phase::DRAINING && _lease_count == 0) {
             PublishSealedLocked();
@@ -250,12 +254,21 @@ void ServerTLSContext::ReleaseLease(bool bootstrap_task) {
 }
 
 int ServerTLSContext::WaitSealed(const timespec* abstime) {
+    return Wait(false, abstime);
+}
+
+int ServerTLSContext::WaitBootstrapTasks(const timespec* abstime) {
+    return Wait(true, abstime);
+}
+
+int ServerTLSContext::Wait(bool bootstrap_tasks, const timespec* abstime) {
     scoped_refptr<ServerTLSContext> pin(this);
     for (;;) {
         int expected = 0;
         {
             BAIDU_SCOPED_LOCK(_mutex);
-            if (_phase == Phase::SEALED || _phase == Phase::RETIRED) {
+            if (bootstrap_tasks ? _bootstrap_task_count == 0
+                                : (_phase == Phase::SEALED || _phase == Phase::RETIRED)) {
                 return 0;
             }
             expected =
@@ -270,7 +283,8 @@ int ServerTLSContext::WaitSealed(const timespec* abstime) {
         const int saved_errno = errno;
         {
             BAIDU_SCOPED_LOCK(_mutex);
-            if (_phase == Phase::SEALED || _phase == Phase::RETIRED) {
+            if (bootstrap_tasks ? _bootstrap_task_count == 0
+                                : (_phase == Phase::SEALED || _phase == Phase::RETIRED)) {
                 return 0;
             }
         }

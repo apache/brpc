@@ -30,6 +30,7 @@
 #include <google/protobuf/service.h>                 // google::protobuf::Service
 #include "butil/config.h"
 #include "butil/macros.h"                            // DISALLOW_COPY_AND_ASSIGN
+#include "butil/memory/ref_counted.h"
 #include "butil/containers/doubly_buffered_data.h"   // DoublyBufferedData
 #include "bvar/bvar.h"
 #include "butil/containers/case_ignored_flat_map.h"  // [CaseIgnored]FlatMap
@@ -51,6 +52,10 @@
 #include "brpc/socket_mode.h"
 
 namespace brpc {
+
+namespace details {
+class ServerTLSContext;
+}
 
 // Forward-declared in every build: MethodProperty and Server keep the same
 // layout whatever BRPC_WITH_FLATBUFFERS is.
@@ -203,7 +208,11 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this option is nullptr, brpc::thread_local_data() is always nullptr.
-    // NOT owned by Server and must be valid when Server is running.
+    // NOT owned by Server. Keep it valid until Join() or a failed Start()
+    // returns. With a factory, shutdown waits for tasks using this Server's
+    // keytable pool, including same-pool children created by admitted tasks.
+    // Input processing uses tracked bthreads even with inline/coroutine input
+    // enabled. Do not wait for Join() from a task using this pool.
     // Default: nullptr
     const DataFactory* thread_local_data_factory;
 
@@ -221,6 +230,10 @@ struct ServerOptions {
     // enable the feature.
     // NOTE: enabled_protocols is validated before these callbacks run, so
     // protocols they register via RegisterProtocol() are too late.
+    // With thread_local_data_factory, starting further tasks with the init
+    // task's keytable pool returns ECANCELED until startup commits. Such a
+    // child could otherwise wait for Start() while failed-start cleanup waits
+    // for the child. Use an application-owned pool for independent work.
     bool (*bthread_init_fn)(void* args); // default: nullptr (do nothing)
     void* bthread_init_args;             // default: nullptr
     size_t bthread_init_count;           // default: 0
@@ -908,6 +921,7 @@ friend struct RevertServerStatus;
     bthread_t _derivative_thread;
 
     bthread_keytable_pool_t* _keytable_pool;
+    scoped_refptr<details::ServerTLSContext> _tls_context;
 
     // mutable is required for `ServerPrivateAccessor' to change this bvar
     mutable bvar::Adder<int64_t> _nerror_bvar;

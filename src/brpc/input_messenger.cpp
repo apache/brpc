@@ -30,6 +30,7 @@
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/input_messenger.h"
 #include "brpc/transport_factory.h"
+#include "brpc/details/server_tls_task_binding.h"
 
 namespace brpc {
 
@@ -87,15 +88,38 @@ struct RunLastMessage {
     }
 };
 
+static void RunLastInputMessage(InputMessageBase* msg) {
+    Socket* socket = msg->socket();
+    if (socket == nullptr || socket->server_tls_producer() == nullptr) {
+        ProcessInputMessage(msg);
+        return;
+    }
+    // Polling and parse-error exits may destroy the closure without going
+    // through Transport::QueueMessage. Never run managed user code on that
+    // long-lived executor, whose TLS does not belong to this Server.
+    details::ServerTLSTaskScope scope(socket->server_tls_producer());
+    bthread_attr_t attr = FLAGS_usercode_in_pthread
+        ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
+    attr.keytable_pool = socket->keytable_pool();
+    attr.tag = bthread_self_tag();
+    bthread_t tid;
+    const int rc = bthread_start_background(
+        &tid, &attr, ProcessInputMessage, msg);
+    if (rc != 0) {
+        socket->SetFailed(rc, "Fail to start last managed input message");
+        msg->Destroy();
+    }
+}
+
 InputMessageClosure::~InputMessageClosure() noexcept(false) {
     if (_msg) {
-        ProcessInputMessage(_msg);
+        RunLastInputMessage(_msg);
     }
 }
 
 void InputMessageClosure::reset(InputMessageBase* m) {
     if (_msg) {
-        ProcessInputMessage(_msg);
+        RunLastInputMessage(_msg);
     }
     _msg = m;
 }

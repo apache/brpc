@@ -21,6 +21,7 @@
 #include <map>
 
 #include "bthread/task_lifecycle.h"
+#include "bthread/task_meta.h"
 #include "butil/scoped_lock.h"
 #include "butil/synchronization/lock.h"
 #include "brpc/details/server_tls_context.h"
@@ -36,6 +37,7 @@ struct TaskToken {
 
     scoped_refptr<ServerTLSContext> context;
     ServerTLSContext::Lease lease;
+    bool bootstrap_launcher = false;
 };
 
 struct TaskPoolRegistry {
@@ -79,7 +81,9 @@ int AdmitTask(bthread_keytable_pool_t* pool,
     int rc = 0;
     const TaskToken* const parent = static_cast<const TaskToken*>(parent_token);
     if (parent != nullptr && parent->context.get() == context.get()) {
-        rc = parent->lease.Derive(ServerTLSContext::LeaseKind::TASK, &token->lease);
+        rc = parent->bootstrap_launcher
+            ? context->AdmitBootstrap(ServerTLSContext::LeaseKind::TASK, &token->lease)
+            : parent->lease.Derive(ServerTLSContext::LeaseKind::TASK, &token->lease);
     } else {
         rc = context->AdmitIndependent(ServerTLSContext::LeaseKind::TASK, &token->lease);
     }
@@ -104,6 +108,65 @@ const bthread::TaskLifecycleHooks kTaskLifecycleHooks = {
 };
 
 }  // namespace
+
+int AcquireServerTLSProducer(bthread_keytable_pool_t* pool,
+                            std::unique_ptr<ServerTLSProducer>* output) {
+    if (pool == nullptr) {
+        return 0;
+    }
+    scoped_refptr<ServerTLSContext> context;
+    {
+        TaskPoolRegistry* const registry = GetTaskPoolRegistry();
+        BAIDU_SCOPED_LOCK(registry->mutex);
+        const auto it = registry->entries.find(pool);
+        if (it == registry->entries.end()) {
+            return 0;
+        }
+        context = it->second;
+    }
+    if (context == nullptr) {
+        return ECANCELED;
+    }
+    std::unique_ptr<ServerTLSProducer> producer(new ServerTLSProducer);
+    producer->context = context;
+    const int rc = context->AdmitIndependent(
+        ServerTLSContext::LeaseKind::PRODUCER, &producer->lease);
+    if (rc == 0) {
+        *output = std::move(producer);
+    }
+    return rc;
+}
+
+ServerTLSTaskScope::ServerTLSTaskScope(const ServerTLSProducer* producer)
+    : _previous(nullptr), _bound(producer != nullptr) {
+    if (_bound) {
+        TaskToken* token = new TaskToken(producer->context);
+        CHECK_EQ(0, producer->lease.Derive(
+            ServerTLSContext::LeaseKind::TASK, &token->lease));
+        _lifecycle = bthread::TaskLifecycle(&kTaskLifecycleHooks, token);
+        _previous = bthread::tls_bls_ptr()->lifecycle;
+        bthread::tls_bls_ptr()->lifecycle = &_lifecycle;
+    }
+}
+
+ServerTLSTaskScope::ServerTLSTaskScope(ServerTLSContext* context)
+    : _previous(nullptr), _bound(context != nullptr) {
+    if (_bound) {
+        TaskToken* token = new TaskToken(context);
+        CHECK_EQ(0, context->AdmitBootstrap(
+            ServerTLSContext::LeaseKind::PRODUCER, &token->lease));
+        token->bootstrap_launcher = true;
+        _lifecycle = bthread::TaskLifecycle(&kTaskLifecycleHooks, token);
+        _previous = bthread::tls_bls_ptr()->lifecycle;
+        bthread::tls_bls_ptr()->lifecycle = &_lifecycle;
+    }
+}
+
+ServerTLSTaskScope::~ServerTLSTaskScope() {
+    if (_bound) {
+        bthread::tls_bls_ptr()->lifecycle = _previous;
+    }
+}
 
 int RegisterServerTLSTaskPool(
         bthread_keytable_pool_t* pool,

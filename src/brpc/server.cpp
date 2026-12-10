@@ -76,6 +76,7 @@
 #include "brpc/naming_service.h"
 #include "brpc/simple_data_pool.h"
 #include "brpc/server.h"
+#include "brpc/details/server_tls_task_binding.h"
 #include "brpc/trackme.h"
 #include "brpc/restful.h"
 #include "brpc/rtmp.h"
@@ -1185,6 +1186,13 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
     }
 
     if (_options.thread_local_data_factory) {
+        _tls_context = new details::ServerTLSContext;
+        const int rc = details::RegisterServerTLSTaskPool(
+            _keytable_pool, _tls_context);
+        if (rc != 0) {
+            LOG(ERROR) << "Fail to register Server TLS pool: " << berror(rc);
+            return -1;
+        }
         _tl_options.thread_local_data_factory = _options.thread_local_data_factory;
         if (bthread_key_create2(&_tl_options.tls_key, DestroyServerTLS,
                                 _options.thread_local_data_factory) != 0) {
@@ -1218,6 +1226,7 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
             bthread_attr_t tmp = BTHREAD_ATTR_NORMAL;
             tmp.tag = _options.bthread_tag;
             tmp.keytable_pool = _keytable_pool;
+            details::ServerTLSTaskScope bootstrap(_tls_context.get());
             if (bthread_start_background(
                     &init_args[i].th, &tmp, BthreadInitEntry, &init_args[i]) != 0) {
                 break;
@@ -1252,6 +1261,11 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
             LOG(ERROR) << num_failed_result << " bthread_init_fn failed";
             return -1;
         }
+    }
+
+    if (_tls_context != nullptr) {
+        CHECK_EQ(0, _tls_context->WaitBootstrapTasks());
+        CHECK_EQ(0, _tls_context->CommitStartup());
     }
 
     // Free last SSL contexts
@@ -1404,6 +1418,9 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
             _am->_socket_mode = _options.socket_mode;
             _am->_bthread_tag = _options.bthread_tag;
         }
+        // A reused acceptor must publish this startup's pool, not a retired
+        // generation retained from an earlier Start()/Join().
+        _am->_keytable_pool = _keytable_pool;
         // Set `_status' to RUNNING before accepting connections
         // to prevent requests being rejected as ELOGOFF
         _status = RUNNING;
@@ -1454,6 +1471,7 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
                 return -1;
             }
         }
+        _internal_am->_keytable_pool = _keytable_pool;
         // Pass ownership of `sockfd' to `_internal_am'
         if (_internal_am->StartAccept(sockfd, _options.idle_timeout_sec,
                                       _default_ssl_ctx,
@@ -1552,6 +1570,11 @@ int Server::Stop(int timeout_ms) {
         return -1;
     }
     _status = STOPPING;
+    if (_tls_context != nullptr) {
+        // Existing Socket producers and same-generation tasks retain the
+        // authority needed to finish; new independent roots are rejected.
+        _tls_context->BeginDrain();
+    }
 
     LOG(INFO) << "Server[" << version() << "] is going to quit";
 
@@ -1615,23 +1638,40 @@ void Server::DestroyPreStartAllocations() {
 }
 
 void Server::DestroyThreadLocalResources() {
+    if (_tls_context != nullptr) {
+        _tls_context->BeginDrain();
+    }
     if (_keytable_pool != nullptr) {
         // Keep the TLS key valid until its pooled data has been destroyed.
         // Deleting the key first would disable DestroyServerTLS().
         CHECK_EQ(0, bthread_keytable_pool_destroy(_keytable_pool));
+        // Closing the cache first makes late task returns destroy their TLS.
+        // Cached destructors may also unblock a live task, so do not wait for
+        // task exit before destroying the cache.
+        if (_tls_context != nullptr) {
+            CHECK_EQ(0, _tls_context->WaitSealed());
+        }
         // Don't delete the pool struct. Bthreads created with
         // attr.keytable_pool == _keytable_pool may outlive shutdown or
         // a failed start and still call return_keytable() on exit. A
         // destroyed pool makes them delete their KeyTables directly, but the
         // struct itself must stay valid. The leak is annotated in
         // StartInternal().
-        _keytable_pool = nullptr;
     }
     // Delete tls_key created in StartInternal().
     if (_tl_options.tls_key != INVALID_BTHREAD_KEY) {
         CHECK_EQ(0, bthread_key_delete(_tl_options.tls_key));
         _tl_options.tls_key = INVALID_BTHREAD_KEY;
     }
+    if (_tls_context != nullptr) {
+        CHECK_EQ(0, _tls_context->Retire());
+        // Registration can fail before inserting the binding (e.g. another
+        // process-wide hook owns admission), in which case there is no entry.
+        const int rc = details::RetireServerTLSTaskPool(_keytable_pool);
+        CHECK(rc == 0 || rc == ENOENT);
+        _tls_context = nullptr;
+    }
+    _keytable_pool = nullptr;
 }
 
 int Server::AddServiceInternal(google::protobuf::Service* service,

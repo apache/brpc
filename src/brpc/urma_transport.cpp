@@ -138,6 +138,9 @@ int UrmaTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
 }
 
 void UrmaTransport::ProcessEvent(bthread_attr_t attr) {
+    if (ProcessManagedEvent(attr)) {
+        return;
+    }
     // Identical to TcpTransport/RdmaTransport: dispatch OnEdge(_socket) on a
     // bthread, falling back to inline invocation on bthread_start failure.
     bthread_t tid;
@@ -157,6 +160,9 @@ void UrmaTransport::ProcessEvent(bthread_attr_t attr) {
 
 void UrmaTransport::QueueMessage(InputMessageClosure& input_msg,
                                  int* num_bthread_created, bool last_msg) {
+    if (QueueManagedMessage(input_msg, num_bthread_created)) {
+        return;
+    }
     if (last_msg && !urma::FLAGS_urma_use_polling) {
         return;
     }

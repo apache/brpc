@@ -18,13 +18,41 @@
 #ifndef BRPC_DETAILS_SERVER_TLS_TASK_BINDING_H
 #define BRPC_DETAILS_SERVER_TLS_TASK_BINDING_H
 
+#include <memory>
+
+#include "bthread/task_lifecycle.h"
 #include "bthread/types.h"
 #include "butil/memory/ref_counted.h"
+#include "brpc/details/server_tls_context.h"
 
 namespace brpc {
 namespace details {
 
-class ServerTLSContext;
+// Held by a Socket through its final recycle callback. Acquisition is allowed
+// only while the generation is OPEN; an unregistered pool returns no producer.
+struct ServerTLSProducer {
+    scoped_refptr<ServerTLSContext> context;
+    ServerTLSContext::Lease lease;
+};
+int AcquireServerTLSProducer(bthread_keytable_pool_t* pool,
+                            std::unique_ptr<ServerTLSProducer>* output);
+
+// Supplies parent authority while launching tasks. The scope may yield but
+// must be destroyed on the same logical executor. It does not change assigned
+// data or the executor's KeyTable/pool.
+class ServerTLSTaskScope {
+public:
+    explicit ServerTLSTaskScope(const ServerTLSProducer* producer);
+    // Server startup only: authorize the init task, but not its children.
+    explicit ServerTLSTaskScope(ServerTLSContext* initializing_context);
+    ~ServerTLSTaskScope();
+
+private:
+    bthread::TaskLifecycle _lifecycle;
+    bthread::TaskLifecycle* _previous;
+    bool _bound;
+    DISALLOW_COPY_AND_ASSIGN(ServerTLSTaskScope);
+};
 
 // Registers a retained pool header as one managed Server TLS generation.
 // The pool must already be initialized, must not yet be exposed through an
@@ -32,8 +60,8 @@ class ServerTLSContext;
 // Registration is intended for trusted Server lifecycle code serialized with
 // startup and drain; it does not itself prove startup authority.
 //
-// This task-only binding authorizes TaskGroup admission. It is not the full
-// key/assigned-data registry and does not authorize direct Server TLS access.
+// This binding accounts for TaskGroup and Socket producer lifetimes. It is not
+// the full key/assigned-data registry and does not authorize direct TLS access.
 int RegisterServerTLSTaskPool(
     bthread_keytable_pool_t* pool,
     const scoped_refptr<ServerTLSContext>& context);

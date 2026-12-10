@@ -97,6 +97,9 @@ public:
     int AdmitBootstrap(LeaseKind kind, Lease* output);
     int AdmitIndependent(LeaseKind kind, Lease* output);
     int CommitStartup();
+    // join publishes task completion before releasing the bootstrap lease.
+    // Wait for that final release before committing startup.
+    int WaitBootstrapTasks(const timespec* abstime = nullptr);
     void BeginDrain();
     int WaitSealed(const timespec* abstime = nullptr);
 
@@ -115,6 +118,7 @@ private:
     int AddLeaseLocked(bool bootstrap_task);
     void ReleaseLease(bool bootstrap_task);
     void PublishSealedLocked();
+    int Wait(bool bootstrap_tasks, const timespec* abstime);
 
     mutable butil::Mutex _mutex;
     Phase _phase;

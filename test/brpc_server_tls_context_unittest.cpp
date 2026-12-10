@@ -113,6 +113,63 @@ TEST(ServerTLSContextTest, startup_waits_for_tasks_but_can_retain_producers) {
     EXPECT_EQ(0u, context->GetSnapshot().lease_count);
 }
 
+TEST(ServerTLSContextTest, bootstrap_task_wait_timeout_preserves_startup) {
+    scoped_refptr<Context> context = new Context;
+    Lease task;
+    Lease producer;
+    ASSERT_EQ(0, context->AdmitBootstrap(Context::LeaseKind::TASK, &task));
+    ASSERT_EQ(0, context->AdmitBootstrap(Context::LeaseKind::PRODUCER, &producer));
+    const timespec deadline = butil::milliseconds_from_now(1);
+    EXPECT_EQ(ETIMEDOUT, context->WaitBootstrapTasks(&deadline));
+    EXPECT_EQ(Context::Phase::INITIALIZING, context->GetSnapshot().phase);
+    EXPECT_TRUE(task.valid());
+    EXPECT_EQ(EBUSY, context->CommitStartup());
+    task.Reset();
+    // Producers do not prevent startup, even with an expired deadline.
+    EXPECT_EQ(0, context->WaitBootstrapTasks(&deadline));
+    EXPECT_EQ(0, context->CommitStartup());
+}
+
+struct BootstrapWaiter {
+    scoped_refptr<Context> context;
+    bthread::CountdownEvent entered{1};
+    int result = -1;
+    static void* Run(void* arg) {
+        auto* self = static_cast<BootstrapWaiter*>(arg);
+        self->entered.signal();
+        const timespec deadline = butil::seconds_from_now(5);
+        self->result = self->context->WaitBootstrapTasks(&deadline);
+        return nullptr;
+    }
+};
+
+TEST(ServerTLSContextTest, bootstrap_task_release_races_native_and_bthread_wait) {
+    for (bool use_bthread : {false, true}) {
+        scoped_refptr<Context> context = new Context;
+        Lease task;
+        ASSERT_EQ(0, context->AdmitBootstrap(Context::LeaseKind::TASK, &task));
+        BootstrapWaiter waiter;
+        waiter.context = context;
+        bthread_t tid;
+        std::thread native;
+        if (use_bthread) {
+            ASSERT_EQ(0, bthread_start_background(
+                &tid, nullptr, BootstrapWaiter::Run, &waiter));
+        } else {
+            native = std::thread([&] { BootstrapWaiter::Run(&waiter); });
+        }
+        EXPECT_EQ(0, waiter.entered.timed_wait(butil::seconds_from_now(5)));
+        task.Reset();
+        if (use_bthread) {
+            EXPECT_EQ(0, bthread_join(tid, nullptr));
+        } else {
+            native.join();
+        }
+        EXPECT_EQ(0, waiter.result);
+        EXPECT_EQ(0, context->CommitStartup());
+    }
+}
+
 TEST(ServerTLSContextTest, zero_bootstrap_users_does_not_commit_or_seal) {
     scoped_refptr<Context> context = new Context;
     Lease task;
