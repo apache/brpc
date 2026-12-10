@@ -16,6 +16,7 @@
 // under the License.
 
 #include "bthread/task_lifecycle.h"
+#include "bthread/task_meta.h"
 
 #include <errno.h>
 #include <utility>
@@ -42,15 +43,6 @@ int InstallTaskLifecycleHooks(const TaskLifecycleHooks* hooks) {
         return 0;
     }
     return expected == hooks ? 0 : EBUSY;
-}
-
-TaskLifecycle::TaskLifecycle()
-    : _hooks(nullptr)
-    , _token(nullptr) {
-}
-
-TaskLifecycle::~TaskLifecycle() {
-    Reset();
 }
 
 TaskLifecycle::TaskLifecycle(const TaskLifecycleHooks* hooks, void* token)
@@ -88,6 +80,27 @@ int TaskLifecycle::Acquire(bthread_keytable_pool_t* pool,
     if (hooks == nullptr) {
         return 0;
     }
+    return AcquireWithHooks(pool, parent, hooks);
+}
+
+int TaskLifecycle::AcquireForTask(bthread_keytable_pool_t* pool) {
+    if (valid()) {
+        return EINVAL;
+    }
+    if (pool == nullptr) {
+        return 0;
+    }
+    const TaskLifecycleHooks* hooks =
+        g_task_lifecycle_hooks.load(butil::memory_order_acquire);
+    if (hooks == nullptr) {
+        return 0;
+    }
+    return AcquireWithHooks(pool, bthread::tls_bls_ptr()->lifecycle, hooks);
+}
+
+int TaskLifecycle::AcquireWithHooks(bthread_keytable_pool_t* pool,
+                                   const TaskLifecycle* parent,
+                                   const TaskLifecycleHooks* hooks) {
     const void* parent_token = nullptr;
     if (parent != nullptr && parent->_hooks == hooks) {
         parent_token = parent->_token;

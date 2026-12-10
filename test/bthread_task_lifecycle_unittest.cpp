@@ -270,6 +270,17 @@ TEST(TaskLifecycleTest, null_pool_bypasses_installed_hooks) {
     EXPECT_EQ(0, g_state.admits);
 }
 
+TEST(TaskLifecycleTest, task_start_with_null_pool_bypasses_hooks) {
+    InstallMockHooks();
+    ResetMock(RETURN_TOKEN);
+    bthread_t tid = INVALID_BTHREAD;
+    ASSERT_EQ(0, bthread_start_background(&tid, nullptr, DoNothing, nullptr));
+    ASSERT_EQ(0, bthread_join(tid, nullptr));
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    EXPECT_EQ(0, g_state.admits);
+    EXPECT_EQ(0, g_state.releases);
+}
+
 TEST(TaskLifecycleTest, null_function_does_not_admit_or_modify_tid) {
     InstallMockHooks();
     ResetMock(RETURN_TOKEN);

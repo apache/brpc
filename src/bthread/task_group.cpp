@@ -474,7 +474,9 @@ void TaskGroup::_release_last_context(void* arg) {
     // A release may enqueue waiters and log when a run queue is full. Run it
     // only after switching local storage so that logging cannot attach a new
     // KeyTable to the already-cleaned exiting task. Hooks must not yield.
-    m->lifecycle.Reset();
+    if (m->lifecycle.valid()) {
+        m->lifecycle.Reset();
+    }
     if (m->stack_type() != STACK_TYPE_PTHREAD) {
         return_stack(m->release_stack()/*may be nullptr*/);
     } else {
@@ -495,8 +497,8 @@ int TaskGroup::start_foreground(TaskGroup** pg,
     const int64_t start_ns = butil::cpuwide_time_ns();
     const bthread_attr_t using_attr = (attr ? *attr : BTHREAD_ATTR_NORMAL);
     TaskLifecycle lifecycle;
-    const int lifecycle_rc = lifecycle.Acquire(
-        using_attr.keytable_pool, bthread::tls_bls_ptr()->lifecycle);
+    const int lifecycle_rc = using_attr.keytable_pool == nullptr ? 0 :
+        lifecycle.AcquireForTask(using_attr.keytable_pool);
     if (lifecycle_rc != 0) {
         return lifecycle_rc;
     }
@@ -516,9 +518,10 @@ int TaskGroup::start_foreground(TaskGroup** pg,
     CHECK(m->stack == nullptr);
     m->attr = using_attr;
     m->local_storage = LOCAL_STORAGE_INIT;
-    m->lifecycle = std::move(lifecycle);
-    m->local_storage.lifecycle =
-        m->lifecycle.valid() ? &m->lifecycle : nullptr;
+    if (lifecycle.valid()) {
+        m->lifecycle = std::move(lifecycle);
+        m->local_storage.lifecycle = &m->lifecycle;
+    }
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();
@@ -579,8 +582,8 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     const int64_t start_ns = butil::cpuwide_time_ns();
     const bthread_attr_t using_attr = (attr ? *attr : BTHREAD_ATTR_NORMAL);
     TaskLifecycle lifecycle;
-    const int lifecycle_rc = lifecycle.Acquire(
-        using_attr.keytable_pool, bthread::tls_bls_ptr()->lifecycle);
+    const int lifecycle_rc = using_attr.keytable_pool == nullptr ? 0 :
+        lifecycle.AcquireForTask(using_attr.keytable_pool);
     if (lifecycle_rc != 0) {
         return lifecycle_rc;
     }
@@ -600,9 +603,10 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     CHECK(m->stack == nullptr);
     m->attr = using_attr;
     m->local_storage = LOCAL_STORAGE_INIT;
-    m->lifecycle = std::move(lifecycle);
-    m->local_storage.lifecycle =
-        m->lifecycle.valid() ? &m->lifecycle : nullptr;
+    if (lifecycle.valid()) {
+        m->lifecycle = std::move(lifecycle);
+        m->local_storage.lifecycle = &m->lifecycle;
+    }
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();

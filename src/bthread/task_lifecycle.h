@@ -43,11 +43,11 @@ int InstallTaskLifecycleHooks(const TaskLifecycleHooks* hooks);
 // process-wide hooks and therefore inherit their non-yielding requirement.
 class TaskLifecycle {
 public:
-    TaskLifecycle();
+    TaskLifecycle() : _hooks(nullptr), _token(nullptr) {}
     // Takes ownership of an already-admitted token from an internal producer.
     // The token must belong to hooks, which must remain valid process-wide.
     TaskLifecycle(const TaskLifecycleHooks* hooks, void* token);
-    ~TaskLifecycle();
+    ~TaskLifecycle() { if (valid()) Reset(); }
     TaskLifecycle(TaskLifecycle&& other) noexcept;
     TaskLifecycle& operator=(TaskLifecycle&& other) noexcept;
 
@@ -57,9 +57,14 @@ public:
     // |parent| contributes authority only when it was created by the currently
     // installed hook table. On failure, this object remains empty.
     int Acquire(bthread_keytable_pool_t* pool, const TaskLifecycle* parent);
+    // Task creation variant: read parent TLS only after finding installed hooks.
+    int AcquireForTask(bthread_keytable_pool_t* pool);
     void Reset();
 
 private:
+    int AcquireWithHooks(bthread_keytable_pool_t* pool,
+                         const TaskLifecycle* parent,
+                         const TaskLifecycleHooks* hooks);
     const TaskLifecycleHooks* _hooks;
     void* _token;
 
