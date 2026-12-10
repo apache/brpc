@@ -335,7 +335,10 @@ class Runner:
     def run_cmake(self):
         build = self.work / "build"
         runtime = self.work / "runtime"
-        self.step("configure", ["cmake", "-S", self.source, "-B", build] + self.common_cmake() + [
+        options = self.common_cmake()
+        if self.args.with_google_crc32c:
+            options.append("-DWITH_GOOGLE_CRC32C=ON")
+        self.step("configure", ["cmake", "-S", self.source, "-B", build] + options + [
             "-DCMAKE_INSTALL_PREFIX=" + str(runtime), "-DINSTALL_GTEST=OFF", "-DWITH_FLATBUFFERS=ON", "-DBUILD_UNIT_TESTS=ON", "-DBUILD_BRPC_TOOLS=OFF",
             "-DBUILD_SHARED_LIBS=ON",
             "-DDOWNLOAD_GTEST=OFF", "-DBRPC_SYSTEM_GTEST_SOURCE_DIR=" + str(self.gtest),
@@ -453,7 +456,11 @@ def main():
     parser.add_argument("--gtest-source", type=Path)
     parser.add_argument("--dependency-prefix", type=Path, action="append", default=[])
     parser.add_argument("--protoc", type=Path)
+    parser.add_argument("--with-google-crc32c", action="store_true",
+                        help="Enable Google CRC32C for the CMake build")
     args = parser.parse_args()
+    if args.with_google_crc32c and args.build_system != "cmake":
+        parser.error("--with-google-crc32c requires --build-system cmake")
     if not 1 <= args.jobs <= 16:
         parser.error("--jobs must be in 1..16")
     runner = None
