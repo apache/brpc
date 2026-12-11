@@ -30,7 +30,6 @@
 #include "brpc/policy/baidu_rpc_meta.pb.h"
 #include "brpc/rdma/rdma_connection.h"
 #include "brpc/rdma/rdma_endpoint.h"
-#include "brpc/rdma/rdma_handshake.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
@@ -582,6 +581,7 @@ TEST_F(RdmaSrqPoolTest, deferred_failure_does_not_fail_revived_socket) {
     auto* endpoint = RdmaTransportOf(socket)->GetRdmaEp();
     auto old = rdma::SrqConnection::Create(socket.get(), BTHREAD_TAG_DEFAULT, 32);
     ASSERT_NE(nullptr, old);
+    ASSERT_TRUE(old->CommitHandshake());
     endpoint->_connection = old;
     deferred_failure_entered.store(false);
     deferred_failure_resume.store(false);
@@ -599,6 +599,7 @@ TEST_F(RdmaSrqPoolTest, deferred_failure_does_not_fail_revived_socket) {
     socket->Revive(1);
     auto current = rdma::SrqConnection::Create(socket.get(), BTHREAD_TAG_DEFAULT, 32);
     ASSERT_NE(nullptr, current);
+    ASSERT_TRUE(current->CommitHandshake());
     endpoint->_connection = current;
     ASSERT_TRUE(old->detached());
     ASSERT_FALSE(socket->Failed());
@@ -1527,6 +1528,7 @@ TEST_F(RdmaSrqPoolTest, close_coalesces_worker_wakeups) {
         auto connection = rdma::SrqConnection::Create(
             socket.get(), BTHREAD_TAG_DEFAULT, rdma::FLAGS_rdma_srq_sq_size);
         ASSERT_NE(nullptr, connection);
+        ASSERT_TRUE(connection->CommitHandshake());
         BUTIL_SCOPE_EXIT { connection->Close(); };
         std::function<void()> async_failure;
         if (from_worker) {
@@ -1698,6 +1700,7 @@ protected:
             auto connection = rdma::SrqConnection::Create(
                 socket.get(), BTHREAD_TAG_DEFAULT, rdma::FLAGS_rdma_srq_sq_size);
             ASSERT_NE(nullptr, connection);
+            ASSERT_TRUE(connection->CommitHandshake());
             connections.push_back(std::move(connection));
             ASSERT_EQ(connections.front()->_worker, connections.back()->_worker);
         }
@@ -3053,6 +3056,7 @@ TEST_F(RdmaSrqResourceTest, failed_destruction_retains_memory_until_retry) {
         auto failure_connection = rdma::SrqConnection::Create(
             failure_socket.get(), BTHREAD_TAG_DEFAULT, rdma::FLAGS_rdma_srq_sq_size);
         ASSERT_NE(nullptr, failure_connection);
+        ASSERT_TRUE(failure_connection->CommitHandshake());
         ASSERT_EQ(connection->_worker, failure_connection->_worker);
         butil::IOBuf expected;
         butil::IOBuf retained;

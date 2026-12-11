@@ -76,10 +76,10 @@ TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
     ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
 }
 
-TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
+TEST_F(MessengerTest, probes_rdma_before_http_on_new_connections) {
     brpc::GlobalInitializeOrDie();
     brpc::InputMessenger messenger;
-    for (brpc::ProtocolType type : {brpc::PROTOCOL_BAIDU_STD,
+    for (brpc::ProtocolType type : {brpc::PROTOCOL_HTTP,
                                     brpc::PROTOCOL_RDMA_HANDSHAKE}) {
         const brpc::Protocol* protocol = brpc::FindProtocol(type);
         ASSERT_NE(nullptr, protocol);
@@ -94,15 +94,15 @@ TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
     brpc::InputMessengerProcessor& input = socket->fd_input_processor();
     brpc::InputMessageClosure last_msg;
 
-    // Both parsers need more bytes after "P". RDMA gets the first probe.
-    input.read_buf().append("P", 1);
+    // "R" can start an RDMA hello or the HTTP method REPORT.
+    input.read_buf().append("R", 1);
     ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, last_msg));
     EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
 
-    // With the complete magic, RDMA hands the same bytes to baidu_std.
-    input.read_buf().append("RPC", 3);
-    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, last_msg));
-    EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
+    // Once the prefix rules out RDMA, HTTP can continue parsing.
+    input.read_buf().append("EPORT /", 7);
+    ASSERT_EQ(0, input.ProcessNewMessage(7, false, 0, 0, last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_HTTP, socket->preferred_index());
 }
 
 #define USE_UNIX_DOMAIN_SOCKET 1
