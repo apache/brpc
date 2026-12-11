@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <arpa/inet.h>                               // inet_pton
 #include <inttypes.h>
 #include <google/protobuf/descriptor.h>
 #include <gflags/gflags.h>
@@ -343,10 +344,25 @@ static int CreateSocketSSLContext(const ChannelOptions& options,
     return 0;
 }
 
+// TLS is enabled automatically for http and h2 channels to https:// addresses.
+static bool IsHttps(const ChannelOptions& options, const std::string& scheme) {
+    return scheme == "https" && (options.protocol == PROTOCOL_HTTP ||
+                                 options.protocol == PROTOCOL_H2);
+}
+
 static void SetHttpsPeerName(const std::string& host,
                              ChannelOptions* options) {
     ChannelSSLOptions* ssl = options->mutable_ssl_options();
-    if (ssl->sni_name.empty()) {
+    std::string peer_name = host;
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+        peer_name = host.substr(1, host.size() - 2);
+    }
+    // IP literals are verified against IP subjectAltName entries, and
+    // RFC 6066 does not permit IP literals in the SNI HostName field.
+    unsigned char address[sizeof(struct in6_addr)];
+    const bool is_ip = inet_pton(AF_INET, peer_name.c_str(), address) == 1 ||
+                       inet_pton(AF_INET6, peer_name.c_str(), address) == 1;
+    if (ssl->sni_name.empty() && !is_ip) {
         ssl->sni_name = host;
     }
     VerifyOptions& verify = ssl->verify;
@@ -354,7 +370,7 @@ static void SetHttpsPeerName(const std::string& host,
         verify.verify_mode != VerifyMode::VERIFY_NONE &&
         verify.expected_peer_name.empty()) {
         if (SupportsPeerNameVerification()) {
-            verify.expected_peer_name = host;
+            verify.expected_peer_name = is_ip ? peer_name : host;
         } else {
             LOG_ONCE(WARNING)
                 << "The TLS backend does not support server identity "
@@ -386,7 +402,7 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
-    if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
+    if (IsHttps(_options, _scheme)) {
         SetHttpsPeerName(host, &_options);
     }
     const int port = server_addr_and_port.port;
@@ -437,12 +453,17 @@ int Channel::Init(const char* ns_url,
         return -1;
     }
     int raw_port = -1;
-    ParseURL(ns_url, &_scheme, &_service_name, &raw_port);
+    const int parse_rc = ParseURL(ns_url, &_scheme, &_service_name, &raw_port);
     const std::string host = _service_name;
     if (raw_port != -1) {
         _service_name.append(":").append(std::to_string(raw_port));
     }
-    if (_options.protocol == brpc::PROTOCOL_HTTP && _scheme == "https") {
+    if (IsHttps(_options, _scheme)) {
+        if (parse_rc != 0) {
+            // Without the host, the server's identity can't be verified.
+            LOG(ERROR) << "Fail to parse host of `" << ns_url << '\'';
+            return -1;
+        }
         SetHttpsPeerName(host, &_options);
     }
     butil::EndPoint client_endpoint;
