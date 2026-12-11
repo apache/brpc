@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "bthread/timer_thread.h"
 #include "bthread/bthread.h"
 #include "butil/logging.h"
+#include "bvar/variable.h"
 
 namespace {
 
@@ -314,6 +316,73 @@ public:
 private:
     bthread::TimerThread* _timer_thread;
 };
+
+TEST(TimerThreadTest, bvar_sampling_while_tasks_run) {
+    bthread::TimerThread timer_thread;
+    bthread::TimerThreadOptions options;
+    options.bvar_prefix = "timer_thread_bvar_race_test";
+    ASSERT_EQ(0, timer_thread.start(&options));
+    TimerThreadStopGuard stop_timer(&timer_thread);
+    std::atomic<bool> running(true);
+    std::atomic<int> completed(0);
+    std::atomic<int> failures(0);
+    std::thread producer([&] {
+        while (running.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < 128; ++i) {
+                if (timer_thread.schedule(count_routine, &completed,
+                                          butil::microseconds_from_now(1)) ==
+                    bthread::TimerThread::INVALID_TASK_ID) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            usleep(1000);
+        }
+    });
+    const bool observed = WaitUntil([] {
+        return std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_scheduled_second").c_str()) > 0 &&
+               std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_triggered_second").c_str()) > 0 &&
+               std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_usage").c_str()) > 0;
+    });
+    running.store(false, std::memory_order_relaxed);
+    producer.join();
+    timer_thread.stop_and_join();
+    EXPECT_TRUE(observed);
+    EXPECT_EQ(0, failures.load(std::memory_order_relaxed));
+    EXPECT_GT(completed.load(std::memory_order_relaxed), 0);
+}
+
+TEST(TimerThreadTest, bvar_reads_during_shutdown) {
+    bthread::TimerThread timer_thread;
+    bthread::TimerThreadOptions options;
+    options.bvar_prefix = "timer_thread_bvar_shutdown_test";
+    ASSERT_EQ(0, timer_thread.start(&options));
+    TimerThreadStopGuard stop_timer(&timer_thread);
+    std::atomic<bool> running(true);
+    std::atomic<int> reads(0);
+    std::thread reader([&] {
+        while (running.load(std::memory_order_relaxed)) {
+            const std::string scheduled = bvar::Variable::describe_exposed(
+                "timer_thread_bvar_shutdown_test_scheduled_second");
+            const std::string triggered = bvar::Variable::describe_exposed(
+                "timer_thread_bvar_shutdown_test_triggered_second");
+            const std::string usage = bvar::Variable::describe_exposed(
+                "timer_thread_bvar_shutdown_test_usage");
+            if (!scheduled.empty() && !triggered.empty() && !usage.empty()) {
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    const bool observed = WaitUntil([&reads] {
+        return reads.load(std::memory_order_relaxed) > 0;
+    });
+    timer_thread.stop_and_join();
+    running.store(false, std::memory_order_relaxed);
+    reader.join();
+    EXPECT_TRUE(observed);
+}
 
 // All producers use one bucket so Bucket::schedule() overlaps the timer
 // thread's consume_tasks(). This is primarily a TSAN regression for the
