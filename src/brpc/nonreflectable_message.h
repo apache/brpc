@@ -357,16 +357,16 @@ struct NonreflectableMessage<T>::NonreflectableMessageGlobals {
     using MessageGlobalsBase = ::google::protobuf::internal::MessageGlobalsBase;
     static const ::google::protobuf::internal::DescriptorMethods* descriptor_methods() {
         using namespace ::google::protobuf;
-        static const internal::DescriptorMethods methods{
+        static const ::google::protobuf::internal::DescriptorMethods methods{
             [](const ClassData*) -> absl::string_view { return {}; },
             [](const MessageLite&) { return std::string{}; },
-            [](const ClassData*) -> const internal::TcParseTableBase* {
+            [](const ClassData*) -> const ::google::protobuf::internal::TcParseTableBase* {
                 LOG(FATAL) << "Cannot parse a non-reflectable bRPC message as Protobuf";
                 std::abort();
             },
             [](const MessageLite&) -> size_t { return sizeof(T); },
             [](const MessageLite&) { return std::string("Non-reflectable bRPC message"); },
-            [](const internal::LazyField&) {
+            [](const ::google::protobuf::internal::LazyField&) {
                 LOG(FATAL) << "Non-reflectable bRPC messages do not support Protobuf lazy fields";
                 std::abort();
             },
