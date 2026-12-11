@@ -269,18 +269,6 @@ private:
         OpType type;
     };
 
-    struct PollerSidOpHash {
-        std::size_t operator()(const PollerSidOp& op) const {
-            return op.sid;
-        }
-    };
-
-    struct PollerSidOpEqual {
-        bool operator()(const PollerSidOp& lhs, const PollerSidOp& rhs) const {
-            return lhs.sid == rhs.sid;
-        }
-    };
-
     // Poller instance
     struct BAIDU_CACHELINE_ALIGNMENT Poller {
         bthread_t tid{INVALID_BTHREAD};

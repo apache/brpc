@@ -547,7 +547,7 @@ void* UBShmEndpoint::ProcessHandshakeAtClient(void* arg) {
             if (ep->AcquireRing(&ring)) {
                 mapped = ring->UbrMapRemoteShm(
                     &local_trx_shm, shm_name, remote_msg.len,
-                    selected_format) == 0;
+                    selected_format) >= 0;
                 ep->ReleaseRing();
             }
             if (!mapped) {
@@ -887,7 +887,10 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm, const cha
     // Attach the user only now: Socket::Create() may fail before it takes
     // ownership of the user, which would leak it.
     SocketUniquePtr poller_socket;
-    CHECK_EQ(0, Socket::Address(poller_sid, &poller_socket));
+    if (Socket::Address(poller_sid, &poller_socket) != 0) {
+        LOG(WARNING) << "Fail to address the socket for UBRing poller";
+        return -1;
+    }
     poller_socket->set_user(new PollerUser(_socket_id));
     auto& pollers = _poller_groups[bthread_self_tag()].pollers;
     if (BAIDU_UNLIKELY(pollers.empty())) {
@@ -936,7 +939,10 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
     // Attach the user only now: Socket::Create() may fail before it takes
     // ownership of the user, which would leak it.
     SocketUniquePtr poller_socket;
-    CHECK_EQ(0, Socket::Address(poller_sid, &poller_socket));
+    if (Socket::Address(poller_sid, &poller_socket) != 0) {
+        LOG(WARNING) << "Fail to address the socket for UBRing poller";
+        return -1;
+    }
     poller_socket->set_user(new PollerUser(_socket_id));
     auto& pollers = _poller_groups[bthread_self_tag()].pollers;
     if (BAIDU_UNLIKELY(pollers.empty())) {
@@ -1122,7 +1128,8 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         std::unique_ptr<FnArgs> args(static_cast<FnArgs*>(p));
         auto poller = args->poller;
         auto running = args->running;
-        std::unordered_set<PollerSidOp, PollerSidOpHash, PollerSidOpEqual> poller_sids;
+        // Socket id -> events to poll for.
+        std::unordered_map<SocketId, uint32_t> poller_sids;
         PollerSidOp op;
 
         if (poller->init_fn) {
@@ -1131,28 +1138,29 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         while (running->load(std::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == PollerSidOp::ADD) {
-                    poller_sids.emplace(op);
+                    // Keep the events of an entry that is already there.
+                    poller_sids.emplace(op.sid, op.events);
                 } else if (op.type == PollerSidOp::REMOVE) {
-                    poller_sids.erase(op);
+                    poller_sids.erase(op.sid);
                 } else if (op.type == PollerSidOp::MOD) {
-                    poller_sids.erase(op);
-                    poller_sids.emplace(op);
+                    poller_sids[op.sid] = op.events;
                 }
             }
-            // Sids to forget after the iteration: an ADD/MOD and the REMOVE of
-            // a teardown come from different producers, so an op of a released
-            // endpoint can be applied after its REMOVE. Such an id must not
-            // stay in the set and be resolved again on every poll.
+            // Sids to forget after the iteration: an endpoint can be released
+            // while a poller is resolving it, so its id must not stay
+            // registered and be resolved again on every poll.
             std::vector<SocketId> released_sids;
-            for (const auto& poller_sid : poller_sids) {
+            for (const auto& entry : poller_sids) {
+                const SocketId sid = entry.first;
+                const uint32_t events = entry.second;
                 SocketUniquePtr poller_socket;
-                if (Socket::Address(poller_sid.sid, &poller_socket) < 0) {
-                    released_sids.push_back(poller_sid.sid);
+                if (Socket::Address(sid, &poller_socket) < 0) {
+                    released_sids.push_back(sid);
                     continue;
                 }
                 auto* user = static_cast<PollerUser*>(poller_socket->user());
                 if (user == nullptr) {
-                    released_sids.push_back(poller_sid.sid);
+                    released_sids.push_back(sid);
                     continue;
                 }
                 // Resolve the endpoint from the owning Socket and keep that
@@ -1160,7 +1168,7 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                 // by Reset() and must not be dereferenced directly.
                 SocketUniquePtr owner;
                 if (Socket::Address(user->owner_id, &owner) < 0) {
-                    released_sids.push_back(poller_sid.sid);
+                    released_sids.push_back(sid);
                     continue;
                 }
                 auto* transport =
@@ -1168,7 +1176,7 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                 UBShmEndpoint* ep = transport->GetUBShmEp();
                 UBRing* ring = nullptr;
                 if (!ep->AcquireRing(&ring)) {
-                    released_sids.push_back(poller_sid.sid);
+                    released_sids.push_back(sid);
                     continue;
                 }
                 // This entry may be the stale registration of a previous
@@ -1176,10 +1184,9 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                 // another poller while this one was resolving it, and
                 // AcquireRing() then returns the new ring. Polling it here
                 // would make two pollers read the same ring and input buffer.
-                if (ep->_poller_sid.load(butil::memory_order_seq_cst) !=
-                    poller_sid.sid) {
+                if (ep->_poller_sid.load(butil::memory_order_seq_cst) != sid) {
                     ep->ReleaseRing();
-                    released_sids.push_back(poller_sid.sid);
+                    released_sids.push_back(sid);
                     continue;
                 }
 
@@ -1190,18 +1197,17 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                     poller_hook(ep);
                 }
 #endif
-                if (poller_sid.events & EPOLLIN) {
-                    PollIn(ep, owner.get(), ring, poller_sid.events);
+                if (events & EPOLLIN) {
+                    PollIn(ep, owner.get(), ring, events);
                 }
 
-                if (poller_sid.events & EPOLLOUT) {
+                if (events & EPOLLOUT) {
                     PollOut(owner.get(), ring);
                 }
                 ep->ReleaseRing();
             }
             for (size_t i = 0; i < released_sids.size(); ++i) {
-                poller_sids.erase(
-                    PollerSidOp{released_sids[i], 0, PollerSidOp::REMOVE});
+                poller_sids.erase(released_sids[i]);
             }
             if (poller->callback) {
                 poller->callback();
