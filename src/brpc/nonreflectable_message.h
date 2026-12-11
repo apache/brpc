@@ -18,10 +18,12 @@
 #ifndef BRPC_NONREFLECTABLE_MESSAGE_H
 #define BRPC_NONREFLECTABLE_MESSAGE_H
 
+#include <cstdlib>
 #include <google/protobuf/generated_message_reflection.h>
 #include <google/protobuf/message.h>
 
 #include "brpc/pb_compat.h"
+#include "butil/logging.h"
 
 namespace brpc {
 
@@ -353,17 +355,38 @@ template <typename T>
 struct NonreflectableMessage<T>::NonreflectableMessageGlobals {
     using ReflectionData = ::google::protobuf::internal::ReflectionData;
     using MessageGlobalsBase = ::google::protobuf::internal::MessageGlobalsBase;
-    static constexpr ::google::protobuf::internal::DescriptorMethods descriptor_methods{};
+    static const ::google::protobuf::internal::DescriptorMethods* descriptor_methods() {
+        using namespace ::google::protobuf;
+        static const internal::DescriptorMethods methods{
+            [](const ClassData*) -> absl::string_view { return {}; },
+            [](const MessageLite&) { return std::string{}; },
+            [](const ClassData*) -> const internal::TcParseTableBase* {
+                LOG(FATAL) << "Cannot parse a non-reflectable bRPC message as Protobuf";
+                std::abort();
+            },
+            [](const MessageLite&) -> size_t { return sizeof(T); },
+            [](const MessageLite&) { return std::string("Non-reflectable bRPC message"); },
+            [](const internal::LazyField&) {
+                LOG(FATAL) << "Non-reflectable bRPC messages do not support Protobuf lazy fields";
+                std::abort();
+            },
+        };
+        return &methods;
+    }
 
     NonreflectableMessageGlobals()
         : base(ClassData{
               nullptr, // is_initialized
-              nullptr, // merge_to_from
+              [](::google::protobuf::MessageLite& to, const ::google::protobuf::MessageLite& from) {
+                  static_cast<NonreflectableMessage&>(to).MergeFrom(static_cast<const T&>(from));
+              },
               ::google::protobuf::internal::MessageCreator(
                   &NonreflectableMessage::PlacementNew_, sizeof(T), static_cast<uint8_t>(alignof(T))),
               0, // cached_size_offset
               &reflection_data,
           }) {
+        // There is no generated parse table after the default instance.
+        base.class_data.is_dynamic = true;
         const auto metadata = instance.GetMetadata();
         reflection_data.descriptor = metadata.descriptor;
         reflection_data.reflection = metadata.reflection;
@@ -372,7 +395,7 @@ struct NonreflectableMessage<T>::NonreflectableMessageGlobals {
     MessageGlobalsBase base;
     // Protobuf locates the default instance at a fixed offset from the base.
     alignas(::google::protobuf::internal::kMaxMessageAlignment) T instance;
-    ReflectionData reflection_data{&descriptor_methods, nullptr, nullptr};
+    ReflectionData reflection_data{descriptor_methods(), nullptr, nullptr};
     static NonreflectableMessageGlobals value;
 };
 

@@ -64,6 +64,16 @@ TEST(RedisMessageTest, protobuf_message_globals) {
     auto* arena_message = message.New(&arena);
     ASSERT_NE(nullptr, dynamic_cast<brpc::RedisRequest*>(arena_message));
     EXPECT_EQ(message.GetDescriptor(), arena_message->GetDescriptor());
+
+    const google::protobuf::MessageLite& lite = message;
+    EXPECT_TRUE(lite.GetTypeName().empty());
+    EXPECT_TRUE(lite.InitializationErrorString().empty());
+    EXPECT_FALSE(lite.DebugString().empty());
+    EXPECT_GE(message.SpaceUsedLong(), sizeof(request));
+
+    ASSERT_TRUE(request.AddCommand("PING"));
+    heap_message->MergeFrom(message);
+    EXPECT_EQ(1, static_cast<brpc::RedisRequest&>(*heap_message).command_size());
 }
 #endif
 
