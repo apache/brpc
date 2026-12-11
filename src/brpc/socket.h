@@ -47,6 +47,10 @@
 #include "brpc/input_messenger_processor.h"  // InputMessengerProcessor
 
 namespace brpc {
+
+namespace details {
+struct ServerTLSProducer;
+}
 namespace policy {
 class ConsistentHashingLoadBalancer;
 class RtmpContext;
@@ -736,6 +740,9 @@ public:
     bool is_overcrowded() const;
 
     bthread_keytable_pool_t* keytable_pool() const { return _keytable_pool; }
+    const details::ServerTLSProducer* server_tls_producer() const {
+        return _tls_producer.get();
+    }
 
     void set_http_request_method(const HttpMethod& method) { _http_request_method = method; }
     HttpMethod http_request_method() const { return _http_request_method; }
@@ -923,6 +930,7 @@ private:
     // May be set by Acceptor to share keytables between reading threads
     // on sockets created by the Acceptor.
     bthread_keytable_pool_t* _keytable_pool;
+    std::unique_ptr<details::ServerTLSProducer> _tls_producer;
 
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.

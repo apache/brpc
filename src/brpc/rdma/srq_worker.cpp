@@ -38,6 +38,7 @@
 #include "brpc/errno.pb.h"
 #include "brpc/event_dispatcher.h"
 #include "brpc/input_messenger.h"
+#include "brpc/details/server_tls_task_binding.h"
 #include "brpc/rdma_transport.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
@@ -2611,7 +2612,14 @@ bool SrqConnection::StartDelivery(bool urgent) {
     attr.tag = _tag;
     attr.keytable_pool = task->socket->keytable_pool();
     bthread_t tid;
+    const bool managed = task->socket->server_tls_producer() != nullptr;
+    details::ServerTLSTaskScope scope(task->socket->server_tls_producer());
     error = StartTask(urgent, &tid, &attr, RunDelivery, task);
+    if (managed && error != 0) {
+        // Let the existing rollback guard release consumer/task ownership.
+        // A shared receive worker must not run managed user code inline.
+        return false;
+    }
     // Both scheduled and inline execution take the task and consumer
     // ownership. An urgent task may already have finished. Disable cleanup
     // before invoking the fallback, which also releases the task itself.

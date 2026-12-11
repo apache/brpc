@@ -125,6 +125,9 @@ int RdmaTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
 }
 
 void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
+    if (ProcessManagedEvent(attr)) {
+        return;
+    }
     bthread_t tid;
     if (FLAGS_usercode_in_coroutine) {
         OnEdge(_socket);
@@ -142,6 +145,9 @@ void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
 
 void RdmaTransport::QueueMessage(InputMessageClosure& input_msg,
                                  int* num_bthread_created, bool last_msg) {
+    if (QueueManagedMessage(input_msg, num_bthread_created)) {
+        return;
+    }
     if (last_msg && !rdma::FLAGS_rdma_use_polling) {
         return;
     }

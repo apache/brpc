@@ -122,6 +122,9 @@ int UBShmTransport::WaitEpollOut(butil::atomic<int> *_epollout_butex,
 }
 
 void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
+    if (ProcessManagedEvent(attr)) {
+        return;
+    }
     bthread_t tid;
     if (FLAGS_usercode_in_coroutine) {
         OnEdge(_socket);
@@ -139,6 +142,9 @@ void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
 
 void UBShmTransport::QueueMessage(InputMessageClosure& input_msg,
                                  int* num_bthread_created, bool last_msg) {
+    if (QueueManagedMessage(input_msg, num_bthread_created)) {
+        return;
+    }
     if (last_msg) {
         return;
     }

@@ -41,6 +41,7 @@
 #include "brpc/errno.pb.h"
 #include "brpc/event_dispatcher.h"          // RemoveConsumer
 #include "brpc/socket.h"
+#include "brpc/details/server_tls_task_binding.h"
 #include "brpc/describable.h"               // Describable
 #include "brpc/circuit_breaker.h"           // CircuitBreaker
 #include "brpc/input_messenger.h"
@@ -831,6 +832,13 @@ int Socket::OnCreated(const SocketOptions& options) {
             return -1;
         }
     }
+    CHECK(_tls_producer == nullptr);
+    const int tls_rc = details::AcquireServerTLSProducer(
+        _keytable_pool, &_tls_producer);
+    if (tls_rc != 0) {
+        SetFailed(tls_rc, "Server TLS generation is closed");
+        return -1;
+    }
     // Must be the last one! Internal fields of this Socket may be accessed
     // just after calling ResetFileDescriptor.
     if (ResetFileDescriptor(fd) != 0) {
@@ -847,6 +855,11 @@ int Socket::OnCreated(const SocketOptions& options) {
 }
 
 void Socket::BeforeRecycled() {
+    // Acceptor::BeforeRecycle may wake Join before the remaining Socket
+    // cleanup completes. Keep the generation pinned through all callbacks.
+    auto tls_cleanup = butil::MakeScopeGuard([this] {
+        _tls_producer.reset();
+    });
     const bool create_by_connect = CreatedByConnect();
     if (_app_connect) {
         std::shared_ptr<AppConnect> tmp;
