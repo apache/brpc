@@ -394,13 +394,28 @@ if(BUILD_FUZZ_TESTS)
         list(APPEND FUZZ_TARGETS fuzz_thrift)
     endif()
 
+    add_library(brpc_fuzz_gperftools INTERFACE)
+    target_link_libraries(brpc_fuzz_gperftools INTERFACE ${GPERFTOOLS_LIBRARIES})
+    # Some static gperftools builds use libunwind for stack traces.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       GPERFTOOLS_LIBRARIES MATCHES "\\.a$")
+        find_library(GPERFTOOLS_UNWIND_LIBRARY NAMES unwind)
+        if(GPERFTOOLS_UNWIND_LIBRARY)
+            target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                ${GPERFTOOLS_UNWIND_LIBRARY})
+        endif()
+    endif()
 
     foreach(target ${FUZZ_TARGETS})
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
         target_link_libraries(${target} PRIVATE brpc-static-debug
-            ${GPERFTOOLS_LIBRARIES} ${LIB_FUZZING_ENGINE})
+            brpc_fuzz_gperftools ${LIB_FUZZING_ENGINE})
         set_target_properties(${target} PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "$ORIGIN/lib")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # RPATH also applies to dependencies of bundled shared libraries.
+            target_link_options(${target} PRIVATE "-Wl,--disable-new-dtags")
+        endif()
     endforeach()
 endif()

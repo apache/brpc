@@ -23,13 +23,18 @@ then
     sed -i '/void PProfService::growth/i __attribute__((no_sanitize("undefined")))' src/brpc/builtin/pprof_service.cpp
 fi
 
+WITH_ASAN=OFF
+if [ "$SANITIZER" = "address" ]; then
+    WITH_ASAN=ON
+fi
+
 mkdir -p build && cd build
 
 cmake \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_C_FLAGS="$CFLAGS" -DCMAKE_CXX_FLAGS="$CFLAGS" -DCMAKE_CPP_FLAGS="$CFLAGS" \
     -DCMAKE_EXE_LINKER_FLAGS="$CFLAGS" -DLIB_FUZZING_ENGINE="$LIB_FUZZING_ENGINE" \
-    -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF -DWITH_SNAPPY=ON -DBUILD_UNIT_TESTS=ON -DBUILD_FUZZ_TESTS=ON -DWITH_THRIFT=ON ../.
+    -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF -DWITH_SNAPPY=ON -DBUILD_UNIT_TESTS=ON -DBUILD_FUZZ_TESTS=ON -DWITH_THRIFT=ON -DWITH_ASAN="$WITH_ASAN" ../.
 
 # https://github.com/google/oss-fuzz/pull/10898
 make \
@@ -45,6 +50,23 @@ pushd /lib/x86_64-linux-gnu/
 mkdir -p $OUT/lib/
 cp libgflags* libprotobuf* libleveldb* libprotoc* libsnappy* libthrift* $OUT/lib/.
 popd
+
+for fuzzer in "$OUT"/fuzz_*; do
+    [ -f "$fuzzer" ] && [ -x "$fuzzer" ] || continue
+    dependencies=$(ldd "$fuzzer") || exit 1
+    if printf '%s\n' "$dependencies" | grep -q 'not found'; then
+        echo "Missing runtime dependency for $fuzzer:" >&2
+        printf '%s\n' "$dependencies" >&2
+        exit 1
+    fi
+    printf '%s\n' "$dependencies" |
+        awk '/libtcmalloc_and_profiler\.so|libunwind[^ ]*\.so|liblzma\.so/ && $2 == "=>" && $3 ~ /^\// { print $1, $3 }' |
+        while read -r name path; do
+            if [ ! "$path" -ef "$OUT/lib/$name" ]; then
+                cp -L "$path" "$OUT/lib/$name" || exit 1
+            fi
+        done || exit 1
+done
 
 pushd $SRC/brpc/test/fuzzing
 zip $OUT/fuzz_json_seed_corpus.zip  fuzz_json_seed_corpus/*
