@@ -428,10 +428,9 @@ jobs:
         protobuf-version: ["35.1", "37.0"]
     env:
       TEST_PROTOBUF_VERSION: ${{ matrix.protobuf-version }}
-      # protobuf >= 34.x uses new ProtoInfo fields (option_deps, extension_declarations)
-      # introduced in Bazel 8.x. The repo's .bazelversion (7.2.1) is too old. bazelisk
-      # honors USE_BAZEL_VERSION.
-      USE_BAZEL_VERSION: "8.3.1"
+      # Protobuf 37's MODULE.bazel uses flag_alias, which requires Bazel 9.
+      # bazelisk honors USE_BAZEL_VERSION.
+      USE_BAZEL_VERSION: "9.0.0"
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/setup-build-cache
