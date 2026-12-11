@@ -31,20 +31,36 @@ on:
       - License Check
       - PR workflow checks
     types: [completed]
+  # Low-frequency targeted sweep (6 runs/day) only checks ready-to-merge PRs
+  # and stale closed PRs carrying status labels, capped at 10 PRs per run.
   schedule:
-    - cron: '17,47 * * * *'
+    - cron: '17 */4 * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number; leave empty for a batch of up to 20 PRs (including stale closed PRs)'
-        required: false
+        description: 'PR number to reconcile (required; full backlog scans are disabled)'
+        required: true
         type: string
 
 permissions: {}
 
 jobs:
   collect:
-    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'skipped' && (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' || github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml')) }}
+    # Reject no-op events before allocating a runner. The script still verifies
+    # current API facts; payload labels must not suppress author replies that
+    # race an awaiting-author handoff.
+    if: >-
+      ${{
+        (github.event_name != 'workflow_dispatch' || github.event.inputs.pr_number != '') &&
+        (github.event_name != 'issue_comment' ||
+          (github.event.issue.pull_request &&
+           github.event.comment.user.login == github.event.issue.user.login)) &&
+        (github.event_name != 'workflow_run' ||
+          (contains(fromJSON('["pull_request","pull_request_review","pull_request_review_comment"]'), github.event.workflow_run.event) &&
+           !(github.event.workflow_run.conclusion == 'skipped' &&
+             (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' ||
+              github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml'))))
+      }}
     permissions:
       contents: read
       pull-requests: read
@@ -59,13 +75,11 @@ jobs:
           persist-credentials: false
       - uses: actions/github-script@v8
         id: prs
-        env:
-          PR_WORKFLOW_IDLE_DAYS: ${{ vars.PR_WORKFLOW_IDLE_DAYS || '90' }}
         with:
           script: |
             const { collect } = require('./.github/scripts/pr-status-label.cjs');
             core.setOutput('numbers', JSON.stringify(await collect({
-              github, context, idleDays: process.env.PR_WORKFLOW_IDLE_DAYS,
+              github, context,
             })));
 
   sync:
