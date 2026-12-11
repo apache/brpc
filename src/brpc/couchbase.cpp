@@ -1734,24 +1734,28 @@ bool CouchbaseOperations::CouchbaseResponse::popCounter(uint8_t command,
   }
   const int value_size = (int)header.total_body_length -
                          (int)header.extras_length - (int)header.key_length;
+  if (value_size < 0) {
+    // extras_length + key_length overrun the declared body. Drop exactly the
+    // bytes this response owns, like popStore/popCollectionId do.
+    _buf.pop_front(sizeof(header) + header.total_body_length);
+    butil::string_printf(&_err, "value_size=%d is negative", value_size);
+    return false;
+  }
   _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
 
   if (header.status != (uint16_t)STATUS_SUCCESS) {
-    if (value_size < 0) {
-      butil::string_printf(&_err, "value_size=%d is negative", value_size);
+    if (value_size > 0) {
+      std::string error_msg;
+      _buf.cutn(&error_msg, value_size);
+      _err = formatErrorMessage(header.status, "Counter operation", error_msg);
     } else {
-      if (value_size > 0) {
-        std::string error_msg;
-        _buf.cutn(&error_msg, value_size);
-        _err =
-            formatErrorMessage(header.status, "Counter operation", error_msg);
-      } else {
-        _err = formatErrorMessage(header.status, "Counter operation");
-      }
+      _err = formatErrorMessage(header.status, "Counter operation");
     }
     return false;
   }
   if (value_size != 8) {
+    // The body is not a counter value but it still belongs to this response.
+    _buf.pop_front(value_size);
     butil::string_printf(&_err, "value_size=%d is not 8", value_size);
     return false;
   }
@@ -1811,11 +1815,14 @@ bool CouchbaseOperations::CouchbaseResponse::popVersion(std::string* version) {
   }
   const int value_size = (int)header.total_body_length -
                          (int)header.extras_length - (int)header.key_length;
-  _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
   if (value_size < 0) {
+    // See popCounter: drop the message the header declares, not
+    // extras_length + key_length.
+    _buf.pop_front(sizeof(header) + header.total_body_length);
     butil::string_printf(&_err, "value_size=%d is negative", value_size);
     return false;
   }
+  _buf.pop_front(sizeof(header) + header.extras_length + header.key_length);
   if (header.status != (uint16_t)STATUS_SUCCESS) {
     if (value_size > 0) {
       std::string error_msg;
@@ -1829,6 +1836,10 @@ bool CouchbaseOperations::CouchbaseResponse::popVersion(std::string* version) {
   if (version) {
     version->clear();
     _buf.cutn(version, value_size);
+  } else {
+    // The caller does not want the version string, but the bytes still
+    // belong to this response.
+    _buf.pop_front(value_size);
   }
   _err.clear();
   return true;
