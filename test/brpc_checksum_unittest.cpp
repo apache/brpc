@@ -24,6 +24,7 @@
 #include "brpc/controller.h"
 #include "brpc/server.h"
 #include "brpc/checksum.h"
+#include "brpc/global.h"
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/policy/crc32c_checksum.h"
 #include "butil/iobuf.h"
@@ -148,6 +149,43 @@ TEST_F(ChecksumAttachmentTest, verify_fails_when_body_and_attachment_swapped) {
 
     brpc::ChecksumIn verify_in{&part_b, &cntl, &part_a};
     EXPECT_FALSE(brpc::policy::Crc32cVerify(verify_in));
+}
+
+// ---------------------------------------------------------------------
+// VerifyDataChecksum() must not report success for a checksum type this
+// build has no handler for. ChecksumType reaches it from the int32
+// `checksum_type' field of the request/response meta (see
+// baidu_rpc_meta.proto), i.e. straight off the wire.
+// ---------------------------------------------------------------------
+class ChecksumTypeTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Registers the handler of CHECKSUM_TYPE_CRC32C.
+        brpc::GlobalInitializeOrDie();
+    }
+};
+
+TEST_F(ChecksumTypeTest, verify_rejects_unsupported_checksum_type) {
+    brpc::Controller cntl;
+    butil::IOBuf body;
+    body.append("request body");
+    brpc::ChecksumIn in{&body, &cntl, nullptr};
+
+    // A type nobody registered carries no checksum value either, so there is
+    // nothing to verify against and the data must not be accepted. Covers
+    // values inside and outside the handler table.
+    for (int type : {2, 7, 1023, 1024, 123456, -1}) {
+        EXPECT_FALSE(brpc::VerifyDataChecksum(
+                         in, static_cast<brpc::ChecksumType>(type)))
+            << "checksum_type=" << type;
+    }
+
+    // CHECKSUM_TYPE_NONE still means "no checksum was asked for".
+    EXPECT_TRUE(brpc::VerifyDataChecksum(in, brpc::CHECKSUM_TYPE_NONE));
+
+    // A registered type keeps verifying the value it computed.
+    brpc::ComputeDataChecksum(in, brpc::CHECKSUM_TYPE_CRC32C);
+    EXPECT_TRUE(brpc::VerifyDataChecksum(in, brpc::CHECKSUM_TYPE_CRC32C));
 }
 
 // ---------------------------------------------------------------------
