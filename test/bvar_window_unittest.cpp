@@ -16,11 +16,15 @@
 // under the License.
 
 #include <pthread.h>
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <list>
 #include <iostream>
 #include <sstream>
+#include <thread>
+#include <vector>
 #include <butil/time.h>
 #include <butil/macros.h>
 #include <butil/logging.h>                          // logging::StringSink
@@ -35,6 +39,67 @@ protected:
     void SetUp() {}
     void TearDown() {}
 };
+
+class BlockingPerSecond : public bvar::PerSecond<bvar::Adder<int> > {
+public:
+    explicit BlockingPerSecond(bvar::Adder<int>* adder)
+        : bvar::PerSecond<bvar::Adder<int> >(adder), entered(false), release(false) {}
+
+    int get_value(time_t window_size) const override {
+        entered.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            usleep(1000);
+        }
+        return bvar::PerSecond<bvar::Adder<int> >::get_value(window_size);
+    }
+
+    mutable std::atomic<bool> entered;
+    mutable std::atomic<bool> release;
+};
+
+TEST_F(WindowTest, stop_series_waits_for_active_sample) {
+    bvar::Adder<int> adder;
+    BlockingPerSecond per_second(&adder);
+    ASSERT_TRUE(bvar::FLAGS_save_series);
+    ASSERT_EQ(0, per_second.expose("window_stop_active_series_test"));
+    const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+    while (!per_second.entered.load(std::memory_order_acquire) &&
+           butil::cpuwide_time_us() < deadline) {
+        usleep(1000);
+    }
+    const bool entered = per_second.entered.load(std::memory_order_acquire);
+    std::atomic<bool> stopped(false);
+    std::thread stopper([&] {
+        per_second.hide_and_stop_series();
+        stopped.store(true, std::memory_order_release);
+    });
+    // Wait until the stopper has removed the exposure before testing whether
+    // it is blocked waiting for the active sample.
+    const int64_t hide_deadline = butil::cpuwide_time_us() + 5000000L;
+    bool hidden = false;
+    do {
+        std::vector<std::string> names;
+        bvar::Variable::list_exposed(&names);
+        hidden = std::find(names.begin(), names.end(),
+                           "window_stop_active_series_test") == names.end();
+        if (hidden) {
+            break;
+        }
+        usleep(1000);
+    } while (butil::cpuwide_time_us() < hide_deadline);
+    const int64_t stop_deadline = butil::cpuwide_time_us() + 100000L;
+    while (!stopped.load(std::memory_order_acquire) &&
+           butil::cpuwide_time_us() < stop_deadline) {
+        usleep(1000);
+    }
+    const bool stopped_early = stopped.load(std::memory_order_acquire);
+    per_second.release.store(true, std::memory_order_release);
+    stopper.join();
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(hidden);
+    EXPECT_FALSE(stopped_early);
+    EXPECT_TRUE(stopped.load(std::memory_order_acquire));
+}
 
 TEST_F(WindowTest, window) {
     const int window_size = 2;

@@ -335,8 +335,9 @@ bool TimerThread::Task::try_delete() {
 }
 
 template <typename T>
-static T deref_value(void* arg) {
-    return *(T*)arg;
+static T deref_atomic_value(void* arg) {
+    return static_cast<butil::atomic<T>*>(arg)->load(
+        butil::memory_order_relaxed);
 }
 
 void TimerThread::run() {
@@ -358,14 +359,20 @@ void TimerThread::run() {
     size_t last_sweep_size = 0;
 
     // vars
-    size_t nscheduled = 0;
-    bvar::PassiveStatus<size_t> nscheduled_var(deref_value<size_t>, &nscheduled);
+    size_t local_nscheduled = 0;
+    butil::atomic<size_t> nscheduled(0);
+    bvar::PassiveStatus<size_t> nscheduled_var(
+        deref_atomic_value<size_t>, &nscheduled);
     bvar::PerSecond<bvar::PassiveStatus<size_t> > nscheduled_second(&nscheduled_var);
-    size_t ntriggered = 0;
-    bvar::PassiveStatus<size_t> ntriggered_var(deref_value<size_t>, &ntriggered);
+    size_t local_ntriggered = 0;
+    butil::atomic<size_t> ntriggered(0);
+    bvar::PassiveStatus<size_t> ntriggered_var(
+        deref_atomic_value<size_t>, &ntriggered);
     bvar::PerSecond<bvar::PassiveStatus<size_t> > ntriggered_second(&ntriggered_var);
-    double busy_seconds = 0;
-    bvar::PassiveStatus<double> busy_seconds_var(deref_value<double>, &busy_seconds);
+    double local_busy_seconds = 0;
+    butil::atomic<double> busy_seconds(0);
+    bvar::PassiveStatus<double> busy_seconds_var(
+        deref_atomic_value<double>, &busy_seconds);
     bvar::PerSecond<bvar::PassiveStatus<double> > busy_seconds_second(&busy_seconds_var);
     bvar::LatencyRecorder task_latency;
     if (!_options.bvar_prefix.empty()) {
@@ -392,7 +399,8 @@ void TimerThread::run() {
         // Pull tasks from buckets.
         for (size_t i = 0; i < _options.num_buckets; ++i) {
             Bucket& bucket = _buckets[i];
-            for (Task* p = bucket.consume_tasks(); p != nullptr; ++nscheduled) {
+            for (Task* p = bucket.consume_tasks(); p != nullptr;
+                 nscheduled.store(++local_nscheduled, butil::memory_order_relaxed)) {
                 // p->next should be kept first
                 // in case of the deletion of Task p which is unscheduled
                 Task* next_task = p->next;
@@ -455,7 +463,7 @@ void TimerThread::run() {
             std::pop_heap(tasks.begin(), tasks.end(), task_greater);
             tasks.pop_back();
             if (task1->run_and_delete(task_latency)) {
-                ++ntriggered;
+                ntriggered.store(++local_ntriggered, butil::memory_order_relaxed);
             }
         }
         // Publish the heap size before possibly looping back on pull_again,
@@ -510,10 +518,16 @@ void TimerThread::run() {
             next_timeout = butil::microseconds_to_timespec(wait_us);
             ptimeout = &next_timeout;
         }
-        busy_seconds += (now - last_sleep_time) / 1000000.0;
+        local_busy_seconds += (now - last_sleep_time) / 1000000.0;
+        busy_seconds.store(local_busy_seconds, butil::memory_order_relaxed);
         futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
         last_sleep_time = butil::gettimeofday_us();
     }
+    // Stop both external readers and series sampling before destruction can
+    // change the PerSecond objects' vptrs.
+    nscheduled_second.hide_and_stop_series();
+    ntriggered_second.hide_and_stop_series();
+    busy_seconds_second.hide_and_stop_series();
     BT_VLOG << "Ended TimerThread=" << pthread_self();
 }
 

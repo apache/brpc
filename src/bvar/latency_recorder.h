@@ -98,7 +98,13 @@ public:
         expose(prefix1, prefix2);
     }
 
-    ~LatencyRecorder() { hide(); }
+    ~LatencyRecorder() {
+        hide();
+        // The window series samplers can call into the windows even after
+        // hide(). Stop them while the complete window objects still exist.
+        _latency_window.hide_and_stop_series();
+        _max_latency_window.hide_and_stop_series();
+    }
 
     // Record the latency.
     LatencyRecorder& operator<<(int64_t latency);
