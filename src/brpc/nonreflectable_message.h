@@ -385,6 +385,8 @@ struct NonreflectableMessage<T>::NonreflectableMessageGlobals {
               0, // cached_size_offset
               &reflection_data,
           }) {
+        static_assert(alignof(T) <= ::google::protobuf::internal::kMaxMessageAlignment,
+                      "Message alignment must preserve Protobuf's default-instance offset");
         // There is no generated parse table after the default instance.
         base.class_data.is_dynamic = true;
         const auto metadata = instance.GetMetadata();

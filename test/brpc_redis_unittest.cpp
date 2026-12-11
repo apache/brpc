@@ -56,6 +56,8 @@ TEST(RedisMessageTest, protobuf_message_globals) {
     EXPECT_NE(other.GetDescriptor(), message.GetDescriptor());
     EXPECT_EQ(&brpc::RedisRequest::default_instance(),
               request.GetClassData()->default_instance());
+    EXPECT_EQ(&brpc::RedisResponse::default_instance(),
+              response.GetClassData()->default_instance());
 
     std::unique_ptr<google::protobuf::Message> heap_message(message.New());
     ASSERT_NE(nullptr, dynamic_cast<brpc::RedisRequest*>(heap_message.get()));
