@@ -2592,6 +2592,54 @@ TEST_F(RdmaHandshakeRetryTest, v3_reply_establishes_without_retry) {
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
+TEST_F(RdmaTest, client_rechecks_tcp_eof_after_handshake) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Uses a simulated QP";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard peer(fds[1]);
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_RDMA;
+        options.user = get_client_side_messenger();
+        options.fd = fds[0];
+        SocketId sid;
+        ASSERT_EQ(0, Socket::Create(options, &sid));
+        SocketUniquePtr socket;
+        ASSERT_EQ(0, Socket::Address(sid, &socket));
+        BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+
+        const auto reply = enabled ? MakeValidV3Hello() : MakeV3Refusal();
+        const std::string packet = MakeV3Packet(reply);
+        ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
+        ASSERT_EQ(0, shutdown(peer, SHUT_WR));
+
+        // Deliver the sole read notification while the handshake owns the fd.
+        // The final hello is already queued with EOF behind it.
+        auto* adapter = AdapterTransport::Get(socket.get());
+        adapter->handshake_session()->set_phase(handshake::HELLO_WAIT);
+        socket->_nevent.store(1, butil::memory_order_relaxed);
+        AdapterTransport::OnNewDataFromTcp(socket.get());
+        ASSERT_EQ(0, socket->_nevent.load(butil::memory_order_relaxed));
+
+        int completion = -1;
+        ASSERT_EQ(0, AdapterTransport::StartClientUpgradeImpl(socket.get(),
+            [](int error, void* arg) { *static_cast<int*>(arg) = error; },
+            &completion,
+            [](bthread_t*, const bthread_attr_t*, void* (*run)(void*), void* arg) {
+                run(arg);
+                return 0;
+            }));
+        EXPECT_EQ(EFAILEDSOCKET, completion);
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(EEOF, socket->non_zero_error_code());
+    }
+}
+
 TEST_F(RdmaHandshakeRetryTest, deprecated_version_flag_does_not_select_v2) {
     GFLAGS_NAMESPACE::FlagSaver saved_flags;
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(

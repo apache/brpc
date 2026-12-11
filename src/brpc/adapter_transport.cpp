@@ -144,6 +144,14 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
     } else {
         adapter->FallbackToTcp();
     }
+    if (error == 0 && !socket->Failed()) {
+        // Handshake reads stop at frame boundaries. Recheck the TCP fd for
+        // events already delivered before publishing the terminal phase.
+        // Use the same reader ownership as Socket::OnInputEvent.
+        if (socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
+            adapter->ProcessTcpEvent();
+        }
+    }
     if (error == 0 && socket->Failed()) {
         adapter->_handshake.MarkFailed();
         error = EFAILEDSOCKET;
