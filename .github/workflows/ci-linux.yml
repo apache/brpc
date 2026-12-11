@@ -425,12 +425,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protobuf-version: ["35.1", "37.0"]
+        include:
+          - protobuf-version: "35.1"
+            bazel-version: "8.3.1"
+          # Protobuf 37's MODULE.bazel uses flag_alias, which requires Bazel 9.
+          - protobuf-version: "37.0"
+            bazel-version: "9.0.0"
     env:
       TEST_PROTOBUF_VERSION: ${{ matrix.protobuf-version }}
-      # Protobuf 37's MODULE.bazel uses flag_alias, which requires Bazel 9.
-      # bazelisk honors USE_BAZEL_VERSION.
-      USE_BAZEL_VERSION: "9.0.0"
+      USE_BAZEL_VERSION: ${{ matrix.bazel-version }}
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/setup-build-cache
