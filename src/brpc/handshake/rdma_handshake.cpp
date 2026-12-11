@@ -528,7 +528,8 @@ public:
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    bool OnEstablished() override { return _transport->ActivateUpgrade(); }
+    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    void OnEstablished() override { _transport->ActivateUpgrade(); }
 
     void OnFallback() override { _transport->DeactivateUpgrade(); }
 
@@ -658,7 +659,8 @@ public:
         return STEP_FALLBACK;
     }
 
-    bool OnEstablished() override { return _transport->ActivateUpgrade(); }
+    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    void OnEstablished() override { _transport->ActivateUpgrade(); }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 

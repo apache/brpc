@@ -93,19 +93,19 @@ int UBShmTransport::PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
         remote_trx_shm, local_trx_shm, format);
 }
 
-bool UBShmTransport::ActivateUpgrade(ubring::UbrDataFormat format) {
-    if (!_ub_ep->CommitUpgrade(format)) {
-        return false;
-    }
+bool UBShmTransport::CommitUpgrade() {
+    return _ub_ep->CommitUpgrade();
+}
+
+void UBShmTransport::ActivateUpgrade(ubring::UbrDataFormat format) {
+    _ub_ep->SetNegotiatedDataFormat(format);
     SetHighSpeedAvailable(true);
-    return true;
 }
 
 void UBShmTransport::DeactivateUpgrade() {
-    const bool abort_upgrade = !UpgradeActive();
     SetHighSpeedAvailable(false);
     if (_ub_ep != nullptr) {
-        _ub_ep->Reset(abort_upgrade);
+        _ub_ep->Reset();
     }
 }
 

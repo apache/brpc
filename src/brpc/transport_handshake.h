@@ -120,7 +120,10 @@ public:
     }
     virtual StepResult PrepareResources() = 0;
     virtual StepResult NegotiateResources() = 0;
-    virtual bool OnEstablished() = 0;
+    // Commit local resources before the client sends a positive ACK or the
+    // server accepts one. Return false with errno set if the resources failed.
+    virtual bool CommitResources() { return true; }
+    virtual void OnEstablished() = 0;
     virtual void OnFallback() = 0;
     virtual void OnFailed() = 0;
 };
@@ -131,7 +134,7 @@ class FallbackHandshakeTransport : public HandshakeTransport {
 public:
     StepResult PrepareResources() override { return STEP_OK; }
     StepResult NegotiateResources() override { return STEP_OK; }
-    bool OnEstablished() override { return true; }
+    void OnEstablished() override {}
     void OnFallback() override {}
     void OnFailed() override {}
 };

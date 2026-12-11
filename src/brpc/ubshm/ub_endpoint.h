@@ -68,8 +68,8 @@ public:
     static void GlobalRelease();
 
     // Reset the endpoint (for next use)
-    void Reset(bool abort_upgrade = false);
-    bool CommitUpgrade(UbrDataFormat format);
+    void Reset();
+    bool CommitUpgrade();
     void SetNegotiatedDataFormat(UbrDataFormat format) {
         _negotiated_data_format = format;
     }
@@ -122,7 +122,7 @@ private:
                                 UbrDataFormat format);
 
     // Release resources
-    void DeallocateResources(bool abort_upgrade = false);
+    void DeallocateResources();
 
     // Poll CQ and get the work completion
     static void PollIn(UBShmEndpoint* ep, uint32_t ep_event);

@@ -86,9 +86,7 @@ static StepResult FinishWithFailure(HandshakeSession* session,
 
 static StepResult FinishWithUpgrade(HandshakeSession* session,
                                     HandshakeTransport* transport) {
-    if (!transport->OnEstablished()) {
-        return FinishWithFailure(session, transport);
-    }
+    transport->OnEstablished();
     session->MarkEstablished();
     return STEP_OK;
 }
@@ -303,7 +301,7 @@ StepResult HandshakeSession::RunClient(
             if (result != STEP_OK && result != STEP_FALLBACK) {
                 return FinishWithFailure(this, transport);
             }
-            enabled = result == STEP_OK;
+            enabled = result == STEP_OK && transport->CommitResources();
         }
 
         set_phase(ACK_SEND);
@@ -450,6 +448,9 @@ StepResult HandshakeSession::RunServer(
         return FinishWithFailure(this, transport);
     }
 
+    if (!transport->CommitResources()) {
+        return FinishWithFailure(this, transport);
+    }
     return FinishWithUpgrade(this, transport);
 }
 

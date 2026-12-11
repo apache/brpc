@@ -1206,7 +1206,8 @@ TEST_F(UBShmEndpointTest, already_failed_socket_skips_window_wait) {
     BRPC_SCOPE_EXIT { transport.Release(); };
     SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
     ASSERT_EQ(0, transport.PrepareUpgradeResources(&local, "failed_writer"));
-    ASSERT_TRUE(transport.ActivateUpgrade(UBR_DATA_FORMAT_IPC_V2));
+    ASSERT_TRUE(transport.CommitUpgrade());
+    transport.ActivateUpgrade(UBR_DATA_FORMAT_IPC_V2);
 
     ASSERT_EQ(0, socket->SetFailed());
     const int64_t waits = brpc::g_vars->nwaitepollout.get_value();
@@ -2659,6 +2660,25 @@ TEST_F(UBShmHandshakeTest, negative_ack_after_server_allocation_serves_tcp_witho
     EXPECT_EQ(nullptr, ep->_ub_ring);
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, ep->_poller_sid);
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 302));
+    client_transport->DeactivateUpgrade();
+}
+
+TEST_F(UBShmHandshakeTest, disconnect_before_ack_reclaims_uncommitted_ring) {
+    using namespace brpc::ubring;
+    ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("ack_disconnect_", 2));
+    {
+        std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+        ASSERT_EQ(2u, UBRingManager::g_ubr_mgr.trx_num);
+    }
+
+    // The client has not mapped the server ring or started its close timer.
+    peer.reset(-1);
+    ASSERT_TRUE(WaitForUBCondition([&] { return server_socket->Failed(); }));
+    server_socket.reset();
+    ASSERT_TRUE(WaitForUBCondition([] {
+        std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+        return UBRingManager::g_ubr_mgr.trx_num == 1;
+    }));
     client_transport->DeactivateUpgrade();
 }
 

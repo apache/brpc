@@ -101,13 +101,16 @@ RdmaTransport::CreateServerHandshakeAdapters() {
     return rdma::CreateServerHandshakeAdapters(_rdma_ep);
 }
 
-bool RdmaTransport::ActivateUpgrade() {
+bool RdmaTransport::CommitUpgrade() {
     if (_rdma_ep->_connection && !_rdma_ep->_connection->CommitHandshake()) {
         errno = ERDMA;
         return false;
     }
-    SetHighSpeedAvailable(true);
     return true;
+}
+
+void RdmaTransport::ActivateUpgrade() {
+    SetHighSpeedAvailable(true);
 }
 
 void RdmaTransport::DeactivateUpgrade() {

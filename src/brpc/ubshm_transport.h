@@ -59,7 +59,8 @@ public:
     int PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
                                       ubring::SHM* local_trx_shm,
                                       ubring::UbrDataFormat format);
-    bool ActivateUpgrade(ubring::UbrDataFormat format);
+    bool CommitUpgrade();
+    void ActivateUpgrade(ubring::UbrDataFormat format);
     void DeactivateUpgrade();
     void FinishUpgrade();
     bool UpgradeActive() const { return _ub_state == UB_ON; }

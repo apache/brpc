@@ -458,16 +458,20 @@ public:
         Append("negotiate ");
         return negotiate_result;
     }
-    bool OnEstablished() override {
+    bool CommitResources() override {
+        Append("commit ");
+        return commit_result;
+    }
+    void OnEstablished() override {
         high_speed_active = true;
         Append("activate");
-        return true;
     }
     void OnFallback() override { tcp_active = true; }
     void OnFailed() override { failed = true; }
 
     StepResult prepare_result;
     StepResult negotiate_result;
+    bool commit_result = true;
     bool tcp_active;
     bool high_speed_active;
     bool failed;
@@ -1092,10 +1096,20 @@ protected:
 TEST_F(HandshakeSessionTest, client_runs_codec_and_resource_sequence) {
 
     ASSERT_EQ(STEP_OK, session.RunClient(io, &protocol, &transport));
-    ASSERT_EQ("prepare build parse negotiate ack1 activate", calls);
+    ASSERT_EQ("prepare build parse negotiate commit ack1 activate", calls);
     ASSERT_EQ("HSLO1", io.output());
     ASSERT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
     ASSERT_EQ(7, session.protocol_version());
+}
+
+TEST_F(HandshakeSessionTest, client_declines_when_prepared_resources_cannot_commit) {
+    transport.commit_result = false;
+    ASSERT_EQ(STEP_FALLBACK, session.RunClient(io, &protocol, &transport));
+    EXPECT_EQ("HSLO0", io.output());
+    EXPECT_EQ("prepare build parse negotiate commit ack0 ", calls);
+    EXPECT_EQ(FALLBACK_TCP, session.phase(butil::memory_order_acquire));
+    EXPECT_TRUE(transport.tcp_active);
+    EXPECT_FALSE(transport.high_speed_active);
 }
 
 TEST_F(HandshakeSessionTest, client_exchanges_extension_before_ack) {
@@ -1170,7 +1184,7 @@ TEST_F(HandshakeSessionTest, server_resumes_at_buffered_ack) {
     source.append("1", 1);
     ASSERT_EQ(STEP_OK,
               session.RunServer(io, protocols, &source, &transport, false));
-    ASSERT_EQ("parse prepare negotiate build parse_ack activate",
+    ASSERT_EQ("parse prepare negotiate build parse_ack commit activate",
               calls);
     ASSERT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
 }

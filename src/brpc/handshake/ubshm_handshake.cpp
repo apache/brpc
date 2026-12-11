@@ -387,8 +387,9 @@ public:
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    bool OnEstablished() override {
-        return _transport->ActivateUpgrade(_protocol->local_format());
+    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    void OnEstablished() override {
+        _transport->ActivateUpgrade(_protocol->local_format());
     }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
 
@@ -517,8 +518,9 @@ public:
     }
 
     StepResult NegotiateResources() override { return STEP_OK; }
-    bool OnEstablished() override {
-        return _transport->ActivateUpgrade(_protocol->local_format());
+    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    void OnEstablished() override {
+        _transport->ActivateUpgrade(_protocol->local_format());
     }
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }

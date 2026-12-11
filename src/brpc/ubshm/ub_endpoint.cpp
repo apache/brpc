@@ -72,9 +72,9 @@ UBShmEndpoint::~UBShmEndpoint() {
     Reset();
 }
 
-void UBShmEndpoint::Reset(bool abort_upgrade) {
+void UBShmEndpoint::Reset() {
     _receive_events_started.store(false, butil::memory_order_release);
-    DeallocateResources(abort_upgrade);
+    DeallocateResources();
 
     delete _ub_ring;
     _ub_ring = nullptr;
@@ -82,12 +82,11 @@ void UBShmEndpoint::Reset(bool abort_upgrade) {
     _negotiated_data_format = UBR_DATA_FORMAT_NONE;
 }
 
-bool UBShmEndpoint::CommitUpgrade(UbrDataFormat format) {
+bool UBShmEndpoint::CommitUpgrade() {
     if (!g_skip_ub_init && !_ub_ring->CommitHandshake()) {
         errno = ECONNRESET;
         return false;
     }
-    SetNegotiatedDataFormat(format);
     return true;
 }
 
@@ -248,12 +247,13 @@ void UBShmEndpoint::StartReceiveEvents() {
     }
 }
 
-void UBShmEndpoint::DeallocateResources(bool abort_upgrade) {
+void UBShmEndpoint::DeallocateResources() {
     if (!_ub_ring) {
         return;
     }
     PollerRegisterEvent(PollerSidOp::REMOVE);
-    if (abort_upgrade) {
+    // Mapped queues can still belong to a handshake that never completed.
+    if (_negotiated_data_format == UBR_DATA_FORMAT_NONE) {
         _ub_ring->UbrTrxAbort();
     } else {
         _ub_ring->UbrTrxClose();
