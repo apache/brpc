@@ -21,6 +21,7 @@
 
 #include <sys/syscall.h>
 #include <algorithm>
+#include <new>
 #include <gflags/gflags.h>
 #include "butil/macros.h"                       // BAIDU_CASSERT
 #include "butil/logging.h"
@@ -288,7 +289,27 @@ void RemoteTaskBatch::add(TaskGroup* target) {
     _targets->push_back(target);
 }
 
-BUTIL_THREAD_LOCAL(RemoteTaskBatch, tls_remote_task_batch, {});
+// Application TLS destructors may still submit tasks during thread teardown.
+// Keep only a trivially destructible pointer in TLS.
+static BUTIL_THREAD_LOCAL(RemoteTaskBatch*, tls_remote_task_batch_ptr, nullptr);
+
+static void destroy_remote_task_batch(void* arg) {
+    tls_remote_task_batch_ptr() = nullptr;
+    delete static_cast<RemoteTaskBatch*>(arg);
+}
+
+RemoteTaskBatch& tls_remote_task_batch() {
+    auto batch = tls_remote_task_batch_ptr();
+    if (BAIDU_UNLIKELY(batch == nullptr)) {
+        batch = new RemoteTaskBatch;
+        if (butil::thread_atexit(destroy_remote_task_batch, batch) != 0) {
+            delete batch;
+            throw std::bad_alloc();
+        }
+        tls_remote_task_batch_ptr() = batch;
+    }
+    return *batch;
+}
 
 BUTIL_FORCE_INLINE int
 start_remote(bthread_t* __restrict tid,
@@ -307,7 +328,8 @@ start_remote(bthread_t* __restrict tid,
             return EINVAL;
         }
         // Reuse the target for this tag to batch notifications in one TaskGroup.
-        TaskGroup* target = tls_remote_task_batch().find(tag);
+        auto* batch = tls_remote_task_batch_ptr();
+        TaskGroup* target = batch ? batch->find(tag) : nullptr;
         if (target == nullptr) {
             target = c->choose_one_group(tag);
         }
@@ -388,7 +410,9 @@ void bthread_flush() {
     if (auto local = bthread::tls_task_group()) {
         local->flush_nosignal_tasks();
     }
-    bthread::tls_remote_task_batch().flush();
+    if (auto* batch = bthread::tls_remote_task_batch_ptr()) {
+        batch->flush();
+    }
 }
 
 int bthread_interrupt(bthread_t tid, bthread_tag_t /*tag*/) {
