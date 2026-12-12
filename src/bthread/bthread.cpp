@@ -20,6 +20,7 @@
 // Date: Tue Jul 10 17:40:58 CST 2012
 
 #include <sys/syscall.h>
+#include <algorithm>
 #include <gflags/gflags.h>
 #include "butil/macros.h"                       // BAIDU_CASSERT
 #include "butil/logging.h"
@@ -269,13 +270,30 @@ static bool validate_bthread_concurrency_by_tag(const char*, int32_t val) {
     return bthread_setconcurrency_by_tag(val, FLAGS_bthread_current_tag) == 0;
 }
 
-BUTIL_THREAD_LOCAL(TaskGroup*, tls_task_group_nosignal, nullptr);
+TaskGroup* RemoteTaskBatch::find(bthread_tag_t tag) const {
+    for (TaskGroup* target : _targets.container()) {
+        if (target->tag() == tag) {
+            return target;
+        }
+    }
+    return nullptr;
+}
+
+void RemoteTaskBatch::add(TaskGroup* target) {
+    // A task creation hook may have queued work on a different group of
+    // the same tag. Keep both groups until the caller flushes the batch.
+    if (std::find(_targets->begin(), _targets->end(), target) != _targets->end()) {
+        return;
+    }
+    _targets->push_back(target);
+}
+
+BUTIL_THREAD_LOCAL(RemoteTaskBatch, tls_remote_task_batch, {});
 
 BUTIL_FORCE_INLINE int
-start_from_non_worker(bthread_t* __restrict tid,
-                      const bthread_attr_t* __restrict attr,
-                      void* (*fn)(void*),
-                      void* __restrict arg) {
+start_remote(bthread_t* __restrict tid,
+             const bthread_attr_t* __restrict attr,
+             void* (*fn)(void*), void* __restrict arg) {
     TaskControl* c = get_or_new_task_control();
     if (nullptr == c) {
         return ENOMEM;
@@ -285,24 +303,20 @@ start_from_non_worker(bthread_t* __restrict tid,
         tag = attr->tag;
     }
     if (attr != nullptr && (attr->flags & BTHREAD_NOSIGNAL)) {
-        // Remember the TaskGroup to insert NOSIGNAL tasks for 2 reasons:
-        // 1. NOSIGNAL is often for creating many bthreads in batch,
-        //    inserting into the same TaskGroup maximizes the batch.
-        // 2. bthread_flush() needs to know which TaskGroup to flush.
-        auto g = tls_task_group_nosignal();
-        if (nullptr == g) {
-            g = c->choose_one_group(tag);
-            tls_task_group_nosignal() = g;
-        } else {
-            // tls_task_group_nosignal is not tag-aware: mixing different
-            // tags with BTHREAD_NOSIGNAL on the same non-worker thread is
-            // not supported, otherwise bthreads would be silently inserted
-            // into a TaskGroup of the wrong tag.
-            CHECK_EQ(g->tag(), tag) << "Mixing different tags with "
-                "BTHREAD_NOSIGNAL on the same thread is not supported, "
-                "expected tag=" << g->tag() << " but got tag=" << tag;
+        if (BAIDU_UNLIKELY(tag < BTHREAD_TAG_DEFAULT || tag >= FLAGS_task_group_ntags)) {
+            return EINVAL;
         }
-        return g->start_background<true>(tid, attr, fn, arg);
+        // Reuse the target for this tag to batch notifications in one TaskGroup.
+        TaskGroup* target = tls_remote_task_batch().find(tag);
+        if (target == nullptr) {
+            target = c->choose_one_group(tag);
+        }
+        int rc = target->start_background<true>(tid, attr, fn, arg);
+        if (rc == 0) {
+            // Task creation may call a span hook that suspends the caller.
+            tls_remote_task_batch().add(target);
+        }
+        return rc;
     }
     return c->choose_one_group(tag)->start_background<true>(tid, attr, fn, arg);
 }
@@ -353,7 +367,7 @@ int bthread_start_urgent(bthread_t* __restrict tid,
             return bthread::TaskGroup::start_foreground(&g, tid, attr, fn, arg);
         }
     }
-    return bthread::start_from_non_worker(tid, attr, fn, arg);
+    return bthread::start_remote(tid, attr, fn, arg);
 }
 
 int bthread_start_background(bthread_t* __restrict tid,
@@ -367,20 +381,14 @@ int bthread_start_background(bthread_t* __restrict tid,
             return g->start_background<false>(tid, attr, fn, arg);
         }
     }
-    return bthread::start_from_non_worker(tid, attr, fn, arg);
+    return bthread::start_remote(tid, attr, fn, arg);
 }
 
 void bthread_flush() {
-    bthread::TaskGroup* g = bthread::tls_task_group();
-    if (g) {
-        return g->flush_nosignal_tasks();
+    if (auto local = bthread::tls_task_group()) {
+        local->flush_nosignal_tasks();
     }
-    g = bthread::tls_task_group_nosignal();
-    if (g) {
-        // NOSIGNAL tasks were created in this non-worker.
-        bthread::tls_task_group_nosignal() = nullptr;
-        return g->flush_nosignal_tasks_remote();
-    }
+    bthread::tls_remote_task_batch().flush();
 }
 
 int bthread_interrupt(bthread_t tid, bthread_tag_t /*tag*/) {
