@@ -21,8 +21,11 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "butil/atomicops.h"
 #include "butil/iobuf.h"
@@ -183,6 +186,8 @@ private:
     // closes and detaches _connection so hardware resources reclaim once the
     // last in-flight handle exits.
     int AllocateResources(UrmaConnectionRole role);
+    int PublishAllocatedConnection(UrmaConnectionHandle* connection,
+                                   int create_rc, int create_errno);
     void DeallocateResources();
 
     // Translate ParsedHello into UrmaConnectionDescription and import peer.
@@ -244,8 +249,15 @@ private:
     // BorrowConnection while concurrent observers (e.g. DebugInfo) pin it.
     UrmaConnectionHandle _connection;
     std::atomic<UrmaConnection*> _published_connection{nullptr};
-    // Protected by _connection_mutex; prevents publication after logical close.
-    bool _connection_closed{false};
+    // Written under _connection_mutex; read lock-free on the RX hot path to
+    // avoid taking _connection_mutex per delivery.
+    butil::atomic<bool> _connection_closed{false};
+    // Protected by _connection_mutex; records fatal errors arriving between
+    // CreateConnection() registering its CQ/event source and _connection
+    // publication.
+    bool _allocating_connection{false};
+    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>>
+        _early_connection_errors;
     InputMessengerProcessor _input_processor;
 
     // Butex for waking the handshake bthread parked in ReadFromFd.

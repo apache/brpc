@@ -673,6 +673,9 @@ DECLARE_int32(urma_buffer_count);
 DECLARE_int32(urma_buffer_size);
 DECLARE_int32(urma_max_sge);
 DECLARE_int32(urma_prepared_jetty_cnt);
+DECLARE_int32(urma_sq_size);
+DECLARE_int32(urma_rq_size);
+DECLARE_int32(urma_poller_num);
 DECLARE_bool(urma_use_polling);
 }}
 
@@ -885,7 +888,8 @@ TEST_F(UrmaConnectionTest, send_eagain_backpressure_restores_suffix_without_fail
     Bind();
 
     // Case 1: Immediate URMA_EAGAIN with stale errno must report EAGAIN,
-    // preserve input, and not trigger connection error.
+    // preserve input, mark temporary backpressure for WaitWritable(), and not
+    // trigger connection error.
     butil::IOBuf single;
     single.append("retry-me");
     butil::IOBuf* single_data[] = {&single};
@@ -894,6 +898,11 @@ TEST_F(UrmaConnectionTest, send_eagain_backpressure_restores_suffix_without_fail
     EXPECT_EQ(-1, a->CutFromIOBufList(single_data, 1));
     EXPECT_EQ(EAGAIN, errno);
     EXPECT_EQ("retry-me", single.to_string());
+    EXPECT_FALSE(a->IsWritable());
+    const timespec retry_deadline = butil::milliseconds_from_now(50);
+    EXPECT_EQ(0, a->WaitWritable(a_socket->_epollout_butex,
+                                 a_socket->_epollout_butex->load(),
+                                 &retry_deadline));
     EXPECT_TRUE(a->IsWritable());
     {
         std::lock_guard<std::mutex> lock(connection_test_mutex);
@@ -911,9 +920,9 @@ TEST_F(UrmaConnectionTest, send_eagain_backpressure_restores_suffix_without_fail
     EXPECT_EQ(1024, a->CutFromIOBufList(multi_data, 1));
     EXPECT_EQ(EAGAIN, errno);
     EXPECT_EQ(std::string(1024, 'q'), multi.to_string());
-    EXPECT_TRUE(a->IsWritable());
     EXPECT_EQ(1024, a->CutFromIOBufList(multi_data, 1));
     EXPECT_TRUE(multi.empty());
+    EXPECT_TRUE(a->IsWritable());
     fail_eagain(-1);
 
     for (int i = 0; i < 1000; ++i) {
@@ -1295,6 +1304,10 @@ public:
 
 TEST_F(UrmaConnectionTest, multiconnection_rpc_preserves_v2_v3_and_credit_progress) {
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    // Fix queue depths so the negotiated initial credit window is deterministic
+    // regardless of command-line flags.
+    urma::FLAGS_urma_sq_size = 128;
+    urma::FLAGS_urma_rq_size = 128;
     ResourceEchoService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
@@ -1364,20 +1377,21 @@ TEST_F(UrmaConnectionTest, multiconnection_rpc_preserves_v2_v3_and_credit_progre
             std::ostringstream oss;
             ep->DebugInfo(oss);
             const std::string info = oss.str();
-            const uint64_t sq_size = parse_uint(info, "sq_size=");
+            const uint64_t window_capacity =
+                parse_uint(info, "window_capacity=");
             const uint64_t remote_blk =
                 parse_uint(info, "remote_recv_block_size=");
             const uint64_t sq_wnd = parse_uint(info, "sq_window=");
             const uint64_t remote_rq_wnd =
                 parse_uint(info, "remote_rq_window=");
-            EXPECT_GT(sq_size, 3u) << info;
+            EXPECT_GT(window_capacity, 0u) << info;
             EXPECT_GE(remote_blk, 1024u) << info;
             EXPECT_GT(sq_wnd, 0u) << info;
             EXPECT_GT(remote_rq_wnd, 0u) << info;
             // Confirm the 6 * 102400B URMA payloads on this connection
-            // exceeded the full initial credit window and required
+            // exceeded the negotiated initial credit window and required
             // receive-credit ACKs to return.
-            EXPECT_GT(6u * 102400u, (sq_size - 3) * remote_blk) << info;
+            EXPECT_GT(6u * 102400u, window_capacity * remote_blk) << info;
         }
         std::vector<SocketId> server_sids;
         server._am->ListConnections(&server_sids);
@@ -1467,51 +1481,154 @@ TEST_F(UrmaConnectionTest, failed_hardware_delete_is_retained_until_shutdown_ret
 
 TEST_F(UrmaConnectionTest, consumed_jfc_delete_failure_is_not_retried_and_retains_buffers) {
     using FailJfc = void (*)(int);
+    using FailDeleteStatus = void (*)(int, int);
     using ResetStats = void (*)();
     using GetStats = int (*)();
     auto fail_jfc = reinterpret_cast<FailJfc>(dlsym(
         RTLD_DEFAULT, "brpc_urma_mock_fail_jfc_delete_consumed"));
+    auto fail_delete_status = reinterpret_cast<FailDeleteStatus>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_fail_jetty_delete_status"));
     auto reset_stats = reinterpret_cast<ResetStats>(dlsym(
         RTLD_DEFAULT, "brpc_urma_mock_reset_jfc_delete_stats"));
     auto total_calls = reinterpret_cast<GetStats>(dlsym(
         RTLD_DEFAULT, "brpc_urma_mock_jfc_delete_calls"));
     auto invalid_calls = reinterpret_cast<GetStats>(dlsym(
         RTLD_DEFAULT, "brpc_urma_mock_jfc_invalid_delete_calls"));
-    ASSERT_TRUE(fail_jfc && reset_stats && total_calls && invalid_calls);
+    ASSERT_TRUE(fail_jfc && fail_delete_status && reset_stats &&
+                total_calls && invalid_calls);
 
-    std::unique_ptr<urma::UrmaConnectionProvider> standalone;
-    ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
-    urma::UrmaConnectionCallbacks callbacks;
-    callbacks.on_bytes = ConnectionReceived;
-    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
-    callbacks.on_error = ConnectionError;
-    ASSERT_EQ(0, standalone->Initialize(callbacks));
+    // Part 1: Jetty and JFR delete cleanly, then JFC fails with consumed
+    // URMA_FAIL. TX/RX buffers must be returned immediately once the data work
+    // queues are destroyed, while JFC is never double-deleted and only the
+    // completion record stays isolated.
+    {
+        std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+        ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaConnectionCallbacks callbacks;
+        callbacks.on_bytes = ConnectionReceived;
+        callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+        callbacks.on_error = ConnectionError;
+        ASSERT_EQ(0, standalone->Initialize(callbacks));
 
-    SocketUniquePtr sock;
-    SocketId sid = INVALID_SOCKET_ID;
-    SocketOptions sopt;
-    ASSERT_EQ(0, Socket::Create(sopt, &sid));
-    ASSERT_EQ(0, Socket::Address(sid, &sock));
-    urma::UrmaConnectionOptions opts;
-    opts.socket_id = sid;
-    urma::UrmaConnectionHandle conn;
-    ASSERT_EQ(0, standalone->CreateConnection(opts, &conn));
+        SocketUniquePtr sock;
+        SocketId sid = INVALID_SOCKET_ID;
+        SocketOptions sopt;
+        ASSERT_EQ(0, Socket::Create(sopt, &sid));
+        ASSERT_EQ(0, Socket::Address(sid, &sock));
+        urma::UrmaConnectionOptions opts;
+        opts.socket_id = sid;
+        urma::UrmaConnectionHandle conn;
+        ASSERT_EQ(0, standalone->CreateConnection(opts, &conn));
+        ASSERT_EQ(0, conn->ImportPeer(bd));
 
-    reset_stats();
-    fail_jfc(1);
-    conn->Close();
-    conn.reset();
-    EXPECT_EQ(1, total_calls());
-    EXPECT_EQ(0, invalid_calls());
-    // Shutdown must keep returning false (retaining DMA buffers) without ever
-    // calling urma_delete_jfc() again on the already-consumed JFC pointer.
-    EXPECT_FALSE(standalone->Shutdown());
-    EXPECT_FALSE(standalone->Shutdown());
-    EXPECT_EQ(1, total_calls());
-    EXPECT_EQ(0, invalid_calls());
-    fail_jfc(0);
-    sock->SetFailed();
+        // Pause send_copy and close while in flight so CQ is detached before
+        // the TX CQE is queued; _sbuf still holds staged_mem when conn destructs.
+        char* staged_mem = new char[64];
+        memset(staged_mem, 's', 64);
+        const uint64_t staged_seg = urma::RegisterMemoryForUrma(staged_mem, 64);
+        ASSERT_NE(0u, staged_seg);
+        static butil::atomic<int> staged_released{0};
+        staged_released.store(0);
+        auto* pause_copy = reinterpret_cast<void (*)(bool)>(dlsym(
+            RTLD_DEFAULT, "brpc_urma_mock_pause_send_copy"));
+        auto* copy_entered = reinterpret_cast<bool (*)()>(dlsym(
+            RTLD_DEFAULT, "brpc_urma_mock_send_copy_entered"));
+        ASSERT_TRUE(pause_copy && copy_entered);
+        butil::IOBuf staged;
+        staged.append_user_data_with_meta(staged_mem, 64, [](void* p) {
+            staged_released.fetch_add(1);
+            urma::DeregisterMemoryForUrma(p);
+            delete[] static_cast<char*>(p);
+        }, staged_seg);
+        butil::IOBuf* staged_data[] = {&staged};
+        pause_copy(true);
+        std::thread sender([&, c = conn] {
+            (void)c->CutFromIOBufList(staged_data, 1);
+        });
+        for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
+        ASSERT_TRUE(copy_entered());
+        conn->Close();
+        pause_copy(false);
+        sender.join();
+        EXPECT_EQ(0, staged_released.load());
+
+        reset_stats();
+        fail_jfc(1);
+        conn.reset();
+        EXPECT_EQ(1, total_calls());
+        EXPECT_EQ(0, invalid_calls());
+        // Jetty and JFR were deleted cleanly, so TX/RX buffers must be
+        // returned immediately despite JFC returning URMA_FAIL.
+        EXPECT_EQ(1, staged_released.load());
+        // Shutdown still returns false to isolate the failed completion
+        // resource, without ever deleting the consumed JFC pointer again.
+        EXPECT_FALSE(standalone->Shutdown());
+        EXPECT_FALSE(standalone->Shutdown());
+        EXPECT_EQ(1, total_calls());
+        EXPECT_EQ(0, invalid_calls());
+        fail_jfc(0);
+        sock->SetFailed();
+    }
+
+    // Part 2: When Jetty itself fails permanently (URMA_FAIL), data work
+    // queues could not be destroyed, so TX/RX buffers must remain pinned.
+    {
+        std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+        ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaConnectionCallbacks callbacks;
+        callbacks.on_bytes = ConnectionReceived;
+        callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+        callbacks.on_error = ConnectionError;
+        ASSERT_EQ(0, standalone->Initialize(callbacks));
+
+        SocketUniquePtr sock;
+        SocketId sid = INVALID_SOCKET_ID;
+        SocketOptions sopt;
+        ASSERT_EQ(0, Socket::Create(sopt, &sid));
+        ASSERT_EQ(0, Socket::Address(sid, &sock));
+        urma::UrmaConnectionOptions opts;
+        opts.socket_id = sid;
+        urma::UrmaConnectionHandle conn;
+        ASSERT_EQ(0, standalone->CreateConnection(opts, &conn));
+        ASSERT_EQ(0, conn->ImportPeer(bd));
+
+        char* pinned_mem = new char[64];
+        memset(pinned_mem, 'p', 64);
+        const uint64_t pinned_seg = urma::RegisterMemoryForUrma(pinned_mem, 64);
+        ASSERT_NE(0u, pinned_seg);
+        static butil::atomic<int> pinned_released{0};
+        pinned_released.store(0);
+        auto* pause_copy = reinterpret_cast<void (*)(bool)>(dlsym(
+            RTLD_DEFAULT, "brpc_urma_mock_pause_send_copy"));
+        auto* copy_entered = reinterpret_cast<bool (*)()>(dlsym(
+            RTLD_DEFAULT, "brpc_urma_mock_send_copy_entered"));
+        butil::IOBuf pinned;
+        pinned.append_user_data_with_meta(pinned_mem, 64, [](void* p) {
+            pinned_released.fetch_add(1);
+            urma::DeregisterMemoryForUrma(p);
+            delete[] static_cast<char*>(p);
+        }, pinned_seg);
+        butil::IOBuf* pinned_data[] = {&pinned};
+        pause_copy(true);
+        std::thread sender([&, c = conn] {
+            (void)c->CutFromIOBufList(pinned_data, 1);
+        });
+        for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
+        conn->Close();
+        pause_copy(false);
+        sender.join();
+        EXPECT_EQ(0, pinned_released.load());
+
+        fail_delete_status(1, static_cast<int>(URMA_FAIL));
+        conn.reset();
+        EXPECT_EQ(0, pinned_released.load());
+        EXPECT_FALSE(standalone->Shutdown());
+        EXPECT_EQ(0, pinned_released.load());
+        fail_delete_status(0, EBUSY);
+        sock->SetFailed();
+    }
 }
 
 
@@ -1835,6 +1952,7 @@ TEST_F(UrmaConnectionTest, initialize_polling_mode_from_poller_is_idempotent_for
     if (!urma::FLAGS_urma_use_polling) GTEST_SKIP() << "Polling lifecycle test";
     provider->ReleasePollingMode(0);
 
+    butil::atomic<bool> claimed{false};
     butil::atomic<bool> done{false};
     int same_tag_rc = -1;
     int shutdown_rc = 1;
@@ -1844,7 +1962,9 @@ TEST_F(UrmaConnectionTest, initialize_polling_mode_from_poller_is_idempotent_for
     const bool check_second_tag = FLAGS_task_group_ntags >= 2;
 
     ASSERT_EQ(0, provider->InitializePollingMode(0, [&] {
-        if (done.load(butil::memory_order_relaxed)) {
+        // Ensure strictly one poller runs the check once across any poller
+        // count, and stop/join pollers below before locals go out of scope.
+        if (claimed.exchange(true, butil::memory_order_acq_rel)) {
             return;
         }
         same_tag_rc = provider->InitializePollingMode(
@@ -1864,6 +1984,9 @@ TEST_F(UrmaConnectionTest, initialize_polling_mode_from_poller_is_idempotent_for
     for (int i = 0; i < 1000 && !done.load(butil::memory_order_acquire); ++i) {
         usleep(1000);
     }
+    // Stop and join pollers before returning so the [&] callback can never
+    // access destroyed stack locals before TearDown().
+    provider->ReleasePollingMode(0);
     ASSERT_TRUE(done.load(butil::memory_order_acquire));
     EXPECT_EQ(0, same_tag_rc);
     EXPECT_EQ(-1, shutdown_rc);
@@ -1893,6 +2016,8 @@ TEST_F(UrmaConnectionTest, concurrent_create_connection_does_not_serialize_hardw
 
     urma::UrmaConnectionHandle c1, c2;
     int rc1 = -1;
+    int rc2 = -1;
+    butil::atomic<bool> second_done{false};
     pause_create(true);
     std::thread t1([&] {
         urma::UrmaConnectionOptions opts;
@@ -1904,24 +2029,489 @@ TEST_F(UrmaConnectionTest, concurrent_create_connection_does_not_serialize_hardw
     }
     ASSERT_TRUE(create_paused());
 
-    // While thread 1 is blocked inside urma_create_jetty(), thread 2 must
-    // complete CreateConnection() without waiting for thread 1.
-    urma::UrmaConnectionOptions opts2;
-    opts2.socket_id = id2;
-    EXPECT_EQ(0, provider->CreateConnection(opts2, &c2));
-    EXPECT_TRUE(c2);
+    // Run the second CreateConnection() asynchronously with a bounded wait so
+    // even a regression that re-serializes creation unconditionally releases
+    // pause_create(false) and fails cleanly instead of hanging.
+    std::thread t2([&] {
+        urma::UrmaConnectionOptions opts2;
+        opts2.socket_id = id2;
+        rc2 = provider->CreateConnection(opts2, &c2);
+        second_done.store(true, butil::memory_order_release);
+    });
+    for (int i = 0; i < 2000 && !second_done.load(butil::memory_order_acquire);
+         ++i) {
+        usleep(1000);
+    }
+    const bool completed_while_t1_paused =
+        second_done.load(butil::memory_order_acquire);
 
     pause_create(false);
     t1.join();
+    t2.join();
+    EXPECT_TRUE(completed_while_t1_paused);
     EXPECT_EQ(0, rc1);
+    EXPECT_EQ(0, rc2);
     EXPECT_TRUE(c1);
+    EXPECT_TRUE(c2);
 
-    c1->Close();
-    c2->Close();
+    if (c1) c1->Close();
+    if (c2) c2->Close();
     c1.reset();
     c2.reset();
     s1->SetFailed();
     s2->SetFailed();
+}
+
+TEST_F(UrmaConnectionTest, create_connection_rejects_out_of_range_bthread_tag) {
+    SocketUniquePtr sock;
+    SocketId sid = INVALID_SOCKET_ID;
+    SocketOptions sopt;
+    ASSERT_EQ(0, Socket::Create(sopt, &sid));
+    ASSERT_EQ(0, Socket::Address(sid, &sock));
+
+    const int ntags = FLAGS_task_group_ntags > 0 ? FLAGS_task_group_ntags : 1;
+    for (bthread_tag_t bad_tag : {-1, ntags, ntags + 3}) {
+        urma::UrmaConnectionOptions opts;
+        opts.socket_id = sid;
+        opts.tag = bad_tag;
+        urma::UrmaConnectionHandle handle;
+        errno = 0;
+        EXPECT_EQ(-1, provider->CreateConnection(opts, &handle))
+            << "bad_tag=" << bad_tag;
+        EXPECT_EQ(EINVAL, errno) << "bad_tag=" << bad_tag;
+        EXPECT_FALSE(handle);
+    }
+    sock->SetFailed();
+}
+
+TEST_F(UrmaConnectionTest, sustained_eagain_backpressure_throttles_socket_writer_and_recovers) {
+    using HoldEagain = void (*)(bool);
+    using ResetHits = void (*)();
+    using GetHits = int (*)();
+    auto hold_eagain = reinterpret_cast<HoldEagain>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_hold_send_eagain"));
+    auto reset_hits = reinterpret_cast<ResetHits>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_send_eagain_hits"));
+    auto get_hits = reinterpret_cast<GetHits>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_send_eagain_hits"));
+    ASSERT_TRUE(hold_eagain && reset_hits && get_hits);
+
+    ResourceEchoService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions sopt;
+    sopt.socket_mode = SOCKET_MODE_URMA;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &sopt));
+
+    brpc::Channel channel;
+    brpc::ChannelOptions copt;
+    copt.socket_mode = SOCKET_MODE_URMA;
+    copt.connection_group = "sustained-eagain-test";
+    copt.timeout_ms = 3000;
+    copt.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &copt));
+    test::EchoService_Stub stub(&channel);
+
+    // Warm up the connection so URMA is URMA_ON before holding URMA_EAGAIN.
+    {
+        brpc::Controller cntl;
+        test::EchoRequest req;
+        test::EchoResponse resp;
+        req.set_message("warmup");
+        stub.Echo(&cntl, &req, &resp, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    }
+
+    reset_hits();
+    hold_eagain(true);
+    const std::string payload(16384, 'e');
+    brpc::Controller cntl;
+    test::EchoRequest req;
+    test::EchoResponse resp;
+    req.set_message("sustained-backpressure");
+    cntl.request_attachment().append(payload);
+
+    std::thread caller([&] {
+        stub.Echo(&cntl, &req, &resp, nullptr);
+    });
+    for (int i = 0; i < 1000 && get_hits() == 0; ++i) {
+        usleep(1000);
+    }
+    ASSERT_GT(get_hits(), 0);
+    usleep(30000);
+    const int hits_during_hold = get_hits();
+    hold_eagain(false);
+    caller.join();
+
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ("sustained-backpressure", resp.message());
+    EXPECT_EQ(payload, cntl.response_attachment().to_string());
+    // Bounded retry delay (~1ms) prevents tight busy-spin retries during 30ms
+    // of sustained URMA_EAGAIN while still retrying promptly.
+    EXPECT_GE(hits_during_hold, 2);
+    EXPECT_LE(hits_during_hold, 100);
+
+    server.Stop(0);
+    server.Join();
+}
+
+TEST_F(UrmaConnectionTest, retryable_retired_resources_reclaim_at_runtime_while_another_connection_active) {
+    using FailDeleteStatus = void (*)(int, int);
+    using ResetSuccess = void (*)();
+    using GetSuccess = int (*)();
+    using Pause = void (*)(bool);
+    using Entered = bool (*)();
+    auto fail_delete_status = reinterpret_cast<FailDeleteStatus>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_fail_jetty_delete_status"));
+    auto reset_success = reinterpret_cast<ResetSuccess>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_jetty_delete_success"));
+    auto get_success = reinterpret_cast<GetSuccess>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_jetty_delete_success"));
+    auto pause_copy = reinterpret_cast<Pause>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_pause_send_copy"));
+    auto copy_entered = reinterpret_cast<Entered>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_send_copy_entered"));
+    ASSERT_TRUE(fail_delete_status && reset_success && get_success &&
+                pause_copy && copy_entered);
+
+    std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+    ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_bytes = ConnectionReceived;
+    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+    callbacks.on_error = ConnectionError;
+    ASSERT_EQ(0, standalone->Initialize(callbacks));
+
+    SocketUniquePtr active_sock, retiring_sock;
+    SocketId active_id = INVALID_SOCKET_ID, retiring_id = INVALID_SOCKET_ID;
+    SocketOptions sopt;
+    ASSERT_EQ(0, Socket::Create(sopt, &active_id));
+    ASSERT_EQ(0, Socket::Address(active_id, &active_sock));
+    ASSERT_EQ(0, Socket::Create(sopt, &retiring_id));
+    ASSERT_EQ(0, Socket::Address(retiring_id, &retiring_sock));
+
+    urma::UrmaConnectionHandle active, retiring;
+    urma::UrmaConnectionOptions opts;
+    opts.socket_id = active_id;
+    ASSERT_EQ(0, standalone->CreateConnection(opts, &active));
+    opts.socket_id = retiring_id;
+    ASSERT_EQ(0, standalone->CreateConnection(opts, &retiring));
+    urma::UrmaConnectionDescription active_desc;
+    ASSERT_EQ(0, active->GetLocalDescription(&active_desc));
+    ASSERT_EQ(0, retiring->ImportPeer(active_desc));
+    ASSERT_EQ(0, active->ImportPeer(bd));
+
+    // Stage a tracked user-data buffer in retiring's _sbuf across Close().
+    char* mem = new char[64];
+    memset(mem, 'r', 64);
+    const uint64_t seg = urma::RegisterMemoryForUrma(mem, 64);
+    ASSERT_NE(0u, seg);
+    static butil::atomic<int> runtime_released{0};
+    runtime_released.store(0);
+    butil::IOBuf payload;
+    payload.append_user_data_with_meta(mem, 64, [](void* p) {
+        runtime_released.fetch_add(1, butil::memory_order_release);
+        urma::DeregisterMemoryForUrma(p);
+        delete[] static_cast<char*>(p);
+    }, seg);
+    butil::IOBuf* data[] = {&payload};
+    pause_copy(true);
+    std::thread sender([&, c = retiring] {
+        (void)c->CutFromIOBufList(data, 1);
+    });
+    for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
+    ASSERT_TRUE(copy_entered());
+    retiring->Close();
+    pause_copy(false);
+    sender.join();
+    EXPECT_EQ(0, runtime_released.load(butil::memory_order_acquire));
+
+    // Inject one recoverable EBUSY on jetty delete; retiring enters
+    // retired_resources, and runtime reclamation must free both its hardware
+    // queues and retained buffers without Shutdown() while active stays open.
+    reset_success();
+    fail_delete_status(1, EBUSY);
+    retiring.reset();
+    EXPECT_EQ(0, get_success());
+    EXPECT_EQ(0, runtime_released.load(butil::memory_order_acquire));
+
+    for (int i = 0; i < 1000 &&
+         runtime_released.load(butil::memory_order_acquire) == 0; ++i) {
+        usleep(1000);
+    }
+    EXPECT_EQ(1, runtime_released.load(butil::memory_order_acquire));
+    EXPECT_GE(get_success(), 1);
+    EXPECT_TRUE(active->IsWritable());
+
+    active->Close();
+    active.reset();
+    active_sock->SetFailed();
+    retiring_sock->SetFailed();
+    EXPECT_TRUE(standalone->Shutdown());
+}
+
+TEST_F(UrmaConnectionTest, destroying_provider_from_poller_closes_active_connections_and_wakes_writers) {
+    if (!urma::FLAGS_urma_use_polling) GTEST_SKIP() << "Polling lifecycle test";
+    std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+    ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_bytes = ConnectionReceived;
+    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+    callbacks.on_error = ConnectionError;
+    ASSERT_EQ(0, standalone->Initialize(callbacks));
+
+    // Start polling first (with trigger=false) so the local TX CQE is drained
+    // before parking the writer on exhausted peer receive credits.
+    struct DestroyCtx {
+        std::unique_ptr<urma::UrmaConnectionProvider> provider;
+        butil::atomic<bool> trigger{false};
+        butil::atomic<bool> destroyed_in_cb{false};
+        butil::atomic<int> pollers_released{0};
+    };
+    auto ctx = std::make_shared<DestroyCtx>();
+    ctx->provider = std::move(standalone);
+    ASSERT_EQ(0, ctx->provider->InitializePollingMode(
+        0,
+        [ctx] {
+            if (ctx->trigger.load(butil::memory_order_acquire) &&
+                !ctx->destroyed_in_cb.exchange(true, butil::memory_order_acq_rel)) {
+                ctx->provider.reset();
+            }
+        },
+        nullptr,
+        [ctx] { ctx->pollers_released.fetch_add(1, butil::memory_order_release); }));
+
+    SocketUniquePtr s1;
+    SocketId id1 = INVALID_SOCKET_ID;
+    SocketOptions sopt;
+    ASSERT_EQ(0, Socket::Create(sopt, &id1));
+    ASSERT_EQ(0, Socket::Address(id1, &s1));
+    urma::UrmaConnectionOptions opts;
+    opts.socket_id = id1;
+    urma::UrmaConnectionHandle held;
+    ASSERT_EQ(0, ctx->provider->CreateConnection(opts, &held));
+
+    // Exhaust the single data credit so a writer thread parks in WaitWritable.
+    auto* wait = s1->_epollout_butex;
+    const int before_send = wait->load(butil::memory_order_acquire);
+    auto peer = bd;
+    peer.recv_buffer_count = 3;
+    ASSERT_EQ(0, held->ImportPeer(peer));
+    butil::IOBuf one_byte;
+    one_byte.append("x");
+    butil::IOBuf* data[] = {&one_byte};
+    ASSERT_EQ(1, held->CutFromIOBufList(data, 1));
+    for (int i = 0; i < 1000 &&
+         wait->load(butil::memory_order_acquire) == before_send; ++i) {
+        usleep(1000);
+    }
+    EXPECT_NE(before_send, wait->load(butil::memory_order_acquire));
+    EXPECT_FALSE(held->IsWritable());
+
+    const int expected = wait->load(butil::memory_order_acquire);
+    int wait_rc = 0;
+    int wait_err = 0;
+    std::thread waiter([&] {
+        const timespec deadline = butil::seconds_from_now(2);
+        wait_rc = held->WaitWritable(wait, expected, &deadline);
+        wait_err = errno;
+    });
+    usleep(10000);
+
+    // Destroy the provider from inside its own poller callback while `held` is
+    // still alive externally.
+    ctx->trigger.store(true, butil::memory_order_release);
+
+    waiter.join();
+    const int expected_pollers = std::max(1, urma::FLAGS_urma_poller_num);
+    for (int i = 0; i < 1000 &&
+         ctx->pollers_released.load(butil::memory_order_acquire) <
+             expected_pollers; ++i) {
+        usleep(1000);
+    }
+    EXPECT_EQ(expected_pollers,
+              ctx->pollers_released.load(butil::memory_order_acquire));
+    EXPECT_EQ(-1, wait_rc);
+    EXPECT_EQ(EPIPE, wait_err);
+    EXPECT_FALSE(held->IsWritable());
+    butil::IOBuf after;
+    after.append("blocked");
+    data[0] = &after;
+    EXPECT_EQ(-1, held->CutFromIOBufList(data, 1));
+    EXPECT_EQ(EPIPE, errno);
+    EXPECT_EQ("blocked", after.to_string());
+
+    held.reset();
+    s1->SetFailed();
+}
+
+TEST_F(UrmaConnectionTest, concurrent_initialize_and_shutdown_does_not_race_poller_check) {
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_bytes = ConnectionReceived;
+    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+    callbacks.on_error = ConnectionError;
+    for (int round = 0; round < 20; ++round) {
+        std::unique_ptr<urma::UrmaConnectionProvider> p;
+        ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+            urma::UrmaConnectionMode::EXCLUSIVE, &p));
+        butil::atomic<bool> go{false};
+        std::thread t_init([&] {
+            while (!go.load(butil::memory_order_acquire)) {}
+            (void)p->Initialize(callbacks);
+        });
+        std::thread t_stop([&] {
+            while (!go.load(butil::memory_order_acquire)) {}
+            (void)p->Shutdown();
+        });
+        go.store(true, butil::memory_order_release);
+        t_init.join();
+        t_stop.join();
+        EXPECT_TRUE(p->Shutdown());
+    }
+}
+
+TEST_F(UrmaConnectionTest, allocate_resources_observes_early_connection_error_before_publication) {
+    using InjectJfcErr = void (*)(bool);
+    auto inject_jfc_err = reinterpret_cast<InjectJfcErr>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_inject_next_jfc_error_cr"));
+    ASSERT_NE(nullptr, inject_jfc_err);
+
+    // Part 1: Deterministic pre-publication window. While _allocating_connection
+    // is true, a stale error for another handle is ignored, whereas an early
+    // error for the newly-allocated handle rejects publication and closes it.
+    {
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_URMA;
+        SocketId id = INVALID_SOCKET_ID;
+        ASSERT_EQ(0, Socket::Create(options, &id));
+        SocketUniquePtr sock;
+        ASSERT_EQ(0, Socket::Address(id, &sock));
+        auto* transport = static_cast<UrmaTransport*>(sock->_transport.get());
+        auto* endpoint = transport->GetUrmaEp();
+
+        urma::UrmaConnectionOptions copts;
+        copts.socket_id = id;
+        urma::UrmaConnectionHandle early_failed;
+        ASSERT_EQ(0, provider->CreateConnection(copts, &early_failed));
+        {
+            BAIDU_SCOPED_LOCK(endpoint->_connection_mutex);
+            endpoint->_allocating_connection = true;
+            endpoint->_early_connection_errors.clear();
+        }
+        // Fire both an unrelated stale error and an early fatal error for
+        // early_failed before publication.
+        urma::UrmaEndpoint::OnConnectionError(id, a, EIO);
+        urma::UrmaEndpoint::OnConnectionError(id, early_failed, EIO);
+        EXPECT_FALSE(sock->Failed());
+
+        errno = 0;
+        EXPECT_EQ(-1, endpoint->PublishAllocatedConnection(&early_failed, 0, 0));
+        EXPECT_EQ(EIO, errno);
+        EXPECT_FALSE(endpoint->PinConnection());
+        EXPECT_FALSE(early_failed->IsWritable());
+        early_failed.reset();
+
+        // Conversely, an unrelated stale error alone must not block publishing
+        // a healthy new connection.
+        urma::UrmaConnectionHandle healthy;
+        ASSERT_EQ(0, provider->CreateConnection(copts, &healthy));
+        {
+            BAIDU_SCOPED_LOCK(endpoint->_connection_mutex);
+            endpoint->_allocating_connection = true;
+            endpoint->_early_connection_errors.clear();
+        }
+        urma::UrmaEndpoint::OnConnectionError(id, a, EIO);
+        EXPECT_EQ(0, endpoint->PublishAllocatedConnection(&healthy, 0, 0));
+        EXPECT_TRUE(endpoint->PinConnection());
+        EXPECT_FALSE(sock->Failed());
+        endpoint->DeallocateResources();
+        sock->SetFailed();
+    }
+
+    // Part 2: End-to-end fault injection via mock JFC error completion right
+    // during AllocateResources(). Whether DrainCq() fires before or after
+    // publication, the fatal error must be observed (never silently dropped).
+    {
+        // Ensure the global provider's tag-0 poller is active in polling mode
+        // even under shuffled test orders before any Server/Channel starts.
+        ASSERT_TRUE(urma::InitPollingModeWithTag(0));
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_URMA;
+        SocketId id = INVALID_SOCKET_ID;
+        ASSERT_EQ(0, Socket::Create(options, &id));
+        SocketUniquePtr sock;
+        ASSERT_EQ(0, Socket::Address(id, &sock));
+        auto* transport = static_cast<UrmaTransport*>(sock->_transport.get());
+        auto* endpoint = transport->GetUrmaEp();
+
+        inject_jfc_err(true);
+        errno = 0;
+        const int rc = endpoint->AllocateResources(urma::UrmaConnectionRole::CLIENT);
+        inject_jfc_err(false);
+        if (rc == 0) {
+            for (int i = 0; i < 1000 && !sock->Failed(); ++i) {
+                usleep(1000);
+            }
+            EXPECT_TRUE(sock->Failed());
+        } else {
+            EXPECT_EQ(-1, rc);
+            EXPECT_EQ(EIO, errno);
+            EXPECT_FALSE(endpoint->PinConnection());
+        }
+        endpoint->DeallocateResources();
+        sock->SetFailed();
+    }
+}
+
+TEST_F(UrmaConnectionTest, concurrent_import_peer_after_partial_failure_does_not_overwrite_remote_seg) {
+    using Pause = void (*)(bool);
+    using Paused = bool (*)();
+    using ResetCalls = void (*)();
+    using GetCalls = int (*)();
+    auto pause_import = reinterpret_cast<Pause>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_pause_next_jetty_import_and_fail"));
+    auto import_paused = reinterpret_cast<Paused>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_jetty_import_paused"));
+    auto reset_seg_calls = reinterpret_cast<ResetCalls>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_import_seg_calls"));
+    auto seg_calls = reinterpret_cast<GetCalls>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_import_seg_calls"));
+    ASSERT_TRUE(pause_import && import_paused && reset_seg_calls && seg_calls);
+
+    reset_seg_calls();
+    pause_import(true);
+    int rc1 = 0, err1 = 0;
+    std::thread t1([&] {
+        rc1 = a->ImportPeer(bd);
+        err1 = errno;
+    });
+    for (int i = 0; i < 1000 && !import_paused(); ++i) {
+        usleep(1000);
+    }
+    ASSERT_TRUE(import_paused());
+    EXPECT_EQ(1, seg_calls());
+
+    // Launch a concurrent ImportPeer() that waits on _lifecycle_mutex while t1
+    // fails after importing remote_seg. Once t1 marks _closed before unlocking,
+    // t2 must immediately observe EPIPE without overwriting remote_seg.
+    int rc2 = 0, err2 = 0;
+    std::thread t2([&] {
+        rc2 = a->ImportPeer(bd);
+        err2 = errno;
+    });
+    usleep(10000);
+    pause_import(false);
+    t1.join();
+    t2.join();
+
+    EXPECT_EQ(-1, rc1);
+    EXPECT_EQ(EIO, err1);
+    EXPECT_EQ(-1, rc2);
+    EXPECT_EQ(EPIPE, err2);
+    EXPECT_EQ(1, seg_calls());
+    EXPECT_FALSE(a->IsWritable());
 }
 
 TEST_F(UrmaConnectionTest, pool_deallocate_handles_pool_blocks_when_skip_urma_init_enabled) {
