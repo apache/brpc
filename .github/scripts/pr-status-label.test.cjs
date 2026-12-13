@@ -716,6 +716,21 @@ test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, ski
   assert.deepEqual(await rerunAfterFailure.run(), [MAINTAINER]);
 });
 
+test('base changes during merge checks do not hide fresh reviews on the same head', async () => {
+  for (const [state, expected] of [['COMMENTED', MAINTAINER], ['CHANGES_REQUESTED', AUTHOR], ['APPROVED', READY]]) {
+    const f = fixture({ eventName: 'schedule', labels: [READY],
+      comments: [botRecord(marker(HEAD))], reviews: [review(state)],
+      merge: { baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' },
+      onRead(pr, count) { if (count === 2) pr.base.sha = 'd'.repeat(40); } });
+    assert.deepEqual(await f.run(), [expected]);
+  }
+  const changedHead = fixture({ eventName: 'schedule', labels: [READY],
+    comments: [botRecord(marker(HEAD))], reviews: [review('CHANGES_REQUESTED')],
+    merge: { headRefOid: OLD, baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' } });
+  assert.deepEqual(await changedHead.run(), [READY]);
+  assert.equal(changedHead.writes.length, 0);
+});
+
 test('base advances do not retain readiness invalidated independently of merge conditions', async () => {
   const advanceBase = (pr, count) => { if (count === 2) pr.base.sha = 'c'.repeat(40); };
   const oldHead = fixture({ eventName: 'schedule', labels: [READY],

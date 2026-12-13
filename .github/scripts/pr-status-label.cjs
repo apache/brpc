@@ -494,8 +494,10 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha, baseS
         potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
       } }
     }`, { owner, repo, number });
-  if (merge.headRefOid !== headSha
-      || (baseSha && merge.baseRefOid && merge.baseRefOid !== baseSha)) return null;
+  if (merge.headRefOid !== headSha) return { status: 'head-changed' };
+  if (baseSha && merge.baseRefOid && merge.baseRefOid !== baseSha) {
+    return { status: 'base-changed' };
+  }
   // GitHub evaluates test-merge checks when that commit has any statuses;
   // otherwise the head is the source of required checks.
   const checkSha = merge.potentialMergeCommit?.statusCheckRollup?.contexts?.totalCount > 0
@@ -515,7 +517,7 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha, baseS
           } }
         } } }
       }`, { owner, repo, number, sha: checkSha, cursor });
-    if (!data.repository.object) return false;
+    if (!data.repository.object) return { status: 'checked', passing: false };
     const checks = data.repository.object.statusCheckRollup?.contexts;
     notPassing ||= checks?.nodes.some(check => check.isRequired &&
       (check.status ? check.status !== 'COMPLETED'
@@ -525,9 +527,9 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha, baseS
   } while (cursor);
   // GitHub only reports BEHIND when branch protection or a ruleset requires an
   // up-to-date branch; non-strict out-of-date PRs report CLEAN or UNSTABLE.
-  return !(notPassing
+  return { status: 'checked', passing: !(notPassing
     || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
-    || ['BEHIND', 'BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus));
+    || ['BEHIND', 'BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus)) };
 }
 
 function decideNextStatus({
@@ -808,12 +810,14 @@ async function sync({
       });
     needsMaintainer = !authorized || (!matching && !pending);
     if (!superseded && !needsMaintainer) {
-      const passing = await checkMergeReadiness({
+      const readiness = await checkMergeReadiness({
         github, owner, repo, number, headSha: pr.head.sha, baseSha: pr.base?.sha,
       });
-      if (passing === null) return;
-      needsMaintainer = !passing;
-      if (!passing) failedMergeBase = pr.base?.sha || null;
+      if (readiness.status === 'head-changed') return;
+      // A base-only change invalidates the merge verdict, not independent
+      // feedback on this same head. Continue reading reviews in that case.
+      needsMaintainer = readiness.status === 'checked' && !readiness.passing;
+      if (needsMaintainer) failedMergeBase = pr.base?.sha || null;
     }
   } else if (state === PROGRESS) {
     superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
