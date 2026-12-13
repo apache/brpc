@@ -716,6 +716,23 @@ test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, ski
   assert.deepEqual(await rerunAfterFailure.run(), [MAINTAINER]);
 });
 
+test('legacy scheduled jobs do not enroll unrelated unlabeled PRs', async () => {
+  for (const reviews of [[], [review('COMMENTED')]]) {
+    const f = fixture({ eventName: 'schedule', labels: [], reviews,
+      payload: { schedule: '17,47 * * * *' } });
+    assert.deepEqual(await f.run(), []);
+    assert.equal(f.writes.length, 0);
+  }
+  const manuallyUnlabeled = fixture({ eventName: 'schedule', labels: [], timeline: [
+    { id: 1, event: 'labeled', label: { name: PROGRESS }, actor: { login: 'maintainer' },
+      created_at: '2026-11-28T01:00:00Z' },
+    { id: 2, event: 'unlabeled', label: { name: PROGRESS }, actor: { login: 'maintainer' },
+      created_at: '2026-11-28T02:00:00Z' },
+  ] });
+  assert.deepEqual(await manuallyUnlabeled.run(), []);
+  assert.equal(manuallyUnlabeled.writes.length, 0);
+});
+
 test('base changes during merge checks do not hide fresh reviews on the same head', async () => {
   for (const [state, expected] of [['COMMENTED', MAINTAINER], ['CHANGES_REQUESTED', AUTHOR], ['APPROVED', READY]]) {
     const f = fixture({ eventName: 'schedule', labels: [READY],

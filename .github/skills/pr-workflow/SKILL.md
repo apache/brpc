@@ -227,8 +227,10 @@ human judgment about which head is being reviewed; the Action does not guess.
   draft/closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
   run (and 0 sync jobs when none match). Manual dispatch requires a specific PR
   number, and the trusted script rejects untargeted dispatches and skips legacy
-  queued non-ready scheduled jobs. Other workflow states rely on event-driven
-  reconciliation or an explicit dispatch for that PR.
+  queued non-ready scheduled jobs. An unlabeled scheduled sync may recover only
+  an interrupted bot label swap recorded in timeline history; it cannot enroll
+  an unrelated or manually unlabeled PR. Other workflow states rely on
+  event-driven reconciliation or an explicit dispatch for that PR.
   Ready rotation advances by its minimum guaranteed capacity, independently of
   cleanup volume, so varying cleanup counts cannot repeatedly skip a group.
   Draft and closed PRs rotate through a shared cleanup quota of at most 5,

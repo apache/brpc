@@ -618,8 +618,9 @@ async function sync({
 
   const pr = await readPr();
   // Scheduled sweeps only recheck ready-to-merge PRs, clean up inactive PRs,
-  // and repair unlabeled PRs (e.g. rerunning after a partial swap failure),
-  // skipping legacy queued non-ready jobs without blocking post-write rechecks.
+  // and repair unlabeled PRs only after an interrupted bot swap. Skip legacy
+  // non-ready jobs without blocking post-write rechecks; unlabeled jobs are
+  // checked against swap history below.
   if (context.eventName === 'schedule' && !_expected
       && active(pr) && statusOf(pr).length && !statusOf(pr).includes(READY)) return;
   if (!active(pr)) {
@@ -860,6 +861,9 @@ async function sync({
     : { boundary: null, pendingBotSwap: false };
   const prevNonAuthor = replayed.boundary;
   const pendingBotSwap = !state && replayed.pendingBotSwap;
+  // Old matrices may still include ordinary unlabeled PRs. Only a verified
+  // interrupted bot swap needs unlabeled recovery from a scheduled sync.
+  if (context.eventName === 'schedule' && !state && !pendingBotSwap) return;
   if (pendingBotSwap && [READY, PROGRESS].includes(replayed.source?.label?.name)) {
     const pattern = replayed.source.label.name === READY ? TRACKER : PROGRESS_RECORD;
     const prior = (await markerComments(pattern)).find(comment =>
