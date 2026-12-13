@@ -20,7 +20,6 @@
 #include "brpc/rdma/srq_worker.h"
 #include <algorithm>
 #include <arpa/inet.h>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <sys/eventfd.h>
@@ -29,6 +28,7 @@
 #include <vector>
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
+#include "bthread/condition_variable.h"
 #include "butil/containers/flat_map.h"
 #include "butil/containers/mpsc_queue.h"
 #include "butil/fd_utility.h"
@@ -105,88 +105,35 @@ DEFINE_int32(rdma_srq_control_reserve, 64, "TX CQ slots reserved for pure grants
 namespace {
 using ConnectionPtr = std::shared_ptr<SrqConnection>;
 using WeakConnectionPtr = std::weak_ptr<SrqConnection>;
-using ProgressCallback = std::function<ProgressRound()>;
 using ProgressQueue = butil::MPSCQueue<
-    ProgressCallback, butil::ObjectPoolAllocator<ProgressCallback>>;
-
+    ConnectionPtr, butil::ObjectPoolAllocator<ConnectionPtr>>;
 using SocketFailure = std::function<void()>;
 
 constexpr uint32_t kControlSlots = 2;
 constexpr int kBatch = 32;
+// Bound detached QPs, including the batch currently inside verbs.
+constexpr size_t kMaxPendingQpDestroys = 32;
 butil::atomic<size_t> g_live_connections{0};
 butil::atomic<size_t> g_live_workers{0};
 }  // namespace
 
-// Results local to one progress or Stop round. Notifications and delivery run
-// after releasing `_progress_mutex`. Lists retain references through every merge
-// and are deduplicated once outside the lock, without connection membership flags.
-struct ProgressRound {
-    // Writers to recheck after TX completion, grants or shared-CQ capacity
-    // becomes available.
-    std::vector<ConnectionPtr> writers;
-    // Connections with new input. Each `_incoming` queue preserves byte order.
-    std::vector<ConnectionPtr> deliveries;
-    // Connections ready for normal retirement after a fresh RX drain. Retained
-    // until outside the lock.
-    std::vector<ConnectionPtr> retiring;
-    // Callbacks dequeued this round, including those drained during shutdown.
-    // Retain their captured contexts so final references are released outside
-    // `_progress_mutex`.
-    std::vector<ProgressCallback> callbacks;
-    // Failure notifications collected under `_progress_mutex` by callbacks or
-    // worker shutdown.
-    // `RunEvent` and `Stop` dispatch their batches after unlocking.
-    std::vector<SocketFailure> failures;
-    // User payloads transferred by the owner for deferred release after
-    // unlocking.
-    butil::IOBuf released;
-    // A CQE was processed or a callback published new close work. `RunEvent`
-    // uses only the post-arm result to decide whether another pass is needed.
-    // Requeueing a resource waiter alone must not set this flag.
+// Polling before and after arming must use independent results. Retirement
+// polls contribute progress but do not affect the decision to skip arming.
+struct PollResult {
     bool progressed{false};
-    // This poll filled its batch, or normal progress filled either CQ batch.
-    // `Append` does not merge this flag. Extra retirement polls must not
-    // influence the normal event loop's decision to skip arming.
     bool full_batch{false};
+};
 
-    ProgressRound() = default;
-
-    // IOBuf has no standard move constructor. Transfer its references
-    // explicitly so moving a result cannot leave a hidden payload owner that
-    // outlives deferred release and runs a user deleter on the progress task.
-    ProgressRound(ProgressRound&& other) noexcept
-        : writers(std::move(other.writers))
-        , deliveries(std::move(other.deliveries))
-        , retiring(std::move(other.retiring))
-        , callbacks(std::move(other.callbacks))
-        , failures(std::move(other.failures))
-        , released(other.released.movable())
-        , progressed(other.progressed)
-        , full_batch(other.full_batch) {}
-
-    // Move retained contexts between rounds without copying references or
-    // hashing connections. Deduplication and final releases belong to
-    // `FinishRound()`, after the owner lock has been released.
-    template <typename T>
-    static void AppendValues(std::vector<T>& target, std::vector<T>& source) {
-        if (target.empty()) {
-            target.swap(source);
-        } else {
-            target.insert(target.end(),
-                          std::make_move_iterator(source.begin()),
-                          std::make_move_iterator(source.end()));
-        }
-    }
-
-    void Append(ProgressRound other) {
-        AppendValues(writers, other.writers);
-        AppendValues(deliveries, other.deliveries);
-        AppendValues(retiring, other.retiring);
-        AppendValues(callbacks, other.callbacks);
-        AppendValues(failures, other.failures);
-        released.append(other.released.movable());
-        progressed = progressed || other.progressed;
-    }
+// Accumulate actions across all passes of one RunEvent or Stop. Keep
+// references alive until transport locks have been released.
+struct RoundEffects {
+    std::vector<ConnectionPtr> writers;
+    std::vector<ConnectionPtr> deliveries;
+    std::vector<ConnectionPtr> retiring;
+    std::vector<ConnectionPtr> pending;
+    std::vector<SocketFailure> failures;
+    butil::IOBuf released;
+    bool wake_destroy{false};
 
     static void Deduplicate(std::vector<ConnectionPtr>& connections) {
         std::sort(connections.begin(), connections.end());
@@ -262,7 +209,7 @@ void* RunSocketFailure(void* arg) {
 
 // Logical owner of shared transport resources, progressed by event-driven
 // bthreads without a dedicated pthread. Handles QPN/CQ dispatch, receive refill
-// and pending callbacks. Callbacks advance connection state. Protocol parsing,
+// and pending connections. Protocol parsing,
 // Socket callbacks and user deleters run after the relevant transport locks are
 // released.
 // _events elects one event-loop owner. _progress_mutex also serializes that
@@ -283,6 +230,8 @@ public:
 
     ~SrqWorker() override {
         CHECK(_connections.empty());
+        CHECK(_creating_qps == 0 && _unpublished.empty());
+        CHECK(_destroy_tid == INVALID_BTHREAD && _failed_destroys.empty());
         CHECK(_srq == nullptr && _tx_cq == nullptr && _rx_cq == nullptr);
         if (_kick_fd >= 0) {
             close(_kick_fd);
@@ -310,19 +259,10 @@ public:
         }
     }
 
-    // Callbacks capture and retain their own context and are responsible for
-    // requeueing or handing off progress. Each enqueue executes once. Callers
-    // coalesce requests and publish under _post_mutex or _progress_mutex
-    // while the QP is live. DestroyAll closes each connection under both
-    // locks before the final drain. Callbacks run under _progress_mutex and
-    // return Socket notifications and user payloads through `ProgressRound` for
-    // execution or release outside the lock.
-    // External producers must Kick after enqueue has fully published, either
-    // here with `wake` or after a batch of enqueues. `TryDequeue` may return
-    // while a producer is still connecting a node. Worker-side requeues can
-    // omit the wake because their resource event supplies the next attempt.
-    void Schedule(ProgressCallback callback, bool wake) {
-        _commands.Enqueue(std::move(callback));
+    // Publish under the submit or progress lock while the QP is live. Kick
+    // only after publication. Resource waiters rely on the next resource event.
+    void Schedule(ConnectionPtr connection, bool wake) {
+        _pending.Enqueue(std::move(connection));
         if (wake) {
             Kick();
         }
@@ -400,13 +340,15 @@ public:
         const size_t refill = _rx_capacity - posted;
         out << connector << "rdma_srq_pool_free="
             << (available > refill ? available - refill : 0)
-            << connector << "rdma_srq_posted=" << posted;
+            << connector << "rdma_srq_posted=" << posted
+            << connector << "rdma_srq_destroy_fallbacks=" << _destroy_fallbacks;
     }
 
 private:
 friend class SrqConnection;
 #if defined(UNIT_TEST)
 friend bool SrqWorkerIdleForTest(const SrqWorker* worker);
+friend bthread::ConditionVariable* SrqDestroyWaiterForTest(SrqWorker* worker);
 friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker, ibv_cq* tx,
                                        ibv_cq* rx, ibv_srq* srq, SrqReceivePool* pool, uint32_t depth);
 #endif
@@ -430,37 +372,30 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     }
 
     static void* RunEvent(void* arg);
-    ProgressRound ProgressLocked();
+    PollResult ProgressLocked(RoundEffects& effects);
     void DetachEvents();
-    // Normal progress, failure exits and Stop transfer their completed result
-    // here after unlocking, preserving all wakeups and deferred releases.
-    void FinishRound(ProgressRound round);
-    void DispatchNotifications(butil::IOBuf released,
-                               std::vector<SocketFailure> failures);
+    void FinishRound(RoundEffects& effects);
+    void DispatchFailure(SocketFailure failure);
     size_t RxOutstanding() const { return _rx_buffers.size() - _rx_free.size(); }
 
     // Both progress and Initialize check broken() after refill. Initialization
     // failure is cleaned up synchronously by Stop before returning a worker.
     void Refill();
-    // Poll one batch from either CQ so normal progress reaches RX, refill and
-    // callbacks even under continuous TX load. Report failures via `broken()`.
-    ProgressRound Poll(bool receive);
-    // Dequeue a batch, then invoke each callback once. Callbacks manage their
-    // own requeueing.
-    ProgressRound RunPending();
-    // The caller has observed LAST_WQE and TX reclamation for each candidate.
-    // Drain RX again before destruction. Candidates belong only to this round.
-    // Return the candidate references with any RX results for release outside
-    // the lock. No close phase or refill-pause state persists between rounds.
-    ProgressRound RetireConnections(std::vector<ConnectionPtr> connections);
+    PollResult Poll(bool receive, RoundEffects& effects);
+    // Returns true if a newly observed QP error published more work.
+    bool RunPending(RoundEffects& effects);
+    // Only retire candidates from this pass, after a fresh RX drain.
+    bool RetireConnections(RoundEffects& effects, size_t first);
+    bool QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& effects);
+    static void* RunQpDestroys(void* arg);
+    void StopQpDestroys();
     ReceiveResult HandleReceive(const ibv_wc& wc);
     ConnectionPtr HandleSend(const ibv_wc& wc, butil::IOBuf& released);
     void ConsumeEvents();
-    // Stop DMA before releasing references even if a broken CQ cannot be
-    // polled. Retain the worker and memory after failed verbs destruction for
-    // an explicit retry. The caller drains pending notification commands even
-    // on failure. `retired()` reports whether cleanup finished.
-    ProgressRound DestroyAll();
+    // Shared by Stop and event-loop failure. Wait for in-flight creators
+    // before touching the parent verbs objects.
+    void ShutdownLocked(std::unique_lock<bthread::Mutex>& owner, RoundEffects& effects);
+    void DestroyAll(RoundEffects& effects);
 
     // Scheduling tag shared by event and deferred tasks.
     bthread_tag_t _tag;
@@ -470,6 +405,31 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     // never the reverse. Normal maintenance uses try_lock. Failure teardown may
     // wait, so both are bthread mutexes.
     bthread::Mutex _progress_mutex;
+    // A creator pins SRQ and CQs until it returns under _progress_mutex.
+    size_t _creating_qps{0};
+    bthread::ConditionVariable _creates_done;
+    // RESET QPs returned after failure. Never notify their Socket: the
+    // handshake may already be falling back to a private RQ or TCP.
+    std::vector<ConnectionPtr> _unpublished;
+
+    // One lazy consumer. The owner starts and joins it under _progress_mutex.
+    // The consumer never takes that lock and never waits for CQ progress.
+    bthread_t _destroy_tid{INVALID_BTHREAD};
+    // Owner-only count of normal closes that had to run verbs inline.
+    uint64_t _destroy_fallbacks{0};
+    bthread::Mutex _destroy_mutex;
+    bthread::ConditionVariable _destroy_cv;
+#if defined(UNIT_TEST)
+    bool _destroy_waiting{false};
+#endif
+    bool _stop_destroys{false};
+    // Only the progress owner adds work. The consumer returns each slot
+    // without taking _destroy_mutex between calls to verbs.
+    butil::atomic<size_t> _pending_destroys{0};
+    std::vector<ConnectionPtr> _destroy_queue;
+    // Written only by the consumer, read by shutdown after join.
+    std::vector<ConnectionPtr> _failed_destroys;
+
     // Completion-notification channel shared by both CQs.
     ibv_comp_channel* _channel{nullptr};
     // Send CQ shared by all attached QPs.
@@ -503,14 +463,13 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     // Event notification generation. Zero means no task owns the event loop.
     // Coalesces notifications while preserving the handoff to the next owner.
     butil::atomic<uint64_t> _events{0};
-    // Multi-producer queue for progress and Socket notifications.
-    // Each callback captures its own context and returns a `ProgressRound`.
-    ProgressQueue _commands;
+    // Coalesced grant, shared-CQ capacity and close requests.
+    ProgressQueue _pending;
     // Device event readers can still be publishing after QP teardown. An
-    // unlinked error must not hide commands from the final RunPending().
+    // unlinked error must not hide connections from the final RunPending().
     butil::MPSCQueue<WeakConnectionPtr, butil::ObjectPoolAllocator<WeakConnectionPtr>> _qp_errors;
-    // QPN-to-connection ownership table. Remove entries only after safe QP
-    // teardown. Pointers returned by `seek()` stay inside `_progress_mutex`
+    // Drop QPN ownership only after the final RX drain or DMA shutdown.
+    // Pointers returned by `seek()` stay inside `_progress_mutex`
     // and must not survive a table mutation. Deferred work copies the value.
     butil::FlatMap<uint32_t, ConnectionPtr> _connections;
     // Owner-only receive slots. Nonzero wr_id encodes the index plus one.
@@ -536,6 +495,13 @@ std::shared_ptr<SrqWorker> CreateSrqWorkerForTest() {
 // Tests use this barrier to exclude notifications left over from warmup RPCs.
 bool SrqWorkerIdleForTest(const SrqWorker* worker) {
     return worker->_events.load(butil::memory_order_acquire) == 0;
+}
+
+bthread::ConditionVariable* SrqDestroyWaiterForTest(SrqWorker* worker) {
+    // The consumer releases this mutex inside wait(), after sampling the
+    // condition variable's sequence. A subsequent wake cannot be missed.
+    std::lock_guard<bthread::Mutex> lock(worker->_destroy_mutex);
+    return worker->_destroy_waiting ? &worker->_destroy_cv : nullptr;
 }
 #endif
 
@@ -858,12 +824,12 @@ uint32_t ReserveSrqTxForTest(const std::shared_ptr<SrqWorker>& worker, uint32_t 
     return worker->ReserveTx(count, false);
 }
 
-void ScheduleSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
-                              std::function<void()> callback, bool wake) {
-    worker->Schedule([callback = std::move(callback)] {
-        callback();
-        return ProgressRound();
-    }, wake);
+bool SrqWorkerBrokenForTest(const SrqWorker* worker) {
+    return worker->broken();
+}
+
+size_t SrqDestroyQueueCapacityForTest() {
+    return kMaxPendingQpDestroys;
 }
 
 void WakeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker) {
@@ -876,47 +842,67 @@ void StopSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker) {
 #endif
 
 bool SrqWorker::Add(const ConnectionPtr& connection, uint32_t sq_size) {
-    std::lock_guard<bthread::Mutex> owner(_progress_mutex);
-    if (broken()) {
-        errno = ERDMA;
-        return false;
+    // Allocate the requested upper bound before admission. The provider
+    // may return a smaller usable SQ.
+    connection->_records = std::make_unique<SrqConnection::TxRecord[]>(sq_size);
+    ibv_qp_init_attr attr = {};
+    {
+        std::lock_guard<bthread::Mutex> owner(_progress_mutex);
+        if (broken()) {
+            errno = ERDMA;
+            return false;
+        }
+        ++_creating_qps;
+        attr.send_cq = _tx_cq;
+        attr.recv_cq = _rx_cq;
+        attr.srq = _srq;
     }
 
-    ibv_qp_init_attr attr = {};
-    // Store the RdmaAsyncEventContext base address expected by async dispatch.
-    // With multiple inheritance, it may differ from the most-derived object
-    // address.
+    // Keep both verbs attempts on the handshake bthread. Shutdown waits
+    // until we publish the QP or hand the unactivated handle back to it.
     attr.qp_context = static_cast<RdmaAsyncEventContext*>(connection.get());
-    attr.send_cq = _tx_cq;
-    attr.recv_cq = _rx_cq;
-    attr.srq = _srq;
     attr.qp_type = IBV_QPT_RC;
     attr.cap.max_send_wr = sq_size;
     attr.cap.max_send_sge = std::min(GetRdmaMaxSge(), FLAGS_rdma_srq_max_sge);
     attr.cap.max_inline_data = FLAGS_rdma_srq_inline_size;
-    connection->_qp = IbvCreateQp(GetRdmaPd(), &attr);
-    // Inline support is optional. Retry without requesting it if the device
-    // rejects the requested size.
-    if (connection->_qp == nullptr && attr.cap.max_inline_data) {
+    ibv_qp* qp = IbvCreateQp(GetRdmaPd(), &attr);
+    if (qp == nullptr && attr.cap.max_inline_data && !broken()) {
         attr.cap.max_inline_data = 0;
-        connection->_qp = IbvCreateQp(GetRdmaPd(), &attr);
+        qp = IbvCreateQp(GetRdmaPd(), &attr);
     }
-    if (connection->_qp == nullptr) {
-        int error = errno;
-        PLOG_EVERY_SECOND(ERROR) << "Fail to create QP for SRQ worker=" << this
-                                 << ", socket_id=" << connection->_sid << ", sq_size=" << sq_size;
+    const int error = errno;
+    if (qp != nullptr) {
+        connection->_qp = qp;
+        connection->_qpn = qp->qp_num;
+        connection->_sq_size = std::min(sq_size, attr.cap.max_send_wr);
+        connection->_max_sge = std::min(attr.cap.max_send_sge,
+                                        static_cast<uint32_t>(FLAGS_rdma_srq_max_sge));
+        connection->_inline_size = std::min(static_cast<uint32_t>(FLAGS_rdma_srq_inline_size),
+                                            attr.cap.max_inline_data);
+    }
+
+    std::unique_lock<bthread::Mutex> owner(_progress_mutex);
+    --_creating_qps;
+    if (broken()) {
+        // Shutdown can race either create attempt, including the inline retry.
+        if (qp != nullptr) {
+            _unpublished.push_back(connection);
+        }
+        if (_creating_qps == 0) {
+            _creates_done.notify_all();
+        }
+        errno = ERDMA;
+        return false;
+    }
+    if (qp == nullptr) {
+        owner.unlock();
+        LOG_EVERY_SECOND(ERROR) << "Fail to create QP for SRQ worker=" << this
+                                << ", socket_id=" << connection->_sid << ", sq_size=" << sq_size
+                                << ": " << berror(error);
         errno = error;
         return false;
     }
-
-    RegisterRdmaAsyncEventContext(connection->_qp, connection.get());
-    connection->_qpn = connection->_qp->qp_num;
-    connection->_sq_size = std::min(sq_size, attr.cap.max_send_wr);
-    connection->_max_sge = std::min(attr.cap.max_send_sge,
-                                    static_cast<uint32_t>(FLAGS_rdma_srq_max_sge));
-    connection->_inline_size = std::min(static_cast<uint32_t>(FLAGS_rdma_srq_inline_size),
-                                        attr.cap.max_inline_data);
-    connection->_records = std::make_unique<SrqConnection::TxRecord[]>(connection->_sq_size);
+    RegisterRdmaAsyncEventContext(qp, connection.get());
     CHECK(_connections.seek(connection->_qpn) == nullptr);
     _connections[connection->_qpn] = connection;
     ++g_live_connections;
@@ -1126,10 +1112,9 @@ ReceiveResult SrqWorker::HandleReceive(const ibv_wc& wc) {
     return result;
 }
 
-ProgressRound SrqWorker::Poll(bool receive) {
-    ProgressRound round;
+PollResult SrqWorker::Poll(bool receive, RoundEffects& round) {
     if (broken()) {
-        return round;
+        return {};
     }
     // A continuously replenished TX CQ must yield to RX, refill and commands.
     // Normal progress handles one batch from each CQ. Retirement explicitly
@@ -1140,11 +1125,9 @@ ProgressRound SrqWorker::Poll(bool receive) {
         LOG(ERROR) << "Fail to poll " << (receive ? "RX" : "TX")
                    << " CQ for SRQ worker=" << this << ", rc=" << count;
         MarkBroken();
-        return round;
+        return {};
     }
 
-    round.progressed = count != 0;
-    round.full_batch = count == kBatch;
     uint32_t released = 0;
     for (int i = 0; i < count; ++i) {
         if (receive) {
@@ -1169,22 +1152,19 @@ ProgressRound SrqWorker::Poll(bool receive) {
     // Return CQ reservations once per batch. Delaying this return only
     // underuses capacity temporarily. It cannot allow CQ overcommit.
     ReleaseTx(released);
-    return round;
+    return {count != 0, count == kBatch};
 }
 
-ProgressRound SrqWorker::RunPending() {
-    ProgressRound round;
-    // Fix the execution range before invoking callbacks. Requeued callbacks
-    // stay in _commands until a later RunPending call. Executing them again in
-    // this batch would spin on unavailable resources and monopolize CQ
-    // progress. Keep all dequeued callbacks in round so captured contexts are
-    // released outside _progress_mutex.
-    ProgressCallback callback;
-    // A preempted producer must not stop CQ polling or refill. Its Kick after
-    // publication retries any temporarily unavailable command segment.
-    while (_commands.TryDequeue(callback)) {
-        round.callbacks.push_back(std::move(callback));
+bool SrqWorker::RunPending(RoundEffects& round) {
+    // Take a snapshot before processing so a connection waiting for a
+    // resource cannot spin by requeuing itself. TryDequeue also lets CQ
+    // progress continue while an external producer is linking a node.
+    const size_t first = round.pending.size();
+    ConnectionPtr pending;
+    while (_pending.TryDequeue(pending)) {
+        round.pending.push_back(std::move(pending));
     }
+    bool progressed = false;
     WeakConnectionPtr weak;
     while (_qp_errors.TryDequeue(weak)) {
         if (auto connection = weak.lock()) {
@@ -1192,26 +1172,23 @@ ProgressRound SrqWorker::RunPending() {
             // upgraded reference until after unlocking, even for a retired QP.
             if (!broken() && connection->_qp != nullptr) {
                 connection->RequestCloseFromWorker(ERDMA);
-                // A new close callback goes into the next command batch.
-                round.progressed = true;
+                // A newly scheduled close needs another pass.
+                progressed = true;
             }
             round.writers.push_back(std::move(connection));
         }
     }
-    size_t end = round.callbacks.size();
-    for (size_t i = 0; i < end; ++i) {
-        round.Append(round.callbacks[i]());
+    for (size_t i = first; i < round.pending.size(); ++i) {
+        round.pending[i]->Progress(round);
     }
-    return round;
+    return progressed;
 }
 
-ProgressRound SrqWorker::RetireConnections(std::vector<ConnectionPtr> connections) {
-    ProgressRound round;
-    round.retiring = std::move(connections);
-    if (round.retiring.empty() || broken()) {
-        return round;
+bool SrqWorker::RetireConnections(RoundEffects& round, size_t first) {
+    if (first == round.retiring.size() || broken()) {
+        return false;
     }
-
+    bool progressed = false;
     // Collect candidates before polling. Only a short poll after observing
     // LAST_WQE proves that the closing QPs' RX completions have been drained.
     // They consume no more WQEs, so refill between full batches can preserve
@@ -1220,10 +1197,9 @@ ProgressRound SrqWorker::RetireConnections(std::vector<ConnectionPtr> connection
     // finite posted set, guaranteeing termination without persistent state.
     uint32_t refill_budget = _rx_capacity;
     while (!broken()) {
-        auto received = Poll(true);
-        bool full_batch = received.full_batch;
-        round.Append(std::move(received));
-        if (!full_batch) {
+        auto received = Poll(true, round);
+        progressed |= received.progressed;
+        if (!received.full_batch) {
             break;
         }
         if (refill_budget >= static_cast<uint32_t>(kBatch)) {
@@ -1231,12 +1207,9 @@ ProgressRound SrqWorker::RetireConnections(std::vector<ConnectionPtr> connection
             Refill();
         }
     }
-    if (broken()) {
-        return round;
-    }
-    // Each ProgressLocked call passes only its own candidates. Results from
-    // earlier progress remain in RunEvent and are never retired twice.
-    for (auto& candidate : round.retiring) {
+    // Do not revisit candidates from a previous pass in this round.
+    for (size_t i = first; i < round.retiring.size() && !broken(); ++i) {
+        const auto& candidate = round.retiring[i];
         auto connection = candidate.get();
         SrqConnection::PostLock lock(connection, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -1246,6 +1219,10 @@ ProgressRound SrqWorker::RetireConnections(std::vector<ConnectionPtr> connection
             connection->EnqueueProgressLocked(false);
             continue;
         }
+        if (QueueQpDestroy(candidate, round)) {
+            continue;
+        }
+        ++_destroy_fallbacks;
         if (!connection->DestroyQpLocked()) {
             // The QPN table retains the undestroyed connection for worker-wide
             // failure cleanup.
@@ -1258,7 +1235,93 @@ ProgressRound SrqWorker::RetireConnections(std::vector<ConnectionPtr> connection
     // The retirement drain also consumes receive slots. Replenish them after
     // all candidates have been processed. `Refill()` skips a broken worker.
     Refill();
-    return round;
+    return progressed;
+}
+
+bool SrqWorker::QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& round) {
+    // The owner holds both transport locks, after TX reclamation, LAST_WQE
+    // (if required) and a fresh RX drain. On overload or startup failure
+    // leave the QP attached for synchronous destruction.
+    if (_destroy_tid == INVALID_BTHREAD) {
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        attr.tag = _tag;
+        int rc = StartTask(false, &_destroy_tid, &attr, RunQpDestroys, this);
+        if (rc != 0) {
+            _destroy_tid = INVALID_BTHREAD;
+            LOG_EVERY_SECOND(ERROR) << "Fail to start SRQ QP destruction: " << berror(rc);
+            return false;
+        }
+    }
+    std::lock_guard<bthread::Mutex> lock(_destroy_mutex);
+    if (_pending_destroys.load(butil::memory_order_relaxed) == kMaxPendingQpDestroys) {
+        return false;
+    }
+    // Transfer exclusive ownership before the provider can reuse this QPN.
+    // An already captured asynchronous event still names the old connection.
+    _connections.erase(connection->_qpn);
+    connection->_retiring_qp = connection->_qp;
+    connection->_qp = nullptr;
+    _pending_destroys.fetch_add(1, butil::memory_order_relaxed);
+    _destroy_queue.push_back(connection);
+    if (_destroy_queue.size() == 1) {
+        round.wake_destroy = true;
+    }
+    return true;
+}
+
+void* SrqWorker::RunQpDestroys(void* arg) {
+    auto* worker = static_cast<SrqWorker*>(arg);
+    std::vector<ConnectionPtr> batch;
+    std::unique_lock<bthread::Mutex> lock(worker->_destroy_mutex);
+    for (;;) {
+        worker->_destroy_cv.wait(lock, [worker] {
+            const bool ready = worker->_stop_destroys || !worker->_destroy_queue.empty();
+#if defined(UNIT_TEST)
+            worker->_destroy_waiting = !ready;
+#endif
+            return ready;
+        });
+        if (worker->_destroy_queue.empty()) {
+            return nullptr;
+        }
+        batch.swap(worker->_destroy_queue);
+        lock.unlock();
+        for (auto& connection : batch) {
+            bool destroyed;
+            {
+                SrqConnection::PostLock submit(connection.get());
+                destroyed = connection->DestroyQpLocked();
+            }
+            if (destroyed) {
+                --g_live_connections;
+                connection.reset();
+            } else {
+                // Keep the context alive until shutdown retries the handle.
+                worker->_failed_destroys.push_back(std::move(connection));
+                worker->Fail();
+            }
+            worker->_pending_destroys.fetch_sub(1, butil::memory_order_relaxed);
+        }
+        batch.clear();
+        lock.lock();
+    }
+}
+
+void SrqWorker::StopQpDestroys() {
+    if (_destroy_tid == INVALID_BTHREAD) {
+        return;
+    }
+    {
+        std::lock_guard<bthread::Mutex> lock(_destroy_mutex);
+        _stop_destroys = true;
+    }
+    // Shutdown can precede FinishRound's deferred notification.
+    _destroy_cv.notify_one();
+    // No producer can enqueue while we hold _progress_mutex. The consumer
+    // needs neither that lock nor a running event loop to finish its batch.
+    CHECK_EQ(0, bthread_join(_destroy_tid, nullptr));
+    _destroy_tid = INVALID_BTHREAD;
+    CHECK_EQ(0u, _pending_destroys.load(butil::memory_order_relaxed));
 }
 
 void SrqWorker::ConsumeEvents() {
@@ -1294,50 +1357,35 @@ void SrqWorker::ConsumeEvents() {
     }
 }
 
-ProgressRound SrqWorker::ProgressLocked() {
-    ProgressRound round;
-    State state = _state.load(butil::memory_order_acquire);
-    if (state == State::DESTROYED) {
-        return round;
-    }
-    if (state == State::BROKEN) {
-        return DestroyAll();
-    }
-
-    auto sent = Poll(false);
-    auto received = Poll(true);
-    round.full_batch = sent.full_batch || received.full_batch;
-    round.Append(std::move(sent));
-    round.Append(std::move(received));
-    // Replenish each bounded RX batch before callbacks can submit grants or
-    // retire QPs. Even an empty poll must retry returned blocks or completed
-    // growth. The post-arm recheck keeps the owner running if CQEs remain.
+PollResult SrqWorker::ProgressLocked(RoundEffects& round) {
+    const auto sent = Poll(false, round);
+    const auto received = Poll(true, round);
+    PollResult result{sent.progressed || received.progressed,
+                      sent.full_batch || received.full_batch};
+    // Refill before sending grants or retiring QPs. Even an empty poll
+    // must retry returned blocks or completed growth.
     Refill();
-
-    if (broken()) {
-        round.Append(DestroyAll());
-        return round;
+    if (!broken()) {
+        const size_t first = round.retiring.size();
+        result.progressed |= RunPending(round);
+        result.progressed |= RetireConnections(round, first);
     }
-
-    auto pending = RunPending();
-    round.Append(RetireConnections(std::move(pending.retiring)));
-    round.Append(std::move(pending));
-    if (broken()) {
-        round.Append(DestroyAll());
-    }
-    return round;
+    return result;
 }
 
 void SrqWorker::OnEvent(const bthread_attr_t& thread_attr) {
     // Only the zero-to-one transition starts an event task. Other notifications
     // change the running owner's exit snapshot, forcing it to check again.
-    // This counter tracks notifications, not CQEs or pending callbacks.
+    // This counter tracks notifications, not CQEs or pending connections.
     if (_events.fetch_add(1, butil::memory_order_acq_rel) != 0) {
         return;
     }
 
     auto task = std::make_unique<std::shared_ptr<SrqWorker>>(shared_from_this());
+    // A failing owner may wait for a creator or join the destroy task.
+    // Let it yield even when the dispatcher runs user code on pthreads.
     bthread_attr_t attr = thread_attr;
+    attr.stack_type = BTHREAD_STACKTYPE_NORMAL;
     attr.tag = _tag;
     bthread_t tid;
     int rc = StartTask(!EventDispatcherUnsched(), &tid, &attr, RunEvent, task.get());
@@ -1357,23 +1405,20 @@ void* SrqWorker::RunEvent(void* arg) {
         static_cast<std::shared_ptr<SrqWorker>*>(arg));
     SrqWorker* worker = task->get();
     for (;;) {
-        // Keep per-round results outside the lock scope so early exits also
-        // release references after unlocking. Deduplication also runs outside
-        // the lock. No connection or worker flags need resetting between rounds.
-        ProgressRound round;
         uint64_t events = worker->_events.load(butil::memory_order_acquire);
         bool more = false;
         bool stopped = false;
         {
-            std::lock_guard<bthread::Mutex> owner(worker->_progress_mutex);
+            // Drop this round's references after unlocking and before handing
+            // event ownership to the next task.
+            RoundEffects round;
+            std::unique_lock<bthread::Mutex> owner(worker->_progress_mutex);
             bool skipped_arm = false;
-            if (!worker->retired()) {
+            if (!worker->broken()) {
                 worker->ConsumeEvents();
                 DrainEventFd(worker->_kick_fd);
                 DrainEventFd(worker->_pool->growth_fd());
-                auto progress = worker->ProgressLocked();
-                skipped_arm = progress.full_batch;
-                round.Append(std::move(progress));
+                skipped_arm = worker->ProgressLocked(round).full_batch;
             }
             if (!worker->broken()) {
                 // Full normal batches keep this owner running. Recheck without
@@ -1395,15 +1440,13 @@ void* SrqWorker::RunEvent(void* arg) {
                                << " CQ for SRQ worker=" << worker << ", rc=" << rc
                                << ": " << berror(rc);
                     worker->MarkBroken();
-                    round.Append(worker->ProgressLocked());
                 } else {
-                    ProgressRound recheck = worker->ProgressLocked();
+                    auto recheck = worker->ProgressLocked(round);
                     // Skipping arm forbids sleeping even if this recheck is
                     // empty. Notifications are one-shot. A burst of exactly
                     // one full batch must reach an arm-and-recheck iteration
                     // before releasing ownership, or its next CQE may be lost.
                     more = skipped_arm || recheck.progressed;
-                    round.Append(std::move(recheck));
                 }
             }
 #if defined(UNIT_TEST)
@@ -1426,25 +1469,11 @@ void* SrqWorker::RunEvent(void* arg) {
             }
 #endif
             if (state == State::BROKEN) {
-                // External Fail may race after the last check in
-                // ProgressLocked, with its Kick already coalesced into this
-                // task. Complete destruction before FinishRound outside the
-                // lock. Failure after this snapshot is handled by the _events
-                // CAS or a new event task. DestroyAll detaches events first.
-                // Failed destruction retains resources for Stop to retry.
-                round.Append(worker->DestroyAll());
+                worker->ShutdownLocked(owner, round);
             }
-            if (stopped) {
-                // Drain commands even when verbs destruction failed. Progress
-                // callbacks observe the stopped worker and return without
-                // requeueing. Notification callbacks still return failures
-                // for dispatch outside the lock.
-                round.Append(worker->RunPending());
-            }
+            owner.unlock();
+            worker->FinishRound(round);
         }
-        // Finalize even on failure exits. Never leave the last wakeup or
-        // user-reference release inside the owner lock.
-        worker->FinishRound(std::move(round));
         // A concurrent OnEvent before this CAS changes the snapshot and keeps
         // this owner running. After a successful CAS, OnEvent sees zero and
         // starts a new owner. A Kick not yet dispatched remains in eventfd.
@@ -1458,44 +1487,23 @@ void* SrqWorker::RunEvent(void* arg) {
     return nullptr;
 }
 
-void SrqWorker::FinishRound(ProgressRound round) {
-    ProgressRound::Deduplicate(round.writers);
-    ProgressRound::Deduplicate(round.deliveries);
-    DispatchNotifications(round.released.movable(), std::move(round.failures));
-    for (auto& connection : round.writers) {
-        connection->WakeWriter();
+void SrqWorker::FinishRound(RoundEffects& round) {
+    // A same-tag notify can immediately switch to the consumer. Wake it
+    // once after both progress passes and outside all transport locks.
+    if (round.wake_destroy) {
+        _destroy_cv.notify_one();
     }
-    for (auto& connection : round.deliveries) {
-        connection->StartDelivery(true);
+    RoundEffects::Deduplicate(round.writers);
+    RoundEffects::Deduplicate(round.deliveries);
+    for (auto& failure : round.failures) {
+        DispatchFailure(std::move(failure));
     }
-}
-
-void SrqWorker::DispatchNotifications(butil::IOBuf released,
-                                      std::vector<SocketFailure> failures) {
-    if (released.empty() && failures.empty()) {
-        return;
-    }
-
-    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
-    attr.tag = _tag;
-    bthread_t tid;
-    // A Socket failure callback can wait for another Socket's failure or for
-    // payload release. Give each notification its own task, independent of
-    // the release task and the CQ owner. If scheduling fails, run inline as
-    // a last resort, accepting serialized user callbacks in that case.
-    for (auto& failure : failures) {
-        auto task = std::make_unique<SocketFailure>(std::move(failure));
-        int rc = StartTask(false, &tid, &attr, RunSocketFailure, task.get());
-        if (rc != 0) {
-            LOG(ERROR) << "Fail to start SRQ Socket failure task, worker=" << this
-                       << ", rc=" << rc << ": " << berror(rc) << ", running inline";
-            RunSocketFailure(task.release());
-        } else {
-            task.release();
-        }
-    }
-    if (!released.empty()) {
-        auto task = std::make_unique<butil::IOBuf>(released.movable());
+    // A user deleter may wait for a Socket failure and vice versa.
+    if (!round.released.empty()) {
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        attr.tag = _tag;
+        bthread_t tid;
+        auto task = std::make_unique<butil::IOBuf>(round.released.movable());
         int rc = StartTask(false, &tid, &attr, RunPayloadRelease, task.get());
         if (rc != 0) {
             LOG(ERROR) << "Fail to start SRQ payload release task, worker=" << this
@@ -1504,6 +1512,29 @@ void SrqWorker::DispatchNotifications(butil::IOBuf released,
         } else {
             task.release();
         }
+    }
+    for (auto& connection : round.writers) {
+        connection->WakeWriter();
+    }
+    for (auto& connection : round.deliveries) {
+        connection->StartDelivery(true);
+    }
+}
+
+void SrqWorker::DispatchFailure(SocketFailure failure) {
+    // Each Socket callback may wait for another callback. Keep them
+    // independent of one another and of the CQ owner.
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    attr.tag = _tag;
+    bthread_t tid;
+    auto task = std::make_unique<SocketFailure>(std::move(failure));
+    int rc = StartTask(false, &tid, &attr, RunSocketFailure, task.get());
+    if (rc != 0) {
+        LOG(ERROR) << "Fail to start SRQ Socket failure task, worker=" << this
+                   << ", rc=" << rc << ": " << berror(rc) << ", running inline";
+        RunSocketFailure(task.release());
+    } else {
+        task.release();
     }
 }
 
@@ -1526,8 +1557,19 @@ void SrqWorker::DetachEvents() {
     _event_source = INVALID_VREF_ID;
 }
 
-ProgressRound SrqWorker::DestroyAll() {
-    ProgressRound round;
+void SrqWorker::ShutdownLocked(std::unique_lock<bthread::Mutex>& owner, RoundEffects& round) {
+    // BROKEN excludes new creators. Release the progress lock while
+    // waiting so admitted creators can hand back their RESET QPs. Stop
+    // and RunEvent may both wait here; recheck retirement after waking.
+    _creates_done.wait(owner, [this] { return _creating_qps == 0; });
+    if (!retired()) {
+        DestroyAll(round);
+        // Drop pending strong references even if verbs destruction failed.
+        RunPending(round);
+    }
+}
+
+void SrqWorker::DestroyAll(RoundEffects& round) {
     // Worker failure/Stop cannot rely on healthy CQs or normal LAST_WQE/TX/RX
     // progress. The caller holds `_progress_mutex`. Detach events and stop
     // submission on every connection. Destroy QPs, the SRQ and CQs before
@@ -1538,37 +1580,48 @@ ProgressRound SrqWorker::DestroyAll() {
     // DMA references. Successfully destroyed handles stay null for a later
     // Stop retry. Only complete cleanup publishes DESTROYED and permits a new
     // worker generation. Retain failures in this round on every exit. The
-    // caller also drains previously queued commands before dispatching all
+    // caller also drains pending connections before dispatching all
     // application notifications outside the lock.
-    if (retired()) {
-        return round;
-    }
-
     DetachEvents();
-    std::vector<ConnectionPtr> connections;
-    for (auto& entry : _connections) {
-        connections.push_back(entry.second);
-    }
-    for (auto& connection : connections) {
+    StopQpDestroys();
+    auto request_close = [&](const ConnectionPtr& connection) {
         SrqConnection::PostLock lock(connection.get());
-        // Shutdown owns cleanup and a round, so no new progress or failure
-        // command is needed. Preserve notifications even if destruction fails.
+        // Shutdown owns cleanup. Preserve notifications even if destruction fails.
         auto result = connection->RequestCloseLocked(ERDMA);
         if (result.failure != nullptr) {
             round.failures.push_back(std::move(result.failure));
         }
-        round.writers.push_back(connection);
+    };
+    for (auto& entry : _connections) {
+        request_close(entry.second);
+        round.writers.push_back(entry.second);
+    }
+    // Background destruction removed these QPs from the map. A normal
+    // Close() may still have a bound Socket awaiting its first error.
+    for (auto& connection : _failed_destroys) {
+        request_close(connection);
     }
 
+    // Unpublished QPs never became live. Detached QPs have already
+    // passed the normal retirement barriers and have no outstanding sends.
     bool stopped = true;
-    for (auto& connection : connections) {
+    auto destroy = [&](const ConnectionPtr& connection) {
         SrqConnection::PostLock lock(connection.get());
         if (!connection->DestroyQpLocked()) {
             stopped = false;
         }
+    };
+    for (auto& connection : _unpublished) {
+        destroy(connection);
+    }
+    for (auto& connection : _failed_destroys) {
+        destroy(connection);
+    }
+    for (auto& entry : _connections) {
+        destroy(entry.second);
     }
     if (!stopped) {
-        return round;
+        return;
     }
 
     // QP destruction may discard CQEs. Stop the entire SRQ before reclaiming
@@ -1580,7 +1633,7 @@ ProgressRound SrqWorker::DestroyAll() {
         if (rc != 0) {
             LOG(ERROR) << "Fail to destroy SRQ for worker=" << this
                        << ", srq=" << _srq << ", rc=" << rc << ": " << berror(rc);
-            return round;
+            return;
         }
         _srq = nullptr;
     }
@@ -1591,7 +1644,7 @@ ProgressRound SrqWorker::DestroyAll() {
         if (rc != 0) {
             LOG(ERROR) << "Fail to destroy TX CQ for SRQ worker=" << this
                        << ", cq=" << _tx_cq << ", rc=" << rc << ": " << berror(rc);
-            return round;
+            return;
         }
         _tx_cq = nullptr;
     }
@@ -1601,7 +1654,7 @@ ProgressRound SrqWorker::DestroyAll() {
         if (rc != 0) {
             LOG(ERROR) << "Fail to destroy RX CQ for SRQ worker=" << this
                        << ", cq=" << _rx_cq << ", rc=" << rc << ": " << berror(rc);
-            return round;
+            return;
         }
         _rx_cq = nullptr;
     }
@@ -1610,19 +1663,27 @@ ProgressRound SrqWorker::DestroyAll() {
         if (rc != 0) {
             LOG(ERROR) << "Fail to destroy completion channel for SRQ worker=" << this
                        << ", channel=" << _channel << ", rc=" << rc << ": " << berror(rc);
-            return round;
+            return;
         }
         _channel = nullptr;
     }
-    for (auto& connection : connections) {
+    for (auto& entry : _connections) {
+        const auto& connection = entry.second;
         SrqConnection::PostLock lock(connection.get());
         connection->RetireSendsLocked(round.released);
         --g_live_connections;
     }
+    // round.writers retains all published connections through unlock.
     _connections.clear();
-    for (auto& connection : connections) {
+    for (auto& connection : _unpublished) {
         round.retiring.push_back(std::move(connection));
     }
+    _unpublished.clear();
+    for (auto& connection : _failed_destroys) {
+        --g_live_connections;
+        round.retiring.push_back(std::move(connection));
+    }
+    _failed_destroys.clear();
     for (auto* buffer : _rx_buffers) {
         if (buffer != nullptr) {
             buffer->clear();
@@ -1642,16 +1703,15 @@ ProgressRound SrqWorker::DestroyAll() {
         _pool = nullptr;
     }
     _state.store(State::DESTROYED, butil::memory_order_release);
-    return round;
 }
 
 void SrqWorker::Stop() {
     // Stop performs cleanup itself, including when no event owner is running.
     MarkBroken();
-    ProgressRound round;
+    RoundEffects round;
     {
-        std::lock_guard<bthread::Mutex> owner(_progress_mutex);
-        round.Append(DestroyAll());
+        std::unique_lock<bthread::Mutex> owner(_progress_mutex);
+        ShutdownLocked(owner, round);
         if (!retired()) {
             // Retain typed async contexts, MRs and every reference that may
             // still be used by DMA.
@@ -1660,11 +1720,8 @@ void SrqWorker::Stop() {
             registry.quarantine.push_back(shared_from_this());
             LOG(ERROR) << "Retaining SRQ worker=" << this << " after failed verbs destruction";
         }
-        // Collect any external failures queued before shutdown. Worker-side
-        // failures are already retained by `DestroyAll()` in this round.
-        round.Append(RunPending());
     }
-    FinishRound(std::move(round));
+    FinishRound(round);
 }
 
 SrqConnection::SrqConnection(const std::shared_ptr<SrqWorker>& worker,
@@ -1674,7 +1731,7 @@ SrqConnection::SrqConnection(const std::shared_ptr<SrqWorker>& worker,
     , _tag(tag) {}
 
 SrqConnection::~SrqConnection() {
-    CHECK(_qp == nullptr);
+    CHECK(_qp == nullptr && _retiring_qp == nullptr);
 }
 
 SrqConnection::PostLock::PostLock(const SrqConnection* connection)
@@ -1699,7 +1756,7 @@ SrqConnection::PostLock::PostLock(const SrqConnection* connection,
         // this retry, no holder may remain to send a notification.
         //
         // If the second attempt still fails, keep the request for a subsequent
-        // unlock path. Other events can run this callback while the same or a
+        // unlock path. Other events can retry progress while the same or a
         // new sender still holds the lock. Retrying need not succeed. No
         // separate waiter task is needed.
         _connection->_post_retry.exchange(true, butil::memory_order_acq_rel);
@@ -1755,7 +1812,7 @@ SrqConnection::Create(Socket* socket, bthread_tag_t tag, uint32_t sq_size) {
     return connection;
 }
 
-ibv_qp* SrqConnection::qp() const { return _qp; }
+ibv_qp* SrqConnection::qp() const { return _qp ? _qp : _retiring_qp; }
 
 void SrqConnection::GetLocalInfo(RdmaLocalInfo* info) const {
     PostLock lock(this);
@@ -1797,10 +1854,10 @@ int SrqConnection::Activate(const ParsedHello& peer, bool is_server,
 }
 
 void SrqConnection::ScheduleProgressLocked(bool wake) {
-    // Publishers hold either _post_mutex or _progress_mutex. QP destruction
+    // Publishers hold either _post_mutex or _progress_mutex. QP detachment
     // holds both, so _qp cannot disappear during publication. The winner of
     // false -> true enqueues. Others merge into the existing responsibility.
-    // A requested wake is still needed when a callback is already queued but
+    // A requested wake is still needed when the connection is queued but
     // the worker is asleep waiting for a resource or close condition.
     if (_qp != nullptr &&
         !_progress_scheduled.exchange(true, butil::memory_order_acq_rel)) {
@@ -1811,16 +1868,12 @@ void SrqConnection::ScheduleProgressLocked(bool wake) {
 }
 
 void SrqConnection::EnqueueProgressLocked(bool wake) {
-    // Capture a connection reference on enqueue. Dequeued callbacks remain in
-    // the round until release outside the lock. The connection itself stores
-    // no callback, avoiding a self-owning `shared_ptr` cycle.
-    auto self = shared_from_this();
-    _worker->Schedule([self] { return self->Progress(); }, wake);
+    _worker->Schedule(shared_from_this(), wake);
 }
 
 void SrqConnection::RequestCloseFromWorker(int error) {
     // `_progress_mutex` serializes all publishers and `Progress()`. Repeated
-    // errors share one pending code and one registered callback. The QP
+    // errors share one pending code and one progress request. The QP
     // transition waits until the submitter releases `_post_mutex`.
     DCHECK_NE(error, 0);
     if (_pending_close_error == 0) {
@@ -1829,13 +1882,12 @@ void SrqConnection::RequestCloseFromWorker(int error) {
     ScheduleProgressLocked(false);
 }
 
-ProgressRound SrqConnection::Progress() {
-    ProgressRound round;
-    // Shutdown drains the same command queue as normal progress. Check before
+void SrqConnection::Progress(RoundEffects& round) {
+    // Shutdown drains the same pending queue as normal progress. Check before
     // trying `_post_mutex` so a busy submitter cannot cause a shutdown retry.
     // `DestroyAll` owns cleanup and clears registration on QP destruction.
     if (_worker->broken()) {
-        return round;
+        return;
     }
     bool keep = false;
     {
@@ -1843,16 +1895,16 @@ ProgressRound SrqConnection::Progress() {
         if (!lock.owns_lock()) {
             // Retain progress responsibility and requeue without waking
             // ourselves. PostLock has registered an unlock notification, so
-            // progress can resume without a new CQE. A later callback may still
+            // progress can resume without a new CQE. A later pass may still
             // find the mutex busy and repeat this path. _progress_scheduled
             // remains set throughout.
             EnqueueProgressLocked(false);
-            return round;
+            return;
         }
 
         if (_qp == nullptr) {
             _progress_scheduled.store(false, butil::memory_order_release);
-            return round;
+            return;
         }
 
         int error = _pending_close_error;
@@ -1861,7 +1913,7 @@ ProgressRound SrqConnection::Progress() {
             error = SendPureGrantLocked();
         }
         if (error != 0) {
-            // This callback already owns progress and the submit lock. Close
+            // We own progress and the submit lock. Close
             // and check retirement below in this pass, retaining the failure
             // in the current round for dispatch outside transport locks.
             auto result = RequestCloseLocked(error);
@@ -1871,7 +1923,7 @@ ProgressRound SrqConnection::Progress() {
             round.writers.push_back(shared_from_this());
         }
         if (_worker->broken()) {
-            return round;
+            return;
         }
 
         if (_closing.load(butil::memory_order_acquire)) {
@@ -1880,7 +1932,7 @@ ProgressRound SrqConnection::Progress() {
                 // performs a fresh RX drain and destroys the QP. Keep progress
                 // responsibility registered until destruction succeeds.
                 round.retiring.push_back(shared_from_this());
-                return round;
+                return;
             }
             keep = true;
         } else {
@@ -1908,7 +1960,6 @@ ProgressRound SrqConnection::Progress() {
             _progress_scheduled.store(false, butil::memory_order_release);
         }
     }
-    return round;
 }
 
 void SrqConnection::WakeWriter() {
@@ -2039,19 +2090,20 @@ bool SrqConnection::ReadyToDestroyLocked() const {
 }
 
 bool SrqConnection::DestroyQpLocked() {
-    if (_qp != nullptr) {
+    ibv_qp*& qp = _retiring_qp ? _retiring_qp : _qp;
+    if (qp != nullptr) {
         // Unregister waits for callback capture, not callback execution. Async
         // callbacks retain their context and only publish state or queue work,
         // so late callbacks need not touch this QP or acquire _post_mutex.
-        UnregisterRdmaAsyncEventContext(_qp);
-        int rc = IbvDestroyQp(_qp);
+        UnregisterRdmaAsyncEventContext(qp);
+        int rc = IbvDestroyQp(qp);
         if (rc != 0) {
             LOG(ERROR) << "Fail to destroy SRQ QP, worker=" << _worker.get()
                        << ", qpn=" << _qpn << ", socket_id=" << _sid
                        << ", rc=" << rc << ": " << berror(rc);
             return false;
         }
-        _qp = nullptr;
+        qp = nullptr;
     }
     _progress_scheduled.store(false, butil::memory_order_release);
     return true;
@@ -2407,36 +2459,21 @@ ssize_t SrqConnection::Send(butil::IOBuf** from, size_t count) {
 }
 
 void SrqConnection::Close(int error) {
-    bool changed = false;
-    SocketFailure retired_failure;
+    CloseResult result;
     {
         PostLock lock(this);
-        auto result = RequestCloseLocked(error);
-        changed = result.changed;
-        if (changed) {
+        result = RequestCloseLocked(error);
+        if (result.started_closing) {
             ScheduleProgressLocked(false);
         }
-        if (_qp == nullptr) {
-            // A normally retired QP is already out of the worker's connection
-            // table. Its first error can arrive after the final command drain.
-            retired_failure = std::move(result.failure);
-        } else if (result.failure != nullptr) {
-            // External close has no current worker round. Queue only the
-            // notification handoff, keeping Socket access outside the locks.
-            _worker->Schedule([failure = std::move(result.failure)]() mutable {
-                ProgressRound round;
-                round.failures.push_back(std::move(failure));
-                return round;
-            }, false);
-        }
     }
-    // Publish close and failure commands before waking. External callers must
-    // cover the event-loop exit race even if another owner is still running.
-    if (changed) {
+    if (result.started_closing) {
         _worker->Kick();
     }
-    if (retired_failure) {
-        _worker->DispatchNotifications({}, {std::move(retired_failure)});
+    // External close owns the first error independently of QP retirement.
+    // Do not route this through a second worker command or wait for a CQE.
+    if (result.failure) {
+        _worker->DispatchFailure(std::move(result.failure));
     }
     WakeWriter();
 }
@@ -2445,13 +2482,13 @@ SrqConnection::CloseResult SrqConnection::RequestCloseLocked(int error) {
     // Serialize the close transition with submissions. A used QP enters ERR,
     // then worker progress waits for TX flush and acknowledged LAST_WQE before
     // the final RX drain and destruction. Unactivated QPs skip these barriers.
-    // Socket failures remain deferred until after the owner unlocks.
+    // The caller dispatches Socket failures after unlocking.
     CloseResult result;
     // Writes are serialized by `_post_mutex`. Atomic access also allows
     // completion, receive and delivery paths to observe close without
     // taking this lock.
     if (!_closing.load(butil::memory_order_relaxed)) {
-        result.changed = true;
+        result.started_closing = true;
         _closing.store(true, butil::memory_order_release);
         // Holding `_post_mutex` ensures in-flight submissions have returned
         // and prevents new data or grants after this transition. Move a used
@@ -2468,13 +2505,12 @@ SrqConnection::CloseResult SrqConnection::RequestCloseLocked(int error) {
                            << ", qpn=" << _qpn << ", socket_id=" << _sid
                            << ", rc=" << rc << ": " << berror(rc);
                 // The current owner handles failure. For external close,
-                // `Close()` wakes it after publishing all commands.
+                // `Close()` wakes it after publishing progress.
                 _worker->MarkBroken();
             }
         }
     }
     if (error != 0 && !_failure_reported) {
-        result.changed = true;
         _failure_reported = true;
         result.failure = [
             weak = std::weak_ptr<SrqConnection>(shared_from_this()), error] {
