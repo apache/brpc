@@ -643,10 +643,12 @@ ParseResult H2Context::Consume(
         // context, so the frames carrying it have to arrive uninterrupted
         // (RFC 9113 section 6.10). Without this, a CONTINUATION extends a
         // header block that END_HEADERS already closed, and blocks of two
-        // streams can be decoded out of order. Checked before the handler
-        // is looked up, otherwise an unknown frame type inside a header
-        // block takes the no-handler path below and skips the GOAWAY that
-        // section 6.10 requires.
+        // streams can be decoded out of order. Section 6.10 requires such
+        // a sequence to be treated as a connection error of type
+        // PROTOCOL_ERROR. Checking before the handler is looked up routes
+        // an unknown frame type inside a header block through that
+        // connection error path, which also attempts the GOAWAY that
+        // section 5.4.1 recommends, instead of the no-handler path below.
         H2ParseResult h2_res = CheckHeaderBlockContinuity(frame_head);
         if (h2_res.is_ok()) {
             if (frame_head.type == H2_FRAME_HEADERS ||

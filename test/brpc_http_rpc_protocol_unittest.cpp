@@ -3005,7 +3005,8 @@ TEST_F(HttpTest, h2_continuation_must_continue_a_header_block) {
     }
     frames.clear();
     AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 7, part1);
-    AppendH2Frame(&frames, (brpc::policy::H2FrameType)0x63, 0, 7, body);
+    AppendH2Frame(&frames, static_cast<brpc::policy::H2FrameType>(0x0a), 0,
+                  7, body);
     pr = brpc::policy::ParseH2Message(&frames, _socket.get(), false, &_server);
     ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
     ASSERT_EQ(0, ioctl(_pipe_fds[0], FIONREAD, &bytes_in_pipe));
