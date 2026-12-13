@@ -214,6 +214,10 @@ human judgment about which head is being reviewed; the Action does not guess.
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
+  A decision based on merge requirements also validates the base snapshot before
+  writing. An old accepted head, expired confirmation or independent review
+  feedback is not made valid by a base update, so those handoffs do not depend on
+  the base staying unchanged. Head, labels and label-event IDs remain guarded.
 - Full-backlog historical scans are disabled. A low-frequency scheduled sweep
   runs every four hours (6 runs/day) and only selects open `status/ready-to-merge`
   PRs (to catch base-branch conflicts or expired confirmation grace windows) and

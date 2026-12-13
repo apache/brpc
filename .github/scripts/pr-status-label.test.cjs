@@ -716,6 +716,24 @@ test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, ski
   assert.deepEqual(await rerunAfterFailure.run(), [MAINTAINER]);
 });
 
+test('base advances do not retain readiness invalidated independently of merge conditions', async () => {
+  const advanceBase = (pr, count) => { if (count === 2) pr.base.sha = 'c'.repeat(40); };
+  const oldHead = fixture({ eventName: 'schedule', labels: [READY],
+    comments: [botRecord(marker(OLD))], onRead: advanceBase });
+  assert.deepEqual(await oldHead.run(), [REVIEWABLE]);
+
+  const expired = fixture({ eventName: 'schedule', labels: [READY],
+    now: Date.parse('2026-11-28T01:11:00Z'), onRead: advanceBase });
+  assert.deepEqual(await expired.run(), [MAINTAINER]);
+
+  for (const [state, expected] of [['CHANGES_REQUESTED', AUTHOR], ['COMMENTED', MAINTAINER]]) {
+    const feedback = fixture({ eventName: 'schedule', labels: [READY],
+      comments: [botRecord(marker(HEAD))], reviews: [review(state)],
+      merge: { mergeStateStatus: 'DIRTY' }, onRead: advanceBase });
+    assert.deepEqual(await feedback.run(), [expected]);
+  }
+});
+
 test('manual dispatch accepts only an explicit valid PR number', async () => {
   const f = fixture({ eventName: 'workflow_dispatch', payload: {
     pull_request: undefined, inputs: { pr_number: '12' } } });

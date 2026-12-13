@@ -700,11 +700,11 @@ async function sync({
     + 'Rerunning this job will not recover activity from that window because the new '
     + 'label timestamp is now the cutoff; inspect the PR manually and adjust its status label if needed.'
   );
-  const setStatus = async next => {
+  const setStatus = async (next, expectedBase = null) => {
     if (state === next) return null;
     const beforeRemove = await readPr();
     if (!unchanged(pr, beforeRemove)
-        || (state === READY && pr.base?.sha && beforeRemove.base?.sha !== pr.base.sha)) return null;
+        || (expectedBase && beforeRemove.base?.sha !== expectedBase)) return null;
     if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
     for (const name of current) await remove(name);
     // Keep the accepted-head record until the replacement is confirmed. If
@@ -786,6 +786,7 @@ async function sync({
   let boundary = handoff?.created_at || '';
   let superseded = false;
   let needsMaintainer = false;
+  let failedMergeBase = null;
   if (state === READY) {
     const records = await markerComments(TRACKER);
     const matching = records.find(comment => Number(TRACKER.exec(comment.body.trim())[2]) === handoff?.id);
@@ -812,6 +813,7 @@ async function sync({
       });
       if (passing === null) return;
       needsMaintainer = !passing;
+      if (!passing) failedMergeBase = pr.base?.sha || null;
     }
   } else if (state === PROGRESS) {
     superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
@@ -962,7 +964,12 @@ async function sync({
   const seenDismissals = next === AUTHOR && _depth < MAX_RECHECK_DEPTH
     ? new Set((await timeline()).filter(item => item.event === 'review_dismissed').map(dismissalKey))
     : null;
-  const written = next ? await setStatus(next) : null;
+  // Only a merge-conditions decision depends on the base snapshot. Expired
+  // confirmation, an old accepted head, and fresh review feedback stay valid
+  // reasons for a handoff even if another PR advances the base in the meantime.
+  const independentReview = fresh.some(review => ['COMMENTED', 'CHANGES_REQUESTED'].includes(review.state));
+  const expectedBase = next === MAINTAINER && !independentReview ? failedMergeBase : null;
+  const written = next ? await setStatus(next, expectedBase) : null;
   if (!written) return;
   if (_depth >= MAX_RECHECK_DEPTH) {
     warnManualRecovery('reached the bounded retry limit', next, written);
