@@ -36,7 +36,9 @@
 
 __BEGIN_DECLS
 
-// Schedule tasks created by BTHREAD_NOSIGNAL
+// Notify workers of BTHREAD_NOSIGNAL tasks queued by this pthread across
+// all tags. Call on the submitting pthread before blocking or exiting.
+// A bthread may resume on another worker, so flush before it can suspend.
 extern void bthread_flush();
 
 // Mark the calling bthread as "about to quit". When the bthread is scheduled,

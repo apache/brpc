@@ -23,6 +23,7 @@
 #define BTHREAD_TASK_GROUP_H
 
 #include "butil/time.h"
+#include "butil/containers/stack_container.h"
 #include "butil/synchronization/seqlock.h"
 #include "bthread/task_control.h"
 #include "bthread/task_meta.h"
@@ -37,6 +38,21 @@ namespace bthread {
 class TaskGroup;
 // Resolve the current worker again after any operation that may suspend.
 TaskGroup*& tls_task_group();
+
+// Each submitting pthread records its own pending remote notifications.
+// The target queues themselves may have many producers.
+class RemoteTaskBatch {
+public:
+    TaskGroup* find(bthread_tag_t tag) const;
+    void add(TaskGroup* target);
+    void flush();
+
+private:
+    // Most batches touch only one or two remote tags.
+    butil::StackVector<TaskGroup*, 2> _targets;
+};
+
+RemoteTaskBatch& tls_remote_task_batch();
 
 // For exiting a bthread.
 class ExitException : public std::exception {
@@ -71,8 +87,8 @@ public:
 
     // Create task `fn(arg)' with attributes `attr' in this TaskGroup, put the
     // identifier into `tid'. Schedule the new thread to run.
-    //   Called from worker: start_background<false>
-    //   Called from non-worker: start_background<true>
+    //   Called from a worker of this tag: start_background<false>
+    //   Called from another tag or a non-worker: start_background<true>
     // Return 0 on success, errno otherwise.
     template <bool REMOTE>
     int start_background(bthread_t* __restrict tid,
@@ -161,7 +177,7 @@ public:
     // Flush tasks pushed to rq but signalled.
     void flush_nosignal_tasks();
 
-    // Push a bthread into the runqueue from another non-worker thread.
+    // Push a bthread into this group's remote runqueue.
     void ready_to_run_remote(TaskMeta* meta, bool nosignal = false);
     void flush_nosignal_tasks_remote_locked(butil::Mutex& locked_mutex);
     void flush_nosignal_tasks_remote();
@@ -363,7 +379,7 @@ friend class TaskControl;
     bthread_t _main_tid{INVALID_BTHREAD};
     WorkStealingQueue<bthread_t> _rq;
     RemoteTaskQueue _remote_rq;
-    int _remote_num_nosignal{0};
+    int _remote_num_nosignal{0};  // Protected by _remote_rq._mutex.
     int _remote_nsignaled{0};
 
     int _sched_recursive_guard{0};
