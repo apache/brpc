@@ -45,7 +45,7 @@ const active = pr => pr.state === 'open' && !pr.draft;
 const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
   && a.draft === b.draft && statusOf(a).join() === statusOf(b).join();
 const SCHEDULE_BATCH_LIMIT = 10;
-const SCHEDULE_CLOSED_LIMIT = 5;
+const SCHEDULE_CLEANUP_LIMIT = 5;
 const SCHEDULE_INTERVAL_MS = 4 * 3600 * 1000;
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
@@ -328,14 +328,14 @@ async function resolveWorkflowRunPrs({ github, context }) {
 async function collect({ github, context, now = Date.now() }) {
   const event = context.payload;
   // Low-frequency scheduled sweeps only check open ready-to-merge PRs (for
-  // base-branch conflicts or expired confirmation grace) and stale closed PRs
+  // base-branch conflicts or expired confirmation grace) and inactive PRs
   // carrying workflow labels, hard-capped to avoid scanning the full backlog.
   if (context.eventName === 'schedule') {
     const { owner, repo } = context.repo;
     const closedData = await github.graphql(`
       query($owner:String!, $repo:String!, $all:[String!]) {
         repository(owner:$owner, name:$repo) {
-          pullRequests(states:[CLOSED, MERGED], labels:$all, first:${SCHEDULE_CLOSED_LIMIT},
+          pullRequests(states:[CLOSED, MERGED], labels:$all, first:${SCHEDULE_CLEANUP_LIMIT},
             orderBy:{field:UPDATED_AT, direction:DESC}) {
             nodes { number }
           }
@@ -343,6 +343,29 @@ async function collect({ github, context, now = Date.now() }) {
       }`, { owner, repo, all: STATUS });
     const closed = (closedData?.repository?.pullRequests?.nodes || [])
       .map(pr => pr.number).sort((a, b) => a - b);
+    // Conflicted PRs may not emit a pull_request workflow when made draft.
+    // Query only enrolled PRs, and share the existing cleanup quota with closed
+    // PRs. Rotate the combined list so neither kind always consumes the quota.
+    const drafts = [];
+    let draftCursor = null;
+    do {
+      const { repository: { pullRequests: page } } = await github.graphql(`
+        query($owner:String!, $repo:String!, $all:[String!], $cursor:String) {
+          repository(owner:$owner,name:$repo) {
+            pullRequests(states:OPEN, labels:$all, first:100, after:$cursor) {
+              nodes { number isDraft }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { owner, repo, all: STATUS, cursor: draftCursor });
+      drafts.push(...page.nodes.filter(pr => pr.isDraft).map(pr => pr.number));
+      draftCursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+    } while (draftCursor);
+    const cleanupCandidates = [...new Set([...closed, ...drafts])].sort((a, b) => a - b);
+    const cleanupStart = cleanupCandidates.length
+      ? (Math.floor(now / SCHEDULE_INTERVAL_MS) * SCHEDULE_CLEANUP_LIMIT) % cleanupCandidates.length : 0;
+    const cleanup = [...cleanupCandidates.slice(cleanupStart), ...cleanupCandidates.slice(0, cleanupStart)]
+      .slice(0, SCHEDULE_CLEANUP_LIMIT);
     const ready = [];
     let cursor = null;
     do {
@@ -351,26 +374,26 @@ async function collect({ github, context, now = Date.now() }) {
           repository(owner:$owner, name:$repo) {
             pullRequests(states:OPEN, labels:$ready, first:100, after:$cursor,
               orderBy:{field:UPDATED_AT, direction:DESC}) {
-              nodes { number }
+              nodes { number isDraft }
               pageInfo { hasNextPage endCursor }
             }
           }
         }`, { owner, repo, ready: [READY], cursor });
       const page = data?.repository?.pullRequests;
-      ready.push(...(page?.nodes || []).map(pr => pr.number));
+      ready.push(...(page?.nodes || []).filter(pr => !pr.isDraft).map(pr => pr.number));
       cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
     } while (cursor);
     const uniqueReady = [...new Set(ready)].sort((a, b) => a - b);
-    const openBudget = Math.max(0, SCHEDULE_BATCH_LIMIT - closed.length);
+    const openBudget = Math.max(0, SCHEDULE_BATCH_LIMIT - cleanup.length);
     let readyBatch = uniqueReady;
     if (uniqueReady.length > openBudget) {
       // Cleanup volume changes the batch size, never the rotation stride.
       // The stride cannot exceed the minimum guaranteed ready capacity.
-      const stride = SCHEDULE_BATCH_LIMIT - SCHEDULE_CLOSED_LIMIT;
+      const stride = SCHEDULE_BATCH_LIMIT - SCHEDULE_CLEANUP_LIMIT;
       const start = (Math.floor(now / SCHEDULE_INTERVAL_MS) * stride) % uniqueReady.length;
       readyBatch = [...uniqueReady.slice(start), ...uniqueReady.slice(0, start)].slice(0, openBudget);
     }
-    return [...new Set([...closed, ...readyBatch])];
+    return [...new Set([...cleanup, ...readyBatch])];
   }
   if (context.eventName === 'issue_comment') {
     return event.issue.pull_request ? [event.issue.number] : [];

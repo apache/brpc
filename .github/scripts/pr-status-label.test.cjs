@@ -190,12 +190,21 @@ function fixture(options = {}) {
           .slice(0, 5).map(pr => ({ number: pr.number }));
         return { repository: { pullRequests: { nodes: closed } } };
       }
+      if (query.includes('states:OPEN, labels:$all')) {
+        const enrolled = (options.openPrs || []).filter(pr => pr.state !== 'closed'
+          && pr.labels?.some(label => variables.all.includes(label.name)));
+        const start = Number(variables.cursor || 0);
+        return { repository: { pullRequests: {
+          nodes: enrolled.slice(start, start + 100).map(pr => ({ number: pr.number, isDraft: !!pr.draft })),
+          pageInfo: { hasNextPage: enrolled.length > start + 100, endCursor: String(start + 100) },
+        } } };
+      }
       if (query.includes('states:OPEN, labels:$ready')) {
         const ready = (options.openPrs || []).filter(pr => pr.state !== 'closed'
           && pr.labels?.some(label => variables.ready.includes(label.name)));
         const start = Number(variables.cursor || 0);
         return { repository: { pullRequests: {
-          nodes: ready.slice(start, start + 100).map(pr => ({ number: pr.number })),
+          nodes: ready.slice(start, start + 100).map(pr => ({ number: pr.number, isDraft: !!pr.draft })),
           pageInfo: { hasNextPage: ready.length > start + 100, endCursor: String(start + 100) },
         } } };
       }
@@ -603,6 +612,31 @@ test('ready rotation covers every PR when cleanup volume changes or fills its qu
       for (const number of batch) if (number <= count) visited.add(number);
     }
     assert.equal(visited.size, count);
+  }
+});
+
+test('drafts and closed PRs share the cleanup quota without starving ready PRs', async () => {
+  const f = fixture({ eventName: 'schedule',
+    openPrs: [
+      ...Array.from({ length: 100 }, (_, i) => ({ number: 300 + i, labels: [{ name: AUTHOR }] })),
+      ...[REVIEWABLE, PROGRESS, AUTHOR, MAINTAINER, READY, BLOCKED].map((name, i) => ({
+        number: 200 + i, draft: true, labels: [{ name }],
+      })),
+      ...Array.from({ length: 15 }, (_, i) => ({ number: i + 1, labels: [{ name: READY }] })),
+    ],
+    closedPrs: Array.from({ length: 5 }, (_, i) => ({ number: 500 + i, labels: [{ name: AUTHOR }] })),
+  });
+  const visited = new Set();
+  for (let slot = 0; slot < 3; slot++) {
+    const batch = await collect({ ...f, now: slot * 4 * 3600 * 1000 });
+    assert.equal(batch.length, 10);
+    assert.equal(batch.filter(n => n >= 200).length, 5);
+    assert.ok(!batch.some(n => n >= 300 && n < 400));
+    for (const number of batch) visited.add(number);
+  }
+  for (const number of [...Array.from({ length: 15 }, (_, i) => i + 1),
+    ...Array.from({ length: 6 }, (_, i) => 200 + i), ...Array.from({ length: 5 }, (_, i) => 500 + i)]) {
+    assert.ok(visited.has(number));
   }
 });
 

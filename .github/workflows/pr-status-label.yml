@@ -32,7 +32,7 @@ on:
       - PR workflow checks
     types: [completed]
   # Low-frequency targeted sweep (6 runs/day) only checks ready-to-merge PRs
-  # and stale closed PRs carrying status labels, capped at 10 PRs per run.
+  # and draft/closed PRs carrying status labels, capped at 10 PRs per run.
   schedule:
     - cron: '17 */4 * * *'
   workflow_dispatch:

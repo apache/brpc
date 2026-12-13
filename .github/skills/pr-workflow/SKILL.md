@@ -217,13 +217,16 @@ human judgment about which head is being reviewed; the Action does not guess.
 - Full-backlog historical scans are disabled. A low-frequency scheduled sweep
   runs every four hours (6 runs/day) and only selects open `status/ready-to-merge`
   PRs (to catch base-branch conflicts or expired confirmation grace windows) and
-  closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
+  draft/closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
   run (and 0 sync jobs when none match). Manual dispatch requires a specific PR
   number, and the trusted script rejects untargeted dispatches and skips legacy
   queued non-ready scheduled jobs. Other workflow states rely on event-driven
   reconciliation or an explicit dispatch for that PR.
   Ready rotation advances by its minimum guaranteed capacity, independently of
   cleanup volume, so varying cleanup counts cannot repeatedly skip a group.
+  Draft and closed PRs rotate through a shared cleanup quota of at most 5,
+  leaving at least 5 places for ready PRs. Draft discovery queries only PRs
+  carrying workflow labels; other active enrolled PRs are not selected.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
@@ -241,7 +244,7 @@ admitted regardless of payload status labels, so replies that race an automatic
 awaiting-author handoff are not suppressed. The trusted script still re-reads
 current API facts before deciding or writing a state.
 
-Event-driven handoffs and the 4-hour targeted ready/closed sweep share runner
+Event-driven handoffs and the 4-hour targeted ready/inactive sweep share runner
 capacity with build CI, capping scheduled work to at most 6 runs and 66 jobs per
 day (and typically only a few jobs). Before expanding periodic coverage to other
 states, measure actual job runtime and queue delay.
