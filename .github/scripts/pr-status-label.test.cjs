@@ -573,19 +573,37 @@ test('scheduled sweep collects only ready-to-merge and stale closed PRs with a b
   assert.equal(slot1.length, 10);
   assert.deepEqual(slot0.slice(0, 2), [201, 202]);
   assert.deepEqual(slot0.slice(2), [1, 2, 3, 4, 5, 6, 7, 8]);
-  assert.deepEqual(slot1.slice(2), [9, 10, 11, 12, 1, 2, 3, 4]);
+  assert.deepEqual(slot1.slice(2), [6, 7, 8, 9, 10, 11, 12, 1]);
 
   // Paginates beyond 100 READY PRs before rotating so older READY PRs are never starved.
   const large = fixture({ eventName: 'schedule',
     openPrs: Array.from({ length: 101 }, (_, i) => readyPr(i + 1)) });
   const visited = new Set();
-  for (let slot = 0; slot < 11; slot++) {
+  for (let slot = 0; slot < 21; slot++) {
     const batch = await collect({ ...large, now: slot * 4 * 3600 * 1000 });
     assert.equal(batch.length, 10);
     for (const num of batch) visited.add(num);
   }
   assert.equal(visited.size, 101);
   assert.ok(visited.has(101));
+});
+
+test('ready rotation covers every PR when cleanup volume changes or fills its quota', async () => {
+  for (const [count, closedPattern] of [[15, [5, 0, 5]], [20, [5]]]) {
+    const visited = new Set();
+    for (let slot = 0; slot < Math.ceil(count / 5); slot++) {
+      const f = fixture({ eventName: 'schedule',
+        openPrs: Array.from({ length: count }, (_, i) => ({ number: i + 1, labels: [{ name: READY }] })),
+        closedPrs: Array.from({ length: closedPattern[slot % closedPattern.length] }, (_, i) => ({
+          number: 201 + i, labels: [{ name: AUTHOR }],
+        })),
+      });
+      const batch = await collect({ ...f, now: slot * 4 * 3600 * 1000 });
+      assert.ok(batch.length <= 10);
+      for (const number of batch) if (number <= count) visited.add(number);
+    }
+    assert.equal(visited.size, count);
+  }
 });
 
 test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, skips legacy non-ready PRs, and keeps post-write recheck', async () => {

@@ -364,7 +364,10 @@ async function collect({ github, context, now = Date.now() }) {
     const openBudget = Math.max(0, SCHEDULE_BATCH_LIMIT - closed.length);
     let readyBatch = uniqueReady;
     if (uniqueReady.length > openBudget) {
-      const start = (Math.floor(now / SCHEDULE_INTERVAL_MS) * openBudget) % uniqueReady.length;
+      // Cleanup volume changes the batch size, never the rotation stride.
+      // The stride cannot exceed the minimum guaranteed ready capacity.
+      const stride = SCHEDULE_BATCH_LIMIT - SCHEDULE_CLOSED_LIMIT;
+      const start = (Math.floor(now / SCHEDULE_INTERVAL_MS) * stride) % uniqueReady.length;
       readyBatch = [...uniqueReady.slice(start), ...uniqueReady.slice(0, start)].slice(0, openBudget);
     }
     return [...new Set([...closed, ...readyBatch])];

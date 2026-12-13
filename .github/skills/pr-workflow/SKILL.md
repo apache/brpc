@@ -222,6 +222,8 @@ human judgment about which head is being reviewed; the Action does not guess.
   number, and the trusted script rejects untargeted dispatches and skips legacy
   queued non-ready scheduled jobs. Other workflow states rely on event-driven
   reconciliation or an explicit dispatch for that PR.
+  Ready rotation advances by its minimum guaranteed capacity, independently of
+  cleanup volume, so varying cleanup counts cannot repeatedly skip a group.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
