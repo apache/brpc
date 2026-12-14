@@ -259,6 +259,22 @@ capacity with build CI, capping scheduled work to at most 6 runs and 66 jobs per
 day (and typically only a few jobs). Before expanding periodic coverage to other
 states, measure actual job runtime and queue delay.
 
+### Recover a missed handoff
+
+Run **PR status label** on the default branch with the affected `pr_number`.
+Check the resulting label against the actual review task and adjust it manually
+if needed. Two cases can wait indefinitely without fresh activity.
+
+- A conflicting push can prevent the activity signal from running. The sweep
+  skips active review-in-progress tasks. If the reviewer has stopped or only
+  reviewed the previous revision, request a fresh review. A targeted run can
+  requeue a recorded old head. If the reviewer is still working on the new
+  revision, keep the task in progress.
+- If removing the old label succeeds and adding its replacement fails, the
+  next scheduled collection cannot discover the unlabeled PR. Rerunning all
+  jobs also repeats collection. Rerun just the failed sync job with its
+  original PR number or use the targeted dispatch above.
+
 After an automatic label write, the receiver checks the resulting head and status
 labels. If a concurrent manual handoff added another state, it removes only its
 own proposed label and retains the manual state. Label APIs still provide no

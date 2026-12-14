@@ -722,7 +722,7 @@ async function sync({
     }
     for (const name of current) await remove(name);
     // Keep the accepted-head record until the replacement is confirmed. If
-    // addLabels fails without writing, a later scan still needs that evidence
+    // addLabels fails without writing, a targeted retry still needs that evidence
     // to distinguish a superseded review from outstanding author feedback.
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
@@ -740,6 +740,11 @@ async function sync({
       const landed = await readPr();
       if (addError && !statusOf(landed).includes(next)) {
         confirmedUnwritten = true;
+        if (state && active(landed) && !statusOf(landed).length) {
+          (core.warning || core.info)(`PR #${number} lost its status label during handoff. `
+            + `Run PR status label with pr_number=${number} to retry. `
+            + 'Scheduled collection skips unlabeled PRs.');
+        }
         throw addError;
       }
       if (!active(landed)) {

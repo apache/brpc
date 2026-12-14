@@ -695,22 +695,31 @@ test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, ski
       if (count === 2) pr.base.sha = 'c'.repeat(40);
     } });
   assert.deepEqual(await nonReadyBaseMove.run(), [MAINTAINER]);
+});
 
-  // If a scheduled sweep removes READY and addLabels fails (leaving PR unlabeled),
-  // rerunning the failed scheduled sync job must repair the PR instead of skipping it.
+test('targeted dispatch recovers a failed swap missed by fresh scheduled collection', async () => {
   const failedScheduledSwap = fixture({ eventName: 'schedule',
+    openPrs: [{ number: 1, labels: [{ name: READY }] }],
     labels: [READY], comments: [botRecord(marker(HEAD))],
     reviews: [review('APPROVED')],
     merge: { mergeStateStatus: 'DIRTY' },
     failBeforeAdd: Object.assign(new Error('Bad gateway'), { status: 502 }) });
+  assert.deepEqual(await collect(failedScheduledSwap), [1]);
   await assert.rejects(failedScheduledSwap.run(), /Bad gateway/);
   assert.deepEqual(failedScheduledSwap.pr.labels, []);
 
-  const rerunAfterFailure = fixture({ eventName: 'schedule',
+  const retry = {
     labels: [], comments: failedScheduledSwap.comments,
     timeline: failedScheduledSwap.timeline, reviews: failedScheduledSwap.reviews,
-    merge: { mergeStateStatus: 'DIRTY' } });
-  assert.deepEqual(await rerunAfterFailure.run(), [MAINTAINER]);
+    merge: { mergeStateStatus: 'DIRTY' },
+  };
+  const sweep = fixture({ ...retry, eventName: 'schedule', openPrs: [failedScheduledSwap.pr] });
+  assert.deepEqual(await collect(sweep), []);
+  const manual = fixture({ ...structuredClone(retry), eventName: 'workflow_dispatch' });
+  assert.deepEqual(await collect(manual), [1]);
+  assert.deepEqual(await manual.run(), [MAINTAINER]);
+  // Rerunning just the failed job can reuse the original matrix entry.
+  assert.deepEqual(await sweep.run(), [MAINTAINER]);
 });
 
 test('legacy scheduled jobs do not enroll unrelated unlabeled PRs', async () => {
