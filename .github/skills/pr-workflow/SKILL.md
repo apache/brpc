@@ -214,11 +214,12 @@ human judgment about which head is being reviewed; the Action does not guess.
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
-  A decision based on merge requirements also validates the base snapshot before
-  writing. An old accepted head, expired confirmation or independent review
-  feedback is not made valid by a base update, so those handoffs do not depend on
-  the base staying unchanged. A base change during the merge query discards only
-  that merge verdict; independent reviews on the same head are still classified.
+  Before revoking readiness solely because of merge requirements, the receiver
+  rechecks the target branch name and live tip read with the merge verdict.
+  The PR's stored base SHA may lag the branch. A changed tip defers that
+  verdict until a later check. A retargeted PR also invalidates the merge
+  verdict. Independent reviews on the same head, expired confirmations and
+  previously accepted heads remain actionable even when the base changes.
   A changed head aborts the reconciliation. Head, labels and label-event IDs
   remain guarded.
 - Full-backlog historical scans are disabled. A low-frequency scheduled sweep

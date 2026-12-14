@@ -210,7 +210,7 @@ function fixture(options = {}) {
       }
       if (!query.includes('object(oid:')) {
         return { repository: { pullRequest: {
-          headRefOid: HEAD, baseRefOid: pr.base?.sha || '0'.repeat(40),
+          headRefOid: HEAD, baseRef: { name: pr.base.ref, target: { oid: options.baseTip?.() || pr.base.sha } },
           reviewDecision: null, mergeStateStatus: 'CLEAN', ...options.merge,
         } } };
       }
@@ -674,21 +674,18 @@ test('scheduled sweep revokes dirty or expired readiness, cleans closed PRs, ski
     } });
   assert.deepEqual(await racingRequest.run(), [AUTHOR]);
 
-  // If the base branch advances between mergeability check and label write, abort stale DIRTY removal.
+  // Both PR snapshots retain the old SHA as the target branch advances.
+  let tip = 'b'.repeat(40);
   const baseMovedBeforeWrite = fixture({ eventName: 'schedule',
     labels: [READY], comments: [botRecord(marker(HEAD))], merge: { mergeStateStatus: 'DIRTY' },
-    onRead(pr, count) {
-      if (count === 2) pr.base.sha = 'c'.repeat(40);
-    } });
+    baseTip: () => tip, onRead(pr, count) { if (count === 2) tip = 'c'.repeat(40); } });
   assert.deepEqual(await baseMovedBeforeWrite.run(), [READY]);
   assert.equal(baseMovedBeforeWrite.writes.length, 0);
 
-  // If GraphQL reports a newer baseRefOid than the PR snapshot, abort without writing.
-  const baseMovedDuringCheck = fixture({ eventName: 'schedule',
-    labels: [READY], comments: [botRecord(marker(HEAD))],
-    merge: { baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' } });
-  assert.deepEqual(await baseMovedDuringCheck.run(), [READY]);
-  assert.equal(baseMovedDuringCheck.writes.length, 0);
+  // A stable live tip is sufficient even if the PR baseline is old.
+  const stable = fixture({ eventName: 'schedule', labels: [READY],
+    comments: [botRecord(marker(HEAD))], baseTip: () => tip, merge: { mergeStateStatus: 'DIRTY' } });
+  assert.deepEqual(await stable.run(), [MAINTAINER]);
 
   // Concurrent base-branch updates must not abort unrelated non-READY transitions.
   const nonReadyBaseMove = fixture({ eventName: 'issue_comment', labels: [AUTHOR],
@@ -737,13 +734,13 @@ test('base changes during merge checks do not hide fresh reviews on the same hea
   for (const [state, expected] of [['COMMENTED', MAINTAINER], ['CHANGES_REQUESTED', AUTHOR], ['APPROVED', READY]]) {
     const f = fixture({ eventName: 'schedule', labels: [READY],
       comments: [botRecord(marker(HEAD))], reviews: [review(state)],
-      merge: { baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' },
-      onRead(pr, count) { if (count === 2) pr.base.sha = 'd'.repeat(40); } });
+      merge: { baseRef: { name: 'release', target: { oid: 'd'.repeat(40) } }, mergeStateStatus: 'DIRTY' },
+      onRead(pr, count) { if (count === 2) pr.base.ref = 'release'; } });
     assert.deepEqual(await f.run(), [expected]);
   }
   const changedHead = fixture({ eventName: 'schedule', labels: [READY],
     comments: [botRecord(marker(HEAD))], reviews: [review('CHANGES_REQUESTED')],
-    merge: { headRefOid: OLD, baseRefOid: 'd'.repeat(40), mergeStateStatus: 'DIRTY' } });
+    merge: { headRefOid: OLD, baseRef: { name: 'release', target: { oid: 'd'.repeat(40) } }, mergeStateStatus: 'DIRTY' } });
   assert.deepEqual(await changedHead.run(), [READY]);
   assert.equal(changedHead.writes.length, 0);
 });

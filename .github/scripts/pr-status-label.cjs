@@ -486,16 +486,18 @@ async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBra
 
 // Read conditions without writing labels: review classification and merge
 // constraints must produce one decision, with unanswered feedback first.
-async function checkMergeReadiness({ github, owner, repo, number, headSha, baseSha }) {
+async function checkMergeReadiness({ github, owner, repo, number, headSha, baseName }) {
   const { repository: { pullRequest: merge } } = await github.graphql(`
     query($owner:String!, $repo:String!, $number:Int!) {
       repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-        headRefOid baseRefOid reviewDecision mergeStateStatus
+        headRefOid baseRef { name target { oid } } reviewDecision mergeStateStatus
         potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
       } }
     }`, { owner, repo, number });
   if (merge.headRefOid !== headSha) return { status: 'head-changed' };
-  if (baseSha && merge.baseRefOid && merge.baseRefOid !== baseSha) {
+  // PR base SHAs can lag the branch even when REST and GraphQL agree.
+  const baseTip = merge.baseRef?.target?.oid;
+  if (!baseTip || merge.baseRef.name !== baseName) {
     return { status: 'base-changed' };
   }
   // GitHub evaluates test-merge checks when that commit has any statuses;
@@ -517,7 +519,7 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha, baseS
           } }
         } } }
       }`, { owner, repo, number, sha: checkSha, cursor });
-    if (!data.repository.object) return { status: 'checked', passing: false };
+    if (!data.repository.object) return { status: 'checked', baseTip, passing: false };
     const checks = data.repository.object.statusCheckRollup?.contexts;
     notPassing ||= checks?.nodes.some(check => check.isRequired &&
       (check.status ? check.status !== 'COMPLETED'
@@ -527,7 +529,7 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha, baseS
   } while (cursor);
   // GitHub only reports BEHIND when branch protection or a ruleset requires an
   // up-to-date branch; non-strict out-of-date PRs report CLEAN or UNSTABLE.
-  return { status: 'checked', passing: !(notPassing
+  return { status: 'checked', baseTip, passing: !(notPassing
     || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
     || ['BEHIND', 'BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus)) };
 }
@@ -706,9 +708,18 @@ async function sync({
   const setStatus = async (next, expectedBase = null) => {
     if (state === next) return null;
     const beforeRemove = await readPr();
-    if (!unchanged(pr, beforeRemove)
-        || (expectedBase && beforeRemove.base?.sha !== expectedBase)) return null;
+    if (!unchanged(pr, beforeRemove)) return null;
     if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
+    if (expectedBase) {
+      const { repository: { pullRequest: latest } } = await github.graphql(`
+        query($owner:String!, $repo:String!, $number:Int!) {
+          repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+            headRefOid baseRef { name target { oid } }
+          } }
+        }`, { owner, repo, number });
+      if (latest?.headRefOid !== pr.head.sha || latest.baseRef?.name !== pr.base.ref
+          || latest.baseRef?.target?.oid !== expectedBase) return null;
+    }
     for (const name of current) await remove(name);
     // Keep the accepted-head record until the replacement is confirmed. If
     // addLabels fails without writing, a later scan still needs that evidence
@@ -812,13 +823,13 @@ async function sync({
     needsMaintainer = !authorized || (!matching && !pending);
     if (!superseded && !needsMaintainer) {
       const readiness = await checkMergeReadiness({
-        github, owner, repo, number, headSha: pr.head.sha, baseSha: pr.base?.sha,
+        github, owner, repo, number, headSha: pr.head.sha, baseName: pr.base.ref,
       });
       if (readiness.status === 'head-changed') return;
       // A base-only change invalidates the merge verdict, not independent
       // feedback on this same head. Continue reading reviews in that case.
       needsMaintainer = readiness.status === 'checked' && !readiness.passing;
-      if (needsMaintainer) failedMergeBase = pr.base?.sha || null;
+      if (needsMaintainer) failedMergeBase = readiness.baseTip;
     }
   } else if (state === PROGRESS) {
     superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
