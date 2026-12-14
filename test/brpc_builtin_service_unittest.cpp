@@ -77,6 +77,8 @@ DECLARE_bool(enable_rpcz);
 DECLARE_bool(show_hostname_instead_of_ip);
 DECLARE_bool(rpcz_hex_log_id);
 DECLARE_int32(idle_timeout_second);
+// Defined in builtin/pprof_service.cpp
+int MakeProfName(ProfilingType type, char* buf, size_t buf_len);
 } // namespace rpc
 
 #ifdef BRPC_BTHREAD_TRACER
@@ -1246,3 +1248,33 @@ TEST_F(BuiltinServiceTest, memory) {
     CheckContent(cntl, "tcmalloc.pageheap_unmapped_bytes");
 }
 #endif // BRPC_ENABLE_CPU_PROFILER || BAIDU_RPC_ENABLE_CPU_PROFILER
+
+TEST_F(BuiltinServiceTest, prof_name_bounded_by_buffer) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_rpc_profiling_dir = "./rpc_data/profiling";
+
+    // MakeProfName() lays out "<dir>/pprof_<checksum>/<timestamp>.<type>".
+    // The checksum alone is 32 bytes, so the prefix cannot fit in the 32 bytes
+    // offered here and snprintf() truncates it. The bytes after the buffer are
+    // filled with a marker so a write past its end is visible.
+    const size_t buf_len = 32;
+    const char marker = 0x5a;
+    char storage[buf_len + 256];
+    for (size_t i = 0; i < sizeof(storage); ++i) {
+        storage[i] = marker;
+    }
+    EXPECT_EQ(-1, brpc::MakeProfName(brpc::PROFILING_CPU, storage, buf_len));
+    for (size_t i = buf_len; i < sizeof(storage); ++i) {
+        ASSERT_EQ(marker, storage[i])
+            << "MakeProfName wrote at offset " << i << " of a "
+            << buf_len << "-byte buffer";
+    }
+
+    // A buffer that fits still gets the full name.
+    char prof_name[256];
+    ASSERT_EQ(0, brpc::MakeProfName(brpc::PROFILING_CPU, prof_name,
+                                    sizeof(prof_name)));
+    const std::string name(prof_name);
+    ASSERT_NE(std::string::npos, name.find("/pprof_"));
+    ASSERT_NE(std::string::npos, name.find(".cpu"));
+}
