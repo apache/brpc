@@ -1422,6 +1422,17 @@ TEST_F(UrmaConnectionTest, multiconnection_rpc_preserves_v2_v3_and_credit_progre
 
 TEST_F(UrmaConnectionTest, binding_flushes_credit_for_early_rx_without_another_cqe) {
     ASSERT_EQ(0, b->ImportPeer(ad));
+    std::ostringstream oss;
+    b->DebugInfo(oss);
+    const std::string info = oss.str();
+    const std::string key = "window_capacity=";
+    const size_t pos = info.find(key);
+    ASSERT_NE(std::string::npos, pos) << info;
+    const size_t window_capacity = static_cast<size_t>(
+        std::strtoul(info.c_str() + pos + key.size(), nullptr, 10));
+    ASSERT_GT(window_capacity, 0u);
+    const size_t target_bytes = window_capacity * 64;
+
     butil::IOBuf payload;
     {
         butil::IOBufAsZeroCopyOutputStream stream(&payload);
@@ -1435,15 +1446,19 @@ TEST_F(UrmaConnectionTest, binding_flushes_credit_for_early_rx_without_another_c
     const butil::IOBuf seed = payload;
     butil::IOBuf* data[] = {&payload};
     size_t accepted = 0;
-    for (int i = 0; i < 1000; ++i) {
+    int eagain_retries = 0;
+    while (accepted < target_bytes && eagain_retries < 1000) {
         if (payload.empty()) payload = seed;
         const ssize_t n = b->CutFromIOBufList(data, 1);
-        if (n > 0) accepted += n;
-        else if (errno != EAGAIN) FAIL() << errno;
-        if (accepted == 125 * 64) break;
+        if (n > 0) {
+            accepted += static_cast<size_t>(n);
+            continue;
+        }
+        ASSERT_EQ(EAGAIN, errno);
+        ++eagain_retries;
         usleep(1000);
     }
-    ASSERT_EQ(125u * 64, accepted);
+    ASSERT_EQ(target_bytes, accepted);
     for (int i = 0; i < 1000; ++i) {
         { std::lock_guard<std::mutex> lock(connection_test_mutex);
           if (connection_received[a_id].size() == accepted) break; }
@@ -1466,15 +1481,16 @@ TEST_F(UrmaConnectionTest, failed_hardware_delete_is_retained_until_shutdown_ret
     auto fail_delete_status = reinterpret_cast<FailDeleteStatus>(dlsym(
         RTLD_DEFAULT, "brpc_urma_mock_fail_jetty_delete_status"));
     ASSERT_NE(nullptr, fail_delete_status);
-    // Stop polling first so the poller thread cannot transiently retain a
-    // shared_ptr to a or b across fail_delete() injection.
-    provider->ReleasePollingMode(0);
+    // Enter the stopping state while still holding both handles so pollers are
+    // joined and subsequent Retire() calls do not start background UrmaReclaim
+    // that could consume injected EBUSY failures before explicit Shutdown().
+    EXPECT_FALSE(provider->Shutdown());
     // Cover both retryable busy codes (EBUSY and URMA_EAGAIN): the handle
     // remains valid and Shutdown() retries until deletion succeeds.
     fail_delete_status(1, static_cast<int>(URMA_EAGAIN));
-    b->Close(); b.reset();
+    b.reset();
     fail_delete_status(2, EBUSY);
-    a->Close(); a.reset();  // First EBUSY failure while retiring a.
+    a.reset();  // First EBUSY failure while retiring a.
     EXPECT_FALSE(provider->Shutdown());  // b succeeds; a hits second EBUSY.
     EXPECT_TRUE(provider->Shutdown());   // a succeeds on retry.
 }
@@ -1547,10 +1563,11 @@ TEST_F(UrmaConnectionTest, consumed_jfc_delete_failure_is_not_retried_and_retain
             (void)c->CutFromIOBufList(staged_data, 1);
         });
         for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
-        ASSERT_TRUE(copy_entered());
+        const bool entered = copy_entered();
         conn->Close();
         pause_copy(false);
         sender.join();
+        ASSERT_TRUE(entered);
         EXPECT_EQ(0, staged_released.load());
 
         reset_stats();
@@ -1699,18 +1716,20 @@ TEST_F(UrmaConnectionTest, shutdown_does_not_join_poller_while_holding_creation_
     butil::atomic<bool> entered{false}, proceed{false}, stopped{false};
     int create_result = 0, create_error = 0;
     ASSERT_EQ(0, provider->InitializePollingMode(0, [&] {
-        entered.store(true);
-        while (!proceed.load()) usleep(1000);
+        if (entered.exchange(true, butil::memory_order_acq_rel)) {
+            return;
+        }
+        while (!proceed.load(butil::memory_order_acquire)) usleep(1000);
         urma::UrmaConnectionOptions options;
         options.socket_id = 102;
         urma::UrmaConnectionHandle connection;
         create_result = provider->CreateConnection(options, &connection);
         create_error = errno;
     }, nullptr, nullptr));
-    while (!entered.load()) usleep(1000);
+    while (!entered.load(butil::memory_order_acquire)) usleep(1000);
     std::thread shutdown([&] { provider->Shutdown(); stopped.store(true); });
     while (a->IsWritable()) usleep(1000);  // Shutdown has published stopping.
-    proceed.store(true);
+    proceed.store(true, butil::memory_order_release);
     shutdown.join();
     EXPECT_TRUE(stopped.load());
     EXPECT_EQ(-1, create_result);
@@ -1907,7 +1926,12 @@ TEST_F(UrmaConnectionTest, debug_info_pins_connection_across_concurrent_reset) {
          !sync->entered.load(butil::memory_order_acquire); ++i) {
         usleep(1000);
     }
-    ASSERT_TRUE(sync->entered.load(butil::memory_order_acquire));
+    const bool debug_entered = sync->entered.load(butil::memory_order_acquire);
+    if (!debug_entered) {
+        sync->proceed.store(true, butil::memory_order_release);
+        debugger.join();
+        FAIL() << "Timed out waiting for DebugInfo() to enter pause point";
+    }
 
     endpoint->Reset();
     EXPECT_FALSE(sync->destroyed.load(butil::memory_order_acquire));
@@ -2027,7 +2051,16 @@ TEST_F(UrmaConnectionTest, concurrent_create_connection_does_not_serialize_hardw
     for (int i = 0; i < 1000 && !create_paused(); ++i) {
         usleep(1000);
     }
-    ASSERT_TRUE(create_paused());
+    const bool first_paused = create_paused();
+    if (!first_paused) {
+        pause_create(false);
+        t1.join();
+        if (c1) c1->Close();
+        c1.reset();
+        s1->SetFailed();
+        s2->SetFailed();
+        FAIL() << "Timed out waiting for first CreateConnection() to pause";
+    }
 
     // Run the second CreateConnection() asynchronously with a bounded wait so
     // even a regression that re-serializes creation unconditionally releases
@@ -2137,12 +2170,15 @@ TEST_F(UrmaConnectionTest, sustained_eagain_backpressure_throttles_socket_writer
     for (int i = 0; i < 1000 && get_hits() == 0; ++i) {
         usleep(1000);
     }
-    ASSERT_GT(get_hits(), 0);
-    usleep(30000);
+    const int initial_hits = get_hits();
+    if (initial_hits > 0) {
+        usleep(30000);
+    }
     const int hits_during_hold = get_hits();
     hold_eagain(false);
     caller.join();
 
+    EXPECT_GT(initial_hits, 0);
     EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
     EXPECT_EQ("sustained-backpressure", resp.message());
     EXPECT_EQ(payload, cntl.response_attachment().to_string());
@@ -2221,10 +2257,19 @@ TEST_F(UrmaConnectionTest, retryable_retired_resources_reclaim_at_runtime_while_
         (void)c->CutFromIOBufList(data, 1);
     });
     for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
-    ASSERT_TRUE(copy_entered());
+    const bool copy_paused = copy_entered();
     retiring->Close();
     pause_copy(false);
     sender.join();
+    if (!copy_paused) {
+        active->Close();
+        active.reset();
+        retiring.reset();
+        active_sock->SetFailed();
+        retiring_sock->SetFailed();
+        (void)standalone->Shutdown();
+        FAIL() << "Timed out waiting for staged send to enter copy pause";
+    }
     EXPECT_EQ(0, runtime_released.load(butil::memory_order_acquire));
 
     // Inject one recoverable EBUSY on jetty delete; retiring enters
@@ -2249,6 +2294,100 @@ TEST_F(UrmaConnectionTest, retryable_retired_resources_reclaim_at_runtime_while_
     active_sock->SetFailed();
     retiring_sock->SetFailed();
     EXPECT_TRUE(standalone->Shutdown());
+}
+
+TEST_F(UrmaConnectionTest, orphaned_retryable_resources_reclaim_after_provider_destroyed) {
+    using FailDeleteStatus = void (*)(int, int);
+    using ResetSuccess = void (*)();
+    using GetSuccess = int (*)();
+    using Pause = void (*)(bool);
+    using Entered = bool (*)();
+    auto fail_delete_status = reinterpret_cast<FailDeleteStatus>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_fail_jetty_delete_status"));
+    auto reset_success = reinterpret_cast<ResetSuccess>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_jetty_delete_success"));
+    auto get_success = reinterpret_cast<GetSuccess>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_jetty_delete_success"));
+    auto pause_copy = reinterpret_cast<Pause>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_pause_send_copy"));
+    auto copy_entered = reinterpret_cast<Entered>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_send_copy_entered"));
+    ASSERT_TRUE(fail_delete_status && reset_success && get_success &&
+                pause_copy && copy_entered);
+
+    std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+    ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_bytes = ConnectionReceived;
+    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+    callbacks.on_error = ConnectionError;
+    ASSERT_EQ(0, standalone->Initialize(callbacks));
+
+    SocketUniquePtr sock;
+    SocketId sid = INVALID_SOCKET_ID;
+    SocketOptions sopt;
+    ASSERT_EQ(0, Socket::Create(sopt, &sid));
+    ASSERT_EQ(0, Socket::Address(sid, &sock));
+
+    urma::UrmaConnectionHandle held;
+    urma::UrmaConnectionOptions opts;
+    opts.socket_id = sid;
+    ASSERT_EQ(0, standalone->CreateConnection(opts, &held));
+    ASSERT_EQ(0, held->ImportPeer(bd));
+
+    // Stage a tracked user-data buffer in held's _sbuf across Close().
+    char* mem = new char[64];
+    memset(mem, 'o', 64);
+    const uint64_t seg = urma::RegisterMemoryForUrma(mem, 64);
+    ASSERT_NE(0u, seg);
+    static butil::atomic<int> orphan_released{0};
+    orphan_released.store(0, butil::memory_order_release);
+    butil::IOBuf payload;
+    payload.append_user_data_with_meta(mem, 64, [](void* p) {
+        orphan_released.fetch_add(1, butil::memory_order_release);
+        urma::DeregisterMemoryForUrma(p);
+        delete[] static_cast<char*>(p);
+    }, seg);
+    butil::IOBuf* data[] = {&payload};
+    pause_copy(true);
+    std::thread sender([&, c = held] {
+        (void)c->CutFromIOBufList(data, 1);
+    });
+    for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
+    const bool copy_paused = copy_entered();
+    held->Close();
+    pause_copy(false);
+    sender.join();
+    if (!copy_paused) {
+        held.reset();
+        sock->SetFailed();
+        (void)standalone->Shutdown();
+        FAIL() << "Timed out waiting for staged send to enter copy pause";
+    }
+    EXPECT_EQ(0, orphan_released.load(butil::memory_order_acquire));
+
+    // Destroy the standalone provider FIRST while held is still alive externally.
+    // Its state enters stopping=true so provider-local UrmaReclaim will not run.
+    standalone.reset();
+
+    // Inject two consecutive temporary EBUSY failures: the first fails in
+    // Retire() and the second fails in ~UrmaExclusiveProviderState(). The
+    // orphan fallback reclaimer must take ownership and eventually delete the
+    // hardware and release the user buffer.
+    reset_success();
+    fail_delete_status(2, EBUSY);
+    held.reset();
+    EXPECT_EQ(0, get_success());
+    EXPECT_EQ(0, orphan_released.load(butil::memory_order_acquire));
+
+    for (int i = 0; i < 1000 &&
+         orphan_released.load(butil::memory_order_acquire) == 0; ++i) {
+        usleep(1000);
+    }
+    EXPECT_EQ(1, orphan_released.load(butil::memory_order_acquire));
+    EXPECT_GE(get_success(), 1);
+    sock->SetFailed();
 }
 
 TEST_F(UrmaConnectionTest, destroying_provider_from_poller_closes_active_connections_and_wakes_writers) {
@@ -2490,7 +2629,12 @@ TEST_F(UrmaConnectionTest, concurrent_import_peer_after_partial_failure_does_not
     for (int i = 0; i < 1000 && !import_paused(); ++i) {
         usleep(1000);
     }
-    ASSERT_TRUE(import_paused());
+    const bool first_import_paused = import_paused();
+    if (!first_import_paused) {
+        pause_import(false);
+        t1.join();
+        FAIL() << "Timed out waiting for first ImportPeer() to pause";
+    }
     EXPECT_EQ(1, seg_calls());
 
     // Launch a concurrent ImportPeer() that waits on _lifecycle_mutex while t1

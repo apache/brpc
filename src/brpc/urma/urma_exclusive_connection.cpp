@@ -134,6 +134,115 @@ struct BAIDU_CACHELINE_ALIGNMENT UrmaPollerGroup {
     butil::atomic<bool> running;
     butil::atomic<bool> started;
 };
+
+// Process-wide fallback reclaimer for retryable hardware records whose owning
+// provider state has already been destroyed (e.g., a standalone provider
+// destroyed before the last external connection handle is released).
+class OrphanResourceReclaimer {
+public:
+    static constexpr int64_t kReclaimIntervalUs = 10000;
+
+    static OrphanResourceReclaimer* Instance() {
+        static OrphanResourceReclaimer* instance = new OrphanResourceReclaimer();
+        return instance;
+    }
+
+    void Retire(UrmaExclusiveResources* resources) {
+        if (!resources) {
+            return;
+        }
+        if (resources->Release()) {
+            delete resources;
+            return;
+        }
+        bool need_start = false;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            if (resources->permanently_failed) {
+                _failed.push_back(resources);
+                return;
+            }
+            _pending.push_back(resources);
+            if (!_running) {
+                _running = true;
+                need_start = true;
+            }
+        }
+        if (need_start) {
+            StartLoop();
+        }
+    }
+
+    void RetainFailed(UrmaExclusiveResources* resources) {
+        if (!resources) {
+            return;
+        }
+        BAIDU_SCOPED_LOCK(_mutex);
+        _failed.push_back(resources);
+    }
+
+private:
+    static void* ReclaimLoop(void* arg) {
+        auto* self = static_cast<OrphanResourceReclaimer*>(arg);
+        while (true) {
+            if (bthread_usleep(kReclaimIntervalUs) < 0 && errno == ESTOP) {
+                break;
+            }
+            std::vector<UrmaExclusiveResources*> batch;
+            {
+                BAIDU_SCOPED_LOCK(self->_mutex);
+                if (self->_pending.empty()) {
+                    self->_running = false;
+                    return nullptr;
+                }
+                batch.swap(self->_pending);
+            }
+            std::vector<UrmaExclusiveResources*> retry_later;
+            std::vector<UrmaExclusiveResources*> permanent;
+            for (UrmaExclusiveResources* resources : batch) {
+                if (resources->Release()) {
+                    delete resources;
+                } else if (resources->permanently_failed) {
+                    permanent.push_back(resources);
+                } else {
+                    retry_later.push_back(resources);
+                }
+            }
+            BAIDU_SCOPED_LOCK(self->_mutex);
+            if (!retry_later.empty()) {
+                self->_pending.insert(self->_pending.end(),
+                                      retry_later.begin(), retry_later.end());
+            }
+            if (!permanent.empty()) {
+                self->_failed.insert(self->_failed.end(),
+                                     permanent.begin(), permanent.end());
+            }
+            if (self->_pending.empty()) {
+                self->_running = false;
+                return nullptr;
+            }
+        }
+        BAIDU_SCOPED_LOCK(self->_mutex);
+        self->_running = false;
+        return nullptr;
+    }
+
+    void StartLoop() {
+        bthread_t tid = INVALID_BTHREAD;
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        bthread_attr_set_name(&attr, "UrmaOrphanReclaim");
+        if (bthread_start_background(&tid, &attr, ReclaimLoop, this) != 0) {
+            BAIDU_SCOPED_LOCK(_mutex);
+            _running = false;
+        }
+    }
+
+    bthread::Mutex _mutex;
+    std::vector<UrmaExclusiveResources*> _pending;
+    std::vector<UrmaExclusiveResources*> _failed;
+    bool _running = false;
+};
+
 struct UrmaExclusiveProviderState
     : public std::enable_shared_from_this<UrmaExclusiveProviderState> {
     static constexpr int64_t kReclaimIntervalUs = 10000;
@@ -152,7 +261,6 @@ struct UrmaExclusiveProviderState
     UrmaConnectionCallbacks callbacks;
     butil::atomic<bool> initialized{false};
     butil::atomic<bool> stopping{false};
-    butil::atomic<bool> has_retired_resources{false};
     UrmaExclusiveResources* prepared_resources = nullptr;
     int prepared_resource_count = 0;
     std::vector<UrmaPollerGroup> poller_groups;
@@ -166,18 +274,18 @@ struct UrmaExclusiveProviderState
         while (prepared_resources) {
             UrmaExclusiveResources* resources = prepared_resources;
             prepared_resources = resources->next;
-            if (resources->Release()) {
-                delete resources;
-            }
+            resources->next = nullptr;
+            OrphanResourceReclaimer::Instance()->Retire(resources);
         }
         for (UrmaExclusiveResources* resources : retired_resources) {
-            if (resources->Release()) {
-                delete resources;
-            }
+            OrphanResourceReclaimer::Instance()->Retire(resources);
         }
-        // failed_resources are intentionally retained rather than deleted so
-        // any hardware object whose deletion failed permanently never loses its
-        // remaining pinned metadata/buffers before process exit.
+        // Keep permanently failed records reachable until process exit so any
+        // hardware object whose deletion failed permanently retains its
+        // remaining pinned metadata/buffers.
+        for (UrmaExclusiveResources* resources : failed_resources) {
+            OrphanResourceReclaimer::Instance()->RetainFailed(resources);
+        }
     }
 
     static void* ReclaimLoop(void* arg) {
@@ -266,7 +374,6 @@ struct UrmaExclusiveProviderState
         {
             BAIDU_SCOPED_LOCK(mutex);
             if (retired_resources.empty()) {
-                has_retired_resources.store(false, butil::memory_order_release);
                 active_reclaims.fetch_sub(1, butil::memory_order_release);
                 return;
             }
@@ -294,8 +401,6 @@ struct UrmaExclusiveProviderState
                 failed_resources.insert(failed_resources.end(),
                                         permanent.begin(), permanent.end());
             }
-            has_retired_resources.store(!retired_resources.empty(),
-                                        butil::memory_order_release);
         }
         active_reclaims.fetch_sub(1, butil::memory_order_release);
     }
@@ -314,7 +419,6 @@ struct UrmaExclusiveProviderState
                 failed_resources.push_back(resources);
             } else {
                 retired_resources.push_back(resources);
-                has_retired_resources.store(true, butil::memory_order_release);
                 should_schedule = !stopping.load(butil::memory_order_acquire);
             }
         }
@@ -1959,9 +2063,6 @@ int UrmaExclusiveConnectionProvider::CreateConnection(
     if (!IsValidBthreadTag(options.tag, *_state)) {
         errno = EINVAL;
         return -1;
-    }
-    if (_state->has_retired_resources.load(butil::memory_order_acquire)) {
-        _state->ReclaimRetiredResources();
     }
     // Keep handle ownership outside _state->mutex so destructor erasure cannot
     // re-enter _state->mutex on early return or swap.
