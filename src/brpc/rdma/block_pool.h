@@ -20,6 +20,12 @@
 
 #if BRPC_WITH_RDMA
 
+#include <functional>
+#include <iosfwd>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
 namespace brpc {
 namespace rdma {
 
@@ -75,12 +81,23 @@ typedef uint32_t (*RegisterCallback)(void*, size_t);
 // Return the first region's address, nullptr if failed and errno is set.
 bool InitBlockPool(RegisterCallback cb);
 
-// In scenarios where users need to manually specify memory regions (e.g., using
-// hugepages or custom memory pools), when
-// FLAGS_rdma_memory_pool_user_specified_memory is true, user is  responsibility
-// of extending memory blocks , this ensuring flexibility for advanced use
-// cases.
+typedef std::function<void(void*)> RegionDeleter;
+
+struct ExtendBlockPoolOptions {
+    // Releases `region_base` if extension fails (or in DestroyBlockPool()).
+    // A region added successfully stays live for the rest of the process.
+    // Defaults to `::free`; set empty if the caller keeps ownership.
+    // Must not throw or call back into the block pool.
+    RegionDeleter deleter = ::free;
+};
+
+// Add user memory to the block pool when --rdma_memory_pool_user_specified_memory
+// is enabled. `region_base` must be 4096-byte aligned; `region_size` is in MB.
+// bRPC takes ownership and releases `region_base` on failure via `free` (3-arg)
+// or `options.deleter` (4-arg). Returns `region_base`, or nullptr with errno set.
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type);
+void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type,
+                            const ExtendBlockPoolOptions& options);
 
 // Allocate a buf with length at least @a size (require: size>0)
 // Return the address allocated, nullptr if failed and errno is set.

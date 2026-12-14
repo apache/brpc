@@ -20,7 +20,9 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #if BRPC_WITH_RDMA
+#include <sys/mman.h>
 #include "bthread/bthread.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/time.h"
 #include "brpc/rdma/block_pool.h"
 
@@ -36,6 +38,7 @@ DECLARE_int32(rdma_memory_pool_initial_size_mb);
 DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_memory_pool_buckets);
+DECLARE_bool(rdma_memory_pool_user_specified_memory);
 extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
@@ -47,6 +50,11 @@ using namespace brpc::rdma;
 
 static uint32_t DummyCallback(void*, size_t) {
     return 1;
+}
+
+static bool g_fail_register = false;
+static uint32_t ConditionalCallback(void*, size_t) {
+    return g_fail_register ? 0 : 1;
 }
 
 TEST_F(BlockPoolTest, single_thread) {
@@ -208,6 +216,296 @@ TEST_F(BlockPoolTest, dump_info) {
     DeallocBlock(buf);
     DumpMemoryPoolInfo(std::cout);
     DestroyBlockPool();
+}
+
+TEST_F(BlockPoolTest, extend_by_user_default_deleter) {
+    const size_t kRegionMB = 4;
+    const size_t kRegionBytes = kRegionMB * 1024 * 1024;
+    bool inited = false;
+
+    BUTIL_SCOPE_EXIT {
+        if (inited) {
+            DestroyBlockPool();
+        }
+        FLAGS_rdma_memory_pool_user_specified_memory = false;
+        g_fail_register = false;
+    };
+
+    FLAGS_rdma_memory_pool_user_specified_memory = true;
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 4;
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    inited = true;
+
+    // Legacy 3-argument API defaults to free() for backward compatibility.
+    ExtendBlockPoolOptions default_opt;
+    auto* default_fn = default_opt.deleter.target<decltype(&::free)>();
+    ASSERT_NE(nullptr, default_fn);
+    EXPECT_TRUE(*default_fn == &::free);
+
+    void* region1 = nullptr;
+    ASSERT_EQ(0, posix_memalign(&region1, 4096, kRegionBytes));
+    g_fail_register = true;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region1, kRegionMB, 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0u, GetRegionNum());
+
+    void* region2 = nullptr;
+    ASSERT_EQ(0, posix_memalign(&region2, 4096, kRegionBytes));
+    g_fail_register = false;
+    EXPECT_EQ(region2, ExtendBlockPoolByUser(region2, kRegionMB, 0));
+    EXPECT_EQ(1u, GetRegionNum());
+
+    void* buf = AllocBlock(GetBlockSize(0));
+    ASSERT_NE(nullptr, buf);
+    EXPECT_EQ(0, GetBlockType(buf));
+    EXPECT_EQ(0, DeallocBlock(buf));
+
+    // DestroyBlockPool() frees region2 via its default deleter.
+    DestroyBlockPool();
+    inited = false;
+}
+
+TEST_F(BlockPoolTest, extend_by_user_custom_deleter) {
+    const size_t kRegionMB = 4;
+    const size_t kRegionBytes = kRegionMB * 1024 * 1024;
+    bool inited = false;
+    int deleter_calls = 0;
+
+    BUTIL_SCOPE_EXIT {
+        if (inited) {
+            DestroyBlockPool();
+        }
+        FLAGS_rdma_memory_pool_user_specified_memory = false;
+        g_fail_register = false;
+    };
+
+    auto alloc_mmap = []() -> void* {
+        void* p = mmap(nullptr, kRegionBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+    };
+
+    // Helper options that count deleter calls and munmap the region.
+    ExtendBlockPoolOptions mmap_opt;
+    mmap_opt.deleter = [&deleter_calls](void* p) {
+        ++deleter_calls;
+        EXPECT_EQ(0, munmap(p, kRegionBytes));
+    };
+
+    // Disabled when flag is false: invokes custom deleter on early return.
+    void* region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    FLAGS_rdma_memory_pool_user_specified_memory = false;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(1, deleter_calls);
+
+    // Calling before InitBlockPool: invokes custom deleter on early return.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    FLAGS_rdma_memory_pool_user_specified_memory = true;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(2, deleter_calls);
+
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 4;
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    inited = true;
+    EXPECT_EQ(0u, GetRegionNum());
+
+    // nullptr region_base must not invoke custom deleter.
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(nullptr, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(2, deleter_calls);
+
+    // Unaligned pointer: invokes custom deleter with the passed pointer.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    void* unaligned = static_cast<char*>(region) + 64;
+    void* deleted_ptr = nullptr;
+    ExtendBlockPoolOptions unaligned_opt;
+    unaligned_opt.deleter = [&deleted_ptr, region](void* p) {
+        deleted_ptr = p;
+        EXPECT_EQ(0, munmap(region, kRegionBytes));
+    };
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(unaligned, kRegionMB, 0, unaligned_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(unaligned, deleted_ptr);
+
+    // Invalid block_type / region_size / too small after regularization.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, -1, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(3, deleter_calls);
+
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, 3, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(4, deleter_calls);
+
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, 0, 0, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(5, deleter_calls);
+
+    // 4MB is smaller than 2MB (BLOCK_HUGE) * 4 buckets = 8MB.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, 2, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(6, deleter_calls);
+
+    // Registration failure (e.g., ibv_reg_mr fails): invokes custom deleter.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    g_fail_register = true;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0u, GetRegionNum());
+    EXPECT_EQ(7, deleter_calls);
+
+    // Successful extension: deleter is stored and not called yet.
+    region = alloc_mmap();
+    ASSERT_NE(nullptr, region);
+    g_fail_register = false;
+    EXPECT_EQ(region, ExtendBlockPoolByUser(region, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(1u, GetRegionNum());
+    EXPECT_EQ(7, deleter_calls);
+
+    void* buf = AllocBlock(GetBlockSize(0));
+    ASSERT_NE(nullptr, buf);
+    EXPECT_GE(reinterpret_cast<uintptr_t>(buf), reinterpret_cast<uintptr_t>(region));
+    EXPECT_LT(reinterpret_cast<uintptr_t>(buf), reinterpret_cast<uintptr_t>(region) + kRegionBytes);
+    EXPECT_EQ(0, GetBlockType(buf));
+    EXPECT_EQ(0, DeallocBlock(buf));
+
+    // Reaching max_regions: fails with ENOMEM and invokes custom deleter.
+    void* region2 = alloc_mmap();
+    ASSERT_NE(nullptr, region2);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region2, kRegionMB, 0, mmap_opt));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(1u, GetRegionNum());
+    EXPECT_EQ(8, deleter_calls);
+
+    // Stateful deleter whose destructor and call both clobber errno must not
+    // overwrite ENOMEM returned by ExtendBlockPoolByUser().
+    struct ErrnoClobberDeleter {
+        ErrnoClobberDeleter(int* c, int* d, size_t b)
+            : calls(c), dtors(d), bytes(b) {}
+        ErrnoClobberDeleter(const ErrnoClobberDeleter&) = default;
+        ErrnoClobberDeleter& operator=(const ErrnoClobberDeleter&) = default;
+        ~ErrnoClobberDeleter() {
+            ++(*dtors);
+            errno = 0;
+        }
+        void operator()(void* p) const {
+            ++(*calls);
+            EXPECT_EQ(0, munmap(p, bytes));
+            errno = EBADF;
+        }
+        int* calls;
+        int* dtors;
+        size_t bytes;
+    };
+    int clobber_calls = 0;
+    int clobber_dtors = 0;
+    ExtendBlockPoolOptions clobber_opt;
+    clobber_opt.deleter = ErrnoClobberDeleter(&clobber_calls, &clobber_dtors, kRegionBytes);
+    clobber_dtors = 0;
+    void* region3 = alloc_mmap();
+    ASSERT_NE(nullptr, region3);
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(region3, kRegionMB, 0, clobber_opt));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(1, clobber_calls);
+    EXPECT_GE(clobber_dtors, 1);
+
+    // DestroyBlockPool() invokes the transferred custom deleter for `region`.
+    DestroyBlockPool();
+    inited = false;
+    EXPECT_EQ(9, deleter_calls);
+
+    // Empty deleter allows callers to retain external lifetime management.
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    inited = true;
+    ExtendBlockPoolOptions noop_opt;
+    noop_opt.deleter = nullptr;
+    void* ext_region = alloc_mmap();
+    ASSERT_NE(nullptr, ext_region);
+    BUTIL_SCOPE_EXIT {
+        munmap(ext_region, kRegionBytes);
+    };
+
+    g_fail_register = true;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(ext_region, kRegionMB, 0, noop_opt));
+    EXPECT_EQ(EINVAL, errno);
+
+    g_fail_register = false;
+    EXPECT_EQ(ext_region, ExtendBlockPoolByUser(ext_region, kRegionMB, 0, noop_opt));
+    EXPECT_EQ(1u, GetRegionNum());
+
+    DestroyBlockPool();
+    inited = false;
+}
+
+TEST_F(BlockPoolTest, extend_by_user_size_overflow) {
+    bool inited = false;
+    int deleter_calls = 0;
+    BUTIL_SCOPE_EXIT {
+        if (inited) {
+            DestroyBlockPool();
+        }
+        FLAGS_rdma_memory_pool_user_specified_memory = false;
+    };
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 4;
+    FLAGS_rdma_memory_pool_buckets = 4;
+    FLAGS_rdma_memory_pool_user_specified_memory = true;
+    ASSERT_TRUE(InitBlockPool(DummyCallback));
+    inited = true;
+
+    // Both calls must fail before the memory is used, so fake pointers suffice.
+    ExtendBlockPoolOptions opt;
+    opt.deleter = [&deleter_calls](void*) { ++deleter_calls; };
+
+    // Would wrap around to 4MB if converted to bytes without a check.
+    const size_t kOverflowMB = SIZE_MAX / (1024 * 1024) + 1 + 4;
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(reinterpret_cast<void*>(4096),
+                                             kOverflowMB, 0, opt));
+    EXPECT_EQ(EINVAL, errno);
+
+    // The end of the range would wrap around the address space.
+    errno = 0;
+    EXPECT_EQ(nullptr, ExtendBlockPoolByUser(
+                           reinterpret_cast<void*>(UINTPTR_MAX - 4095),
+                           4, 0, opt));
+    EXPECT_EQ(EINVAL, errno);
+
+    EXPECT_EQ(2, deleter_calls);
+    EXPECT_EQ(0u, GetRegionNum());
 }
 
 #endif  // if BRPC_WITH_RDMA
