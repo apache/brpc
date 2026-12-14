@@ -94,6 +94,15 @@ static const uint32_t INLINE_DATA_STEP = 16;
 
 static bthread::Mutex* g_rdma_resource_mutex = nullptr;
 static RdmaResource* g_rdma_resource_list = nullptr;
+static butil::atomic<size_t> g_rdma_resource_count(0);
+
+size_t RdmaResourceCount() {
+    return g_rdma_resource_count.load(butil::memory_order_acquire);
+}
+
+RdmaResource::RdmaResource() {
+    g_rdma_resource_count.fetch_add(1, butil::memory_order_relaxed);
+}
 
 std::function<void()> RdmaResource::PrepareAsyncEvent(ibv_event_type type) {
     SocketId sid = socket_id.load(butil::memory_order_acquire);
@@ -151,6 +160,8 @@ RdmaResource::~RdmaResource() {
         LOG_IF(WARNING, error != 0)
             << "Fail to destroy CQ channel: " << berror(error);
     }
+    // Only after all verbs objects are gone, see RdmaResourceCount().
+    g_rdma_resource_count.fetch_sub(1, butil::memory_order_release);
 }
 
 RqConnection::RqConnection(Socket* s)
