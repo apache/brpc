@@ -261,7 +261,7 @@ private:
         butil::atomic<int>* startup_result;
     };
     // Independent polling groups indexed by bthread tag.
-    static std::vector<PollerGroup> _poller_groups;
+    static std::vector<PollerGroup>& _poller_groups;
 };
 }  // namespace rdma
 }  // namespace brpc

@@ -1134,7 +1134,11 @@ RqConnection::PollerGroup::~PollerGroup() {
     bthread::butex_destroy(startup_result);
 }
 
-std::vector<RqConnection::PollerGroup> RqConnection::_poller_groups;
+// Never destroyed: with static linking, a static object that owns a connection
+// may be destroyed after the statics of this file, and closing the connection
+// still looks up its poller here.
+std::vector<RqConnection::PollerGroup>& RqConnection::_poller_groups =
+    *new std::vector<RqConnection::PollerGroup>;
 
 #if defined(UNIT_TEST)
 // Inject poller creation failures without requiring an RDMA device.
