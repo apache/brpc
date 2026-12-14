@@ -82,6 +82,7 @@ std::atomic<uint32_t> next_jetty_id{1};
 // Deterministic teardown fault injection, exported only by the link-time mock.
 std::atomic<int> fail_jetty_delete{0};
 std::atomic<int> fail_jetty_delete_status{EBUSY};
+std::atomic<int> jetty_delete_calls{0};
 std::atomic<int> jetty_delete_success{0};
 std::atomic<int> fail_jfc_delete_consumed{0};
 std::atomic<int> jfc_delete_calls{0};
@@ -575,6 +576,12 @@ void brpc_urma_mock_reset_jetty_delete_success() {
 int brpc_urma_mock_jetty_delete_success() {
     return jetty_delete_success.load();
 }
+void brpc_urma_mock_reset_jetty_delete_calls() {
+    jetty_delete_calls.store(0);
+}
+int brpc_urma_mock_jetty_delete_calls() {
+    return jetty_delete_calls.load();
+}
 void brpc_urma_mock_pause_jetty_delete(bool pause) {
     if (pause) jetty_delete_entered.store(false);
     pause_jetty_delete.store(pause);
@@ -584,6 +591,7 @@ bool brpc_urma_mock_jetty_delete_entered() {
 }
 
 urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
+    jetty_delete_calls.fetch_add(1);
     jetty_delete_entered.store(true);
     while (pause_jetty_delete.load()) usleep(1000);
     int failures = fail_jetty_delete.load();

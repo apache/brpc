@@ -94,14 +94,13 @@ UrmaConnectionProvider* GetUrmaConnectionProvider() {
 }
 
 bool ShutdownUrmaConnectionProvider() {
-    if (!*g_provider) {
-        return true;
+    if (*g_provider) {
+        if (!(*g_provider)->Shutdown()) {
+            return false;
+        }
+        g_provider->reset();
     }
-    if (!(*g_provider)->Shutdown()) {
-        return false;
-    }
-    g_provider->reset();
-    return true;
+    return DrainOrphanExclusiveUrmaResources();
 }
 
 }  // namespace urma

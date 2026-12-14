@@ -22,6 +22,9 @@
 namespace brpc {
 namespace urma {
 int CreateExclusiveUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out);
+bool DrainOrphanExclusiveUrmaResources();
+bool HasPendingOrphanExclusiveUrmaResources();
+bool HasFailedOrphanExclusiveUrmaResources();
 }  // namespace urma
 }  // namespace brpc
 #endif

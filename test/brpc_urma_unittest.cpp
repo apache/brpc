@@ -37,6 +37,7 @@
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
 #include "brpc/urma/urma_connection.h"
+#include "brpc/urma/urma_exclusive_connection.h"
 #include "brpc/urma/urma_endpoint.h"
 #include "brpc/urma_transport.h"
 #include "brpc/acceptor.h"
@@ -2382,11 +2383,118 @@ TEST_F(UrmaConnectionTest, orphaned_retryable_resources_reclaim_after_provider_d
     EXPECT_EQ(0, orphan_released.load(butil::memory_order_acquire));
 
     for (int i = 0; i < 1000 &&
-         orphan_released.load(butil::memory_order_acquire) == 0; ++i) {
+         (orphan_released.load(butil::memory_order_acquire) == 0 ||
+          urma::HasPendingOrphanExclusiveUrmaResources()); ++i) {
         usleep(1000);
     }
     EXPECT_EQ(1, orphan_released.load(butil::memory_order_acquire));
     EXPECT_GE(get_success(), 1);
+    EXPECT_FALSE(urma::HasPendingOrphanExclusiveUrmaResources());
+    sock->SetFailed();
+}
+
+TEST_F(UrmaConnectionTest, orphan_reclaimer_backs_off_and_blocks_global_release_until_drained) {
+    using FailDeleteStatus = void (*)(int, int);
+    using ResetStats = void (*)();
+    using GetStats = int (*)();
+    using Pause = void (*)(bool);
+    using Entered = bool (*)();
+    auto fail_delete_status = reinterpret_cast<FailDeleteStatus>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_fail_jetty_delete_status"));
+    auto reset_success = reinterpret_cast<ResetStats>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_jetty_delete_success"));
+    auto get_success = reinterpret_cast<GetStats>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_jetty_delete_success"));
+    auto reset_calls = reinterpret_cast<ResetStats>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_reset_jetty_delete_calls"));
+    auto get_calls = reinterpret_cast<GetStats>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_jetty_delete_calls"));
+    auto pause_copy = reinterpret_cast<Pause>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_pause_send_copy"));
+    auto copy_entered = reinterpret_cast<Entered>(dlsym(
+        RTLD_DEFAULT, "brpc_urma_mock_send_copy_entered"));
+    ASSERT_TRUE(fail_delete_status && reset_success && get_success &&
+                reset_calls && get_calls && pause_copy && copy_entered);
+
+    std::unique_ptr<urma::UrmaConnectionProvider> standalone;
+    ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_bytes = ConnectionReceived;
+    callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
+    callbacks.on_error = ConnectionError;
+    ASSERT_EQ(0, standalone->Initialize(callbacks));
+
+    SocketUniquePtr sock;
+    SocketId sid = INVALID_SOCKET_ID;
+    SocketOptions sopt;
+    ASSERT_EQ(0, Socket::Create(sopt, &sid));
+    ASSERT_EQ(0, Socket::Address(sid, &sock));
+
+    urma::UrmaConnectionHandle held;
+    urma::UrmaConnectionOptions opts;
+    opts.socket_id = sid;
+    ASSERT_EQ(0, standalone->CreateConnection(opts, &held));
+    ASSERT_EQ(0, held->ImportPeer(bd));
+
+    char* mem = new char[64];
+    memset(mem, 'b', 64);
+    const uint64_t seg = urma::RegisterMemoryForUrma(mem, 64);
+    ASSERT_NE(0u, seg);
+    static butil::atomic<int> backoff_released{0};
+    backoff_released.store(0, butil::memory_order_release);
+    butil::IOBuf payload;
+    payload.append_user_data_with_meta(mem, 64, [](void* p) {
+        backoff_released.fetch_add(1, butil::memory_order_release);
+        urma::DeregisterMemoryForUrma(p);
+        delete[] static_cast<char*>(p);
+    }, seg);
+    butil::IOBuf* data[] = {&payload};
+    pause_copy(true);
+    std::thread sender([&, c = held] {
+        (void)c->CutFromIOBufList(data, 1);
+    });
+    for (int i = 0; i < 1000 && !copy_entered(); ++i) usleep(1000);
+    const bool copy_paused = copy_entered();
+    held->Close();
+    pause_copy(false);
+    sender.join();
+    if (!copy_paused) {
+        held.reset();
+        sock->SetFailed();
+        (void)standalone->Shutdown();
+        FAIL() << "Timed out waiting for staged send to enter copy pause";
+    }
+
+    // Destroy the standalone provider first, then inject sustained EBUSY.
+    standalone.reset();
+    reset_success();
+    reset_calls();
+    fail_delete_status(100, EBUSY);
+    held.reset();
+    const int calls_after_retire = get_calls();
+    EXPECT_EQ(2, calls_after_retire);
+
+    // Over 160ms of sustained EBUSY, exponential backoff (10->20->40->80ms)
+    // runs only a few timer-scheduled passes instead of ~16 fixed 10ms polls.
+    usleep(160000);
+    const int bg_attempts = get_calls() - calls_after_retire;
+    EXPECT_GE(bg_attempts, 2);
+    EXPECT_LE(bg_attempts, 8);
+    EXPECT_EQ(0, backoff_released.load(butil::memory_order_acquire));
+
+    // GlobalRelease() must not proceed while orphan hardware is still busy.
+    EXPECT_FALSE(urma::DrainOrphanExclusiveUrmaResources());
+    EXPECT_TRUE(urma::HasPendingOrphanExclusiveUrmaResources());
+
+    // Once EBUSY clears, DrainOrphanExclusiveUrmaResources() reclaims the
+    // orphan synchronously and frees its user buffer.
+    fail_delete_status(0, EBUSY);
+    const bool all_clean = urma::DrainOrphanExclusiveUrmaResources();
+    EXPECT_FALSE(urma::HasPendingOrphanExclusiveUrmaResources());
+    EXPECT_EQ(1, backoff_released.load(butil::memory_order_acquire));
+    EXPECT_GE(get_success(), 1);
+    EXPECT_EQ(!urma::HasFailedOrphanExclusiveUrmaResources(), all_clean);
     sock->SetFailed();
 }
 

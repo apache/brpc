@@ -18,6 +18,7 @@
 #include "brpc/urma/urma_exclusive_connection.h"
 
 #if BRPC_WITH_URMA
+#include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <algorithm>
@@ -31,7 +32,10 @@
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
 #include "bthread/butex.h"
+#include "bthread/condition_variable.h"
 #include "bthread/mutex.h"
+#include "bthread/timer_thread.h"
+#include "bthread/unstable.h"
 #include "butil/containers/mpsc_queue.h"
 #include "butil/logging.h"
 #include "butil/synchronization/lock.h"
@@ -135,27 +139,51 @@ struct BAIDU_CACHELINE_ALIGNMENT UrmaPollerGroup {
     butil::atomic<bool> started;
 };
 
+static constexpr int64_t kInitialReclaimDelayUs = 10000;
+static constexpr int64_t kMaxReclaimDelayUs = 1000000;
+
+static bool RunningOnGlobalTimerThread() {
+    bthread::TimerThread* tt = bthread::get_global_timer_thread();
+    return tt != nullptr && pthread_equal(pthread_self(), tt->thread_id());
+}
+
 // Process-wide fallback reclaimer for retryable hardware records whose owning
 // provider state has already been destroyed (e.g., a standalone provider
 // destroyed before the last external connection handle is released).
+// Uses the global TimerThread with exponential backoff and dispatches a
+// short-lived one-shot bthread per pass so idle/backoff periods hold zero
+// background bthreads and zero stacks.
 class OrphanResourceReclaimer {
 public:
-    static constexpr int64_t kReclaimIntervalUs = 10000;
+    static OrphanResourceReclaimer* InstanceIfCreated() {
+        return g_instance.load(butil::memory_order_acquire);
+    }
 
     static OrphanResourceReclaimer* Instance() {
-        static OrphanResourceReclaimer* instance = new OrphanResourceReclaimer();
-        return instance;
+        auto* inst = g_instance.load(butil::memory_order_acquire);
+        if (inst) {
+            return inst;
+        }
+        static bthread::Mutex init_mutex;
+        BAIDU_SCOPED_LOCK(init_mutex);
+        inst = g_instance.load(butil::memory_order_relaxed);
+        if (!inst) {
+            inst = new OrphanResourceReclaimer();
+            g_instance.store(inst, butil::memory_order_release);
+        }
+        return inst;
     }
 
     void Retire(UrmaExclusiveResources* resources) {
         if (!resources) {
             return;
         }
-        if (resources->Release()) {
+        // Never execute blocking hardware delete ioctls on the TimerThread.
+        if (!RunningOnGlobalTimerThread() && resources->Release()) {
             delete resources;
             return;
         }
-        bool need_start = false;
+        bool should_schedule = false;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             if (resources->permanently_failed) {
@@ -163,13 +191,11 @@ public:
                 return;
             }
             _pending.push_back(resources);
-            if (!_running) {
-                _running = true;
-                need_start = true;
-            }
+            _delay_us = kInitialReclaimDelayUs;
+            should_schedule = !_draining && !_timer_armed && !_worker_active;
         }
-        if (need_start) {
-            StartLoop();
+        if (should_schedule) {
+            Schedule();
         }
     }
 
@@ -181,33 +207,137 @@ public:
         _failed.push_back(resources);
     }
 
+    bool HasPending() {
+        BAIDU_SCOPED_LOCK(_mutex);
+        return !_pending.empty() || _worker_active;
+    }
+
+    bool HasFailed() {
+        BAIDU_SCOPED_LOCK(_mutex);
+        return !_failed.empty();
+    }
+
+    // Called during GlobalRelease() before tearing down g_context/g_pool.
+    // Cancels any armed timer, waits for an in-flight pass, tries one final
+    // synchronous drain, and re-arms backoff retries if records remain busy.
+    bool DrainForGlobalRelease() {
+        BAIDU_SCOPED_LOCK(_drain_mutex);
+        bthread_timer_t timer_id = 0;
+        {
+            BAIDU_SCOPED_LOCK(_schedule_mutex);
+            BAIDU_SCOPED_LOCK(_mutex);
+            _draining = true;
+            timer_id = _timer_id;
+            _timer_armed = false;
+            _timer_id = 0;
+        }
+        if (timer_id != 0) {
+            bthread_timer_del(timer_id);
+        }
+        {
+            std::unique_lock<bthread::Mutex> lock(_mutex);
+            while (_worker_active) {
+                _idle_cv.wait(lock);
+            }
+        }
+        std::vector<UrmaExclusiveResources*> batch;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            batch.swap(_pending);
+        }
+        std::vector<UrmaExclusiveResources*> retry_later;
+        std::vector<UrmaExclusiveResources*> permanent;
+        bool made_progress = false;
+        for (UrmaExclusiveResources* resources : batch) {
+            if (resources->Release()) {
+                delete resources;
+                made_progress = true;
+            } else if (resources->permanently_failed) {
+                permanent.push_back(resources);
+            } else {
+                retry_later.push_back(resources);
+            }
+        }
+        bool need_reschedule = false;
+        bool all_clean = false;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            if (!retry_later.empty()) {
+                _pending.insert(_pending.end(),
+                                retry_later.begin(), retry_later.end());
+            }
+            if (!permanent.empty()) {
+                _failed.insert(_failed.end(),
+                               permanent.begin(), permanent.end());
+            }
+            if (!_pending.empty()) {
+                _delay_us =
+                    made_progress
+                        ? kInitialReclaimDelayUs
+                        : std::min(_delay_us * 2, kMaxReclaimDelayUs);
+                need_reschedule = true;
+            }
+            all_clean = _pending.empty() && _failed.empty();
+            _draining = false;
+        }
+        if (need_reschedule) {
+            Schedule();
+        }
+        return all_clean;
+    }
+
 private:
-    static void* ReclaimLoop(void* arg) {
+    static void OnTimer(void* arg) {
+        auto* self = InstanceIfCreated();
+        if (!self) {
+            return;
+        }
+        const uintptr_t seq = reinterpret_cast<uintptr_t>(arg);
+        {
+            BAIDU_SCOPED_LOCK(self->_mutex);
+            if (self->_timer_seq != seq) {
+                return;
+            }
+            self->_timer_armed = false;
+            self->_timer_id = 0;
+            if (self->_draining || self->_pending.empty() ||
+                self->_worker_active) {
+                return;
+            }
+            self->_worker_active = true;
+        }
+        bthread_t tid = INVALID_BTHREAD;
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        bthread_attr_set_name(&attr, "UrmaOrphanReclaim");
+        if (bthread_start_background(&tid, &attr, RunOnce, self) != 0) {
+            BAIDU_SCOPED_LOCK(self->_mutex);
+            self->_worker_active = false;
+            self->_idle_cv.notify_all();
+        }
+    }
+
+    static void* RunOnce(void* arg) {
         auto* self = static_cast<OrphanResourceReclaimer*>(arg);
-        while (true) {
-            if (bthread_usleep(kReclaimIntervalUs) < 0 && errno == ESTOP) {
-                break;
+        std::vector<UrmaExclusiveResources*> batch;
+        {
+            BAIDU_SCOPED_LOCK(self->_mutex);
+            batch.swap(self->_pending);
+        }
+        std::vector<UrmaExclusiveResources*> retry_later;
+        std::vector<UrmaExclusiveResources*> permanent;
+        bool made_progress = false;
+        for (UrmaExclusiveResources* resources : batch) {
+            if (resources->Release()) {
+                delete resources;
+                made_progress = true;
+            } else if (resources->permanently_failed) {
+                permanent.push_back(resources);
+            } else {
+                retry_later.push_back(resources);
             }
-            std::vector<UrmaExclusiveResources*> batch;
-            {
-                BAIDU_SCOPED_LOCK(self->_mutex);
-                if (self->_pending.empty()) {
-                    self->_running = false;
-                    return nullptr;
-                }
-                batch.swap(self->_pending);
-            }
-            std::vector<UrmaExclusiveResources*> retry_later;
-            std::vector<UrmaExclusiveResources*> permanent;
-            for (UrmaExclusiveResources* resources : batch) {
-                if (resources->Release()) {
-                    delete resources;
-                } else if (resources->permanently_failed) {
-                    permanent.push_back(resources);
-                } else {
-                    retry_later.push_back(resources);
-                }
-            }
+        }
+        bool should_schedule = false;
+        {
             BAIDU_SCOPED_LOCK(self->_mutex);
             if (!retry_later.empty()) {
                 self->_pending.insert(self->_pending.end(),
@@ -217,35 +347,90 @@ private:
                 self->_failed.insert(self->_failed.end(),
                                      permanent.begin(), permanent.end());
             }
-            if (self->_pending.empty()) {
-                self->_running = false;
-                return nullptr;
+            if (!self->_pending.empty() && !self->_draining) {
+                self->_delay_us =
+                    made_progress
+                        ? kInitialReclaimDelayUs
+                        : std::min(self->_delay_us * 2, kMaxReclaimDelayUs);
+                should_schedule = true;
             }
+            self->_worker_active = false;
+            self->_idle_cv.notify_all();
         }
-        BAIDU_SCOPED_LOCK(self->_mutex);
-        self->_running = false;
+        if (should_schedule) {
+            self->Schedule();
+        }
         return nullptr;
     }
 
-    void StartLoop() {
-        bthread_t tid = INVALID_BTHREAD;
-        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
-        bthread_attr_set_name(&attr, "UrmaOrphanReclaim");
-        if (bthread_start_background(&tid, &attr, ReclaimLoop, this) != 0) {
+    void Schedule() {
+        BAIDU_SCOPED_LOCK(_schedule_mutex);
+        int64_t delay_us = kInitialReclaimDelayUs;
+        uintptr_t seq = 0;
+        {
             BAIDU_SCOPED_LOCK(_mutex);
-            _running = false;
+            if (_draining || _pending.empty() || _timer_armed ||
+                _worker_active) {
+                return;
+            }
+            _timer_armed = true;
+            _timer_id = 0;
+            seq = ++_timer_seq;
+            delay_us = _delay_us;
+        }
+        bthread_timer_t timer_id = 0;
+        const int rc = bthread_timer_add(
+            &timer_id, butil::microseconds_from_now(delay_us), OnTimer,
+            reinterpret_cast<void*>(seq));
+        if (rc != 0) {
+            BAIDU_SCOPED_LOCK(_mutex);
+            if (_timer_seq == seq) {
+                _timer_armed = false;
+            }
+            return;
+        }
+        bool need_cancel = false;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            if (_timer_armed && _timer_seq == seq) {
+                if (_draining) {
+                    _timer_armed = false;
+                    need_cancel = true;
+                } else {
+                    _timer_id = timer_id;
+                }
+            }
+        }
+        if (need_cancel) {
+            bthread_timer_del(timer_id);
         }
     }
 
+    static butil::atomic<OrphanResourceReclaimer*> g_instance;
+
+    bthread::Mutex _drain_mutex;
+    bthread::Mutex _schedule_mutex;
     bthread::Mutex _mutex;
+    bthread::ConditionVariable _idle_cv;
     std::vector<UrmaExclusiveResources*> _pending;
     std::vector<UrmaExclusiveResources*> _failed;
-    bool _running = false;
+    bool _timer_armed = false;
+    bthread_timer_t _timer_id = 0;
+    uintptr_t _timer_seq = 0;
+    bool _worker_active = false;
+    bool _draining = false;
+    int64_t _delay_us = kInitialReclaimDelayUs;
 };
+
+butil::atomic<OrphanResourceReclaimer*> OrphanResourceReclaimer::g_instance{
+    nullptr};
 
 struct UrmaExclusiveProviderState
     : public std::enable_shared_from_this<UrmaExclusiveProviderState> {
-    static constexpr int64_t kReclaimIntervalUs = 10000;
+    struct ReclaimTimerArg {
+        std::shared_ptr<UrmaExclusiveProviderState> state;
+        uint64_t seq = 0;
+    };
 
     bthread::Mutex mutex;
     // Serializes Initialize()/Prepare() against Shutdown(). Never held across
@@ -254,6 +439,7 @@ struct UrmaExclusiveProviderState
     bthread::Mutex shutdown_mutex;
     bthread::Mutex poller_mutex;
     bthread::Mutex reclaim_mutex;
+    bthread::ConditionVariable reclaim_idle_cv;
     // weak_ptr::expired() becomes true before the destructor finishes.
     // Shutdown must also wait for native teardown/retirement to finish.
     butil::atomic<size_t> live_connections{0};
@@ -267,8 +453,12 @@ struct UrmaExclusiveProviderState
     std::unordered_map<UrmaConnection*, std::weak_ptr<UrmaConnection>> connections;
     std::vector<UrmaExclusiveResources*> retired_resources;
     std::vector<UrmaExclusiveResources*> failed_resources;
-    bthread_t reclaim_tid = INVALID_BTHREAD;
-    bool reclaim_running = false;
+    bool reclaim_timer_armed = false;
+    bthread_timer_t reclaim_timer_id = 0;
+    ReclaimTimerArg* reclaim_timer_arg = nullptr;
+    uint64_t reclaim_timer_seq = 0;
+    bool reclaim_worker_active = false;
+    int64_t reclaim_delay_us = kInitialReclaimDelayUs;
 
     ~UrmaExclusiveProviderState() {
         while (prepared_resources) {
@@ -288,102 +478,168 @@ struct UrmaExclusiveProviderState
         }
     }
 
-    static void* ReclaimLoop(void* arg) {
-        std::unique_ptr<std::shared_ptr<UrmaExclusiveProviderState>> holder(
-            static_cast<std::shared_ptr<UrmaExclusiveProviderState>*>(arg));
-        auto& state = *holder;
-        while (!state->stopping.load(butil::memory_order_acquire)) {
-            if (bthread_usleep(kReclaimIntervalUs) < 0 && errno == ESTOP) {
-                break;
-            }
-            if (state->stopping.load(butil::memory_order_acquire)) {
-                break;
-            }
-            state->ReclaimRetiredResources();
+    static void OnReclaimTimer(void* arg) {
+        std::unique_ptr<ReclaimTimerArg> timer_arg(
+            static_cast<ReclaimTimerArg*>(arg));
+        auto state = timer_arg->state;
+        {
             BAIDU_SCOPED_LOCK(state->mutex);
-            if (state->retired_resources.empty()) {
-                state->reclaim_running = false;
-                return nullptr;
+            if (state->reclaim_timer_seq != timer_arg->seq) {
+                return;
             }
+            state->reclaim_timer_armed = false;
+            state->reclaim_timer_id = 0;
+            state->reclaim_timer_arg = nullptr;
+            if (state->stopping.load(butil::memory_order_acquire) ||
+                state->retired_resources.empty() ||
+                state->reclaim_worker_active) {
+                return;
+            }
+            state->reclaim_worker_active = true;
         }
-        BAIDU_SCOPED_LOCK(state->mutex);
-        state->reclaim_running = false;
+        bthread_t tid = INVALID_BTHREAD;
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        bthread_attr_set_name(&attr, "UrmaReclaim");
+        if (bthread_start_background(&tid, &attr, RunReclaimOnce,
+                                     timer_arg.get()) != 0) {
+            BAIDU_SCOPED_LOCK(state->mutex);
+            state->reclaim_worker_active = false;
+            state->reclaim_idle_cv.notify_all();
+            return;
+        }
+        timer_arg.release();
+    }
+
+    static void* RunReclaimOnce(void* arg) {
+        std::unique_ptr<ReclaimTimerArg> timer_arg(
+            static_cast<ReclaimTimerArg*>(arg));
+        auto& state = timer_arg->state;
+        bool should_reschedule = false;
+        if (!state->stopping.load(butil::memory_order_acquire)) {
+            const bool made_progress = state->ReclaimRetiredResources();
+            BAIDU_SCOPED_LOCK(state->mutex);
+            if (!state->retired_resources.empty() &&
+                !state->stopping.load(butil::memory_order_acquire)) {
+                state->reclaim_delay_us =
+                    made_progress
+                        ? kInitialReclaimDelayUs
+                        : std::min(state->reclaim_delay_us * 2,
+                                   kMaxReclaimDelayUs);
+                should_reschedule = true;
+            }
+            state->reclaim_worker_active = false;
+            state->reclaim_idle_cv.notify_all();
+        } else {
+            BAIDU_SCOPED_LOCK(state->mutex);
+            state->reclaim_worker_active = false;
+            state->reclaim_idle_cv.notify_all();
+        }
+        if (should_reschedule) {
+            state->ScheduleReclaim();
+        }
         return nullptr;
     }
 
     void ScheduleReclaim() {
         BAIDU_SCOPED_LOCK(reclaim_mutex);
-        bthread_t old_tid = INVALID_BTHREAD;
+        std::unique_ptr<ReclaimTimerArg> timer_arg(
+            new (std::nothrow) ReclaimTimerArg{shared_from_this(), 0});
+        if (!timer_arg) {
+            return;
+        }
+        int64_t delay_us = kInitialReclaimDelayUs;
+        uint64_t seq = 0;
         {
             BAIDU_SCOPED_LOCK(mutex);
             if (stopping.load(butil::memory_order_acquire) ||
-                retired_resources.empty() || reclaim_running) {
+                retired_resources.empty() || reclaim_timer_armed ||
+                reclaim_worker_active) {
                 return;
             }
-            old_tid = reclaim_tid;
-            reclaim_tid = INVALID_BTHREAD;
-            reclaim_running = true;
+            seq = ++reclaim_timer_seq;
+            timer_arg->seq = seq;
+            reclaim_timer_armed = true;
+            reclaim_timer_id = 0;
+            reclaim_timer_arg = timer_arg.get();
+            delay_us = reclaim_delay_us;
         }
-        if (old_tid != INVALID_BTHREAD) {
-            bthread_join(old_tid, nullptr);
-        }
-        auto* arg = new (std::nothrow)
-            std::shared_ptr<UrmaExclusiveProviderState>(shared_from_this());
-        if (!arg) {
-            BAIDU_SCOPED_LOCK(mutex);
-            reclaim_running = false;
+        ReclaimTimerArg* raw_arg = timer_arg.release();
+        bthread_timer_t timer_id = 0;
+        const int rc = bthread_timer_add(
+            &timer_id, butil::microseconds_from_now(delay_us),
+            OnReclaimTimer, raw_arg);
+        if (rc != 0) {
+            {
+                BAIDU_SCOPED_LOCK(mutex);
+                if (reclaim_timer_seq == seq) {
+                    reclaim_timer_armed = false;
+                    reclaim_timer_arg = nullptr;
+                }
+            }
+            delete raw_arg;
             return;
         }
-        bthread_t tid = INVALID_BTHREAD;
-        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
-        bthread_attr_set_name(&attr, "UrmaReclaim");
-        if (bthread_start_background(&tid, &attr, ReclaimLoop, arg) != 0) {
-            delete arg;
-            BAIDU_SCOPED_LOCK(mutex);
-            reclaim_running = false;
-            return;
-        }
-        bool need_stop = false;
+        bool need_cancel = false;
         {
             BAIDU_SCOPED_LOCK(mutex);
-            reclaim_tid = tid;
-            need_stop = stopping.load(butil::memory_order_acquire);
+            if (reclaim_timer_armed && reclaim_timer_seq == seq) {
+                if (stopping.load(butil::memory_order_acquire)) {
+                    reclaim_timer_armed = false;
+                    reclaim_timer_arg = nullptr;
+                    need_cancel = true;
+                } else {
+                    reclaim_timer_id = timer_id;
+                }
+            }
         }
-        if (need_stop) {
-            bthread_stop(tid);
+        if (need_cancel && bthread_timer_del(timer_id) == 0) {
+            delete raw_arg;
+        }
+    }
+
+    void CancelReclaimTimer() {
+        bthread_timer_t timer_id = 0;
+        ReclaimTimerArg* timer_arg = nullptr;
+        {
+            BAIDU_SCOPED_LOCK(reclaim_mutex);
+            BAIDU_SCOPED_LOCK(mutex);
+            timer_id = reclaim_timer_id;
+            timer_arg = reclaim_timer_arg;
+            reclaim_timer_armed = false;
+            reclaim_timer_id = 0;
+            reclaim_timer_arg = nullptr;
+        }
+        if (timer_id != 0 && bthread_timer_del(timer_id) == 0) {
+            delete timer_arg;
         }
     }
 
     void StopReclaim() {
-        BAIDU_SCOPED_LOCK(reclaim_mutex);
-        bthread_t tid = INVALID_BTHREAD;
-        {
-            BAIDU_SCOPED_LOCK(mutex);
-            tid = reclaim_tid;
-            reclaim_tid = INVALID_BTHREAD;
-        }
-        if (tid != INVALID_BTHREAD) {
-            bthread_stop(tid);
-            bthread_join(tid, nullptr);
+        CancelReclaimTimer();
+        std::unique_lock<bthread::Mutex> lock(mutex);
+        while (reclaim_worker_active) {
+            reclaim_idle_cv.wait(lock);
         }
     }
 
-    void ReclaimRetiredResources() {
+    bool ReclaimRetiredResources() {
         active_reclaims.fetch_add(1, butil::memory_order_acq_rel);
         std::vector<UrmaExclusiveResources*> pending;
         {
             BAIDU_SCOPED_LOCK(mutex);
             if (retired_resources.empty()) {
                 active_reclaims.fetch_sub(1, butil::memory_order_release);
-                return;
+                return false;
             }
             pending.swap(retired_resources);
         }
         std::vector<UrmaExclusiveResources*> retry_later;
         std::vector<UrmaExclusiveResources*> permanent;
+        bool made_progress = false;
         for (UrmaExclusiveResources* resources : pending) {
             if (resources->Release()) {
                 delete resources;
+                made_progress = true;
             } else if (resources->permanently_failed) {
                 permanent.push_back(resources);
             } else {
@@ -403,6 +659,7 @@ struct UrmaExclusiveProviderState
             }
         }
         active_reclaims.fetch_sub(1, butil::memory_order_release);
+        return made_progress;
     }
 
     void Retire(UrmaExclusiveResources* resources) {
@@ -419,7 +676,10 @@ struct UrmaExclusiveProviderState
                 failed_resources.push_back(resources);
             } else {
                 retired_resources.push_back(resources);
-                should_schedule = !stopping.load(butil::memory_order_acquire);
+                reclaim_delay_us = kInitialReclaimDelayUs;
+                should_schedule = !stopping.load(butil::memory_order_acquire) &&
+                                  !reclaim_timer_armed &&
+                                  !reclaim_worker_active;
             }
         }
         if (should_schedule) {
@@ -1735,7 +1995,6 @@ UrmaExclusiveConnectionProvider::~UrmaExclusiveConnectionProvider() {
     LOG(WARNING) << "Destroying UrmaExclusiveConnectionProvider from its own "
                     "poller; stopping connections and pollers asynchronously";
     std::vector<UrmaConnectionHandle> live;
-    bthread_t reclaim = INVALID_BTHREAD;
     {
         BAIDU_SCOPED_LOCK(_state->mutex);
         _state->stopping.store(true, butil::memory_order_release);
@@ -1744,15 +2003,12 @@ UrmaExclusiveConnectionProvider::~UrmaExclusiveConnectionProvider() {
                 live.push_back(std::move(connection));
             }
         }
-        reclaim = _state->reclaim_tid;
     }
     for (auto& connection : live) {
         connection->Close();
     }
     live.clear();
-    if (reclaim != INVALID_BTHREAD) {
-        bthread_stop(reclaim);
-    }
+    _state->CancelReclaimTimer();
     for (auto& group : _state->poller_groups) {
         group.started.store(false, butil::memory_order_release);
         group.running.store(false, butil::memory_order_release);
@@ -2161,6 +2417,21 @@ int CreateExclusiveUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider
     if (!out) { errno = EINVAL; return -1; }
     out->reset(new UrmaExclusiveConnectionProvider);
     return 0;
+}
+
+bool DrainOrphanExclusiveUrmaResources() {
+    auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
+    return !reclaimer || reclaimer->DrainForGlobalRelease();
+}
+
+bool HasPendingOrphanExclusiveUrmaResources() {
+    auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
+    return reclaimer && reclaimer->HasPending();
+}
+
+bool HasFailedOrphanExclusiveUrmaResources() {
+    auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
+    return reclaimer && reclaimer->HasFailed();
 }
 
 }  // namespace urma
