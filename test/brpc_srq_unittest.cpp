@@ -106,7 +106,7 @@ static int64_t SrqCounter(const std::shared_ptr<rdma::SrqConnection>& connection
     // worker.
     EXPECT_TRUE(WaitUntil([&] {
         std::ostringstream out;
-        connection->Debug(out);
+        connection->Debug(out, "\n");
         const std::string text = out.str();
         const size_t pos = text.find(key);
         if (pos == std::string::npos) {
@@ -207,7 +207,7 @@ protected:
 
     void TearDown() override {
         if (_connection != nullptr) {
-            _connection->Close();
+            _connection->Close(0);
             _connection.reset();
         }
         if (_socket != nullptr) {
@@ -276,7 +276,7 @@ protected:
         options.connection_group = group;
         options.timeout_ms = 15000;
         options.max_retry = 0;
-        ASSERT_EQ(0, channel->Init(g_ep, &options));
+        ASSERT_EQ(0, channel->Init(TestEndpoint(), &options));
         ASSERT_EQ(1, SendEchoRpcs(*channel, 1, 0));
     }
 
@@ -723,7 +723,7 @@ TEST_F(RdmaSrqConcurrencyTest, close_leaves_queued_data_to_the_single_consumer) 
     ASSERT_TRUE(connection->EnqueueReceived(received));
     received.clear();
     connection->StartDelivery(false);
-    connection->Close();
+    connection->Close(0);
     // Close stops submission but must not Dequeue concurrently. The current
     // consumer still owns the queue.
     EXPECT_EQ(0, released->load(butil::memory_order_acquire));
@@ -769,7 +769,7 @@ TEST_F(RdmaSrqConcurrencyTest, delivery_early_exit_releases_payloads_and_consume
             socket->SetFailed();
             ASSERT_FALSE(connection->_closing.load(butil::memory_order_acquire));
         } else {
-            connection->Close();
+            connection->Close(0);
         }
         EXPECT_FALSE(connection->StartDelivery(false));
         // Cover both the prefetched first block and later queued blocks.
@@ -798,7 +798,7 @@ TEST_F(RdmaSrqConcurrencyTest, enable_and_enqueue_notify_the_existing_consumer) 
         if (consumer.joinable()) {
             consumer.join();
         }
-        connection->Close();
+        connection->Close(0);
         connection->Consume(nullptr, butil::IOBuf());
     };
     ASSERT_EQ(0, first.append_user_data(bytes[0], sizeof(bytes[0]), [&](void*) {
@@ -928,17 +928,17 @@ TEST_F(RdmaSrqReceiveTest, queued_data_waits_for_enable_receive) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     ASSERT_TRUE(receiver->EnqueueReceived(header.movable()));
     EXPECT_TRUE(header.empty());
     EXPECT_FALSE(receiver->StartDelivery(false));
     ASSERT_TRUE(WaitUntil([&] {
         return receiver->_delivery_events.load(butil::memory_order_acquire) == 0;
     }));
-    EXPECT_EQ(served, g_echo_served.load(butil::memory_order_relaxed));
+    EXPECT_EQ(served, EchoCount().load(butil::memory_order_relaxed));
     ASSERT_EQ(0, receiver->EnableReceive());
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -984,7 +984,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     butil::atomic<bool> failed{false};
     std::vector<std::thread> producers;
     // Each node contains a complete message. Concurrent producers must preserve
@@ -1008,7 +1008,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     }
     EXPECT_FALSE(failed.load(butil::memory_order_relaxed));
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 512 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 512 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -1027,7 +1027,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
     ASSERT_TRUE(WaitUntil([&] {
         return BufferedBytes(peer.get()) == static_cast<int64_t>(header.size());
     }));
-    const int served = g_echo_served.load(butil::memory_order_relaxed);
+    const int served = EchoCount().load(butil::memory_order_relaxed);
     size_t expected = header.size();
     for (int i = 0; i < 8; ++i) {
         bthread_usleep(10000);
@@ -1043,7 +1043,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
         ASSERT_EQ(0, SrqCounter(receiver, "rdma_srq_closing"));
     }
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1;
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1;
     }));
     EXPECT_EQ(1, SendEchoRpcs(channel, 1, 8192));
     EXPECT_EQ(sender, Connection(channel));
@@ -1527,7 +1527,7 @@ TEST_F(RdmaSrqPoolTest, close_coalesces_worker_wakeups) {
         auto connection = rdma::SrqConnection::Create(
             socket.get(), BTHREAD_TAG_DEFAULT, rdma::FLAGS_rdma_srq_sq_size);
         ASSERT_NE(nullptr, connection);
-        BUTIL_SCOPE_EXIT { connection->Close(); };
+        BUTIL_SCOPE_EXIT { connection->Close(0); };
         std::function<void()> async_failure;
         if (from_worker) {
             async_failure = connection->PrepareAsyncEvent(IBV_EVENT_QP_FATAL);
@@ -1536,7 +1536,7 @@ TEST_F(RdmaSrqPoolTest, close_coalesces_worker_wakeups) {
         // An inactive QP produces no completion or `LAST_WQE` event to hide a
         // missing software wakeup. It can be retired in the current round.
         if (late_error) {
-            connection->Close();
+            connection->Close(0);
             ASSERT_TRUE(WaitUntil([&] {
                 return !connection->_progress_scheduled.load(butil::memory_order_acquire);
             }));
@@ -1759,11 +1759,11 @@ TEST_F(RdmaSrqEventExitTest, close_after_final_recheck_is_not_lost) {
     auto connection = rdma::SrqConnection::Create(
         socket.get(), BTHREAD_TAG_DEFAULT, rdma::FLAGS_rdma_srq_sq_size);
     ASSERT_NE(nullptr, connection);
-    BUTIL_SCOPE_EXIT { connection->Close(); };
+    BUTIL_SCOPE_EXIT { connection->Close(0); };
     ASSERT_NO_FATAL_FAILURE(PauseAtExit(connection));
     // An inactive QP cannot produce a completion or `LAST_WQE` to rescue a
     // lost close command. Only this close's software notification can do so.
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([&] {
         return _pause.events->load(butil::memory_order_acquire) > _pause.initial_events;
     }));
@@ -1964,7 +1964,7 @@ TEST_F(RdmaSrqPostTest, close_waits_for_tx_without_stopping_shared_worker) {
         ASSERT_NE(0u, rdma::SrqReceivePool::RegionId(retained.fetch1()));
     }
     ASSERT_GT(SrqCounter(connection, "rdma_srq_sq_outstanding"), 0);
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([&] {
         return connection->_last_wqe.load(butil::memory_order_acquire);
     }));
@@ -1984,7 +1984,7 @@ TEST_F(RdmaSrqPostTest, close_waits_for_tx_without_stopping_shared_worker) {
         rdma::SrqConnection::PostLock lock(connection.get());
         return connection->qp() == nullptr;
     }));
-    connection->Close();  // A destroyed QP must not reschedule progress.
+    connection->Close(0);  // A destroyed QP must not reschedule progress.
     EXPECT_FALSE(connection->worker_retired());
     EXPECT_EQ(0, SrqCounter(connection, "rdma_srq_sq_outstanding"));
     ASSERT_TRUE(WaitUntil([&] {
@@ -2114,7 +2114,7 @@ TEST_F(RdmaSrqCloseTest, last_wqe_after_final_recheck_is_not_lost) {
     _observation.connection = connection;
     _observation.qpn = ConnectionQpn(*connection);
     g_srq_close_observation.store(&_observation, butil::memory_order_release);
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([&] {
         return _observation.last_acked.load(butil::memory_order_acquire);
     }));
@@ -2165,7 +2165,7 @@ TEST_F(RdmaSrqCloseTest, last_wqe_after_short_poll_requires_fresh_rx_poll) {
         _observation.rx_cq = connection->qp()->recv_cq;
     }
     g_srq_close_observation.store(&_observation, butil::memory_order_release);
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([&] {
         return _observation.last_acked.load(butil::memory_order_acquire);
     }));
@@ -2203,8 +2203,8 @@ TEST_F(RdmaSrqPoolTest, unactivated_connection_closes_without_last_wqe) {
     ASSERT_TRUE(connection);
     ASSERT_EQ(neighbor->_worker, connection->_worker);
     EXPECT_EQ(rdma::QpActivationStage::NONE, connection->_activation_stage);
-    connection->Close();
-    connection->Close();
+    connection->Close(0);
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([&] {
         rdma::SrqConnection::PostLock lock(connection.get());
         return connection->qp() == nullptr;
@@ -2245,7 +2245,7 @@ TEST_F(RdmaSrqPoolTest, closing_connections_preserves_busy_neighbor_progress) {
         auto connection = Connection(closing);
         ASSERT_NE(nullptr, connection);
         ASSERT_EQ(neighbor_connection->_worker, connection->_worker);
-        connection->Close();
+        connection->Close(0);
         ASSERT_TRUE(WaitUntil([&] {
             rdma::SrqConnection::PostLock lock(connection.get());
             return connection->qp() == nullptr;
@@ -2981,7 +2981,7 @@ protected:
         // If RTR succeeds but RTS fails, transition to ERR and wait for
         // LAST_WQE before reclaiming the QP. If RTR itself fails, destroy
         // directly rather than wait for an event that will never arrive.
-        connection->Close();
+        connection->Close(0);
         ASSERT_TRUE(WaitUntil([&] {
             rdma::SrqConnection::PostLock lock(connection.get());
             return connection->qp() == nullptr;
@@ -3016,7 +3016,7 @@ TEST_F(RdmaSrqResourceTest, connection_close_failure_retains_worker_until_retry)
     auto connection = Connection(channel);
     ASSERT_TRUE(connection);
     g_srq_resource_faults.store(FAIL_QP_DESTROY);
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitUntil([] { return g_srq_resource_failures.load() != 0; }));
     EXPECT_FALSE(connection->worker_retired());
     {

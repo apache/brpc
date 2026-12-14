@@ -209,18 +209,21 @@ public:
     }
 
     void set(T* ptr) {
-        // Clear the low 48 bits and then
-        // store the pointer in the low 48 bits.
-        _data = (_data & EXTRA_MASK) |
-                ((uint64_t)(uintptr_t)ptr & POINTER_MASK);
+        set_value(reinterpret_cast<uintptr_t>(ptr));
     }
+
+    // Access the pointer bits as an integer when the caller stores a tag.
+    void set_value(uint64_t value) {
+        _data = (_data & EXTRA_MASK) | (value & POINTER_MASK);
+    }
+    uint64_t value() const { return _data & POINTER_MASK; }
 
     void reset() {
         // Clear the low 48 bits.
         _data &= EXTRA_MASK;
     }
 
-    T* get() const { return (T*)(_data & POINTER_MASK); }
+    T* get() const { return reinterpret_cast<T*>(static_cast<uintptr_t>(value())); }
 
     void set_extra(uint16_t extra) {
         // Clear the high 16 bits and then
@@ -445,6 +448,15 @@ public:
         // Default: false
         bool shutdown_write;
 
+        // Length of the trailing bulk region in a packed frame.
+        // The transport may publish this suffix for one-sided READ.
+        uint32_t read_bulk_size{0};
+
+        // Supported RPC protocols cap attachments at INT32_MAX; 0 keeps larger writes inline.
+        void set_read_bulk_size(size_t size) {
+            read_bulk_size = size <= INT32_MAX ? static_cast<uint32_t>(size) : 0;
+        }
+
         WriteOptions()
             : id_wait(INVALID_BTHREAD_ID)
             , notify_on_success(false)
@@ -611,8 +623,8 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) { _preferred_index.store(index, butil::memory_order_relaxed); }
+    int preferred_index() const { return _preferred_index.load(butil::memory_order_relaxed); }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -906,6 +918,9 @@ private:
         return tmp ? tmp : EFAILEDSOCKET;
     }
 
+    // Release `_unwritten_bytes' backpressure credit without recording sent
+    // output bytes or write activity (unlike AddOutputBytes()). Used for failed
+    // post-Setup() writes and released one-sided READ publications.
     void CancelUnwrittenBytes(size_t bytes);
 
 private:
@@ -972,7 +987,7 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()
@@ -1073,7 +1088,7 @@ private:
 
     // Set with cpuwide_time_us() at last write operation
     butil::atomic<int64_t> _last_writetime_us;
-    // Queued but written
+    // Bytes queued for write (or pinned for one-sided READ) and not yet settled.
     butil::atomic<int64_t> _unwritten_bytes;
 
     // Butex to wait for EPOLLOUT event

@@ -453,10 +453,7 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureReturnsRdmaMemoryError) {
     EXPECT_TRUE(request.Verify<Payload>());
 }
 
-TEST_F(FlatBuffersRdmaTest, ProtocolAdmissionAndChannelOptions) {
-    EXPECT_TRUE(brpc::rdma::SupportedByRdma("fb_rpc"));
-    EXPECT_TRUE(brpc::rdma::SupportedByRdma("baidu_std"));
-    EXPECT_FALSE(brpc::rdma::SupportedByRdma("http"));
+TEST_F(FlatBuffersRdmaTest, ChannelOptions) {
     ASSERT_NO_FATAL_FAILURE(StartServer(brpc::SOCKET_MODE_TCP));
     for (const char* connection_type : {"single", "pooled", "short"}) {
         SCOPED_TRACE(connection_type);

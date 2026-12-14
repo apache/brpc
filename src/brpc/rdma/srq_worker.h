@@ -27,6 +27,7 @@
 #include "butil/atomicops.h"
 #include "butil/containers/mpsc_queue.h"
 #include "butil/iobuf.h"
+#include "butil/macros.h"
 #include "brpc/socket_id.h"
 #include "brpc/rdma/rdma_async_event.h"
 #include "brpc/rdma/rdma_connection.h"
@@ -81,8 +82,8 @@ public:
     int EnableReceive() override;
     ssize_t Send(butil::IOBuf** from, size_t count) override;
     bool IsWritable() override;
-    void Close(int error = 0) override;
-    void Debug(std::ostream& out, butil::StringPiece connector = "\n") const override;
+    void Close(int error) override;
+    void Debug(std::ostream& out, butil::StringPiece connector) const override;
     bool worker_retired() const;
     std::function<void()> PrepareAsyncEvent(ibv_event_type type) override;
 
@@ -98,12 +99,12 @@ friend class SrqWorker;
     public:
         explicit PostLock(const SrqConnection* connection);
         PostLock(const SrqConnection* connection, std::try_to_lock_t);
+        DISALLOW_COPY_AND_ASSIGN(PostLock);
+
         ~PostLock();
         bool owns_lock() const { return _locked; }
 
     private:
-        PostLock(const PostLock&) = delete;
-        PostLock& operator=(const PostLock&) = delete;
         // The caller retains the connection for the entire guard lifetime.
         const SrqConnection* _connection;
         // Whether this guard owns the mutex and must unlock it on destruction.

@@ -925,7 +925,7 @@ void UBShmEndpoint::PollIn(UBShmEndpoint* ep, uint32_t ep_event) {
             }
 
             if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                            base_realtime, last_msg) < 0) {
+                                            base_realtime, &last_msg) < 0) {
                 return;
             }
         }

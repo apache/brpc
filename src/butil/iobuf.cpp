@@ -32,6 +32,7 @@
 #include <limits.h>                        // CHAR_BIT
 #include <algorithm>                       // std::min
 #include <limits>                          // std::numeric_limits
+#include <new>                             // placement new
 #include <stdexcept>                       // std::invalid_argument
 #include <gflags/gflags.h>                 // gflags
 #include "butil/build_config.h"             // ARCH_CPU_X86_64
@@ -216,6 +217,7 @@ void* cp(void *__restrict dest, const void *__restrict src, size_t n) {
 // Function pointers to allocate or deallocate memory for a IOBuf::Block
 void* (*blockmem_allocate)(size_t) = ::malloc;
 void  (*blockmem_deallocate)(void*) = ::free;
+CreateAppenderBlock create_appender_block = create_block;
 
 void remove_tls_block_chain();
 
@@ -226,6 +228,7 @@ void reset_blockmem_allocate_and_deallocate() {
     remove_tls_block_chain();
     blockmem_allocate = ::malloc;
     blockmem_deallocate = ::free;
+    create_appender_block = create_block;
 }
 
 butil::static_atomic<size_t> g_nblock = BUTIL_STATIC_ATOMIC_INIT(0);
@@ -266,7 +269,7 @@ namespace iobuf {
 int block_shared_count(IOBuf::Block const* b) { return b->ref_count(); }
 
 IOBuf::Block* get_portal_next(IOBuf::Block const* b) {
-    return b->u.portal_next;
+    return b->portal_next();
 }
 
 uint32_t block_cap(IOBuf::Block const* b) {
@@ -278,6 +281,10 @@ uint32_t block_size(IOBuf::Block const* b) {
 }
 
 inline IOBuf::Block* create_block_aligned(size_t block_size, size_t alignment) {
+    if (block_size <= sizeof(IOBuf::Block) || alignment == 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
     if (block_size > 0xFFFFFFFFULL) {
         LOG(FATAL) << "block_size=" << block_size << " is too large";
         return nullptr;
@@ -289,8 +296,13 @@ inline IOBuf::Block* create_block_aligned(size_t block_size, size_t alignment) {
     char* data = mem + sizeof(IOBuf::Block);
     // change data pointer & data size make align satisfied
     size_t adder = (-reinterpret_cast<uintptr_t>(data)) & (alignment - 1);
-    size_t size =
-        (block_size - sizeof(IOBuf::Block) - adder) & ~(alignment - 1);
+    size_t available = block_size - sizeof(IOBuf::Block);
+    if (adder > available || available - adder < alignment) {
+        iobuf::blockmem_deallocate(mem);
+        errno = EINVAL;
+        return nullptr;
+    }
+    size_t size = (available - adder) & ~(alignment - 1);
     return new (mem) IOBuf::Block(data + adder, size);
 }
 
@@ -327,7 +339,7 @@ void remove_tls_block_chain() {
     tls_data.block_head = nullptr;
     int n = 0;
     do {
-        IOBuf::Block* const saved_next = b->u.portal_next;
+        IOBuf::Block* saved_next = b->portal_next();
         b->dec_ref();
         b = saved_next;
         ++n;
@@ -348,7 +360,7 @@ IOBuf::Block* share_tls_block() {
     if (b) {
         new_block = b;
         while (new_block && new_block->full()) {
-            IOBuf::Block* const saved_next = new_block->u.portal_next;
+            IOBuf::Block* saved_next = new_block->portal_next();
             new_block->dec_ref();
             --tls_data.num_blocks;
             new_block = saved_next;
@@ -376,7 +388,7 @@ void release_tls_block_chain(IOBuf::Block* b) {
     if (tls_data.num_blocks >= max_blocks_per_thread()) {
         do {
             ++n;
-            IOBuf::Block* const saved_next = b->u.portal_next;
+            IOBuf::Block* saved_next = b->portal_next();
             b->dec_ref();
             b = saved_next;
         } while (b);
@@ -388,13 +400,13 @@ void release_tls_block_chain(IOBuf::Block* b) {
     do {
         ++n;
         CHECK(!b->full());
-        if (b->u.portal_next == nullptr) {
+        if (b->portal_next() == nullptr) {
             last_b = b;
             break;
         }
-        b = b->u.portal_next;
+        b = b->portal_next();
     } while (true);
-    last_b->u.portal_next = tls_data.block_head;
+    last_b->set_portal_next(tls_data.block_head);
     tls_data.block_head = first_b;
     tls_data.num_blocks += n;
     if (!tls_data.registered) {
@@ -411,7 +423,7 @@ IOBuf::Block* acquire_tls_block() {
         return create_block();
     }
     while (b->full()) {
-        IOBuf::Block* const saved_next = b->u.portal_next;
+        IOBuf::Block* saved_next = b->portal_next();
         b->dec_ref();
         tls_data.block_head = saved_next;
         --tls_data.num_blocks;
@@ -420,9 +432,9 @@ IOBuf::Block* acquire_tls_block() {
             return create_block();
         }
     }
-    tls_data.block_head = b->u.portal_next;
+    tls_data.block_head = b->portal_next();
     --tls_data.num_blocks;
-    b->u.portal_next = nullptr;
+    b->set_portal_next(nullptr);
     return b;
 }
 
@@ -449,6 +461,7 @@ BAIDU_CASSERT(sizeof(IOBuf::SmallView) == sizeof(IOBuf::BigView),
               sizeof_small_and_big_view_should_equal);
 
 const IOBuf::Area IOBuf::INVALID_AREA;
+constexpr uint32_t IOBuf::MAX_USER_DATA_SIZE;
 
 IOBuf::IOBuf(const IOBuf& rhs) {
     if (rhs._small()) {
@@ -1165,41 +1178,75 @@ int IOBuf::appendv(const const_iovec* vec, size_t n) {
     return 0;
 }
 
-int IOBuf::append_user_data_with_meta(void* data,
-                                      size_t size,
-                                      std::function<void(void*)> deleter,
-                                      uint64_t meta) {
-    if (size > 0xFFFFFFFFULL - 100) {
-        LOG(FATAL) << "data_size=" << size << " is too large";
-        return -1;
+// One allocation holds the header and its user extension.
+IOBuf::Block* iobuf::create_user_block(void* data, size_t size, UserDataDeleter&& deleter,
+                                       IOBuf::MemoryRegistration registration,
+                                       uint16_t flags, uint64_t meta) {
+    void* mem = malloc(sizeof(IOBuf::Block) + sizeof(UserBlockExt));
+    if (mem == nullptr) {
+        return nullptr;
     }
-    if (!deleter) {
+    if (deleter == nullptr) {
         deleter = ::free;
     }
-    if (!size) {
-        deleter(data);
-        return 0;
-    }
-    char* mem = (char*)malloc(sizeof(IOBuf::Block) + sizeof(UserDataExtension));
-    if (mem == nullptr) {
-        return -1;
-    }
-    IOBuf::Block* b = new (mem) IOBuf::Block((char*)data, size, std::move(deleter));
-    b->u.data_meta = meta;
-    const IOBuf::BlockRef r = { 0, b->cap, b };
-    _move_back_ref(r);
+    auto block = new (mem) IOBuf::Block(static_cast<char*>(data), size,
+                                        flags | IOBUF_BLOCK_FLAGS_USER_DATA, meta);
+    new (block + 1) UserBlockExt(registration, std::move(deleter));
+    return block;
+}
+
+void IOBuf::Block::report_incompatible_abi() const {
+    LOG(FATAL) << "ABI-incompatible implementations of IOBuf: block version "
+               << abi_check << ", expected " << IOBUF_BLOCK_ABI_VERSION;
+    abort();  // Fatal logging can be configured to return.
+}
+
+int IOBuf::_append_user_block(Block* block) {
+    _move_back_ref({0, block->cap, block});
     return 0;
 }
 
+static int handle_empty_or_oversized_user_data(void* data, size_t size,
+                                               UserDataDeleter& deleter) {
+    if (size != 0) {
+        LOG(FATAL) << "data_size=" << size << " is too large";
+        return -1;
+    }
+    if (deleter != nullptr) {
+        deleter(data);
+    } else {
+        free(data);
+    }
+    return 0;
+}
+
+int IOBuf::append_user_data_with_meta(void* data, size_t size,
+                                      std::function<void(void*)> deleter,
+                                      uint64_t meta) {
+    if (!iobuf::is_valid_user_block_size(size)) {
+        return handle_empty_or_oversized_user_data(data, size, deleter);
+    }
+    Block* block = iobuf::create_user_block(data, size, std::move(deleter), {}, 0, meta);
+    return block == nullptr ? -1 : _append_user_block(block);
+}
+
+int IOBuf::append_user_data_with_rdma_keys(void* data, size_t size,
+                                           UserDataDeleter deleter,
+                                           MemoryRegistration keys, RdmaAccess access) {
+    if (!iobuf::is_valid_user_block_size(size)) {
+        return handle_empty_or_oversized_user_data(data, size, deleter);
+    }
+    uint16_t flags = IOBUF_BLOCK_FLAGS_LKEY;
+    if (access == RdmaAccess::REMOTE_READ) {
+        flags |= IOBUF_BLOCK_FLAGS_RKEY;
+    }
+    Block* block = iobuf::create_user_block(data, size, std::move(deleter),
+                                            keys, flags, 0);
+    return block == nullptr ? -1 : _append_user_block(block);
+}
+
 uint64_t IOBuf::get_first_data_meta() {
-    if (_ref_num() == 0) {
-        return 0;
-    }
-    IOBuf::BlockRef const& r = _ref_at(0);
-    if (!(r.block->flags & IOBUF_BLOCK_FLAGS_USER_DATA)) {
-        return 0;
-    }
-    return r.block->u.data_meta;
+    return empty() ? 0 : _front_ref().block->get_user_meta();
 }
 
 int IOBuf::resize(size_t n, char c) {
@@ -1464,6 +1511,33 @@ StringPiece IOBuf::backing_block(size_t i) const {
     return StringPiece();
 }
 
+bool IOBuf::backing_block_with_rkey(size_t i, StringPiece* bytes, uint32_t* rkey,
+                                    bool* explicit_local_only) const {
+    const BlockRef* ref = _pref_at(i);
+    if (ref == nullptr) {
+        if (explicit_local_only != nullptr) {
+            *explicit_local_only = false;
+        }
+        return false;
+    }
+    const uint16_t flags = ref->block->flags;
+    if (explicit_local_only != nullptr) {
+        const bool explicit_lkey_only =
+            (flags & (IOBUF_BLOCK_FLAGS_LKEY | IOBUF_BLOCK_FLAGS_RKEY)) == IOBUF_BLOCK_FLAGS_LKEY;
+        // Legacy 2-arg RegisterMemoryForRdma() registers for local write only.
+        const bool legacy_lkey =
+            (flags & IOBUF_BLOCK_FLAGS_LKEY) == 0 &&
+            iobuf::rdma_lkey_from_meta(ref->block->get_user_meta()) != 0;
+        *explicit_local_only = explicit_lkey_only || legacy_lkey;
+    }
+    if ((flags & IOBUF_BLOCK_FLAGS_RKEY) == 0) {
+        return false;
+    }
+    *bytes = StringPiece(ref->block->data + ref->offset, ref->length);
+    *rkey = ref->block->ext()->rkey;
+    return true;
+}
+
 bool IOBuf::equals(const butil::IOBuf& other) const {
     const size_t sz1 = size();
     if (sz1 != other.size()) {
@@ -1544,7 +1618,7 @@ ssize_t IOPortal::pappend_from_file_descriptor(
                 return -1;
             }
             if (prev_p != nullptr) {
-                prev_p->u.portal_next = p;
+                prev_p->set_portal_next(p);
             } else {
                 _block = p;
             }
@@ -1557,7 +1631,7 @@ ssize_t IOPortal::pappend_from_file_descriptor(
             break;
         }
         prev_p = p;
-        p = p->u.portal_next;
+        p = p->portal_next();
     } while (1);
 
     ssize_t nr = 0;
@@ -1582,7 +1656,7 @@ ssize_t IOPortal::pappend_from_file_descriptor(
         _push_back_ref(r);
         _block->size += len;
         if (_block->full()) {
-            Block* const saved_next = _block->u.portal_next;
+            Block* saved_next = _block->portal_next();
             _block->dec_ref();  // _block may be deleted
             _block = saved_next;
         }
@@ -1605,7 +1679,7 @@ ssize_t IOPortal::append_from_reader(IReader* reader, size_t max_count) {
                 return -1;
             }
             if (prev_p != nullptr) {
-                prev_p->u.portal_next = p;
+                prev_p->set_portal_next(p);
             } else {
                 _block = p;
             }
@@ -1618,7 +1692,7 @@ ssize_t IOPortal::append_from_reader(IReader* reader, size_t max_count) {
             break;
         }
         prev_p = p;
-        p = p->u.portal_next;
+        p = p->portal_next();
     } while (1);
 
     const ssize_t nr = reader->ReadV(vec, nvec);
@@ -1637,7 +1711,7 @@ ssize_t IOPortal::append_from_reader(IReader* reader, size_t max_count) {
         _push_back_ref(r);
         _block->size += len;
         if (_block->full()) {
-            Block* const saved_next = _block->u.portal_next;
+            Block* saved_next = _block->portal_next();
             _block->dec_ref();  // _block may be deleted
             _block = saved_next;
         }
@@ -1668,7 +1742,7 @@ ssize_t IOPortal::append_from_SSL_channel(
             _push_back_ref(r);
             _block->size += rc;
             if (_block->full()) {
-                Block* const saved_next = _block->u.portal_next;
+                Block* saved_next = _block->portal_next();
                 _block->dec_ref();  // _block may be deleted
                 _block = saved_next;
             }
@@ -2257,12 +2331,6 @@ const char* IOBufAsSnappySource::Peek(size_t* len) {
         *len = 0;
         return nullptr;
     }
-}
-
-IOBufAppender::IOBufAppender()
-    : _data(nullptr)
-    , _data_end(nullptr)
-    , _zc_stream(&_buf) {
 }
 
 size_t IOBufBytesIterator::append_and_forward(butil::IOBuf* buf, size_t n) {

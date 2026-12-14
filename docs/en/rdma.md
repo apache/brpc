@@ -1,151 +1,408 @@
-# Build
+<!--
+SPDX-License-Identifier: Apache-2.0
 
-RDMA currently builds and runs only on Linux and requires a compatible NIC and driver.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
 
-Using config_brpc:
+    https://www.apache.org/licenses/LICENSE-2.0
 
-```bash
-sh config_brpc.sh --with-rdma --headers="/usr/include" --libs="/usr/lib64 /usr/bin"
-make
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
 
-cd example/rdma_performance  # Example
-make
+# RDMA User Guide
+
+bRPC provides low-latency, high-throughput, zero-copy RPC transport built on `libibverbs` (RDMA RC mode). It supports two-sided `SEND/RECV` (with dedicated RQs or Shared Receive Queues, SRQ) as well as one-sided `RDMA READ` for large attachments.
+
+---
+
+## 1. Getting Started
+
+### 1.1 Requirements and Limitations
+
+- **System and build requirements**:
+  - Supported on Linux only; requires a compatible RDMA NIC driver and `libibverbs`.
+  - Requires **C++14** by default (**C++17** is required when enabling `fb_rpc` / FlatBuffers support or when building against newer Protobuf versions that depend on Abseil).
+- **Supported protocols**:
+  - `baidu_std`;
+  - `fb_rpc` (requires enabling the FlatBuffers build option).
+
+### 1.2 Building with RDMA
+
+- **Using `config_brpc.sh`**:
+
+  ```bash
+  sh config_brpc.sh --with-rdma --headers="/usr/include" --libs="/usr/lib64 /usr/bin"
+  make -j
+
+  cd example/rdma_performance && make
+  ```
+
+- **Using CMake**:
+
+  ```bash
+  cmake -B build -DWITH_RDMA=ON && cmake --build build -j
+
+  cmake -S example/rdma_performance -B example/rdma_performance/build
+  cmake --build example/rdma_performance/build -j
+  ```
+
+- **Using Bazel**:
+
+  ```bash
+  bazel build --define=BRPC_WITH_RDMA=true //:brpc
+  bazel build --define=BRPC_WITH_RDMA=true example:rdma_performance_server example:rdma_performance_client
+  ```
+
+### 1.3 Minimal Integration Example
+
+Call `brpc::rdma::GlobalRdmaInitializeOrDie()` early at process startup before concurrent `IOBuf` allocations so that `IOBuf` uses the registered RDMA memory pool directly, then set `socket_mode` on `ServerOptions` and `ChannelOptions` to `brpc::SOCKET_MODE_RDMA`:
+
+```cpp
+#include "brpc/channel.h"
+#include "brpc/server.h"
+#include "brpc/rdma/rdma_helper.h"
+
+int main(int argc, char* argv[]) {
+    GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+
+    // 1. Initialize RDMA and global registered memory pools before concurrent IOBuf use
+    brpc::rdma::GlobalRdmaInitializeOrDie();
+
+    // 2. Enable RDMA on the Server
+    brpc::Server server;
+    // server.AddService(...);
+    brpc::ServerOptions server_opt;
+    server_opt.socket_mode = brpc::SOCKET_MODE_RDMA;
+    server.Start(8002, &server_opt);
+
+    // 3. Enable RDMA on the Channel
+    brpc::Channel channel;
+    brpc::ChannelOptions chan_opt;
+    chan_opt.socket_mode = brpc::SOCKET_MODE_RDMA;
+    channel.Init("127.0.0.1:8002", &chan_opt);
+    // ...
+}
 ```
 
-Using CMake:
+During initialization, bRPC automatically selects the first `ACTIVE` NIC, port, and usable GID. On multi-NIC hosts or specific RoCE v2 setups, override them explicitly with `--rdma_device`, `--rdma_port`, and `--rdma_gid_index` (see [Section 7.1](#71-device-selection-handshake-and-debugging)).
 
-```bash
-mkdir bld && cd bld && cmake -DWITH_RDMA=ON ..
-make
+---
 
-cd example/rdma_performance  # Example
-mkdir bld && cd bld && cmake ..
-make
+## 2. Architecture Overview and Mode Selection
+
+### 2.1 Handshake and Automatic Fallback
+
+- New connections first exchange parameters such as GID, QPN, window depth, and one-sided capabilities over TCP before transitioning the RC QP to the ready state.
+- Once RDMA is established, the initial TCP connection stays in `ESTABLISHED` without carrying application data; if the TCP connection drops, the corresponding RDMA connection is failed together with it.
+- Clients start with the **v3 handshake** by default:
+  - If the peer closes or resets the connection before returning the v3 identifier, or replies with the legacy v2 identifier, the client reconnects within the original connection deadline and falls back to **v2 dedicated RQ** (up to two hello exchanges per logical connection);
+  - If the peer supports TCP only, the connection automatically falls back to TCP transport.
+
+### 2.2 Choosing a Transport Mode
+
+| Mode | Queue & Buffer Model | How to Enable | Key Advantages | Trade-offs / Constraints | Best For |
+| --- | --- | --- | --- | --- | --- |
+| **Dedicated RQ**<br>(Two-sided `SEND/RECV`) | One dedicated QP + RQ + CQ per connection with pre-posted fixed receive blocks (8 KiB by default) | Enabled by default | Low latency for small messages; no cross-connection queue contention | Idle connections still hold dedicated RQs/CQs and receive blocks; large messages fragment and can cause head-of-line blocking on the same connection | General low-latency RPCs with a moderate number of connections |
+| **Shared Receive Queue (SRQ)**<br>(Two-sided `SEND/RECV`) | Dedicated QP/SQ per connection; connections on the same worker share an SRQ, RX/TX CQs, and a receive pool | Client `--rdma_connect_srq=true` (server accepts by default) | Greatly reduces receive buffer and CQ memory across many idle connections | Event mode + v3 handshake only; connections on the same worker contend for shared queues under heavy load | Massive downstream connection counts with sparse concurrent activity |
+| **Dedicated RQ + One-sided READ** | Small messages stay on `SEND/RECV`; for large attachments, the receiver allocates exact target buffers and pulls data via `RDMA READ` | Set `--rdma_enable_read=true` on both peers | 2x higher large-message throughput and much lower CPU under concurrency; eliminates head-of-line blocking for small RPCs on the same connection; 64 KiB page-aligned receive buffers | Same trust domain only; requires a dedicated READ target memory pool; dedicated RQ v3 handshake only | Storage and AI training/inference workloads carrying ≥ 512 KiB attachments |
+
+### 2.3 Event Mode vs. Polling Mode
+
+- **Event mode (default, `--rdma_use_polling=false`)**: registers each `completion channel fd` with `EventDispatcher` to drive `PollCq`; consumes no idle CPU and supports dedicated RQ, one-sided READ, and SRQ.
+- **Polling mode (`--rdma_use_polling=true`)**: spins `--rdma_poller_num` poller threads on CQs (with optional `--rdma_poller_yield`), avoiding interrupt and wakeup latency for ultra-low-latency dedicated RQ workloads (clients do not request SRQ in polling mode).
+  - To run RDMA polling alongside external polling loops such as SPDK or `io_uring` on the same thread, call `brpc::rdma::InitPollingModeWithTag(tag, callback, init_fn, release_fn)` to invoke a custom callback on every polling iteration.
+
+---
+
+## 3. Two-sided Transport: Dedicated RQ and SRQ
+
+### 3.1 Dedicated RQ (Default Mode)
+
+- **Pre-created QP pool**:
+  - At startup, bRPC pre-creates dedicated QPs/CQs according to `--rdma_prepared_qp_cnt` (default `1024`) and `--rdma_prepared_qp_size` (default `128`) to speed up connection setup; once exhausted, new connections create QPs dynamically using `--rdma_sq_size` / `--rdma_rq_size`.
+  - Each pre-created entry uses `1 QP + 2 CQs + 1 fd` in event mode, or `1 QP + 1 CQ` (zero fds) in polling mode. Deployments primarily using SRQ can set `--rdma_prepared_qp_cnt=0` to skip pre-creation.
+  - Closed connections destroy their QPs/CQs directly instead of resetting and recycling them, preventing late asynchronous hardware events from affecting new connections.
+- **Zero-copy fragmented send and receive**:
+  - On send, `IOBuf` block references are retained until the send CQE completes. Each SEND WR fits within the usable capacity of one peer receive block (8,160 B for a default 8 KiB block after its 32 B `IOBuf::Block` header); larger messages are automatically fragmented.
+  - On receive, when `--rdma_recv_zerocopy=true` (default) and a fragment is at least `--rdma_zerocopy_min_size` (default 512 B), the receive block is handed up without copying; smaller fragments are copied into ordinary `IOBuf`s so receive blocks can be recycled immediately.
+- **Sliding window and batched notifications**:
+  - Sends are bounded by the peer's RQ window; the receiver returns credits via 32-bit `imm_data` piggybacked on reverse traffic (or standalone ACKs when reverse traffic is absent).
+  - The sender selectively sets `IBV_SEND_SOLICITED` based on data volume, remaining window, and pending ACKs, and batches local send CQEs to reduce interrupt and CQ overhead.
+- **Ordinary `IOBuf` registered memory pool**:
+  - [`block_pool`](../../src/brpc/rdma/block_pool.cpp) manages 8 KiB / 64 KiB / 2 MiB blocks. Size `--rdma_memory_pool_initial_size_mb` for peak `IOBuf` usage to avoid runtime expansion and multi-region address lookups.
+
+### 3.2 Shared Receive Queue (SRQ)
+
+#### Enabling and Fallback
+
+- **How to enable**: keep event mode (`--rdma_use_polling=false`) and set `--rdma_connect_srq=true` on the client. Servers accept incoming SRQ handshakes by default (`--rdma_accept_srq=true`, which can also be toggled at runtime via `/flags` when `immutable_flags=false` without disrupting existing SRQ connections).
+- **Automatic fallback**: if the client runs in polling mode, fails to create local SRQ resources, or receives a refusal (`declined=true`) from the server, it falls back to **v3 dedicated RQ**; if dedicated RQ setup also fails or is declined, it falls back to **TCP** (connecting to a TCP-only server may open one extra TCP connection during fallback).
+
+#### Resource Model, Advantages, and Limitations
+
+Up to 4 SRQ workers (`--rdma_srq_workers` by default) are created on demand per `bthread` tag. Each connection is permanently assigned to one worker, whose queues are processed by a `bthread` upon completion events without occupying dedicated persistent threads:
+
+- **Advantages**:
+  - **Lower idle memory**: connections on the same worker share an SRQ, RX CQ, TX CQ, and receive pool; only QP/SQ and Socket state are allocated per connection.
+  - **Immediate initial send window**: the handshake establishes `--rdma_srq_window` credits upfront so the first send needs no credit round-trip; subsequent credits are requested via soft / hard requests and replenished via piggybacked or standalone `grant`s.
+  - **Adaptive zero-copy**: fragments at least `--rdma_zerocopy_min_size` are delivered zero-copy while spare blocks are plentiful, and fall back to copying when spare blocks run low so slow consumers cannot exhaust the shared receive pool.
+- **Limitations**:
+  - **Contention within a worker**: concurrent bursts across connections on the same worker share SRQ receive depth and TX CQ credits (without strict per-connection fairness), which may cause `grant` waits or RNR retries under heavy load.
+  - **Shared fault domain**: a fatal hardware error on a shared SRQ or shared CQ affects all connections assigned to that worker.
+
+#### Capacity Planning and Tuning
+
+With default 8 KiB receive blocks, each worker posts 2,048 receive buffers (~16 MiB) and caps its receive pool at 16,384 blocks (~128 MiB), totaling up to **~512 MiB** across 4 workers (excluding QP/CQ metadata and the ordinary `IOBuf` pool). Keep the following constraints in mind when tuning:
+
+- `rdma_srq_pool_blocks` **must exceed** `rdma_srq_depth`: leave enough spare blocks for upper layers to hold zero-copy data without forcing copy fallback (grown pool segments are not shrunk automatically when idle).
+- `rdma_srq_window` is a logical per-connection send credit limit rather than reserved physical blocks: size `rdma_srq_depth` for concurrent active bursts rather than raising the window alone.
+- `rdma_srq_tx_cq_size` **must exceed** `rdma_srq_control_reserve`.
+- `--rdma_sq_size`, `--rdma_rq_size`, and `--rdma_cqe_poll_once` **apply only to dedicated RQs**, not SRQ (use `--rdma_srq_*` for SRQ; global `--rdma_max_sge` still bounds SRQ send SGEs).
+
+---
+
+## 4. One-sided Transport: RDMA READ
+
+For RPCs carrying large attachments, dedicated RQs combine two-sided `SEND` with one-sided `RDMA READ`:
+
+- Small messages remain on low-latency `SEND/RECV`;
+- For eligible large attachments, the sender transmits the RPC header, `meta`, serialized payload, and source memory descriptors over `SEND`, and the receiver allocates target buffers of the exact size and pulls the attachment via `RDMA READ`.
+
+See the [RDMA One-sided Transport Design](../cn/rdma_one_side_design.md) for the architecture, wire format, and benchmark results.
+
+### 4.1 Enabling and Automatic Path Selection
+
+Set `--rdma_enable_read=true` on both client and server before RDMA initialization. Dedicated RQs negotiate one-sided READ capabilities (in-flight concurrency depth, per-transfer `read_max_size`, and maximum segment count) for `baidu_std` and `fb_rpc` during the v3 handshake.
+
+> **Note**: Initializing the first RDMA Server or dedicated-RQ Channel creates the default READ target memory pool at `--rdma_read_pool_initial_mb` (1 GiB by default). If memory allocation or MR registration fails, that `Server::Start` or `Channel::Init` fails directly (an SRQ-preferring client defers pool creation until falling back to a dedicated RQ, at which point failure aborts the handshake rather than silently downgrading to two-sided SEND).
+
+Requests and responses select paths independently. Most workloads only need to tune `--rdma_read_min_size`. A complete attachment of `B` bytes uses `RDMA READ` when all conditions below hold; **if any check fails, the message seamlessly falls back to ordinary `SEND` before emitting a READ header** (selection implementation: [`SelectReadSuffix`](../../src/brpc/rdma/read_frame.cpp)):
+
+| Check | Requirement | Flag / Default |
+| --- | --- | --- |
+| **Connection capability** | Dedicated RQ v3 handshake negotiated READ, with in-flight READ depth > 0 in this direction | `--rdma_enable_read=true` |
+| **Total attachment size `B`** | `B >= max(local, peer rdma_read_min_size)`, and within local `max_body_size`, `INT32_MAX`, and peer-advertised `read_max_size` | `--rdma_read_min_size=524288` (512 KiB)<br>`--max_body_size=67108864` (64 MiB) |
+| **Source MR permissions** | Every memory range covered by the attachment is registered with `REMOTE_READ` (zero `rkey` is valid; blocks marked `LOCAL_ONLY` or carrying only a legacy `lkey` cannot use READ) | See Sections 4.2 and 5 |
+| **Coalesced segments `N`** | After merging contiguous ranges sharing the same `rkey`, `N <= min(1024, peer limit)` | Negotiated during handshake |
+| **Segment cost** | When `S > 0`, requires `N <= 1 + ceil(B / S)` (accommodates unaligned head/tail page slices, e.g., up to 9 segments for 512 KiB; a 1 MiB attachment built from default 8 KiB blocks spans ~129 segments and falls back to SEND) | `--rdma_read_segment_cost=65536` (64 KiB; set to `0` to disable this check alone) |
+
+### 4.2 Sender Side: Building Attachments and Backpressure
+
+Ordinary `IOBuf::append()` writes into 8 KiB blocks with embedded 32 B headers, leaving payloads non-contiguous so large attachments fall back to `SEND`. Use either of the following two patterns so outgoing attachments qualify for `RDMA READ`:
+
+1. **Copy into contiguous blocks from the built-in READ source pool with `MakeReadSourceAppender(block_size)`**:
+
+   ```cpp
+   #include "brpc/rdma/memory_allocator.h"
+
+   // Pass the desired contiguous block capacity (pass total attachment size if it fits in one Arena)
+   butil::IOBufAppender out = brpc::rdma::MakeReadSourceAppender(payload.size());
+   if (out.append(payload.data(), payload.size()) != 0) {
+       cntl.SetFailed("Cannot build request attachment");
+       return;
+   }
+   out.move_to(cntl.request_attachment());  // Or dst.append(out.buf().movable()) to append
+   ```
+
+   - **Default READ source pool sizing**: independent of the receive target pool, managed in 64 KiB pages, and unaffected by `max_body_size`:
+     - `--rdma_read_source_pool_initial_mb` (default `256` MiB): registered synchronously on first use; call `brpc::rdma::WarmUpDefaultReadSourcePool()` at startup to pre-warm registration before serving traffic;
+     - `--rdma_read_source_pool_mb` (default `1024` MiB): maximum capacity (set to `0` to disable the default source pool);
+     - `--rdma_read_source_pool_arena_mb` (default `64` MiB): single Arena size (power of two from 1 to 2048); initial and max capacities must be multiples of Arena size, and a single block cannot exceed one Arena (for larger attachments, pass a `block_size` at most one Arena to span multiple blocks).
+   - **Graceful fallback on exhaustion**: if no existing Arena has a large enough contiguous block, a new Arena is registered in the background while remaining bytes of the current write fall back to ordinary `IOBuf` blocks without failing the write. You can also pass a custom `RegisteredBlockProvider` to `MakeReadSourceAppender(block_size, provider)`.
+
+2. **Zero-copy wrap pre-registered user memory**: obtain `{lkey, rkey}` from the three-argument `RegisterMemoryForRdma` and attach ranges via `append_user_data_with_rdma_keys` (see [Section 5](#5-registering-external-user-memory-for-zero-copy)).
+
+- **Sender socket watermark and source reclamation**:
+  - Published READ attachment bytes count toward the sending Socket's `_unwritten_bytes`; exceeding `--socket_max_unwritten_bytes` (default 64 MiB) causes subsequent ordinary writes to return `EOVERCROWDED`.
+  - Upon receiving `READ_DONE` or `READ_REJECTED` (or after QP destroy / `RESET` on disconnect), bRPC subtracts the bytes and drops source `IOBuf` references outside internal locks (avoid blocking inside custom deleters, which would stall other QPs on the same poller).
+
+### 4.3 Receiver Side: Default Target Pool and Custom Allocators
+
+#### Default Buddy Target Pool and Rejection Error Codes
+
+- **64 KiB page alignment and multi-segment stitching**:
+  - All READ connections in a process share one `ReadTargetAllocator`. The default sharded Buddy target pool allocates **64 KiB pages** (out-of-line metadata; every segment starts on a page boundary and all segments except the last have page-multiple lengths).
+  - It prefers a contiguous range within one Arena, stitching pages within or across Arenas via multiple local SGEs when fragmented.
+  - Check `attachment.backing_block_num() == 1` before reading a received attachment through a single raw pointer. A server can echo or forward an attachment zero-copy via `cntl->response_attachment().swap(cntl->request_attachment())`.
+- **Asynchronous queuing and bounded rejection**:
+  - When pages are temporarily scarce, requests wait asynchronously in a near-FIFO queue for page returns or background Arena growth without blocking subsequent ordinary `SEND` RPCs on the same connection.
+  - `--rdma_read_max_pending_inline_bytes` (default 64 MiB; **keep positive in production**) caps total inline bytes queued for target allocation per connection, and `--rdma_read_allocation_timeout_ms` (default 30,000 ms) bounds each wait.
+  - When over budget, timed out, or rejected by a custom allocator before READ WRs are posted, the receiver replies `READ_REJECTED`; **the connection stays healthy and rejections are excluded from circuit breaker statistics**:
+
+| Where Allocation Is Rejected | RPC Error Code | Meaning and Default Retry Behavior |
+| --- | --- | --- |
+| Server cannot allocate request attachment | `EREADALLOC` | Service method has not run; if retries remain, the client retries and prefers another server instance |
+| Client cannot allocate response attachment | `EREADRESPALLOC` | Service method may already have executed; not retried automatically by default |
+
+#### Custom Target Allocator Quick Reference
+
+To back target buffers with Hugepages, SPDK DMA memory, or an application cache pool, install a custom allocator via `SetReadTargetAllocator()` after RDMA initialization and **before starting the first RDMA Server or dedicated-RQ Channel** (see [`brpc/rdma/memory_allocator.h`](../../src/brpc/rdma/memory_allocator.h) for the full `ReadTargetFuture` contract):
+
+| Scenario | How to Integrate | Behavior When Out of Space |
+| --- | --- | --- |
+| Use Hugepages / SPDK DMA memory while keeping multi-segment stitching, FIFO queuing, and background growth | Set `ReadTargetPoolOptions::memory_backend` and call `NewBuddyReadTargetAllocator(options)` | Built-in FIFO async queuing and background growth; rejects with `ENOBUFS` on timeout |
+| Require **single-segment contiguous** target buffers (per-transfer limit bounded by one Arena) | Call `NewContiguousReadTargetAllocator(options)` to create a fixed-capacity contiguous pool | Returns `EAGAIN` immediately without stitching or queuing |
+| Wrap an existing synchronous single-block pool | Implement `RegisteredBlockProvider` (override `MaxBlockSize()` if bounded) and wrap with `MakeSyncReadTargetAllocator()` | Rejects the READ immediately with the positive `errno` returned by `Allocate()` |
+| Custom multi-segment or external async allocation queue | Subclass `ReadTargetAllocator::Allocate()` to return a non-blocking `ReadTargetFuture` on the CQ thread | Return `Ready`/`Error` inline, or fulfill asynchronously via `MakeReadTargetPromise()` |
+
+#### Using SPDK DMA Memory
+
+The example below installs a Buddy target pool backed by SPDK DMA memory (256 MiB initial registration, growing on demand up to 4 GiB):
+
+```cpp
+#include <errno.h>
+#include <memory>
+#include <utility>
+#include <spdk/env.h>
+#include "brpc/rdma/memory_allocator.h"
+#include "brpc/rdma/rdma_helper.h"
+
+int SetSpdkReadMemory() {
+    brpc::rdma::GlobalRdmaInitializeOrDie();
+    brpc::rdma::ReadTargetPoolOptions options;
+    options.arena_size = 64UL << 20;   // 64 MiB per arena
+    options.arena_count = 4;           // 256 MiB initial
+    options.max_arena_count = 64;      // 4 GiB max
+    options.memory_backend = {
+        [](size_t bytes) { return spdk_dma_malloc(bytes, 4096, nullptr); },
+        spdk_dma_free
+    };
+    auto pool = brpc::rdma::NewBuddyReadTargetAllocator(options);
+    if (!pool) {
+        return errno;
+    }
+    return brpc::rdma::SetReadTargetAllocator(std::move(pool));
+}
 ```
 
-Using Bazel:
+Usage notes:
 
-```bash
-# Server
-bazel build --define=BRPC_WITH_RDMA=true example:rdma_performance_server
-# Client
-bazel build --define=BRPC_WITH_RDMA=true example:rdma_performance_client
+- The `memory_backend` callbacks may run concurrently. When tearing down a region, the pool deregisters the MR before calling `free`, so keep the SPDK environment alive until the last region is freed.
+- Small attachments falling back to `SEND` come from ordinary receive blocks, and slicing an `IOBuf` can shift its starting offset or tail length. Before submitting asynchronous NVMe I/O, verify controller page alignment, NVMe DMA mapping, and LBA length alignment, and hold an `IOBuf` reference until the NVMe completion callback fires.
+
+---
+
+## 5. Registering External User Memory for Zero-copy
+
+Attaching unregistered external memory via `append_user_data()` fails with `ERDMAMEM` on RDMA send. Initialize RDMA first, then pick the registration API matching whether peers need `RDMA READ` access (header: [`brpc/rdma/rdma_helper.h`](../../src/brpc/rdma/rdma_helper.h)):
+
+### 5.1 Local Send Only (SEND)
+
+- **Recommended (supports valid zero `lkey`s)**: call `RegisterLocalMemoryForRdma(buf, len, &lkey)` (returns `0` on success) and wrap blocks or subranges via `append_user_data_with_rdma_keys(ptr, size, deleter, {lkey, 0}, butil::IOBuf::RdmaAccess::LOCAL_ONLY)`.
+- **Legacy overload**: call two-argument `RegisterMemoryForRdma(buf, len)` and pass the returned `lkey` (`1..UINT32_MAX`) as `meta` to `append_user_data_with_meta` (SEND uses that key directly and disables inline on the WR; `meta` may be omitted only when wrapping the exact registration base address, whereas subranges require an explicit key).
+
+### 5.2 Local Send and Remote Read (SEND + READ)
+
+Call the three-argument `RegisterMemoryForRdma` overload to register local write and `REMOTE_READ` permissions in one MR, then pass `{lkey, rkey}` to `append_user_data_with_rdma_keys` (register a large region once and slice sub-blocks concurrently):
+
+```cpp
+int err = 0;
+butil::IOBuf::MemoryRegistration keys =
+    brpc::rdma::RegisterMemoryForRdma(region_base, region_len, &err);
+if (err != 0) {
+    // Handle registration error
+}
+
+// Wrap any subrange inside the registered region for both RDMA READ and SEND
+cntl.request_attachment().append_user_data_with_rdma_keys(
+    sub_ptr, sub_len, my_sub_block_deleter, keys);
 ```
 
-# Basic Implementation
+### 5.3 Safe Deregistration and Reclamation
 
-RDMA transfers data through the verbs API while reusing bRPC's Socket interface. By default, each connection has its own receive queue, referred to here as a dedicated RQ. `RdmaTransport` handles Socket integration and TCP fallback, `RdmaEndpoint` handles the handshake and message parsing, and `RqConnection` manages each connection's QP and dedicated RQ/CQ. EventDispatcher dispatches completion notifications. `RqConnection::PollCq` processes CQ entries and passes received data to InputMessenger through `RdmaEndpoint::Deliver`. See the [dedicated RQ implementation](../../src/brpc/rdma/rq_connection.cpp).
+Once all sub-blocks in a registered region have been returned and all in-flight transfers using it have completed, call `brpc::rdma::ReleaseRegisteredMemory(region_base, free_region)` to deregister the MR and free the underlying memory:
 
-The dedicated RQ implementation precreates a batch of QPs and CQs for new connections. These resources are destroyed when a connection closes, rather than resetting the QP and returning it to the pool. This prevents asynchronous events from an old connection from affecting a new one. Once the precreated resources are used up, new connections create their own QPs and CQs.
+- **Do not hold locks acquired by `free_region`**: bRPC normally runs a single `ibv_dereg_mr` attempt on a background `bthread` and invokes `free_region(region_base)` on success; however, if spawning that `bthread` fails or RDMA is already disabled, deregistration and `free_region` **fall back to running synchronously on the calling thread**.
+- **Failure pinning protection**: if `ibv_dereg_mr` fails, bRPC logs an error and retains the kernel-pinned virtual address range and deleter closure in place rather than freeing pinned pages early or retrying indefinitely; reuse the address range only after `free_region` runs.
 
-bRPC uses RDMA RC mode, with one QP per `RdmaEndpoint`. Connection setup first exchanges parameters such as GID and QPN over TCP, then establishes the RDMA connection. This handshake reuses bRPC's AppConnect mechanism. After RDMA is established, the TCP connection remains in the EST state but no longer carries application data. Closing the TCP connection also fails the corresponding RDMA connection.
+---
 
-Each new logical connection starts with handshake v3. If the server closes or resets the first connection before returning v3 magic, or replies with v2 magic, the client reconnects with v2 and a dedicated RQ. Each logical connection uses at most two hello exchanges, both under the original connection deadline. A truncated v3 frame, a parse error, or a handshake timeout fails the connection.
+## 6. Compatibility and Security Boundaries
 
-`RqConnection` uses IOBuf to support zero-copy sends and receives. On send, `_sbuf` retains references to data blocks until completion is confirmed. On receive, `_rbuf` holds preallocated IOBuf blocks, which are submitted to the NIC through receive requests. Receive blocks have a fixed size, using 8 KiB blocks by default. A single send work request (WR) cannot exceed the usable capacity of the peer's receive block. Larger RPCs are split into fragments that fit this limit.
+- **Trust domain boundary**:
+  - With the default `--rdma_enable_read=false`, the ordinary RDMA `block_pool` registers MRs for local access only.
+  - With `--rdma_enable_read=true`, MRs in the ordinary `block_pool`, the default READ source pool, and the default READ target pool include `IBV_ACCESS_REMOTE_READ`. Because hardware `rkey` authorization applies to an entire MR, publishing a block's `rkey` physically permits the peer to read other blocks within the same MR. **Enable one-sided READ only when both peers belong to the same trust domain.**
+- **Protocol authentication constraints for one-sided READ**:
+  - One-sided READ frames require `InputMessageHandler::verify` to be null or set to the protocol's built-in verifier (`baidu_std` servers can still supply a custom `Authenticator` via `ServerOptions.auth` as usual).
+  - If a custom low-level `verify` callback is installed, the receiver closes the connection with `EPROTONOSUPPORT` upon encountering a READ frame (two-sided SEND and TCP are unaffected).
 
-`RqConnection` uses a sliding window to limit sends so that the sender does not exceed the peer's receive capacity. The receiver returns send credits through ACKs. ACKs use immediate data and can accompany data sent in the reverse direction, reducing the need for separate control messages.
+---
 
-To reduce notifications, `RqConnection` selects which send requests carry the solicited flag based on data volume, remaining window capacity, and ACK count. This controls receive completion notifications at the peer. The sender also uses batched completion reporting to reduce the number of CQEs.
+## 7. Configuration Parameters Reference
 
-RDMA buffers need to be registered with the NIC before use. Registration is expensive, so bRPC manages ordinary IOBuf blocks through a registered memory pool. See the [memory pool implementation](../../src/brpc/rdma/block_pool.cpp). Sizing the initial pool for peak IOBuf usage can reduce runtime allocation and registration costs.
+### 7.1 Device Selection, Handshake, and Debugging
 
-Applications can also manage their own send buffers. Register the memory with `rdma::RegisterMemoryForRdma`, then pass the returned lkey as the meta argument to `IOBuf::append_user_data_with_meta`. See the [memory registration interface](../../src/brpc/rdma/rdma_helper.h).
+| Flag | Default | Description |
+| --- | --- | --- |
+| `rdma_device` | `""` | IB / RoCE NIC device name; empty selects the first `ACTIVE` device automatically |
+| `rdma_port` | `1` | NIC port number (typically `1` for RoCE) |
+| `rdma_gid_index` | `-1` | Local GID table index; `-1` selects the highest available index |
+| `rdma_ece` | `false` | Enable end-to-end ECE (Enhanced Connection Establishment) negotiation in the v3 handshake; degrades automatically if unsupported |
+| `rdma_trace_verbose` | `false` | Log verbose RDMA handshake and connection state transitions |
+| `rdma_client_handshake_version` | `3` | **Deprecated** (retained for CLI compatibility); clients always try v3 first and fall back to v2 as needed |
 
-During initialization, bRPC queries NIC capabilities and selects the device, port, GID, and other parameters. If the defaults do not suit the network, use the configuration parameters below to override them. See the [RDMA initialization implementation](../../src/brpc/rdma/rdma_helper.cpp).
+### 7.2 Dedicated RQ, Polling Mode, and Ordinary Memory Pool
 
-The dedicated RQ implementation uses event mode by default. Set `rdma_use_polling=true` to enable polling. `rdma_poller_num` controls the number of pollers, and `rdma_poller_yield` controls whether they voluntarily yield the CPU. Polling mode also supports a callback on each iteration for integration with systems such as io_uring or SPDK.
+| Flag | Default | Description |
+| --- | --- | --- |
+| `rdma_sq_size` | `128` | Send Queue (SQ) depth for dynamically created dedicated QPs (does not apply to SRQ) |
+| `rdma_rq_size` | `128` | Receive Queue (RQ) depth for dynamically created dedicated QPs (does not apply to SRQ) |
+| `rdma_prepared_qp_size` | `128` | SQ / RQ depth of dedicated QPs pre-created at startup |
+| `rdma_prepared_qp_cnt` | `1024` | Number of dedicated QPs pre-created per process; set to `0` to allocate on demand |
+| `rdma_max_sge` | `0` | Maximum SGEs per send WR; `0` uses the NIC's supported limit (applies to both dedicated RQ and SRQ) |
+| `rdma_cqe_poll_once` | `32` | Maximum CQEs retrieved per CQ poll on dedicated RQs |
+| `rdma_recv_block_type` | `"default"` | Two-sided receive buffer block size: `default` (8 KiB), `large` (64 KiB), or `huge` (2 MiB) |
+| `rdma_recv_zerocopy` | `true` | Enable zero-copy on two-sided receive |
+| `rdma_zerocopy_min_size` | `512` | Minimum fragment size in bytes for receive zero-copy (smaller fragments are copied to recycle receive blocks quickly) |
+| `rdma_use_polling` | `false` | Enable CQ polling mode (dedicated RQ only; clients do not request SRQ when enabled) |
+| `rdma_poller_num` | `1` | Number of poller threads in polling mode |
+| `rdma_poller_yield` | `false` | Whether poller threads voluntarily yield the CPU on each iteration |
+| `event_dispatcher_edisp_unsched` | `false` | Whether `EventDispatcher` (for both TCP and RDMA) is marked unschedulable |
+| `rdma_disable_bthread` | `false` | Disable `bthread` usage inside internal RDMA processing paths |
+| `rdma_memory_pool_initial_size_mb` | `1024` | Initial size of the ordinary `IOBuf` registered memory pool (MB) |
+| `rdma_memory_pool_increase_size_mb` | `1024` | Dynamic expansion increment of the ordinary `IOBuf` registered memory pool (MB) |
+| `rdma_memory_pool_max_regions` | `3` | Maximum number of regions in the ordinary `IOBuf` registered memory pool |
+| `rdma_memory_pool_buckets` | `4` | Number of buckets used to reduce lock contention in the ordinary `IOBuf` pool |
+| `rdma_memory_pool_tls_cache_num` | `128` | Number of blocks cached per thread (TLS) in the ordinary `IOBuf` pool |
+| `rdma_memory_pool_user_specified_memory` | `false` | Let the application supply backing memory for the ordinary pool manually via `ExtendBlockPoolByUser()` |
 
-`event_dispatcher_edisp_unsched` affects EventDispatcher in both TCP and RDMA modes. It defaults to `false`, meaning EventDispatcher is schedulable. Setting it to `true` makes EventDispatcher unschedulable.
+### 7.3 One-sided RDMA READ
 
-# Shared Receive Queue (SRQ)
+| Flag | Default | Description |
+| --- | --- | --- |
+| `rdma_enable_read` | `false` | Enable one-sided RDMA READ negotiation and transfers on dedicated RQs (must be set on both peers before initialization) |
+| `rdma_read_min_size` | `524288` | Minimum attachment size in bytes eligible for one-sided READ (default 512 KiB; handshake uses the larger of the two peers) |
+| `rdma_read_segment_cost` | `65536` | Sender segment cost `S` in bytes (default 64 KiB), requiring coalesced segments `N <= 1 + ceil(B / S)`; `0` disables this check |
+| `rdma_read_source_pool_initial_mb` | `256` | Capacity registered synchronously on first use of the default READ source pool (MiB) |
+| `rdma_read_source_pool_mb` | `1024` | Maximum capacity of the default READ source pool (MiB); `0` disables the default source pool |
+| `rdma_read_source_pool_arena_mb` | `64` | Single Arena size of the default READ source pool (MiB, power of two from 1 to 2048) |
+| `rdma_read_pool_initial_mb` | `1024` | Initial registered capacity of the default READ target pool (MiB) |
+| `rdma_read_pool_mb` | `4096` | Maximum capacity of the default READ target pool (MiB) |
+| `rdma_read_max_pending_inline_bytes` | `67108864` | Per-connection cap on total inline bytes of READs queued waiting for target memory (default 64 MiB; keep positive in production) |
+| `rdma_read_allocation_timeout_ms` | `30000` | Maximum wait time in milliseconds for a queued READ target allocation before rejecting with `ENOBUFS` |
 
-SRQ (Shared Receive Queue) lets multiple connections share a receive queue and preallocated buffers, reducing receive resource usage. Each connection still has its own RC QP and send queue (SQ). Connections on the same worker share the SRQ, receive completion queue (RX CQ), send completion queue (TX CQ), and receive memory pool.
+### 7.4 Shared Receive Queue (SRQ)
 
-Each bthread tag has four workers by default, created on demand, and each connection is assigned to one worker. A worker manages one SRQ and processes its queues in a bthread when events arrive. It does not occupy a dedicated persistent thread.
+Except for the process-wide switches `rdma_connect_srq` and `rdma_accept_srq`, all queue and pool capacities below apply **per SRQ worker**:
 
-`RdmaEndpoint` selects `RqConnection` (dedicated RQ/CQ) or `SrqConnection` (shared SRQ/CQ) through the [RdmaConnection interface](../../src/brpc/rdma/rdma_connection.h). Both pass data to InputMessenger through `RdmaEndpoint::Deliver`.
-
-## Use Cases
-
-SRQ suits RPC workloads with many connections and sparse requests. For example, a client may connect to many shards or downstream nodes while only a few connections are active at a time. With dedicated RQs, every connection reserves receive blocks and CQs, so memory use grows with the connection count. SRQ shares these resources at the worker level, allowing capacity to be sized for concurrent activity.
-
-For sustained high concurrency on a single connection, or a few continuously busy connections, SRQ saves less memory, and contention for shared resources may affect throughput and tail latency. Compare memory use, CPU use, throughput, and P50/P99 latency under the expected connection count, active fraction, message sizes, and bursts.
-
-## Advantages
-
-- **Lower receive resource usage**: Connections share receive blocks and CQs, avoiding separate receive buffer allocations for every idle connection. QPs, SQs, send records, and Socket state are still allocated per connection.
-- **No credit request before the first send**: The handshake establishes the initial send window, so the connection can send data immediately. Later, soft requests and hard requests ask the peer for more send credits through grants. A grant can accompany reverse-direction data or be sent as a separate control message when needed.
-- **Zero-copy support**: Sends can reference registered IOBuf data directly. With `rdma_recv_zerocopy` enabled, a received fragment can be passed to the application without copying if it is at least `rdma_zerocopy_min_size` bytes and enough free blocks remain. Small fragments, or fragments received when free blocks are scarce, are copied into ordinary IOBufs so the original receive blocks can be reused immediately. This prevents incomplete messages or long-lived attachments from occupying all receive buffers.
-
-## Limitations
-
-- **Contention between connections**: Connections on a worker share receive capacity, TX CQ credits, and CQ processing capacity. Concurrent bursts may wait for send credits or trigger RNR retries when the peer has no receive request available. TX CQ credit allocation does not currently guarantee strict fairness between connections. A fatal error in a shared CQ or SRQ affects every connection on that worker.
-- **Local requirements.** SRQ requires the v3 handshake, event mode, and sufficient NIC and driver resources. In polling mode the client requests a dedicated RQ in its first hello, even when it prefers SRQ.
-- **Handshake fallback.** If the client cannot allocate an SRQ QP before its first hello, it tries a dedicated RQ on the original TCP connection. A v3 server sets `declined=true` only when refusing the handshake and zeroes the required fields for older clients. When the field is absent, the client recognizes a legacy refusal if the required fields are all zero or contain valid dedicated RQ parameters with `qp_num=0`. On a refusal, on a valid dedicated RQ reply, or when local SRQ activation fails, the client sends `ACK=0` to finish the exchange. It then allocates a dedicated QP and reconnects with v3. If allocation fails, the client uses TCP on the original connection. If the second exchange is declined, it uses TCP on the second connection. TCP-only servers send the same refusal, so clients that request SRQ may open one extra connection.
-
-## Usage
-
-With RDMA enabled, set `rdma_connect_srq=true` on the client to request SRQ first. Both peers use event mode (the default). The server accepts SRQ requests by default and creates or reuses a worker on demand. To decline new SRQ requests, set `rdma_accept_srq=false` on the server. See [SRQ Flags and Parameters](#srq-flags-and-parameters).
-
-## Capacity Planning
-
-`rdma_recv_block_type` controls receive block size, which defaults to 8 KiB. With the default settings, each worker's 2048 SRQ receive buffers occupy about 16 MiB, and its receive pool can grow to about 128 MiB. Four workers can therefore use about 512 MiB for receive pools. These figures count only receive block memory. Metadata, QPs, SQs, CQs, and the ordinary IOBuf pool add further overhead.
-
-Initialization preallocates `rdma_srq_depth` receive blocks plus spare blocks. When free blocks run low, a background task grows the pool in segments. `rdma_srq_pool_blocks` is a capacity limit, not the initial allocation size, an RPC message size limit, or a process memory limit. Allocated segments are not currently released automatically when idle. IOBufs used to copy received data come from the ordinary memory pool, controlled by `rdma_memory_pool_*`.
-
-When tuning these parameters:
-
-- `rdma_srq_pool_blocks` must exceed `rdma_srq_depth`. Leave enough spare blocks to continue receiving without copying while the application or parser holds receive data. When spare blocks run low, receives use copying instead.
-- `rdma_srq_window` controls send credits per connection. It does not reserve an equivalent number of physical receive blocks for that connection. Size the receive queue for bursts from concurrently active connections. Increasing only the send window may add pressure to the receive queue.
-- `rdma_srq_tx_cq_size` must exceed `rdma_srq_control_reserve`. The number of send requests that can be posted is also limited by each connection's SQ and send window. Increasing just one limit may not improve throughput.
-- Increasing `rdma_srq_workers` distributes connection processing across more workers but also increases memory use for SRQs, CQs, and receive pools. Each connection remains assigned to one worker.
-
-`rdma_sq_size`, `rdma_rq_size`, and `rdma_cqe_poll_once` apply to dedicated RQs, not SRQ. SRQ reads at most 32 CQEs per TX or RX CQ poll. The global `rdma_max_sge` setting still limits the number of SGEs in SRQ sends. Receive depth, CQ capacity, SGE count, and inline size are also constrained by NIC and driver capabilities.
-
-# Parameters
-
-Configurable parameters:
-* `rdma_trace_verbose`: Log RDMA connection setup details. Default: `false`.
-* `rdma_client_handshake_version` is deprecated and retained for command-line compatibility. Clients always start with v3.
-* `rdma_recv_zerocopy`: Enable zero-copy receives. Default: `true`.
-* `rdma_zerocopy_min_size`: Minimum fragment size for zero-copy receives. Default: 512 B.
-* `rdma_recv_block_type`: Receive buffer block type. Choices are `default` (8 KiB), `large` (64 KiB), and `huge` (2 MiB). Default: `default`.
-* `rdma_prepared_qp_size`: Queue size of precreated QPs. Default: 128.
-* `rdma_prepared_qp_cnt` sets the number of dedicated QPs precreated **per process**. The default is 1024. In event mode each entry uses one QP, two CQs, and one completion-channel fd. At the default count, the pool therefore uses 1024 QPs, 2048 CQs, and 1024 fds. In polling mode each entry uses one QP and one CQ shared by send and receive, with zero completion-channel fds. To keep allocating dedicated QPs on demand when upgrading a deployment that previously skipped precreation by enabling SRQ, set this flag to 0.
-* `rdma_max_sge`: Maximum number of SGEs per send request. Default: 0, meaning the device's supported limit.
-* `rdma_sq_size`: SQ size. Default: 128.
-* `rdma_rq_size`: RQ size. Default: 128.
-* `rdma_cqe_poll_once`: Maximum number of CQEs retrieved per CQ poll. Default: 32.
-* `rdma_gid_index`: Local GID table index. Default: -1, meaning the highest available index.
-* `rdma_port`: IB device port number. Default: 1.
-* `rdma_device`: IB device name. Default: empty, meaning the first active device.
-* `rdma_memory_pool_initial_size_mb`: Initial memory pool size in MB. Default: 1024.
-* `rdma_memory_pool_increase_size_mb`: Memory pool growth increment in MB. Default: 1024.
-* `rdma_memory_pool_max_regions`: Maximum number of memory pool regions. Default: 3.
-* `rdma_memory_pool_buckets`: Number of memory pool buckets used to distribute lock contention. Default: 4.
-* `rdma_memory_pool_tls_cache_num`: Number of blocks cached per thread. Default: 128.
-* `rdma_use_polling`: Enable RDMA polling mode. Default: `false`.
-* `rdma_poller_num`: Number of pollers. Default: 1.
-* `rdma_poller_yield`: Whether pollers voluntarily yield the CPU. Default: `false`.
-* `event_dispatcher_edisp_unsched`: Control whether EventDispatcher is unschedulable. Default: `false`. Set to `true` to make it unschedulable.
-* `rdma_disable_bthread`: Disable bthread. Default: `false`.
-
-## SRQ Flags and Parameters
-
-Configure the SRQ settings at process startup. You can also change `rdma_accept_srq` at runtime. Unless otherwise stated, capacities are **per worker**.
-
-* `rdma_connect_srq` selects the receive queue requested on outgoing connections. The default is `false` (dedicated RQ). Set it to `true` to prefer SRQ.
-* `rdma_accept_srq` controls SRQ admission for new incoming handshakes across the process. The default is `true`. Set it to `false` to silently reply with `declined=true` before allocating SRQ resources. The server continues to accept dedicated RQ requests over v2 and v3. Existing workers and receive pools remain available to established SRQ connections. The server reads this flag once per new incoming SRQ handshake and accepts runtime updates through `/flags` when `immutable_flags=false`.
-* `rdma_srq_workers`: Number of workers per bthread tag. Default: 4.
-* `rdma_srq_depth`: Target number of receive WRs posted to the SRQ. Also sets the requested RX CQ capacity. Default: 2048.
-* `rdma_srq_pool_blocks`: Maximum number of receive pool blocks, including blocks used for NIC receives, free blocks, and blocks held by the application. Default: 16384.
-* `rdma_srq_pool_grow_blocks`: Number of blocks added by each runtime background growth operation. Default: 256.
-* `rdma_srq_window`: Send window advertised to the peer for each connection, used initially and restored by a grant. Measured in data WRs. Default: 512.
-* `rdma_srq_sq_size`: SQ depth per connection, including slots reserved for control messages. Default: 128.
-* `rdma_srq_tx_cq_size`: Capacity requested when creating the shared TX CQ. Default: 8192.
-* `rdma_srq_control_reserve`: TX CQ credits reserved for standalone grant control messages. Default: 64.
-* `rdma_srq_max_sge`: Maximum number of SGEs per send WR, also limited by the global `rdma_max_sge` setting and device capabilities. Default: 4.
-* `rdma_srq_inline_size`: Inline size in bytes requested when creating a QP. Default: 128.
-* `rdma_srq_pool_growth_retry_ms`: Retry delay after a background memory allocation or registration failure, in milliseconds. Default: 100.
-* `rdma_srq_pool_hugepages`: Attempt 2 MiB alignment and request transparent huge pages. The kernel decides whether huge pages are used. Default: `false`.
+| Flag | Default | Description |
+| --- | --- | --- |
+| `rdma_connect_srq` | `false` | Prefer SRQ on outgoing client v3 handshakes (effective in event mode only) |
+| `rdma_accept_srq` | `true` | Accept new incoming SRQ handshakes on the server (modifiable at runtime via `/flags` without affecting established connections) |
+| `rdma_srq_workers` | `4` | Maximum number of SRQ workers per `bthread` tag |
+| `rdma_srq_depth` | `2048` | Target number of receive WRs posted per worker SRQ (also sets shared RX CQ capacity) |
+| `rdma_srq_pool_blocks` | `16384` | Maximum receive pool blocks per worker (must exceed `rdma_srq_depth`) |
+| `rdma_srq_pool_grow_blocks` | `256` | Number of blocks added per background expansion step when free blocks run low |
+| `rdma_srq_pool_growth_retry_ms` | `100` | Retry interval in milliseconds after a failed background allocation or MR registration |
+| `rdma_srq_pool_hugepages` | `false` | Align receive pool memory to 2 MiB and advise the kernel to back it with Transparent Huge Pages (THP) |
+| `rdma_srq_window` | `512` | Logical send credit window advertised per SRQ connection (in data WRs) |
+| `rdma_srq_sq_size` | `128` | Per-connection SQ depth in SRQ mode (includes reserved control slots) |
+| `rdma_srq_tx_cq_size` | `8192` | Total capacity of each worker's shared TX CQ (must exceed `rdma_srq_control_reserve`) |
+| `rdma_srq_control_reserve` | `64` | Slots reserved in the shared TX CQ for standalone `grant` control messages |
+| `rdma_srq_max_sge` | `4` | Maximum SGEs per send WR in SRQ mode (also bounded by `rdma_max_sge` and NIC limits) |
+| `rdma_srq_inline_size` | `128` | Requested `IBV_SEND_INLINE` bytes when creating QPs in SRQ mode |
