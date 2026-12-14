@@ -23,6 +23,7 @@
 #include <infiniband/verbs.h>
 #include <string>
 #include <functional>
+#include "brpc/rdma/block_pool.h"
 #include "bthread/types.h"
 
 
@@ -49,6 +50,18 @@ uint32_t RegisterMemoryForRdma(void* buf, size_t len);
 
 // Deregister the given memory
 void DeregisterMemoryForRdma(void* buf);
+
+// Add user memory to the RDMA block pool when
+// --rdma_memory_pool_user_specified_memory is enabled.
+// `region_base` must be 4096-byte aligned; `region_size` is in MB.
+// bRPC takes ownership: on failure the 3-arg overload calls free(region_base).
+// Use the 4-arg overload with a custom (or empty) `options.deleter` for
+// non-malloc memory (e.g., mmap, hugepages, cudaMallocHost).
+void* UserExtendBlockPool(void* region_base, size_t region_size,
+                          int block_type);
+void* UserExtendBlockPool(void* region_base, size_t region_size,
+                          int block_type,
+                          const ExtendBlockPoolOptions& options);
 
 // Get global RDMA context
 ibv_context* GetRdmaContext();

@@ -18,7 +18,9 @@
 #if BRPC_WITH_RDMA
 
 #include <errno.h>
+#include <ostream>
 #include <stdlib.h>
+#include <utility>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/fast_rand.h"
@@ -63,7 +65,7 @@ struct IdleNode {
 };
 
 struct Region {
-    Region() { start = 0; }
+    Region() : start(0), size(0), block_type(0), id(0) {}
     uintptr_t start;
     size_t size;
     uint32_t block_type;
@@ -74,6 +76,14 @@ static const int32_t RDMA_MEMORY_POOL_MIN_REGIONS = 1;
 static const int32_t RDMA_MEMORY_POOL_MAX_REGIONS = 16;
 static Region g_regions[RDMA_MEMORY_POOL_MAX_REGIONS];
 static int g_region_num = 0;
+
+// Kept out of `g_regions` so Region stays 24 bytes on the GetRegion() hot path
+// and deleter captures are not destroyed during static teardown at exit.
+static RegionDeleter* GetRegionDeleters() {
+    static RegionDeleter* const deleters =
+        new RegionDeleter[RDMA_MEMORY_POOL_MAX_REGIONS];
+    return deleters;
+}
 
 static const int32_t RDMA_MEMORY_POOL_MIN_SIZE = 32;  // 16MB
 static const int32_t RDMA_MEMORY_POOL_MAX_SIZE = 1048576;  // 1TB
@@ -133,23 +143,17 @@ uint32_t GetRegionId(const void* buf) {
     return r->id;
 }
 
-static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
-        free(region_base);
-    });
-
+static void* ExtendBlockPoolImpl(void* region_base, size_t region_size,
+                                 int block_type, RegionDeleter* deleter) {
     if (g_region_num == FLAGS_rdma_memory_pool_max_regions) {
         LOG_EVERY_SECOND(ERROR) << "Memory pool reaches max regions";
         errno = ENOMEM;
         return nullptr;
     }
 
-    uint32_t id = g_cb(region_base, region_size);
-    if (id == 0) {
-        errno = EINVAL;
-        return nullptr;
-    }
+    RegionDeleter* deleters = GetRegionDeleters();
 
+    // Register last so a failed call never releases registered memory.
     IdleNode* node[g_buckets];
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i] = butil::get_object<IdleNode>();
@@ -163,11 +167,23 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
         }
     }
 
-    Region* region = &g_regions[g_region_num++];
+    uint32_t id = g_cb(region_base, region_size);
+    if (id == 0) {
+        for (size_t i = 0; i < g_buckets; ++i) {
+            butil::return_object<IdleNode>(node[i]);
+        }
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    int region_idx = g_region_num++;
+    Region* region = &g_regions[region_idx];
     region->start = (uintptr_t)region_base;
     region->size = region_size;
     region->id = id;
     region->block_type = block_type;
+    deleters[region_idx] =
+        deleter != nullptr ? std::move(*deleter) : nullptr;
 
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i]->start = (void*)(region->start + i * (region_size / g_buckets));
@@ -178,15 +194,12 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
     }
     g_info->region_num[block_type]++;
 
-    // `region_base' is inuse, cannot be freed.
-    region_base_guard.dismiss();
-
     return region_base;
 }
 
 // Extend the block pool with a new region (with different region ID)
 static void* ExtendBlockPool(size_t region_size, int block_type) {
-    if (region_size < 1 || block_type < 0) {
+    if (region_size < 1 || block_type < 0 || block_type >= BLOCK_SIZE_COUNT) {
         errno = EINVAL;
         return nullptr;
     }
@@ -201,6 +214,10 @@ static void* ExtendBlockPool(size_t region_size, int block_type) {
     // Regularize region size
     region_size = region_size * BYTES_IN_MB / g_block_size[block_type] / g_buckets;
     region_size *= g_block_size[block_type] * g_buckets;
+    if (region_size == 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
 
     LOG(INFO) << "Start extend rdma memory " << region_size / BYTES_IN_MB << "MB";
 
@@ -209,17 +226,48 @@ static void* ExtendBlockPool(size_t region_size, int block_type) {
         PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
         return nullptr;
     }
+    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
+        int saved_errno = errno;
+        free(region_base);
+        errno = saved_errno;
+    });
 
-    return ExtendBlockPoolImpl(region_base, region_size, block_type);
+    RegionDeleter deleter = ::free;
+    void* ret = ExtendBlockPoolImpl(region_base, region_size, block_type, &deleter);
+    if (ret != nullptr) {
+        region_base_guard.dismiss();
+    }
+    return ret;
 }
 
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
-        free(region_base);
+    return ExtendBlockPoolByUser(region_base, region_size, block_type,
+                                 ExtendBlockPoolOptions());
+}
+
+void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type,
+                            const ExtendBlockPoolOptions& options) {
+    auto region_base_guard = butil::MakeScopeGuard([region_base, &options]() {
+        if (region_base != nullptr && options.deleter) {
+            int saved_errno = errno;
+            options.deleter(region_base);
+            errno = saved_errno;
+        }
     });
 
     if (!FLAGS_rdma_memory_pool_user_specified_memory) {
         LOG_EVERY_SECOND(ERROR) << "User extend memory is disabled";
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (!g_info) {
+        LOG_EVERY_SECOND(ERROR) << "Block pool is not initialized";
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (region_base == nullptr) {
+        LOG_EVERY_SECOND(ERROR) << "region_base must not be nullptr";
+        errno = EINVAL;
         return nullptr;
     }
     if (reinterpret_cast<uintptr_t>(region_base) % 4096 != 0) {
@@ -227,14 +275,40 @@ void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_typ
         errno = EINVAL;
         return nullptr;
     }
+    if (region_size < 1 || block_type < 0 || block_type >= BLOCK_SIZE_COUNT) {
+        LOG_EVERY_SECOND(ERROR) << "Invalid region_size=" << region_size
+                                << " or block_type=" << block_type;
+        errno = EINVAL;
+        return nullptr;
+    }
 
     region_size =
         region_size * BYTES_IN_MB / g_block_size[block_type] / g_buckets;
     region_size *= g_block_size[block_type] * g_buckets;
+    if (region_size == 0) {
+        LOG_EVERY_SECOND(ERROR) << "region_size is too small for block_type="
+                                << block_type << " and buckets=" << g_buckets;
+        errno = EINVAL;
+        return nullptr;
+    }
 
-    region_base_guard.dismiss();
-    BAIDU_SCOPED_LOCK(g_info->extend_lock);
-    return ExtendBlockPoolImpl(region_base, region_size, block_type);
+    RegionDeleter deleter = options.deleter;
+    void* ret = nullptr;
+    int saved_errno = 0;
+    {
+        BAIDU_SCOPED_LOCK(g_info->extend_lock);
+        ret = ExtendBlockPoolImpl(region_base, region_size, block_type, &deleter);
+        if (ret == nullptr) {
+            saved_errno = errno;
+        }
+    }
+    if (ret != nullptr) {
+        region_base_guard.dismiss();
+    } else {
+        deleter = nullptr;
+        errno = saved_errno;
+    }
+    return ret;
 }
 
 bool InitBlockPool(RegisterCallback cb) {
@@ -613,6 +687,13 @@ void DestroyBlockPool() {
                 node = tmp;
             }
             g_info->idle_list[i][j] = nullptr;
+            node = g_info->expansion_list[i][j];
+            while (node) {
+                IdleNode* tmp = node->next;
+                butil::return_object<IdleNode>(node);
+                node = tmp;
+            }
+            g_info->expansion_list[i][j] = nullptr;
             // Release the per-bucket mutexes allocated in InitBlockPool.
             delete g_info->lock[i][j];
             g_info->lock[i][j] = nullptr;
@@ -624,12 +705,22 @@ void DestroyBlockPool() {
     g_dump_mutex = nullptr;
     delete g_tls_info_mutex;
     g_tls_info_mutex = nullptr;
+    // Callers must ensure no blocks are in use and all MRs are deregistered.
+    RegionDeleter* deleters = GetRegionDeleters();
     for (int i = 0; i < g_region_num; ++i) {
         if (g_regions[i].start == 0) {
             break;
         }
-        free((void*)g_regions[i].start);
+        void* start = (void*)g_regions[i].start;
+        RegionDeleter deleter = std::move(deleters[i]);
         g_regions[i].start = 0;
+        g_regions[i].size = 0;
+        g_regions[i].block_type = 0;
+        g_regions[i].id = 0;
+        deleters[i] = nullptr;
+        if (deleter) {
+            deleter(start);
+        }
     }
     g_region_num = 0;
     g_cb = nullptr;
