@@ -23,12 +23,15 @@
 #endif
 #endif
 
-// On non-ARM64 platforms (e.g. Linux x86-64), atomicops.h only switches to
-// atomicops_internals_tsan.h when -DTHREAD_SANITIZER is defined; passing only
-// -fsanitize=thread leaves inline-assembly CAS and volatile stores invisible to
-// TSan.
+// On platforms whose atomicops backend still uses inline assembly and volatile
+// accesses (e.g. RISC-V, MIPS, LoongArch64, 32-bit ARM), atomicops.h only
+// switches to atomicops_internals_tsan.h when -DTHREAD_SANITIZER is defined;
+// passing only -fsanitize=thread leaves those operations invisible to TSan.
+// ARM64, x86/x86_64 GCC/Clang, and macOS use __atomic builtins directly.
 #if defined(BUTIL_ATOMICOPS_TEST_TSAN) && !defined(THREAD_SANITIZER) && \
-    !(defined(ARCH_CPU_ARM64) && defined(COMPILER_GCC))
+    !((defined(ARCH_CPU_ARM64) || defined(ARCH_CPU_X86_FAMILY)) &&      \
+      defined(COMPILER_GCC)) &&                                         \
+    !defined(OS_MACOSX)
 #define BUTIL_ATOMICOPS_TEST_UNINSTRUMENTED_TSAN 1
 #endif
 template <class AtomicType>
@@ -902,6 +905,20 @@ InspectX86AcquireCompareAndSwap64(volatile butil::subtle::Atomic64* ptr,
                                   butil::subtle::Atomic64 new_val) {
     return butil::subtle::Acquire_CompareAndSwap(ptr, old_val, new_val);
 }
+
+__attribute__((noinline)) butil::subtle::Atomic32
+InspectX86ReleaseCompareAndSwap32(volatile butil::subtle::Atomic32* ptr,
+                                  butil::subtle::Atomic32 old_val,
+                                  butil::subtle::Atomic32 new_val) {
+    return butil::subtle::Release_CompareAndSwap(ptr, old_val, new_val);
+}
+
+__attribute__((noinline)) butil::subtle::Atomic64
+InspectX86ReleaseCompareAndSwap64(volatile butil::subtle::Atomic64* ptr,
+                                  butil::subtle::Atomic64 old_val,
+                                  butil::subtle::Atomic64 new_val) {
+    return butil::subtle::Release_CompareAndSwap(ptr, old_val, new_val);
+}
 }  // extern "C"
 
 template <class AtomicType>
@@ -1009,16 +1026,22 @@ TEST(AtomicOpsTest, LegacyExportedSymbolAndNoLfenceBranch) {
     volatile butil::subtle::Atomic32 v32 = 40;
     EXPECT_EQ(42, InspectX86BarrierAtomicIncrement32(&v32, 2));
     EXPECT_EQ(42, InspectX86AcquireCompareAndSwap32(&v32, 42, 100));
-    EXPECT_EQ(100, v32);
+    EXPECT_EQ(100, InspectX86ReleaseCompareAndSwap32(&v32, 100, 101));
+    EXPECT_EQ(101, v32);
 
     volatile butil::subtle::Atomic64 v64 = 400;
     EXPECT_EQ(420, InspectX86BarrierAtomicIncrement64(&v64, 20));
     EXPECT_EQ(420, InspectX86AcquireCompareAndSwap64(&v64, 420, 1000));
-    EXPECT_EQ(1000, v64);
+    EXPECT_EQ(1000, InspectX86ReleaseCompareAndSwap64(&v64, 1000, 1001));
+    EXPECT_EQ(1001, v64);
 }
 #endif  // defined(__x86_64__)
 
 TEST(AtomicOpsTest, MultiThreadedContentionAndOrdering) {
+#if defined(BUTIL_ATOMICOPS_TEST_UNINSTRUMENTED_TSAN)
+    GTEST_SKIP() << "Platform atomicops backend uses inline assembly/volatile "
+                    "without -DTHREAD_SANITIZER";
+#else
     constexpr int kNumThreads = 4;
     constexpr int kIterations = 50000;
 
@@ -1161,6 +1184,7 @@ TEST(AtomicOpsTest, MultiThreadedContentionAndOrdering) {
 #endif
     EXPECT_EQ(static_cast<butil::subtle::AtomicWord>(2 * kBenchIters),
               butil::subtle::NoBarrier_Load(&bench_val));
+#endif
 }
 
 TEST(AtomicOpsTest, Inc) {

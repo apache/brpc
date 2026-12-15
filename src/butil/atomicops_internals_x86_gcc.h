@@ -58,8 +58,11 @@ inline Atomic32 Acquire_CompareAndSwap(volatile Atomic32* ptr,
 
 inline Atomic32 Release_CompareAndSwap(volatile Atomic32* ptr,
                                        Atomic32 old_value, Atomic32 new_value) {
+    // Use __ATOMIC_SEQ_CST on both success and failure: on x86/x86_64 a locked
+    // cmpxchg already provides full sequential consistency with no extra fence,
+    // while preserving failure-path ordering for the compiler and TSan.
     __atomic_compare_exchange_n(ptr, &old_value, new_value, false,
-                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return old_value;
 }
 
@@ -154,7 +157,7 @@ inline Atomic64 Acquire_CompareAndSwap(volatile Atomic64* ptr,
 inline Atomic64 Release_CompareAndSwap(volatile Atomic64* ptr,
                                        Atomic64 old_value, Atomic64 new_value) {
     __atomic_compare_exchange_n(ptr, &old_value, new_value, false,
-                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return old_value;
 }
 
