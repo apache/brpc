@@ -30,18 +30,6 @@ namespace internal {
 #if defined(ARCH_CPU_X86_FAMILY) || defined(UNIT_TEST)
 
 #if !defined(UNIT_TEST)
-enum X86ExtFeatureBits : uint8_t {
-    kExtFeaturePclmulqdq = static_cast<uint8_t>(1U << 0),
-    kExtFeatureAvx2 = static_cast<uint8_t>(1U << 1),
-    kExtFeatureBmi1 = static_cast<uint8_t>(1U << 2),
-    kExtFeatureBmi2 = static_cast<uint8_t>(1U << 3),
-    kExtFeatureFma3 = static_cast<uint8_t>(1U << 4),
-    kExtFeatureAvx512f = static_cast<uint8_t>(1U << 5),
-    kExtFeatureFastAvx512 = static_cast<uint8_t>(1U << 6),
-};
-#endif
-
-#if !defined(UNIT_TEST)
 static
 #endif
     uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids, uint32_t leaf1_ecx,
@@ -53,8 +41,9 @@ static
     const bool has_avx_os = has_osxsave && ((xcr0 & 0x6U) == 0x6U);
     const bool has_avx = (leaf1_ecx & 0x10000000U) != 0 && has_avx_os;
     // XCR0 bits 1 (XMM), 2 (YMM), 5 (opmask k0-k7), 6 (ZMM_Hi256), 7 (Hi16_ZMM)
-    // = 0xe6.
-    const bool has_avx512_os = has_osxsave && ((xcr0 & 0xe6U) == 0xe6U);
+    // = 0xe6. Require CPUID.1:ECX.AVX alongside OS ZMM state so masked VMs
+    // never report AVX-512 without AVX.
+    const bool has_avx512_os = has_avx && ((xcr0 & 0xe6U) == 0xe6U);
 
     if ((leaf1_ecx & (1U << 1)) != 0) {
         ext |= kExtFeaturePclmulqdq;
@@ -76,10 +65,11 @@ static
             ext |= kExtFeatureAvx512f;
         }
         // Ice Lake / AMD Zen 4 non-downclocking AVX-512 bundle:
-        // EBX: AVX512F (16) | AVX512DQ (17) | AVX512CD (28) | AVX512BW (30) |
-        // AVX512VL (31) ECX: AVX512_VBMI (1) | AVX512_VBMI2 (6)
-        const uint32_t kIcelakeEbxMask =
-            (1U << 16) | (1U << 17) | (1U << 28) | (1U << 30) | (1U << 31);
+        // EBX: AVX2 (5) | AVX512F (16) | AVX512DQ (17) | AVX512CD (28) |
+        // AVX512BW (30) | AVX512VL (31)
+        // ECX: AVX512_VBMI (1) | AVX512_VBMI2 (6)
+        const uint32_t kIcelakeEbxMask = (1U << 5) | (1U << 16) | (1U << 17) |
+                                         (1U << 28) | (1U << 30) | (1U << 31);
         const uint32_t kIcelakeEcxMask = (1U << 1) | (1U << 6);
         if (has_avx512_os && (leaf7_ebx & kIcelakeEbxMask) == kIcelakeEbxMask &&
             (leaf7_ecx & kIcelakeEcxMask) == kIcelakeEcxMask) {
@@ -93,7 +83,9 @@ static
 static
 #endif
     bool HasExtendedCpuLeaf(uint32_t max_extended_leaf, uint32_t target_leaf) {
-    return max_extended_leaf >= 0x80000000U && max_extended_leaf >= target_leaf;
+    return max_extended_leaf >= 0x80000000U &&
+           max_extended_leaf <= 0x8000ffffU &&
+           max_extended_leaf >= target_leaf;
 }
 
 #endif  // defined(ARCH_CPU_X86_FAMILY) || defined(UNIT_TEST)
@@ -137,16 +129,6 @@ void CpuidEx(int cpu_info[4], int info_type, int info_index) {
 
 #if defined(__pic__) && defined(__i386__)
 
-void __cpuid(int cpu_info[4], int info_type) {
-    __asm__ volatile(
-        "mov %%ebx, %%edi\n"
-        "cpuid\n"
-        "xchg %%edi, %%ebx\n"
-        : "=a"(cpu_info[0]), "=D"(cpu_info[1]), "=c"(cpu_info[2]),
-          "=d"(cpu_info[3])
-        : "a"(info_type), "c"(0));
-}
-
 void CpuidEx(int cpu_info[4], int info_type, int info_index) {
     __asm__ volatile(
         "mov %%ebx, %%edi\n"
@@ -159,13 +141,6 @@ void CpuidEx(int cpu_info[4], int info_type, int info_index) {
 
 #else
 
-void __cpuid(int cpu_info[4], int info_type) {
-    __asm__ volatile("cpuid \n\t"
-                     : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]),
-                       "=d"(cpu_info[3])
-                     : "a"(info_type), "c"(0));
-}
-
 void CpuidEx(int cpu_info[4], int info_type, int info_index) {
     __asm__ volatile("cpuid \n\t"
                      : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]),
@@ -174,6 +149,10 @@ void CpuidEx(int cpu_info[4], int info_type, int info_index) {
 }
 
 #endif
+
+void __cpuid(int cpu_info[4], int info_type) {
+    CpuidEx(cpu_info, info_type, 0);
+}
 
 // _xgetbv returns the value of an Intel Extended Control Register (XCR).
 // Currently only XCR0 is defined by Intel so |xcr| should always be zero.

@@ -43,7 +43,7 @@ __attribute__((target("pclmul"))) void ExecutePclmulqdq() {
     __asm__ __volatile__("pclmulqdq $0, %%xmm0, %%xmm0\n" : : : "xmm0");
 }
 
-__attribute__((target("bmi"))) void ExecuteBmi1() {
+__attribute__((target("bmi"))) uint32_t ExecuteBmi1() {
     uint32_t a = 0x12345678U;
     uint32_t b = 0x0F0F0F0FU;
     uint32_t out = 0;
@@ -51,9 +51,10 @@ __attribute__((target("bmi"))) void ExecuteBmi1() {
                          : "=r"(out)
                          : "r"(a), "r"(b)
                          : "cc");
+    return out;
 }
 
-__attribute__((target("bmi2"))) void ExecuteBmi2() {
+__attribute__((target("bmi2"))) uint32_t ExecuteBmi2() {
     uint32_t a = 0x12345678U;
     uint32_t b = 8U;
     uint32_t out = 0;
@@ -61,6 +62,7 @@ __attribute__((target("bmi2"))) void ExecuteBmi2() {
                          : "=r"(out)
                          : "r"(a), "r"(b)
                          : "cc");
+    return out;
 }
 
 __attribute__((target("fma"))) void ExecuteFma3() {
@@ -90,6 +92,8 @@ __attribute__((target("avx512f"))) void ExecuteAvx512f() {
         : "zmm0");
 }
 
+#if !defined(__GNUC__) || defined(__clang__) || __GNUC__ >= 8
+#define BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET 1
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"))) void
 ExecuteFastAvx512() {
     __asm__ __volatile__(
@@ -99,6 +103,7 @@ ExecuteFastAvx512() {
         :
         : "zmm0");
 }
+#endif
 #endif
 
 }  // namespace
@@ -110,6 +115,7 @@ TEST(CPU, AbiSizePreserved) {
     EXPECT_EQ(sizeof(butil::CPU), sizeof(BaselineCPULayout));
 }
 
+#if defined(UNIT_TEST)
 TEST(CPU, SyntheticCpuidFeatureVectors) {
     using namespace butil::internal;
     const uint32_t kLeaf1AvxFmaPclmulOsxsave = (1U << 1) |   // PCLMULQDQ
@@ -191,14 +197,33 @@ TEST(CPU, SyntheticCpuidFeatureVectors) {
     EXPECT_EQ(old_cpuid & kExtFeatureBmi2, 0);
     EXPECT_EQ(old_cpuid & kExtFeatureAvx512f, 0);
     EXPECT_EQ(old_cpuid & kExtFeatureFastAvx512, 0);
+
+    // 6. Leaf 1 AVX masked off with XCR0=0xe7: AVX2, FMA3, AVX512F, and
+    // FastAvx512 must all remain disabled.
+    const uint32_t kLeaf1NoAvx = kLeaf1AvxFmaPclmulOsxsave & ~(1U << 28);
+    const uint8_t no_avx = ComputeX86ExtendedFeatures(
+        7, kLeaf1NoAvx, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx, 0xe7ULL);
+    EXPECT_NE(no_avx & kExtFeaturePclmulqdq, 0);
+    EXPECT_EQ(no_avx & kExtFeatureFma3, 0);
+    EXPECT_EQ(no_avx & kExtFeatureAvx2, 0);
+    EXPECT_EQ(no_avx & kExtFeatureAvx512f, 0);
+    EXPECT_EQ(no_avx & kExtFeatureFastAvx512, 0);
+
+    // 7. Leaf 7 AVX2 masked off on an AVX-512 host: AVX512F stays true, but
+    // FastAvx512 requires AVX2 as part of the full Ice Lake / Zen 4 bundle.
+    const uint32_t kLeaf7NoAvx2 = kLeaf7SkylakeXEbx & ~(1U << 5);
+    const uint8_t no_avx2 = ComputeX86ExtendedFeatures(
+        7, kLeaf1AvxFmaPclmulOsxsave, kLeaf7NoAvx2, kLeaf7IcelakeEcx, 0xe7ULL);
+    EXPECT_EQ(no_avx2 & kExtFeatureAvx2, 0);
+    EXPECT_NE(no_avx2 & kExtFeatureAvx512f, 0);
+    EXPECT_EQ(no_avx2 & kExtFeatureFastAvx512, 0);
 }
 
-#if defined(UNIT_TEST)
 TEST(CPU, ExtendedCpuidLeafUnsignedComparison) {
     // When CPUID(0x80000000) is unsupported, CPUs/VMs may return 0 or the
-    // highest basic leaf (e.g. 7 or 0x1f). Unsigned comparison in
-    // [0x80000000U, 0x8000ffffU] must reject these values rather than treating
-    // static_cast<int>(0x80000004U) as negative.
+    // highest basic leaf (e.g. 7 or 0x1f), or an out-of-range sentinel.
+    // Unsigned comparison in [0x80000000U, 0x8000ffffU] must reject these
+    // values rather than treating static_cast<int>(0x80000004U) as negative.
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0U, 0x80000004U));
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(7U, 0x80000004U));
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0x7fffffffU, 0x80000004U));
@@ -208,6 +233,8 @@ TEST(CPU, ExtendedCpuidLeafUnsignedComparison) {
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0x80000004U, 0x80000007U));
     EXPECT_TRUE(butil::internal::HasExtendedCpuLeaf(0x80000007U, 0x80000007U));
     EXPECT_TRUE(butil::internal::HasExtendedCpuLeaf(0x80000008U, 0x80000007U));
+    EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0xc0000000U, 0x80000004U));
+    EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0xffffffffU, 0x80000004U));
 }
 #endif  // defined(UNIT_TEST)
 
@@ -300,11 +327,11 @@ TEST(CPU, RunExtendedInstructions) {
     }
 
     if (cpu.has_bmi1()) {
-        ExecuteBmi1();
+        EXPECT_EQ(~0x12345678U & 0x0F0F0F0FU, ExecuteBmi1());
     }
 
     if (cpu.has_bmi2()) {
-        ExecuteBmi2();
+        EXPECT_EQ(0x78U, ExecuteBmi2());
     }
 
     if (cpu.has_fma3()) {
@@ -318,13 +345,16 @@ TEST(CPU, RunExtendedInstructions) {
     }
 
     if (cpu.has_avx512f()) {
-        EXPECT_TRUE(cpu.has_avx2());
+        EXPECT_TRUE(cpu.has_avx());
         ExecuteAvx512f();
     }
 
     if (cpu.has_fast_avx512()) {
         EXPECT_TRUE(cpu.has_avx512f());
+        EXPECT_TRUE(cpu.has_avx2());
+#if defined(BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET)
         ExecuteFastAvx512();
+#endif
         EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX512F);
     } else if (cpu.has_avx2()) {
         EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX2);

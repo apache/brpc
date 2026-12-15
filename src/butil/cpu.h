@@ -13,7 +13,6 @@
 
 namespace butil {
 
-#if defined(UNIT_TEST)
 namespace internal {
 
 enum X86ExtFeatureBits : uint8_t {
@@ -26,6 +25,7 @@ enum X86ExtFeatureBits : uint8_t {
     kExtFeatureFastAvx512 = static_cast<uint8_t>(1U << 6),
 };
 
+#if defined(UNIT_TEST)
 BUTIL_EXPORT uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids,
                                                 uint32_t leaf1_ecx,
                                                 uint32_t leaf7_ebx,
@@ -33,9 +33,9 @@ BUTIL_EXPORT uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids,
                                                 uint64_t xcr0);
 BUTIL_EXPORT bool HasExtendedCpuLeaf(uint32_t max_extended_leaf,
                                      uint32_t target_leaf);
+#endif
 
 }  // namespace internal
-#endif
 
 // Query information about the processor.
 class BUTIL_EXPORT CPU {
@@ -81,16 +81,30 @@ class BUTIL_EXPORT CPU {
     // to workaround a bug in NSS but |has_avx()| is what you want.
     bool has_avx_hardware() const { return has_avx_hardware_; }
     bool has_aesni() const { return has_aesni_; }
-    bool has_pclmulqdq() const { return (ext_features_ & (1U << 0)) != 0; }
-    bool has_avx2() const { return (ext_features_ & (1U << 1)) != 0; }
-    bool has_bmi1() const { return (ext_features_ & (1U << 2)) != 0; }
-    bool has_bmi2() const { return (ext_features_ & (1U << 3)) != 0; }
-    bool has_fma3() const { return (ext_features_ & (1U << 4)) != 0; }
-    bool has_avx512f() const { return (ext_features_ & (1U << 5)) != 0; }
+    bool has_pclmulqdq() const {
+        return (ext_features_ & internal::kExtFeaturePclmulqdq) != 0;
+    }
+    bool has_avx2() const {
+        return (ext_features_ & internal::kExtFeatureAvx2) != 0;
+    }
+    bool has_bmi1() const {
+        return (ext_features_ & internal::kExtFeatureBmi1) != 0;
+    }
+    bool has_bmi2() const {
+        return (ext_features_ & internal::kExtFeatureBmi2) != 0;
+    }
+    bool has_fma3() const {
+        return (ext_features_ & internal::kExtFeatureFma3) != 0;
+    }
+    bool has_avx512f() const {
+        return (ext_features_ & internal::kExtFeatureAvx512f) != 0;
+    }
     // Returns true only when the CPU and OS support the full Ice Lake / AMD Zen
-    // 4 AVX-512 feature bundle (AVX512F + DQ + CD + BW + VL + VBMI + VBMI2)
-    // that avoids Skylake-X / Cascade Lake 512-bit frequency throttling.
-    bool has_fast_avx512() const { return (ext_features_ & (1U << 6)) != 0; }
+    // 4 AVX-512 feature bundle (AVX2 + AVX512F + DQ + CD + BW + VL + VBMI +
+    // VBMI2) that avoids Skylake-X / Cascade Lake 512-bit frequency throttling.
+    bool has_fast_avx512() const {
+        return (ext_features_ & internal::kExtFeatureFastAvx512) != 0;
+    }
     bool has_non_stop_time_stamp_counter() const {
         return has_non_stop_time_stamp_counter_;
     }
