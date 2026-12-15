@@ -3068,6 +3068,15 @@ public:
 
 void OnPublishContinuation::Run() {
     std::unique_ptr<OnPublishContinuation> delete_self(this);
+    {
+        BAIDU_SCOPED_LOCK(publish_stream->_call_mutex);
+        if (publish_stream->_stopped) {
+            return;
+        }
+        publish_stream->_publish_state = status.ok()
+            ? RtmpStreamBase::PublishState::ACCEPTED
+            : RtmpStreamBase::PublishState::IDLE;
+    }
     if (!status.ok()) {
         if (publish_stream->SendStopMessage(status.error_cstr()) != 0) {
             PLOG(WARNING) << "Fail to send StreamNotFound to "
@@ -3149,11 +3158,17 @@ bool RtmpChunkStream::OnPublish(const RtmpMessageHeader& mh,
         RTMP_WARNING(socket, mh) << "Fail to find stream_id=" << mh.stream_id;
         return false;
     }
-    // Change the chunk_stream_id of the server stream to be same with publish,
-    // so that laterly user can call SendStopMessage successfully.
-    stream_guard->_chunk_stream_id = chunk_stream_id();
     RtmpServerStream* stream = static_cast<RtmpServerStream*>(stream_guard.get());
-    stream->_is_publish = true;
+    {
+        BAIDU_SCOPED_LOCK(stream->_call_mutex);
+        // Only one outstanding decision may enable media on this stream.
+        if (stream->_stopped ||
+            stream->_publish_state == RtmpStreamBase::PublishState::PENDING) {
+            return false;
+        }
+        stream->_publish_state = RtmpStreamBase::PublishState::PENDING;
+        stream->_chunk_stream_id = chunk_stream_id();
+    }
     OnPublishContinuation* done = new OnPublishContinuation;
     done->publish_name = publish_name;
     done->publish_stream.reset(stream, false/*not add ref*/);
