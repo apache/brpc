@@ -19,6 +19,7 @@
 
 // Date: Fri May 20 15:52:22 CST 2016
 
+#include <functional>
 #include <limits>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -1481,6 +1482,16 @@ public:
         ++metadata_count;
     }
 
+    int SendStopMessage(const butil::StringPiece& error) override {
+        std::function<void()> hook;
+        hook.swap(before_stop_message);
+        if (hook) {
+            hook();
+        }
+        return RtmpServerStream::SendStopMessage(error);
+    }
+
+    std::function<void()> before_stop_message;
     butil::Status* publish_status{nullptr};
     google::protobuf::Closure* publish_done{nullptr};
     int metadata_count{0};
@@ -1577,6 +1588,66 @@ TEST(RtmpTest, multiplexed_publish_dispatches_media_only_after_acceptance) {
     ASSERT_EQ(0, socket->SetFailed());
     rejected->assertions_on_stop();
     accepted->assertions_on_stop();
+}
+
+TEST(RtmpTest, publish_response_keeps_original_chunk_stream) {
+    DeferredPublishService service;
+    int peer_fd = -1;
+    brpc::SocketId id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto ctx = new brpc::policy::RtmpContext(nullptr, nullptr);
+    socket->reset_parsing_context(ctx);
+    ctx->_service = &service;
+    ctx->_connect_req.set_stream_multiplexing(true);
+    brpc::policy::RtmpMessageHeader header;
+    auto command = [&](uint32_t chunk_id, const std::string& name) {
+        butil::IOBuf request;
+        {
+            butil::IOBufAsZeroCopyOutputStream output(&request);
+            brpc::AMFOutputStream out(&output);
+            brpc::WriteAMFString(name, &out);
+            brpc::WriteAMFUint32(name == "createStream" ? 2 : 0, &out);
+            brpc::WriteAMFNull(&out);
+            if (name != "createStream") {
+                brpc::WriteAMFString("stream", &out);
+            }
+            if (name == "publish") {
+                brpc::WriteAMFString("live", &out);
+            }
+            EXPECT_TRUE(out.good());
+        }
+        return ctx->GetChunkStream(chunk_id)->OnCommandMessageAMF0(
+            header, &request, socket.get());
+    };
+    ASSERT_TRUE(command(2, "createStream"));
+    ASSERT_EQ(1u, service.streams.size());
+    DeferredPublishStream* stream = service.streams[0].get();
+    header.stream_id = stream->stream_id();
+    ASSERT_TRUE(command(3, "publish"));
+    ASSERT_NE(nullptr, stream->publish_done);
+
+    // Interleave new commands exactly when the rejection is about to read
+    // the chunk stream ID, without depending on thread scheduling.
+    bool attempted = false;
+    stream->before_stop_message = [&] {
+        attempted = true;
+        EXPECT_FALSE(command(4, "publish"));
+        EXPECT_FALSE(command(5, "play"));
+        EXPECT_EQ(3u, stream->chunk_stream_id());
+    };
+    stream->publish_status->set_error(EPERM, "Rejected");
+    stream->publish_done->Run();
+    EXPECT_TRUE(attempted);
+    EXPECT_FALSE(socket->Failed());
+
+    // The ID can change again once the rejection has been submitted.
+    ASSERT_TRUE(command(4, "publish"));
+    EXPECT_EQ(4u, stream->chunk_stream_id());
+    stream->publish_done->Run();
+    ASSERT_EQ(0, socket->SetFailed());
+    stream->assertions_on_stop();
 }
 
 TEST(RtmpTest, payload_starting_with_c0_version_tries_others) {

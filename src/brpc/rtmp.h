@@ -1094,8 +1094,10 @@ public:
     // Called when receiving a publish request.
     // Call status->set_error() when the publish request is rejected.
     // Call done->Run() on both success and failure. Incoming media is dropped
-    // until done runs with an OK status. A rejected stream on an open
-    // connection keeps its ID until the client deletes it or disconnects.
+    // until the publish request is accepted and its response is queued.
+    // While a publish request is pending, additional play and publish commands
+    // on this stream are ignored. A rejected stream keeps its ID until the
+    // client deletes it or disconnects.
     virtual void OnPublish(const std::string& stream_name,
                            RtmpPublishType publish_type,
                            butil::Status* status,

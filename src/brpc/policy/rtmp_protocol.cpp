@@ -2935,10 +2935,16 @@ bool RtmpChunkStream::OnPlay(const RtmpMessageHeader& mh,
         RTMP_WARNING(socket, mh) << "Fail to find stream_id=" << mh.stream_id;
         return false;
     }
-    // Change the chunk_stream_id of the server stream to be same with play,
-    // so that laterly user can call SendXXXMessage successfully.
-    stream_guard->_chunk_stream_id = chunk_stream_id();
     RtmpServerStream* stream = static_cast<RtmpServerStream*>(stream_guard.get());
+    {
+        BAIDU_SCOPED_LOCK(stream->_call_mutex);
+        // A pending publish response still needs its original chunk stream.
+        if (stream->_stopped ||
+            stream->_publish_state == RtmpStreamBase::PublishState::PENDING) {
+            return false;
+        }
+        stream->_chunk_stream_id = chunk_stream_id();
+    }
 
     for (size_t i = msgs.size(); i > 1; --i) {
         msgs[i-2]->next.reset(msgs[i-1].release());
@@ -3059,11 +3065,14 @@ bool RtmpChunkStream::OnCloseStream(const RtmpMessageHeader& mh,
 
 class OnPublishContinuation : public google::protobuf::Closure {
 public:
-    void Run();
-public:
+    void Run() override;
+
     butil::Status status;
     std::string publish_name;
     butil::intrusive_ptr<RtmpServerStream> publish_stream;
+
+private:
+    bool SendPublishStart();
 };
 
 void OnPublishContinuation::Run() {
@@ -3073,11 +3082,14 @@ void OnPublishContinuation::Run() {
         if (publish_stream->_stopped) {
             return;
         }
-        publish_stream->_publish_state = status.ok()
-            ? RtmpStreamBase::PublishState::ACCEPTED
-            : RtmpStreamBase::PublishState::IDLE;
     }
-    if (!status.ok()) {
+    // Keep PENDING until the response is submitted so neither play nor
+    // publish can change the chunk stream ID. Writing may call CallOnStop()
+    // synchronously, so release _call_mutex before either write.
+    bool accepted = false;
+    if (status.ok()) {
+        accepted = SendPublishStart();
+    } else {
         if (publish_stream->SendStopMessage(status.error_cstr()) != 0) {
             PLOG(WARNING) << "Fail to send StreamNotFound to "
                           << publish_stream->remote_side();
@@ -3087,8 +3099,16 @@ void OnPublishContinuation::Run() {
                          << '[' << publish_stream->stream_id() << "]: "
                          << status;
         }
-        return;
     }
+    BAIDU_SCOPED_LOCK(publish_stream->_call_mutex);
+    if (!publish_stream->_stopped) {
+        publish_stream->_publish_state = accepted
+            ? RtmpStreamBase::PublishState::ACCEPTED
+            : RtmpStreamBase::PublishState::IDLE;
+    }
+}
+
+bool OnPublishContinuation::SendPublishStart() {
     butil::IOBuf req_buf;
     {
         butil::IOBufAsZeroCopyOutputStream zc_stream(&req_buf);
@@ -3113,7 +3133,9 @@ void OnPublishContinuation::Run() {
     if (WriteWithoutOvercrowded(publish_stream->socket(), msg) != 0) {
         PLOG(WARNING) << publish_stream->remote_side() << '['
                       << publish_stream->stream_id() << "] Fail to respond publish";
+        return false;
     }
+    return true;
 }
 
 bool RtmpChunkStream::OnPublish(const RtmpMessageHeader& mh,
