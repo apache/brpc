@@ -14,12 +14,15 @@
 
 #include <stdint.h>
 #include <string.h>
-#if defined(__x86_64__)
-#include <nmmintrin.h>
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && \
+    !defined(IOS_CROSS_COMPILE)
+#define BUTIL_X86_64_CRC32_ENABLED 1
+#if defined(__SSE2__)
+#define BUTIL_X86_64_PCLMUL_ENABLED 1
+#include <emmintrin.h>
 #include <wmmintrin.h>
-#elif defined(__SSE4_2__)
-#include <nmmintrin.h>
-#endif
+#endif  // defined(__SSE2__)
+#endif  // __x86_64__ && (clang || gcc) && !IOS_CROSS_COMPILE
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && \
     defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&       \
     (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) &&                       \
@@ -323,7 +326,7 @@ static const uint32_t table3_[256] = {
 // Lower-level versions of Get... that read directly from a character buffer
 // without any bounds checking.
 
-#if defined(BUTIL_ARM64_CRC32_ENABLED)
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
 static inline uint16_t DecodeFixed16(const char* ptr) {
   uint16_t result;
   memcpy(&result, ptr, sizeof(result));
@@ -358,7 +361,7 @@ inline uint64_t DecodeFixed64(const char* ptr) {
 #endif
 }
 
-#if defined(BUTIL_ARM64_CRC32_ENABLED)
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
 static inline uint16_t LE_LOAD16(const uint8_t* p) {
   return DecodeFixed16(reinterpret_cast<const char*>(p));
 }
@@ -369,7 +372,7 @@ static inline uint32_t LE_LOAD32(const uint8_t *p) {
   return DecodeFixed32(reinterpret_cast<const char*>(p));
 }
 
-#if defined(BUTIL_ARM64_CRC32_ENABLED)
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
 static inline uint64_t LE_LOAD64(const uint8_t *p) {
   return DecodeFixed64(reinterpret_cast<const char*>(p));
 }
@@ -825,224 +828,225 @@ static bool is_zvbc() {
 
 #endif  // __riscv && __riscv_xlen == 64 && (__riscv_zbc || __riscv_zvbc)
 
-#if defined(__x86_64__)
-static inline uint32_t X86CpuidLeaf1Ecx() {
-    uint32_t eax = 0;
-    uint32_t ebx = 0;
-    uint32_t ecx = 0;
-    uint32_t edx = 0;
-    __asm__ volatile("cpuid"
-                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                     : "0"(1), "2"(0));
-    return ecx;
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+static uint32_t X86CpuidLeaf1Ecx() {
+    static const uint32_t cached_ecx = []() {
+        uint32_t max_leaf = 0;
+        uint32_t ebx = 0;
+        uint32_t ecx = 0;
+        uint32_t edx = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "0"(0), "2"(0));
+        if (max_leaf < 1U) {
+            return 0U;
+        }
+        uint32_t eax = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "0"(1), "2"(0));
+        return ecx;
+    }();
+    return cached_ecx;
 }
 
-static bool isSSE42() {
-    static const bool supported = (X86CpuidLeaf1Ecx() & (1U << 20)) != 0;
-    return supported;
+static bool isSSE42() { return (X86CpuidLeaf1Ecx() & (1U << 20)) != 0; }
+
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+static bool isPCLMULQDQ() { return (X86CpuidLeaf1Ecx() & (1U << 1)) != 0; }
+#endif
+
+__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u8(
+    uint32_t crc, uint8_t v) {
+    return __builtin_ia32_crc32qi(crc, v);
 }
 
-static bool isPCLMULQDQ() {
-    static const bool supported = (X86CpuidLeaf1Ecx() & (1U << 1)) != 0;
-    return supported;
+__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u16(
+    uint32_t crc, uint16_t v) {
+    return __builtin_ia32_crc32hi(crc, v);
 }
 
-// Compute the bit-reflected CRC32C shift constant x^(8*bytes - 64) mod P(x)
-// (where 1U is x^31 in reflected representation, yielding x^(8*bytes - 33) mod
-// P(x) to compensate for the 33-bit shift inherent in 32x32 PCLMULQDQ +
-// _mm_crc32_u64 reduction).
-static constexpr uint32_t ComputeCrc32cShiftConst(size_t bytes) {
-    uint32_t crc = 1U;
-    for (size_t i = 0; i < bytes * 8 - 64; ++i) {
-        crc = (crc >> 1) ^ ((crc & 1U) ? 0x82f63b78U : 0U);
-    }
-    return crc;
+__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u32(
+    uint32_t crc, uint32_t v) {
+    return __builtin_ia32_crc32si(crc, v);
 }
-static_assert(ComputeCrc32cShiftConst(64) == 0x9e4addf8U,
-              "CRC32C 64B shift constant mismatch");
+
+__attribute__((target("sse4.2"))) static inline uint64_t X86Crc32u64(
+    uint64_t crc, uint64_t v) {
+    return __builtin_ia32_crc32di(crc, v);
+}
 
 __attribute__((target("sse4.2"))) static uint32_t X86ExtendCrc32(
     uint32_t crc, const char* buf, size_t size) {
+    if (size == 0) {
+        return crc;
+    }
     const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
     uint64_t l = crc ^ 0xffffffffU;
 
-    if (size >= 8) {
+    if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7U) != 0) {
         if (reinterpret_cast<uintptr_t>(p) & 1U) {
-            l = _mm_crc32_u8(static_cast<uint32_t>(l), *p);
-            ++p;
+            l = X86Crc32u8(static_cast<uint32_t>(l), *p++);
             --size;
         }
         if (reinterpret_cast<uintptr_t>(p) & 2U) {
-            uint16_t v;
-            memcpy(&v, p, sizeof(v));
-            l = _mm_crc32_u16(static_cast<uint32_t>(l), v);
+            l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
             p += 2;
             size -= 2;
         }
         if (reinterpret_cast<uintptr_t>(p) & 4U) {
-            l = _mm_crc32_u32(static_cast<uint32_t>(l),
-                              DecodeFixed32(reinterpret_cast<const char*>(p)));
+            l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
             p += 4;
             size -= 4;
         }
     }
 
     while (size >= 32) {
-        l = _mm_crc32_u64(l, DecodeFixed64(reinterpret_cast<const char*>(p)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 8)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 16)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 24)));
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        l = X86Crc32u64(l, LE_LOAD64(p + 8));
+        l = X86Crc32u64(l, LE_LOAD64(p + 16));
+        l = X86Crc32u64(l, LE_LOAD64(p + 24));
         p += 32;
         size -= 32;
     }
 
     while (size >= 8) {
-        l = _mm_crc32_u64(l, DecodeFixed64(reinterpret_cast<const char*>(p)));
+        l = X86Crc32u64(l, LE_LOAD64(p));
         p += 8;
         size -= 8;
     }
 
     if (size & 4U) {
-        l = _mm_crc32_u32(static_cast<uint32_t>(l),
-                          DecodeFixed32(reinterpret_cast<const char*>(p)));
+        l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
         p += 4;
     }
     if (size & 2U) {
-        uint16_t v;
-        memcpy(&v, p, sizeof(v));
-        l = _mm_crc32_u16(static_cast<uint32_t>(l), v);
+        l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
         p += 2;
     }
     if (size & 1U) {
-        l = _mm_crc32_u8(static_cast<uint32_t>(l), *p);
+        l = X86Crc32u8(static_cast<uint32_t>(l), *p);
     }
 
     return static_cast<uint32_t>(l ^ 0xffffffffU);
 }
 
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
 __attribute__((target("sse4.2,pclmul"))) static uint32_t X86ExtendCrc32Pclmul(
     uint32_t crc, const char* buf, size_t size) {
+    if (size == 0) {
+        return crc;
+    }
     const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
     uint64_t l = crc ^ 0xffffffffU;
 
-    if (size >= 8) {
+    if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7U) != 0) {
         if (reinterpret_cast<uintptr_t>(p) & 1U) {
-            l = _mm_crc32_u8(static_cast<uint32_t>(l), *p);
-            ++p;
+            l = X86Crc32u8(static_cast<uint32_t>(l), *p++);
             --size;
         }
         if (reinterpret_cast<uintptr_t>(p) & 2U) {
-            uint16_t v;
-            memcpy(&v, p, sizeof(v));
-            l = _mm_crc32_u16(static_cast<uint32_t>(l), v);
+            l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
             p += 2;
             size -= 2;
         }
         if (reinterpret_cast<uintptr_t>(p) & 4U) {
-            l = _mm_crc32_u32(static_cast<uint32_t>(l),
-                              DecodeFixed32(reinterpret_cast<const char*>(p)));
+            l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
             p += 4;
             size -= 4;
         }
     }
 
-    while (size >= 1008) {
+    // Reflected CRC32C (Castagnoli polynomial 0x82f63b78) shift constants
+    // x^(8 * bytes - 64) mod P(x), so X86Crc32u64(0, clmul(crc, k)) advances
+    // `crc` by `bytes` zero bytes.
+    static constexpr size_t kLargeStripeBytes = 336;
+    static constexpr size_t kLargeBlockBytes = 3 * kLargeStripeBytes;  // 1008
+    static constexpr uint32_t kShift672 = 0xcec3662eU;
+    static constexpr uint32_t kShift336 = 0xa60ce07bU;
+
+    while (size >= kLargeBlockBytes) {
         uint64_t crc0 = l;
         uint64_t crc1 = 0;
         uint64_t crc2 = 0;
-        for (size_t i = 0; i < 42; ++i) {
-            crc0 = _mm_crc32_u64(
-                crc0, DecodeFixed64(reinterpret_cast<const char*>(p + i * 8)));
-            crc1 = _mm_crc32_u64(
-                crc1,
-                DecodeFixed64(reinterpret_cast<const char*>(p + 336 + i * 8)));
-            crc2 = _mm_crc32_u64(
-                crc2,
-                DecodeFixed64(reinterpret_cast<const char*>(p + 672 + i * 8)));
+        for (size_t i = 0; i < kLargeStripeBytes / 8; ++i) {
+            crc0 = X86Crc32u64(crc0, LE_LOAD64(p + i * 8));
+            crc1 = X86Crc32u64(crc1, LE_LOAD64(p + kLargeStripeBytes + i * 8));
+            crc2 = X86Crc32u64(crc2,
+                               LE_LOAD64(p + 2 * kLargeStripeBytes + i * 8));
         }
-        constexpr uint32_t kShift0 = ComputeCrc32cShiftConst(672);
-        constexpr uint32_t kShift1 = ComputeCrc32cShiftConst(336);
-        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift0));
-        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift1));
+        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift672));
+        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift336));
         const __m128i v0 = _mm_cvtsi64_si128(static_cast<int64_t>(crc0));
         const __m128i v1 = _mm_cvtsi64_si128(static_cast<int64_t>(crc1));
         const __m128i t0 = _mm_clmulepi64_si128(v0, k0, 0x00);
         const __m128i t1 = _mm_clmulepi64_si128(v1, k1, 0x00);
-        l = _mm_crc32_u64(0, static_cast<uint64_t>(
-                                 _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
+        l = X86Crc32u64(0, static_cast<uint64_t>(
+                               _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
             crc2;
-        p += 1008;
-        size -= 1008;
+        p += kLargeBlockBytes;
+        size -= kLargeBlockBytes;
     }
 
-    while (size >= 192) {
+    static constexpr size_t kSmallStripeBytes = 64;
+    static constexpr size_t kSmallBlockBytes = 3 * kSmallStripeBytes;  // 192
+    static constexpr uint32_t kShift128 = 0x0d3b6092U;
+    static constexpr uint32_t kShift64 = 0x9e4addf8U;
+
+    while (size >= kSmallBlockBytes) {
         uint64_t crc0 = l;
         uint64_t crc1 = 0;
         uint64_t crc2 = 0;
-        for (size_t i = 0; i < 8; ++i) {
-            crc0 = _mm_crc32_u64(
-                crc0, DecodeFixed64(reinterpret_cast<const char*>(p + i * 8)));
-            crc1 = _mm_crc32_u64(
-                crc1,
-                DecodeFixed64(reinterpret_cast<const char*>(p + 64 + i * 8)));
-            crc2 = _mm_crc32_u64(
-                crc2,
-                DecodeFixed64(reinterpret_cast<const char*>(p + 128 + i * 8)));
+        for (size_t i = 0; i < kSmallStripeBytes / 8; ++i) {
+            crc0 = X86Crc32u64(crc0, LE_LOAD64(p + i * 8));
+            crc1 = X86Crc32u64(crc1, LE_LOAD64(p + kSmallStripeBytes + i * 8));
+            crc2 = X86Crc32u64(crc2,
+                               LE_LOAD64(p + 2 * kSmallStripeBytes + i * 8));
         }
-        constexpr uint32_t kShift0 = ComputeCrc32cShiftConst(128);
-        constexpr uint32_t kShift1 = ComputeCrc32cShiftConst(64);
-        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift0));
-        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift1));
+        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift128));
+        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift64));
         const __m128i v0 = _mm_cvtsi64_si128(static_cast<int64_t>(crc0));
         const __m128i v1 = _mm_cvtsi64_si128(static_cast<int64_t>(crc1));
         const __m128i t0 = _mm_clmulepi64_si128(v0, k0, 0x00);
         const __m128i t1 = _mm_clmulepi64_si128(v1, k1, 0x00);
-        l = _mm_crc32_u64(0, static_cast<uint64_t>(
-                                 _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
+        l = X86Crc32u64(0, static_cast<uint64_t>(
+                               _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
             crc2;
-        p += 192;
-        size -= 192;
+        p += kSmallBlockBytes;
+        size -= kSmallBlockBytes;
     }
 
     while (size >= 32) {
-        l = _mm_crc32_u64(l, DecodeFixed64(reinterpret_cast<const char*>(p)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 8)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 16)));
-        l = _mm_crc32_u64(l,
-                          DecodeFixed64(reinterpret_cast<const char*>(p + 24)));
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        l = X86Crc32u64(l, LE_LOAD64(p + 8));
+        l = X86Crc32u64(l, LE_LOAD64(p + 16));
+        l = X86Crc32u64(l, LE_LOAD64(p + 24));
         p += 32;
         size -= 32;
     }
 
     while (size >= 8) {
-        l = _mm_crc32_u64(l, DecodeFixed64(reinterpret_cast<const char*>(p)));
+        l = X86Crc32u64(l, LE_LOAD64(p));
         p += 8;
         size -= 8;
     }
 
     if (size & 4U) {
-        l = _mm_crc32_u32(static_cast<uint32_t>(l),
-                          DecodeFixed32(reinterpret_cast<const char*>(p)));
+        l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
         p += 4;
     }
     if (size & 2U) {
-        uint16_t v;
-        memcpy(&v, p, sizeof(v));
-        l = _mm_crc32_u16(static_cast<uint32_t>(l), v);
+        l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
         p += 2;
     }
     if (size & 1U) {
-        l = _mm_crc32_u8(static_cast<uint32_t>(l), *p);
+        l = X86Crc32u8(static_cast<uint32_t>(l), *p);
     }
 
     return static_cast<uint32_t>(l ^ 0xffffffffU);
 }
-#endif  // defined(__x86_64__)
+#endif  // defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#endif  // defined(BUTIL_X86_64_CRC32_ENABLED)
 
 #if defined(BUTIL_ARM64_CRC32_ENABLED)
 #if defined(__clang__)
@@ -1325,11 +1329,13 @@ static uint32_t RiscvExtend(uint32_t crc, const char* buf, size_t size) {
 #endif
 
 static inline Function Choose_Extend() {
-#if defined(__x86_64__)
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
     if (isSSE42()) {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
         if (isPCLMULQDQ()) {
             return &X86ExtendCrc32Pclmul;
         }
+#endif
         return &X86ExtendCrc32;
     }
 #endif
@@ -1371,6 +1377,51 @@ static inline Function Choose_Extend() {
 #endif
     return (Function)ExtendImpl<SlowCRC32Functor>;
 }
+
+#if defined(__x86_64__)
+bool IsX86Crc32CompiledForTest() {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool IsX86PclmulCompiledForTest() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool IsX86PclmulSelectedForTest() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    return Choose_Extend() == reinterpret_cast<Function>(X86ExtendCrc32Pclmul);
+#else
+    return false;
+#endif
+}
+
+uint32_t X86ExtendCrc32ForTest(uint32_t crc, const char* buf, size_t size) {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    if (isSSE42()) {
+        return X86ExtendCrc32(crc, buf, size);
+    }
+#endif
+    return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
+}
+
+uint32_t X86ExtendCrc32PclmulForTest(uint32_t crc, const char* buf,
+                                     size_t size) {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    if (isSSE42() && isPCLMULQDQ()) {
+        return X86ExtendCrc32Pclmul(crc, buf, size);
+    }
+#endif
+    return X86ExtendCrc32ForTest(crc, buf, size);
+}
+#endif  // defined(__x86_64__)
 
 #if defined(__aarch64__)
 bool IsArm64Crc32CompiledForTest() {
@@ -1418,7 +1469,7 @@ uint32_t Arm64ExtendCrc32PmullForTest(uint32_t crc, const char* buf,
 #endif  // defined(__aarch64__)
 
 bool IsFastCrc32Supported() {
-#if defined(__x86_64__)
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
     if (isSSE42()) return true;
 #endif
 #if defined(BUTIL_ARM64_CRC32_ENABLED)
@@ -1456,31 +1507,40 @@ uint32_t ExtendSlowForTesting(uint32_t crc, const char* buf, size_t size) {
 
 #if defined(__x86_64__)
 bool IsSse42SupportedForTesting() {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
     return isSSE42();
+#else
+    return false;
+#endif
 }
 
 bool IsPclmulqdqSupportedForTesting() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
     return isSSE42() && isPCLMULQDQ();
+#else
+    return false;
+#endif
 }
 
 uint32_t ExtendSse42ForTesting(uint32_t crc, const char* buf, size_t size) {
-    if (!IsSse42SupportedForTesting()) {
-        return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
-    }
-    return X86ExtendCrc32(crc, buf, size);
+    return X86ExtendCrc32ForTest(crc, buf, size);
 }
 
 uint32_t ExtendSse42PclmulForTesting(uint32_t crc, const char* buf,
                                      size_t size) {
-    if (!IsPclmulqdqSupportedForTesting()) {
-        return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
-    }
-    return X86ExtendCrc32Pclmul(crc, buf, size);
+    return X86ExtendCrc32PclmulForTest(crc, buf, size);
 }
 #endif  // defined(__x86_64__)
 
 }  // namespace internal
 #endif  // defined(UNIT_TEST)
+
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+#undef BUTIL_X86_64_CRC32_ENABLED
+#endif
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#undef BUTIL_X86_64_PCLMUL_ENABLED
+#endif
 
 }  // namespace crc32c
 }  // namespace butil
