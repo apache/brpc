@@ -326,7 +326,7 @@ void CPU::Initialize() {
 }
 
 CPU::IntelMicroArchitecture CPU::GetIntelMicroArchitecture() const {
-    if (has_fast_avx512()) return AVX512F;
+    if (has_avx512f()) return AVX512F;
     if (has_avx2()) return AVX2;
     if (has_avx()) return AVX;
     if (has_sse42()) return SSE42;

@@ -92,7 +92,10 @@ __attribute__((target("avx512f"))) void ExecuteAvx512f() {
         : "zmm0");
 }
 
-#if !defined(__GNUC__) || defined(__clang__) || __GNUC__ >= 8
+#if (defined(__clang__) &&                                             \
+     ((defined(__apple_build_version__) && __clang_major__ >= 10) ||   \
+      (!defined(__apple_build_version__) && __clang_major__ >= 6))) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8)
 #define BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET 1
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"))) void
 ExecuteFastAvx512() {
@@ -347,6 +350,11 @@ TEST(CPU, RunExtendedInstructions) {
     if (cpu.has_avx512f()) {
         EXPECT_TRUE(cpu.has_avx());
         ExecuteAvx512f();
+        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX512F);
+    } else if (cpu.has_avx2()) {
+        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX2);
+    } else if (cpu.has_avx()) {
+        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX);
     }
 
     if (cpu.has_fast_avx512()) {
@@ -355,11 +363,6 @@ TEST(CPU, RunExtendedInstructions) {
 #if defined(BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET)
         ExecuteFastAvx512();
 #endif
-        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX512F);
-    } else if (cpu.has_avx2()) {
-        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX2);
-    } else if (cpu.has_avx()) {
-        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX);
     }
 #endif
 
