@@ -55,8 +55,17 @@ public:
     // >0 for type="constant"
     // <0 for type="user-defined"
     operator int() const { return _max_concurrency; }
+
+    // Kept for callers that supplied an explicit TimeoutConcurrencyConf.
+    // Use timeout_conf() when the strategy may have been selected by name.
     operator TimeoutConcurrencyConf() const { return _timeout_conf; }
+
     bool has_timeout_conf() const { return _has_timeout_conf; }
+
+    // Returns nullptr if no per-method timeout settings were supplied.
+    const TimeoutConcurrencyConf* timeout_conf() const {
+        return has_timeout_conf() ? &_timeout_conf : nullptr;
+    }
 
     // "unlimited" for type="unlimited"
     // "10" "20" "30" for type="constant"
