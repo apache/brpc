@@ -88,7 +88,7 @@ int CDF::describe_series(
     std::unique_ptr<CombinedPercentileSamples> cb(new CombinedPercentileSamples);
     std::vector<GlobalPercentileSamples> buckets;
     _w->get_samples(&buckets);
-    for (size_t i = 0; i < buckets.size(); ++i) {
+    if (!buckets.empty()) {
         cb->combine_of(buckets.begin(), buckets.end());
     }
     std::pair<int, int> values[20];
