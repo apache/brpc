@@ -135,6 +135,8 @@ public:
                                      std::function<void()> init_fn,
                                      std::function<void()> release_fn);
     static void PollingModeRelease(bthread_tag_t tag);
+    static void SetOnConnectionErrorBeforeFailHookForTest(
+        void (*hook)(SocketId));
 
     // ---- Handshake IO helpers (also used by urma_handshake.cpp) ----
     // Read at most @len bytes from the TCP fd into @data; waits on _read_butex
@@ -221,6 +223,9 @@ private:
     UrmaConnectionHandle PinConnection() const;
 
     inline void TryReadOnTcp();
+    bool AdvanceHandshakeState(State next);
+    bool CompleteHandshake(UrmaTransport* transport);
+    void RecordFailedErrorOnConnect(int error);
     void FallbackToTcp(UrmaTransport* transport, bool process_tcp);
     void FailHandshake(UrmaTransport* transport, int error,
                        const char* reason);
@@ -256,6 +261,7 @@ private:
     // CreateConnection() registering its CQ/event source and _connection
     // publication.
     bool _allocating_connection{false};
+    int _failed_error{0};
     std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>>
         _early_connection_errors;
     InputMessengerProcessor _input_processor;

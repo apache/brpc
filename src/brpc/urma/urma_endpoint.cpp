@@ -84,9 +84,10 @@ void UrmaEndpoint::Reset() {
             retired_connection.swap(_connection);
             cleared_errors.swap(_early_connection_errors);
             _allocating_connection = false;
+            _failed_error = 0;
             _connection_closed.store(false, butil::memory_order_release);
+            _state.store(UNINIT, butil::memory_order_release);
         }
-        _state = UNINIT;
         _handshake_version = 0;
         _pending_received_bytes.store(0, butil::memory_order_relaxed);
         _input_processor.Reset();
@@ -512,6 +513,15 @@ void UrmaEndpoint::OnInputReady(SocketUniquePtr& socket,
     }
 }
 
+static butil::atomic<void (*)(SocketId)> g_on_connection_error_before_fail_hook{
+    nullptr};
+
+void UrmaEndpoint::SetOnConnectionErrorBeforeFailHookForTest(
+        void (*hook)(SocketId)) {
+    g_on_connection_error_before_fail_hook.store(
+        hook, butil::memory_order_release);
+}
+
 void UrmaEndpoint::OnConnectionError(
         SocketId id, const UrmaConnectionHandle& expected_connection, int error) {
     SocketUniquePtr socket;
@@ -519,28 +529,51 @@ void UrmaEndpoint::OnConnectionError(
         !socket->_transport || socket->socket_mode() != SOCKET_MODE_URMA) {
         return;
     }
-    auto* ep = static_cast<UrmaTransport*>(socket->_transport.get())->_urma_ep;
+    auto* tp = static_cast<UrmaTransport*>(socket->_transport.get());
+    auto* ep = tp->_urma_ep;
     bool should_fail = false;
+    UrmaConnectionHandle closing;
+    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
+    const int effective_error = error ? error : EIO;
     if (ep && expected_connection) {
         // Lock only _connection_mutex (never _dispatch_mutex) so an error
         // reported synchronously from an inline RPC handler cannot deadlock.
         BAIDU_SCOPED_LOCK(ep->_connection_mutex);
-        const State state = ep->_state.load(butil::memory_order_acquire);
+        const State state = ep->_state.load(butil::memory_order_relaxed);
         if (!ep->_connection_closed.load(butil::memory_order_relaxed) &&
             state != FALLBACK_TCP &&
             state != FAILED) {
             if (expected_connection.get() == ep->_connection.get()) {
+                // Commit FAILED atomically under _connection_mutex so a racing
+                // FallbackToTcp() cannot win before socket->SetFailed() runs.
+                tp->_urma_state.store(UrmaTransport::URMA_OFF,
+                                      butil::memory_order_release);
+                ep->_state.store(FAILED, butil::memory_order_release);
+                ep->_failed_error = effective_error;
+                ep->_connection_closed.store(true, butil::memory_order_release);
+                ep->_published_connection.store(nullptr,
+                                                std::memory_order_release);
+                closing.swap(ep->_connection);
+                cleared_errors.swap(ep->_early_connection_errors);
                 should_fail = true;
             } else if (ep->_allocating_connection && !ep->_connection) {
                 // Capture fatal errors arriving before AllocateResources()
                 // publishes _connection so publication can observe and reject
                 // the failed connection instead of dropping the error.
                 ep->_early_connection_errors.emplace_back(
-                    expected_connection, error ? error : EIO);
+                    expected_connection, effective_error);
             }
         }
     }
+    if (closing) {
+        closing->Close();
+    }
     if (should_fail) {
+        auto hook = g_on_connection_error_before_fail_hook.load(
+            butil::memory_order_acquire);
+        if (hook) {
+            hook(id);
+        }
         socket->SetFailed(error, "URMA connection failure");
     }
 }
@@ -641,10 +674,77 @@ static void TryReadOnTcpDuringUrmaEst(Socket* socket) {
     }
 }
 
+void UrmaEndpoint::RecordFailedErrorOnConnect(int error) {
+    auto* connect = static_cast<UrmaConnect*>(_socket->_app_connect.get());
+    if (connect && connect->_error == 0) {
+        connect->_error = error ? error : EIO;
+    }
+}
+
+bool UrmaEndpoint::AdvanceHandshakeState(State next) {
+    int failed_error = 0;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        const State cur = _state.load(butil::memory_order_relaxed);
+        if (cur == FAILED || cur == FALLBACK_TCP) {
+            failed_error = _failed_error;
+        } else {
+            _state.store(next, butil::memory_order_release);
+            return true;
+        }
+    }
+    RecordFailedErrorOnConnect(failed_error);
+    return false;
+}
+
+bool UrmaEndpoint::CompleteHandshake(UrmaTransport* transport) {
+    int failed_error = 0;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        const State cur = _state.load(butil::memory_order_relaxed);
+        if (cur == FAILED || cur == FALLBACK_TCP ||
+            _connection_closed.load(butil::memory_order_relaxed) ||
+            !_connection) {
+            failed_error = _failed_error;
+        } else {
+            transport->_urma_state.store(UrmaTransport::URMA_ON,
+                                         butil::memory_order_release);
+            _state.store(ESTABLISHED, butil::memory_order_release);
+            return true;
+        }
+    }
+    RecordFailedErrorOnConnect(failed_error);
+    return false;
+}
+
 void UrmaEndpoint::FallbackToTcp(UrmaTransport* transport, bool process_tcp) {
-    transport->_urma_state = UrmaTransport::URMA_OFF;
-    _state.store(FALLBACK_TCP, butil::memory_order_release);
-    DeallocateResources();
+    UrmaConnectionHandle closing;
+    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
+    int failed_error = 0;
+    bool switched_to_tcp = false;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        const State state = _state.load(butil::memory_order_relaxed);
+        if (state == FAILED) {
+            failed_error = _failed_error;
+        } else {
+            transport->_urma_state.store(UrmaTransport::URMA_OFF,
+                                         butil::memory_order_release);
+            _state.store(FALLBACK_TCP, butil::memory_order_release);
+            _connection_closed.store(true, butil::memory_order_release);
+            _published_connection.store(nullptr, std::memory_order_release);
+            closing.swap(_connection);
+            cleared_errors.swap(_early_connection_errors);
+            switched_to_tcp = true;
+        }
+    }
+    if (closing) {
+        closing->Close();
+    }
+    if (!switched_to_tcp) {
+        RecordFailedErrorOnConnect(failed_error);
+        return;
+    }
     if (process_tcp) {
         TryReadOnTcp();
     }
@@ -656,12 +756,28 @@ void UrmaEndpoint::FailHandshake(UrmaTransport* transport, int error,
                << " on " << _socket->description()
                << ": " << reason << ", error=" << error
                << " (" << berror(error) << ')';
-    transport->_urma_state = UrmaTransport::URMA_OFF;
-    _state.store(FAILED, butil::memory_order_release);
-    DeallocateResources();
+    UrmaConnectionHandle closing;
+    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
+    const int effective_error = error ? error : EIO;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        transport->_urma_state.store(UrmaTransport::URMA_OFF,
+                                     butil::memory_order_release);
+        if (_state.load(butil::memory_order_relaxed) != FAILED) {
+            _state.store(FAILED, butil::memory_order_release);
+            _failed_error = effective_error;
+        }
+        _connection_closed.store(true, butil::memory_order_release);
+        _published_connection.store(nullptr, std::memory_order_release);
+        closing.swap(_connection);
+        cleared_errors.swap(_early_connection_errors);
+    }
+    if (closing) {
+        closing->Close();
+    }
     auto* connect = static_cast<UrmaConnect*>(_socket->_app_connect.get());
     if (connect) {
-        connect->_error = error;
+        connect->_error = effective_error;
     }
     _socket->SetFailed(error, "URMA handshake failed: %s", reason);
 }
@@ -679,12 +795,16 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    ep->_state = C_ALLOC_RES;
+    if (!ep->AdvanceHandshakeState(C_ALLOC_RES)) {
+        return nullptr;
+    }
     if (ep->AllocateResources(UrmaConnectionRole::CLIENT) < 0) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    ep->_state = C_HELLO_SEND;
+    if (!ep->AdvanceHandshakeState(C_HELLO_SEND)) {
+        return nullptr;
+    }
     std::unique_ptr<UrmaHandshake> hs(CreateClientHandshake(ep));
     ep->_handshake_version = hs->ProtocolVersion();
     if (hs->SendLocalHello() < 0) {
@@ -692,7 +812,9 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FailHandshake(tp, saved_errno, "send client hello");
         return nullptr;
     }
-    ep->_state = C_HELLO_WAIT;
+    if (!ep->AdvanceHandshakeState(C_HELLO_WAIT)) {
+        return nullptr;
+    }
     ParsedHello remote;
     bool negotiated = false;
     if (hs->ReceiveAndParseRemoteHello(&remote, &negotiated) < 0) {
@@ -704,13 +826,17 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    ep->_state = C_IMPORT_PEER;
+    if (!ep->AdvanceHandshakeState(C_IMPORT_PEER)) {
+        return nullptr;
+    }
     if (ep->ImportPeer(remote) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "import server resources");
         return nullptr;
     }
-    ep->_state = C_ACK_SEND;
+    if (!ep->AdvanceHandshakeState(C_ACK_SEND)) {
+        return nullptr;
+    }
     uint32_t flags = HELLO_ACK_URMA_OK;
     uint32_t flags_be = butil::HostToNet32(flags);
     if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
@@ -718,8 +844,9 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FailHandshake(tp, saved_errno, "send client ack");
         return nullptr;
     }
-    tp->_urma_state = UrmaTransport::URMA_ON;
-    ep->_state = ESTABLISHED;
+    if (!ep->CompleteHandshake(tp)) {
+        return nullptr;
+    }
     ep->ProcessReceivedBytes(s, nullptr);
     return nullptr;
 }
@@ -729,7 +856,9 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
     SocketUniquePtr s(ep->_socket);
     auto* tp = static_cast<UrmaTransport*>(s->_transport.get());
     UrmaConnect::RunGuard guard(static_cast<UrmaConnect*>(s->_app_connect.get()));
-    ep->_state = S_HELLO_WAIT;
+    if (!ep->AdvanceHandshakeState(S_HELLO_WAIT)) {
+        return nullptr;
+    }
     uint8_t magic[v2_wire::MAGIC_STR_LEN];
     if (ep->ReadFromFd(magic, v2_wire::MAGIC_STR_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
@@ -755,25 +884,33 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         ep->FailHandshake(tp, EPROTO, "invalid client hello");
         return nullptr;
     }
-    ep->_state = S_ALLOC_RES;
+    if (!ep->AdvanceHandshakeState(S_ALLOC_RES)) {
+        return nullptr;
+    }
     if (ep->AllocateResources(UrmaConnectionRole::SERVER) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "allocate server resources");
         return nullptr;
     }
-    ep->_state = S_IMPORT_PEER;
+    if (!ep->AdvanceHandshakeState(S_IMPORT_PEER)) {
+        return nullptr;
+    }
     if (ep->ImportPeer(remote) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "import client resources");
         return nullptr;
     }
-    ep->_state = S_HELLO_SEND;
+    if (!ep->AdvanceHandshakeState(S_HELLO_SEND)) {
+        return nullptr;
+    }
     if (hs->SendLocalHello() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "send server hello");
         return nullptr;
     }
-    ep->_state = S_ACK_WAIT;
+    if (!ep->AdvanceHandshakeState(S_ACK_WAIT)) {
+        return nullptr;
+    }
     uint32_t flags_be = 0;
     if (ep->ReadFromFd(&flags_be, HELLO_ACK_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
@@ -789,8 +926,9 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
             ep->FailHandshake(tp, EPROTO, "client ack mismatch");
             return nullptr;
         }
-        tp->_urma_state = UrmaTransport::URMA_ON;
-        ep->_state = ESTABLISHED;
+        if (!ep->CompleteHandshake(tp)) {
+            return nullptr;
+        }
         ep->ProcessReceivedBytes(s, nullptr);
     } else {
         ep->FallbackToTcp(tp, true);

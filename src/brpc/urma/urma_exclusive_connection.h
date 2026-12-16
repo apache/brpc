@@ -25,6 +25,8 @@ int CreateExclusiveUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider
 bool DrainOrphanExclusiveUrmaResources();
 bool HasPendingOrphanExclusiveUrmaResources();
 bool HasFailedOrphanExclusiveUrmaResources();
+void InjectExclusiveReclaimScheduleFailureForTest(int timer_add_failures,
+                                                  int bthread_start_failures);
 }  // namespace urma
 }  // namespace brpc
 #endif

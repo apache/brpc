@@ -102,6 +102,11 @@ std::atomic<int> fail_send_after{-1};
 std::atomic<int> fail_send_eagain_after{-1};
 std::atomic<bool> hold_send_eagain{false};
 std::atomic<int> send_eagain_hits{0};
+std::atomic<bool> hold_send_imm_eagain{false};
+std::atomic<int> fail_send_imm_eagain{0};
+std::atomic<int> send_imm_eagain_hits{0};
+std::atomic<int> fail_send_imm_status_count{0};
+std::atomic<int> fail_send_imm_status{URMA_EINVAL};
 std::atomic<bool> pause_send{false};
 std::atomic<bool> send_entered{false};
 std::atomic<bool> pause_send_copy{false};
@@ -709,6 +714,22 @@ void brpc_urma_mock_reset_send_eagain_hits() {
 int brpc_urma_mock_send_eagain_hits() {
     return send_eagain_hits.load();
 }
+void brpc_urma_mock_hold_send_imm_eagain(bool hold) {
+    hold_send_imm_eagain.store(hold);
+}
+void brpc_urma_mock_fail_send_imm_eagain(int count) {
+    fail_send_imm_eagain.store(count);
+}
+void brpc_urma_mock_reset_send_imm_eagain_hits() {
+    send_imm_eagain_hits.store(0);
+}
+int brpc_urma_mock_send_imm_eagain_hits() {
+    return send_imm_eagain_hits.load();
+}
+void brpc_urma_mock_fail_send_imm_status(int count, int status) {
+    fail_send_imm_status.store(status);
+    fail_send_imm_status_count.store(count);
+}
 void brpc_urma_mock_pause_send(bool pause) {
     if (pause) send_entered.store(false);
     pause_send.store(pause);
@@ -785,6 +806,31 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                         return URMA_EAGAIN;
                     }
                     break;
+                }
+            }
+        } else if (current->opcode == URMA_OPC_SEND_IMM) {
+            int status_failures = fail_send_imm_status_count.load();
+            while (status_failures > 0) {
+                if (fail_send_imm_status_count.compare_exchange_weak(
+                        status_failures, status_failures - 1)) {
+                    if (bad_wr) *bad_wr = current;
+                    errno = EIO;
+                    return static_cast<urma_status_t>(
+                        fail_send_imm_status.load());
+                }
+            }
+            if (hold_send_imm_eagain.load()) {
+                send_imm_eagain_hits.fetch_add(1);
+                if (bad_wr) *bad_wr = current;
+                return URMA_EAGAIN;
+            }
+            int imm_eagain = fail_send_imm_eagain.load();
+            while (imm_eagain > 0) {
+                if (fail_send_imm_eagain.compare_exchange_weak(
+                        imm_eagain, imm_eagain - 1)) {
+                    send_imm_eagain_hits.fetch_add(1);
+                    if (bad_wr) *bad_wr = current;
+                    return URMA_EAGAIN;
                 }
             }
         }

@@ -141,10 +141,39 @@ struct BAIDU_CACHELINE_ALIGNMENT UrmaPollerGroup {
 
 static constexpr int64_t kInitialReclaimDelayUs = 10000;
 static constexpr int64_t kMaxReclaimDelayUs = 1000000;
+static constexpr int kMaxReclaimScheduleRetries = 8;
 
 static bool RunningOnGlobalTimerThread() {
     bthread::TimerThread* tt = bthread::get_global_timer_thread();
     return tt != nullptr && pthread_equal(pthread_self(), tt->thread_id());
+}
+
+butil::atomic<int> g_fail_reclaim_timer_add{0};
+butil::atomic<int> g_fail_reclaim_bthread_start{0};
+
+int ReclaimTimerAdd(bthread_timer_t* id, timespec abstime,
+                    void (*on_timer)(void*), void* arg) {
+    int remaining = g_fail_reclaim_timer_add.load(butil::memory_order_relaxed);
+    while (remaining > 0) {
+        if (g_fail_reclaim_timer_add.compare_exchange_weak(
+                remaining, remaining - 1, butil::memory_order_acq_rel)) {
+            return ENOMEM;
+        }
+    }
+    return bthread_timer_add(id, abstime, on_timer, arg);
+}
+
+int ReclaimStartBackground(bthread_t* tid, const bthread_attr_t* attr,
+                           void* (*fn)(void*), void* arg) {
+    int remaining =
+        g_fail_reclaim_bthread_start.load(butil::memory_order_relaxed);
+    while (remaining > 0) {
+        if (g_fail_reclaim_bthread_start.compare_exchange_weak(
+                remaining, remaining - 1, butil::memory_order_acq_rel)) {
+            return ENOMEM;
+        }
+    }
+    return bthread_start_background(tid, attr, fn, arg);
 }
 
 // Process-wide fallback reclaimer for retryable hardware records whose owning
@@ -192,6 +221,7 @@ public:
             }
             _pending.push_back(resources);
             _delay_us = kInitialReclaimDelayUs;
+            _schedule_failures = 0;
             should_schedule = !_draining && !_timer_armed && !_worker_active;
         }
         if (should_schedule) {
@@ -236,6 +266,7 @@ public:
         }
         {
             std::unique_lock<bthread::Mutex> lock(_mutex);
+            _idle_cv.notify_all();
             while (_worker_active) {
                 _idle_cv.wait(lock);
             }
@@ -275,6 +306,7 @@ public:
                     made_progress
                         ? kInitialReclaimDelayUs
                         : std::min(_delay_us * 2, kMaxReclaimDelayUs);
+                _schedule_failures = 0;
                 need_reschedule = true;
             }
             all_clean = _pending.empty() && _failed.empty();
@@ -304,23 +336,64 @@ private:
                 self->_worker_active) {
                 return;
             }
+            self->_fallback_delay_us = 0;
             self->_worker_active = true;
         }
         bthread_t tid = INVALID_BTHREAD;
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         bthread_attr_set_name(&attr, "UrmaOrphanReclaim");
-        if (bthread_start_background(&tid, &attr, RunOnce, self) != 0) {
-            BAIDU_SCOPED_LOCK(self->_mutex);
-            self->_worker_active = false;
-            self->_idle_cv.notify_all();
+        if (ReclaimStartBackground(&tid, &attr, RunOnce, self) != 0) {
+            bool should_retry = false;
+            int failures = 0;
+            size_t pending_cnt = 0;
+            {
+                BAIDU_SCOPED_LOCK(self->_mutex);
+                self->_worker_active = false;
+                self->_idle_cv.notify_all();
+                if (!self->_draining && !self->_pending.empty()) {
+                    failures = ++self->_schedule_failures;
+                    pending_cnt = self->_pending.size();
+                    if (failures <= kMaxReclaimScheduleRetries) {
+                        self->_delay_us =
+                            std::min(self->_delay_us * 2, kMaxReclaimDelayUs);
+                        should_retry = true;
+                    }
+                }
+            }
+            if (should_retry) {
+                self->Schedule(/*allow_bthread_fallback=*/false);
+            } else if (failures > kMaxReclaimScheduleRetries) {
+                LOG(ERROR) << "Exhausted orphan URMA reclaim scheduling retries ("
+                           << kMaxReclaimScheduleRetries << "); " << pending_cnt
+                           << " resource(s) remain queued until next retirement "
+                              "or GlobalRelease";
+            }
         }
     }
 
     static void* RunOnce(void* arg) {
         auto* self = static_cast<OrphanResourceReclaimer*>(arg);
+        {
+            std::unique_lock<bthread::Mutex> lock(self->_mutex);
+            const int64_t wait_us = self->_fallback_delay_us;
+            self->_fallback_delay_us = 0;
+            if (wait_us > 0) {
+                const timespec duetime = butil::microseconds_from_now(wait_us);
+                while (!self->_draining &&
+                       self->_idle_cv.wait_until(lock, duetime) != ETIMEDOUT) {
+                }
+            } else {
+                self->_schedule_failures = 0;
+            }
+        }
         std::vector<UrmaExclusiveResources*> batch;
         {
             BAIDU_SCOPED_LOCK(self->_mutex);
+            if (self->_draining) {
+                self->_worker_active = false;
+                self->_idle_cv.notify_all();
+                return nullptr;
+            }
             batch.swap(self->_pending);
         }
         std::vector<UrmaExclusiveResources*> retry_later;
@@ -347,6 +420,9 @@ private:
                 self->_failed.insert(self->_failed.end(),
                                      permanent.begin(), permanent.end());
             }
+            if (made_progress) {
+                self->_schedule_failures = 0;
+            }
             if (!self->_pending.empty() && !self->_draining) {
                 self->_delay_us =
                     made_progress
@@ -363,46 +439,103 @@ private:
         return nullptr;
     }
 
-    void Schedule() {
-        BAIDU_SCOPED_LOCK(_schedule_mutex);
-        int64_t delay_us = kInitialReclaimDelayUs;
-        uintptr_t seq = 0;
-        {
-            BAIDU_SCOPED_LOCK(_mutex);
-            if (_draining || _pending.empty() || _timer_armed ||
-                _worker_active) {
-                return;
-            }
-            _timer_armed = true;
-            _timer_id = 0;
-            seq = ++_timer_seq;
-            delay_us = _delay_us;
-        }
-        bthread_timer_t timer_id = 0;
-        const int rc = bthread_timer_add(
-            &timer_id, butil::microseconds_from_now(delay_us), OnTimer,
-            reinterpret_cast<void*>(seq));
-        if (rc != 0) {
-            BAIDU_SCOPED_LOCK(_mutex);
-            if (_timer_seq == seq) {
-                _timer_armed = false;
-            }
-            return;
-        }
-        bool need_cancel = false;
-        {
-            BAIDU_SCOPED_LOCK(_mutex);
-            if (_timer_armed && _timer_seq == seq) {
-                if (_draining) {
-                    _timer_armed = false;
-                    need_cancel = true;
+    bool StartFallbackWorkerLocked(int64_t wait_us) {
+        _fallback_delay_us = wait_us;
+        _worker_active = true;
+        return true;
+    }
+
+    void Schedule(bool allow_bthread_fallback = true) {
+        while (true) {
+            bool timer_failed = false;
+            int64_t delay_us = kInitialReclaimDelayUs;
+            {
+                BAIDU_SCOPED_LOCK(_schedule_mutex);
+                uintptr_t seq = 0;
+                {
+                    BAIDU_SCOPED_LOCK(_mutex);
+                    if (_draining || _pending.empty() || _timer_armed ||
+                        _worker_active) {
+                        return;
+                    }
+                    _timer_armed = true;
+                    _timer_id = 0;
+                    seq = ++_timer_seq;
+                    delay_us = _delay_us;
+                }
+                bthread_timer_t timer_id = 0;
+                const int rc = ReclaimTimerAdd(
+                    &timer_id, butil::microseconds_from_now(delay_us), OnTimer,
+                    reinterpret_cast<void*>(seq));
+                if (rc != 0) {
+                    BAIDU_SCOPED_LOCK(_mutex);
+                    if (_timer_seq == seq) {
+                        _timer_armed = false;
+                    }
+                    timer_failed = true;
                 } else {
-                    _timer_id = timer_id;
+                    bool need_cancel = false;
+                    {
+                        BAIDU_SCOPED_LOCK(_mutex);
+                        if (_timer_armed && _timer_seq == seq) {
+                            if (_draining) {
+                                _timer_armed = false;
+                                need_cancel = true;
+                            } else {
+                                _timer_id = timer_id;
+                            }
+                        }
+                    }
+                    if (need_cancel) {
+                        bthread_timer_del(timer_id);
+                    }
+                    return;
                 }
             }
-        }
-        if (need_cancel) {
-            bthread_timer_del(timer_id);
+            if (!timer_failed) {
+                return;
+            }
+            int failures = 0;
+            size_t pending_cnt = 0;
+            bool try_fallback = false;
+            int64_t wait_us = delay_us;
+            {
+                BAIDU_SCOPED_LOCK(_mutex);
+                if (_draining || _pending.empty() || _timer_armed ||
+                    _worker_active) {
+                    return;
+                }
+                failures = ++_schedule_failures;
+                pending_cnt = _pending.size();
+                if (failures > kMaxReclaimScheduleRetries) {
+                    LOG(ERROR) << "Exhausted orphan URMA reclaim scheduling "
+                                  "retries (" << kMaxReclaimScheduleRetries
+                               << "); " << pending_cnt
+                               << " resource(s) remain queued until next "
+                                  "retirement or GlobalRelease";
+                    return;
+                }
+                wait_us = _delay_us;
+                _delay_us = std::min(_delay_us * 2, kMaxReclaimDelayUs);
+                if (allow_bthread_fallback) {
+                    try_fallback = StartFallbackWorkerLocked(wait_us);
+                }
+            }
+            if (!try_fallback) {
+                continue;
+            }
+            bthread_t tid = INVALID_BTHREAD;
+            bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+            bthread_attr_set_name(&attr, "UrmaOrphanReclaim");
+            if (ReclaimStartBackground(&tid, &attr, RunOnce, this) == 0) {
+                return;
+            }
+            {
+                BAIDU_SCOPED_LOCK(_mutex);
+                _worker_active = false;
+                _fallback_delay_us = 0;
+                _idle_cv.notify_all();
+            }
         }
     }
 
@@ -420,6 +553,8 @@ private:
     bool _worker_active = false;
     bool _draining = false;
     int64_t _delay_us = kInitialReclaimDelayUs;
+    int64_t _fallback_delay_us = 0;
+    int _schedule_failures = 0;
 };
 
 butil::atomic<OrphanResourceReclaimer*> OrphanResourceReclaimer::g_instance{
@@ -459,6 +594,8 @@ struct UrmaExclusiveProviderState
     uint64_t reclaim_timer_seq = 0;
     bool reclaim_worker_active = false;
     int64_t reclaim_delay_us = kInitialReclaimDelayUs;
+    int64_t reclaim_fallback_delay_us = 0;
+    int reclaim_schedule_failures = 0;
 
     ~UrmaExclusiveProviderState() {
         while (prepared_resources) {
@@ -495,16 +632,40 @@ struct UrmaExclusiveProviderState
                 state->reclaim_worker_active) {
                 return;
             }
+            state->reclaim_fallback_delay_us = 0;
             state->reclaim_worker_active = true;
         }
         bthread_t tid = INVALID_BTHREAD;
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         bthread_attr_set_name(&attr, "UrmaReclaim");
-        if (bthread_start_background(&tid, &attr, RunReclaimOnce,
-                                     timer_arg.get()) != 0) {
-            BAIDU_SCOPED_LOCK(state->mutex);
-            state->reclaim_worker_active = false;
-            state->reclaim_idle_cv.notify_all();
+        if (ReclaimStartBackground(&tid, &attr, RunReclaimOnce,
+                                   timer_arg.get()) != 0) {
+            bool should_retry = false;
+            int failures = 0;
+            size_t pending_cnt = 0;
+            {
+                BAIDU_SCOPED_LOCK(state->mutex);
+                state->reclaim_worker_active = false;
+                state->reclaim_idle_cv.notify_all();
+                if (!state->stopping.load(butil::memory_order_acquire) &&
+                    !state->retired_resources.empty()) {
+                    failures = ++state->reclaim_schedule_failures;
+                    pending_cnt = state->retired_resources.size();
+                    if (failures <= kMaxReclaimScheduleRetries) {
+                        state->reclaim_delay_us = std::min(
+                            state->reclaim_delay_us * 2, kMaxReclaimDelayUs);
+                        should_retry = true;
+                    }
+                }
+            }
+            if (should_retry) {
+                state->ScheduleReclaim(/*allow_bthread_fallback=*/false);
+            } else if (failures > kMaxReclaimScheduleRetries) {
+                LOG(ERROR) << "Exhausted URMA reclaim scheduling retries ("
+                           << kMaxReclaimScheduleRetries << "); " << pending_cnt
+                           << " retired resource(s) remain queued until next "
+                              "retirement or Shutdown";
+            }
             return;
         }
         timer_arg.release();
@@ -514,10 +675,27 @@ struct UrmaExclusiveProviderState
         std::unique_ptr<ReclaimTimerArg> timer_arg(
             static_cast<ReclaimTimerArg*>(arg));
         auto& state = timer_arg->state;
+        {
+            std::unique_lock<bthread::Mutex> lock(state->mutex);
+            const int64_t wait_us = state->reclaim_fallback_delay_us;
+            state->reclaim_fallback_delay_us = 0;
+            if (wait_us > 0) {
+                const timespec duetime = butil::microseconds_from_now(wait_us);
+                while (!state->stopping.load(butil::memory_order_acquire) &&
+                       state->reclaim_idle_cv.wait_until(lock, duetime) !=
+                           ETIMEDOUT) {
+                }
+            } else {
+                state->reclaim_schedule_failures = 0;
+            }
+        }
         bool should_reschedule = false;
         if (!state->stopping.load(butil::memory_order_acquire)) {
             const bool made_progress = state->ReclaimRetiredResources();
             BAIDU_SCOPED_LOCK(state->mutex);
+            if (made_progress) {
+                state->reclaim_schedule_failures = 0;
+            }
             if (!state->retired_resources.empty() &&
                 !state->stopping.load(butil::memory_order_acquire)) {
                 state->reclaim_delay_us =
@@ -540,60 +718,122 @@ struct UrmaExclusiveProviderState
         return nullptr;
     }
 
-    void ScheduleReclaim() {
-        BAIDU_SCOPED_LOCK(reclaim_mutex);
-        std::unique_ptr<ReclaimTimerArg> timer_arg(
-            new (std::nothrow) ReclaimTimerArg{shared_from_this(), 0});
-        if (!timer_arg) {
-            return;
-        }
-        int64_t delay_us = kInitialReclaimDelayUs;
-        uint64_t seq = 0;
-        {
-            BAIDU_SCOPED_LOCK(mutex);
-            if (stopping.load(butil::memory_order_acquire) ||
-                retired_resources.empty() || reclaim_timer_armed ||
-                reclaim_worker_active) {
+    void ScheduleReclaim(bool allow_bthread_fallback = true) {
+        while (true) {
+            bool timer_failed = false;
+            int64_t delay_us = kInitialReclaimDelayUs;
+            {
+                BAIDU_SCOPED_LOCK(reclaim_mutex);
+                std::unique_ptr<ReclaimTimerArg> timer_arg(
+                    new (std::nothrow) ReclaimTimerArg{shared_from_this(), 0});
+                if (!timer_arg) {
+                    timer_failed = true;
+                } else {
+                    uint64_t seq = 0;
+                    {
+                        BAIDU_SCOPED_LOCK(mutex);
+                        if (stopping.load(butil::memory_order_acquire) ||
+                            retired_resources.empty() || reclaim_timer_armed ||
+                            reclaim_worker_active) {
+                            return;
+                        }
+                        seq = ++reclaim_timer_seq;
+                        timer_arg->seq = seq;
+                        reclaim_timer_armed = true;
+                        reclaim_timer_id = 0;
+                        reclaim_timer_arg = timer_arg.get();
+                        delay_us = reclaim_delay_us;
+                    }
+                    ReclaimTimerArg* raw_arg = timer_arg.release();
+                    bthread_timer_t timer_id = 0;
+                    const int rc = ReclaimTimerAdd(
+                        &timer_id, butil::microseconds_from_now(delay_us),
+                        OnReclaimTimer, raw_arg);
+                    if (rc != 0) {
+                        {
+                            BAIDU_SCOPED_LOCK(mutex);
+                            if (reclaim_timer_seq == seq) {
+                                reclaim_timer_armed = false;
+                                reclaim_timer_arg = nullptr;
+                            }
+                        }
+                        delete raw_arg;
+                        timer_failed = true;
+                    } else {
+                        bool need_cancel = false;
+                        {
+                            BAIDU_SCOPED_LOCK(mutex);
+                            if (reclaim_timer_armed &&
+                                reclaim_timer_seq == seq) {
+                                if (stopping.load(butil::memory_order_acquire)) {
+                                    reclaim_timer_armed = false;
+                                    reclaim_timer_arg = nullptr;
+                                    need_cancel = true;
+                                } else {
+                                    reclaim_timer_id = timer_id;
+                                }
+                            }
+                        }
+                        if (need_cancel && bthread_timer_del(timer_id) == 0) {
+                            delete raw_arg;
+                        }
+                        return;
+                    }
+                }
+            }
+            if (!timer_failed) {
                 return;
             }
-            seq = ++reclaim_timer_seq;
-            timer_arg->seq = seq;
-            reclaim_timer_armed = true;
-            reclaim_timer_id = 0;
-            reclaim_timer_arg = timer_arg.get();
-            delay_us = reclaim_delay_us;
-        }
-        ReclaimTimerArg* raw_arg = timer_arg.release();
-        bthread_timer_t timer_id = 0;
-        const int rc = bthread_timer_add(
-            &timer_id, butil::microseconds_from_now(delay_us),
-            OnReclaimTimer, raw_arg);
-        if (rc != 0) {
+            int failures = 0;
+            size_t pending_cnt = 0;
+            bool try_fallback = false;
+            int64_t wait_us = delay_us;
             {
                 BAIDU_SCOPED_LOCK(mutex);
-                if (reclaim_timer_seq == seq) {
-                    reclaim_timer_armed = false;
-                    reclaim_timer_arg = nullptr;
+                if (stopping.load(butil::memory_order_acquire) ||
+                    retired_resources.empty() || reclaim_timer_armed ||
+                    reclaim_worker_active) {
+                    return;
+                }
+                failures = ++reclaim_schedule_failures;
+                pending_cnt = retired_resources.size();
+                if (failures > kMaxReclaimScheduleRetries) {
+                    LOG(ERROR) << "Exhausted URMA reclaim scheduling retries ("
+                               << kMaxReclaimScheduleRetries << "); "
+                               << pending_cnt
+                               << " retired resource(s) remain queued until "
+                                  "next retirement or Shutdown";
+                    return;
+                }
+                wait_us = reclaim_delay_us;
+                reclaim_delay_us =
+                    std::min(reclaim_delay_us * 2, kMaxReclaimDelayUs);
+                if (allow_bthread_fallback) {
+                    reclaim_fallback_delay_us = wait_us;
+                    reclaim_worker_active = true;
+                    try_fallback = true;
                 }
             }
-            delete raw_arg;
-            return;
-        }
-        bool need_cancel = false;
-        {
-            BAIDU_SCOPED_LOCK(mutex);
-            if (reclaim_timer_armed && reclaim_timer_seq == seq) {
-                if (stopping.load(butil::memory_order_acquire)) {
-                    reclaim_timer_armed = false;
-                    reclaim_timer_arg = nullptr;
-                    need_cancel = true;
-                } else {
-                    reclaim_timer_id = timer_id;
-                }
+            if (!try_fallback) {
+                continue;
             }
-        }
-        if (need_cancel && bthread_timer_del(timer_id) == 0) {
-            delete raw_arg;
+            std::unique_ptr<ReclaimTimerArg> worker_arg(
+                new (std::nothrow) ReclaimTimerArg{shared_from_this(), 0});
+            bthread_t tid = INVALID_BTHREAD;
+            bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+            bthread_attr_set_name(&attr, "UrmaReclaim");
+            if (worker_arg &&
+                ReclaimStartBackground(&tid, &attr, RunReclaimOnce,
+                                       worker_arg.get()) == 0) {
+                worker_arg.release();
+                return;
+            }
+            {
+                BAIDU_SCOPED_LOCK(mutex);
+                reclaim_worker_active = false;
+                reclaim_fallback_delay_us = 0;
+                reclaim_idle_cv.notify_all();
+            }
         }
     }
 
@@ -617,6 +857,7 @@ struct UrmaExclusiveProviderState
     void StopReclaim() {
         CancelReclaimTimer();
         std::unique_lock<bthread::Mutex> lock(mutex);
+        reclaim_idle_cv.notify_all();
         while (reclaim_worker_active) {
             reclaim_idle_cv.wait(lock);
         }
@@ -677,6 +918,7 @@ struct UrmaExclusiveProviderState
             } else {
                 retired_resources.push_back(resources);
                 reclaim_delay_us = kInitialReclaimDelayUs;
+                reclaim_schedule_failures = 0;
                 should_schedule = !stopping.load(butil::memory_order_acquire) &&
                                   !reclaim_timer_armed &&
                                   !reclaim_worker_active;
@@ -714,6 +956,17 @@ private:
         std::weak_ptr<UrmaExclusiveConnection> connection;
         void BeforeRecycle(Socket*) override { delete this; }
     };
+    struct AckRetryTimerArg {
+        std::weak_ptr<UrmaExclusiveConnection> connection;
+        uint64_t seq = 0;
+    };
+    struct AckRetryWorkerArg {
+        std::shared_ptr<UrmaExclusiveConnection> connection;
+    };
+    static void OnAckRetryTimer(void* arg);
+    static void* RunAckRetryOnce(void* arg);
+    void ScheduleAckRetry(bool allow_bthread_fallback = true);
+    void CancelAckRetry();
     void DrainCq(Socket* carrier);
     int AllocateResources();
     int ImportPeerResources(const UrmaConnectionDescription& peer);
@@ -737,12 +990,24 @@ private:
     // Control path only: serialize initialization/binding with Close. Native
     // SEND/ACK posts use provider synchronization and never take this mutex.
     butil::Mutex _lifecycle_mutex;
+    bthread::Mutex _ack_retry_mutex;
+    bthread::ConditionVariable _ack_retry_cv;
+    bool _ack_retry_timer_armed = false;
+    bool _ack_retry_worker_active = false;
+    bthread_timer_t _ack_retry_timer_id = 0;
+    AckRetryTimerArg* _ack_retry_timer_arg = nullptr;
+    uint64_t _ack_retry_seq = 0;
+    int64_t _ack_retry_delay_us = kInitialAckRetryDelayUs;
+    int64_t _ack_retry_fallback_delay_us = 0;
+    int _ack_retry_schedule_failures = 0;
     butil::atomic<bool> _closed{false};
     butil::atomic<int> _send_error{0};
     butil::atomic<bool> _peer_imported{false};
     uint16_t _sq_size = 0, _rq_size = 0;
     uint32_t _remote_recv_block_size = 0;
-    uint16_t _local_window_capacity = 0, _remote_window_capacity = 0;
+    uint16_t _sq_window_capacity = 0;
+    uint16_t _peer_rq_window_capacity = 0;
+    uint16_t _local_rq_window_capacity = 0;
     std::vector<butil::IOBuf> _sbuf, _rbuf;
     std::vector<void*> _rbuf_data;
     // Separate read-mostly metadata, shared credit counters, TX-only slot
@@ -758,6 +1023,9 @@ private:
     butil::atomic<uint16_t> _sq_imm_window_size{0};
     uint16_t _sq_sent = 0, _rq_received = 0;
     static constexpr uint16_t RESERVED_WR_NUM = 3;
+    static constexpr int64_t kInitialAckRetryDelayUs = 1000;
+    static constexpr int64_t kMaxAckRetryDelayUs = 100000;
+    static constexpr int kMaxAckRetryScheduleFailures = 8;
 };
 
 class UrmaExclusiveConnectionProvider final : public UrmaConnectionProvider {
@@ -817,7 +1085,9 @@ UrmaExclusiveConnection::UrmaExclusiveConnection(
         static_cast<uint16_t>(std::max(16, std::min(4096, FLAGS_urma_sq_size)));
     _rq_size =
         static_cast<uint16_t>(std::max(16, std::min(4096, FLAGS_urma_rq_size)));
-    _remote_window_capacity =
+    _sq_window_capacity =
+        _sq_size > RESERVED_WR_NUM ? _sq_size - RESERVED_WR_NUM : 0;
+    _local_rq_window_capacity =
         _rq_size > RESERVED_WR_NUM ? _rq_size - RESERVED_WR_NUM : 0;
 }
 
@@ -1121,14 +1391,16 @@ int UrmaExclusiveConnection::ImportPeer(const UrmaConnectionDescription& peer_de
     }
     _remote_recv_block_size = peer_description.recv_buffer_size;
     const uint32_t peer_rq_size = peer_description.recv_buffer_count + 1;
-    const uint32_t local_capacity = std::min<uint32_t>(_sq_size, peer_rq_size);
-    _local_window_capacity = static_cast<uint16_t>(
-        local_capacity > RESERVED_WR_NUM ? local_capacity - RESERVED_WR_NUM
-                                         : 0);
+    // Track local SQ in-flight capacity and peer RQ receive-credit capacity
+    // separately so asymmetric queue depths (e.g. sender SQ=64, receiver
+    // RQ=256) do not starve credits before the receiver reaches its ACK
+    // threshold.
+    _peer_rq_window_capacity = static_cast<uint16_t>(
+        peer_rq_size > RESERVED_WR_NUM ? peer_rq_size - RESERVED_WR_NUM : 0);
     _sq_imm_window_size.store(RESERVED_WR_NUM, butil::memory_order_relaxed);
-    _remote_rq_window_size.store(_local_window_capacity,
+    _remote_rq_window_size.store(_peer_rq_window_capacity,
                                  butil::memory_order_relaxed);
-    _sq_window_size.store(_local_window_capacity, butil::memory_order_relaxed);
+    _sq_window_size.store(_sq_window_capacity, butil::memory_order_relaxed);
     if (ImportPeerResources(peer_description) != 0 ||
         (_options.role == UrmaConnectionRole::SERVER && IsUrmaBondingDevice() &&
          PostRecv(_rq_size, FLAGS_urma_recv_zerocopy) != 0)) {
@@ -1147,8 +1419,12 @@ int UrmaExclusiveConnection::ImportPeer(const UrmaConnectionDescription& peer_de
     _peer_imported.store(true, butil::memory_order_release);
     lifecycle.unlock();
     // Early receive completions may have exhausted peer credit while this
-    // side was still importing. No future CQE is required to flush it.
-    return SendAck(0);
+    // side was still importing. No future CQE is required to flush it; a
+    // transient EAGAIN arms the deferred ACK retry timer.
+    if (SendAck(0) < 0 && errno != EAGAIN) {
+        return -1;
+    }
+    return 0;
 }
 
 // Build SGEs and transfer their references directly into the SQ slot. Whole
@@ -1490,6 +1766,7 @@ void UrmaExclusiveConnection::ReportError(int error) {
 }
 
 void UrmaExclusiveConnection::FinishClose() {
+    CancelAckRetry();
     NotifyWritable();
     if (FLAGS_urma_use_polling)
         PollerRemoveCqSid();
@@ -1585,6 +1862,262 @@ int UrmaExclusiveConnection::PostRecv(uint32_t num, bool zerocopy) {
     }
     return 0;
 }
+void UrmaExclusiveConnection::CancelAckRetry() {
+    bthread_timer_t timer_id = 0;
+    AckRetryTimerArg* timer_arg = nullptr;
+    {
+        BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+        ++_ack_retry_seq;
+        timer_id = _ack_retry_timer_id;
+        timer_arg = _ack_retry_timer_arg;
+        _ack_retry_timer_armed = false;
+        _ack_retry_timer_id = 0;
+        _ack_retry_timer_arg = nullptr;
+        _ack_retry_cv.notify_all();
+    }
+    if (timer_id != 0 && bthread_timer_del(timer_id) == 0) {
+        delete timer_arg;
+    }
+}
+
+void UrmaExclusiveConnection::OnAckRetryTimer(void* arg) {
+    std::unique_ptr<AckRetryTimerArg> timer_arg(
+        static_cast<AckRetryTimerArg*>(arg));
+    auto conn = timer_arg->connection.lock();
+    if (!conn) {
+        return;
+    }
+    {
+        BAIDU_SCOPED_LOCK(conn->_ack_retry_mutex);
+        if (conn->_ack_retry_seq != timer_arg->seq) {
+            return;
+        }
+        conn->_ack_retry_timer_armed = false;
+        conn->_ack_retry_timer_id = 0;
+        conn->_ack_retry_timer_arg = nullptr;
+        if (conn->_closed.load(butil::memory_order_acquire) ||
+            conn->_ack_retry_worker_active) {
+            return;
+        }
+        if (conn->_new_rq_wrs.load(butil::memory_order_acquire) <=
+            conn->_local_rq_window_capacity / 2) {
+            conn->_ack_retry_delay_us = kInitialAckRetryDelayUs;
+            conn->_ack_retry_schedule_failures = 0;
+            return;
+        }
+        conn->_ack_retry_fallback_delay_us = 0;
+        conn->_ack_retry_worker_active = true;
+    }
+    std::unique_ptr<AckRetryWorkerArg> worker_arg(
+        new (std::nothrow) AckRetryWorkerArg{conn});
+    bthread_t tid = INVALID_BTHREAD;
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    bthread_attr_set_name(&attr, "UrmaAckRetry");
+    if (!worker_arg ||
+        bthread_start_background(&tid, &attr, RunAckRetryOnce,
+                                 worker_arg.get()) != 0) {
+        bool should_retry = false;
+        bool exhausted = false;
+        {
+            BAIDU_SCOPED_LOCK(conn->_ack_retry_mutex);
+            conn->_ack_retry_worker_active = false;
+            conn->_ack_retry_cv.notify_all();
+            if (!conn->_closed.load(butil::memory_order_acquire) &&
+                conn->_new_rq_wrs.load(butil::memory_order_acquire) >
+                    conn->_local_rq_window_capacity / 2) {
+                const int failures = ++conn->_ack_retry_schedule_failures;
+                if (failures <= kMaxAckRetryScheduleFailures) {
+                    conn->_ack_retry_delay_us = std::min(
+                        conn->_ack_retry_delay_us * 2, kMaxAckRetryDelayUs);
+                    should_retry = true;
+                } else {
+                    exhausted = true;
+                }
+            }
+        }
+        if (should_retry) {
+            conn->ScheduleAckRetry(/*allow_bthread_fallback=*/false);
+        } else if (exhausted) {
+            LOG(ERROR) << "Failed to schedule URMA credit ACK retry on "
+                       << conn->_options.socket_id;
+            conn->ReportError(EIO);
+        }
+        return;
+    }
+    worker_arg.release();
+}
+
+void* UrmaExclusiveConnection::RunAckRetryOnce(void* arg) {
+    std::unique_ptr<AckRetryWorkerArg> worker_arg(
+        static_cast<AckRetryWorkerArg*>(arg));
+    auto& conn = worker_arg->connection;
+    {
+        std::unique_lock<bthread::Mutex> lock(conn->_ack_retry_mutex);
+        const int64_t wait_us = conn->_ack_retry_fallback_delay_us;
+        conn->_ack_retry_fallback_delay_us = 0;
+        if (wait_us > 0) {
+            const timespec duetime = butil::microseconds_from_now(wait_us);
+            while (!conn->_closed.load(butil::memory_order_acquire) &&
+                   conn->_ack_retry_cv.wait_until(lock, duetime) != ETIMEDOUT) {
+            }
+        } else {
+            conn->_ack_retry_schedule_failures = 0;
+        }
+    }
+    int fatal_error = 0;
+    if (!conn->_closed.load(butil::memory_order_acquire) &&
+        conn->_new_rq_wrs.load(butil::memory_order_acquire) >
+            conn->_local_rq_window_capacity / 2) {
+        if (conn->SendAck(0) < 0) {
+            const int err = errno ? errno : EIO;
+            if (err != EAGAIN && err != EPIPE) {
+                fatal_error = err;
+            }
+        }
+    }
+    bool should_reschedule = false;
+    {
+        BAIDU_SCOPED_LOCK(conn->_ack_retry_mutex);
+        conn->_ack_retry_worker_active = false;
+        conn->_ack_retry_cv.notify_all();
+        if (fatal_error == 0 &&
+            !conn->_closed.load(butil::memory_order_acquire)) {
+            if (conn->_new_rq_wrs.load(butil::memory_order_acquire) >
+                conn->_local_rq_window_capacity / 2) {
+                conn->_ack_retry_delay_us = std::min(
+                    conn->_ack_retry_delay_us * 2, kMaxAckRetryDelayUs);
+                should_reschedule = true;
+            } else {
+                conn->_ack_retry_delay_us = kInitialAckRetryDelayUs;
+                conn->_ack_retry_schedule_failures = 0;
+            }
+        }
+    }
+    if (fatal_error != 0) {
+        conn->ReportError(fatal_error);
+    } else if (should_reschedule) {
+        conn->ScheduleAckRetry();
+    }
+    return nullptr;
+}
+
+void UrmaExclusiveConnection::ScheduleAckRetry(bool allow_bthread_fallback) {
+    while (true) {
+        if (_closed.load(butil::memory_order_acquire) ||
+            !_peer_imported.load(butil::memory_order_acquire)) {
+            return;
+        }
+        std::unique_ptr<AckRetryTimerArg> timer_arg(
+            new (std::nothrow) AckRetryTimerArg{
+                std::weak_ptr<UrmaExclusiveConnection>(shared_from_this()), 0});
+        bool timer_failed = false;
+        int64_t delay_us = kInitialAckRetryDelayUs;
+        if (!timer_arg) {
+            timer_failed = true;
+        } else {
+            uint64_t seq = 0;
+            {
+                BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+                if (_closed.load(butil::memory_order_acquire) ||
+                    _ack_retry_timer_armed || _ack_retry_worker_active) {
+                    return;
+                }
+                seq = ++_ack_retry_seq;
+                timer_arg->seq = seq;
+                _ack_retry_timer_armed = true;
+                _ack_retry_timer_id = 0;
+                _ack_retry_timer_arg = timer_arg.get();
+                delay_us = _ack_retry_delay_us;
+            }
+            AckRetryTimerArg* raw_arg = timer_arg.release();
+            bthread_timer_t timer_id = 0;
+            const int rc = bthread_timer_add(
+                &timer_id, butil::microseconds_from_now(delay_us),
+                OnAckRetryTimer, raw_arg);
+            if (rc != 0) {
+                {
+                    BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+                    if (_ack_retry_seq == seq) {
+                        _ack_retry_timer_armed = false;
+                        _ack_retry_timer_arg = nullptr;
+                    }
+                }
+                delete raw_arg;
+                timer_failed = true;
+            } else {
+                bool need_cancel = false;
+                {
+                    BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+                    if (_ack_retry_timer_armed && _ack_retry_seq == seq) {
+                        if (_closed.load(butil::memory_order_acquire)) {
+                            _ack_retry_timer_armed = false;
+                            _ack_retry_timer_arg = nullptr;
+                            need_cancel = true;
+                        } else {
+                            _ack_retry_timer_id = timer_id;
+                        }
+                    }
+                }
+                if (need_cancel && bthread_timer_del(timer_id) == 0) {
+                    delete raw_arg;
+                }
+                return;
+            }
+        }
+        if (!timer_failed) {
+            return;
+        }
+        bool try_fallback = false;
+        bool exhausted = false;
+        {
+            BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+            if (_closed.load(butil::memory_order_acquire) ||
+                _ack_retry_timer_armed || _ack_retry_worker_active) {
+                return;
+            }
+            const int failures = ++_ack_retry_schedule_failures;
+            if (failures > kMaxAckRetryScheduleFailures) {
+                exhausted = true;
+            } else {
+                const int64_t wait_us = _ack_retry_delay_us;
+                _ack_retry_delay_us =
+                    std::min(_ack_retry_delay_us * 2, kMaxAckRetryDelayUs);
+                if (allow_bthread_fallback) {
+                    _ack_retry_fallback_delay_us = wait_us;
+                    _ack_retry_worker_active = true;
+                    try_fallback = true;
+                }
+            }
+        }
+        if (exhausted) {
+            LOG(ERROR) << "Exhausted URMA credit ACK retry scheduling on "
+                       << _options.socket_id;
+            ReportError(EIO);
+            return;
+        }
+        if (!try_fallback) {
+            continue;
+        }
+        std::unique_ptr<AckRetryWorkerArg> worker_arg(
+            new (std::nothrow) AckRetryWorkerArg{shared_from_this()});
+        bthread_t tid = INVALID_BTHREAD;
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        bthread_attr_set_name(&attr, "UrmaAckRetry");
+        if (worker_arg &&
+            bthread_start_background(&tid, &attr, RunAckRetryOnce,
+                                     worker_arg.get()) == 0) {
+            worker_arg.release();
+            return;
+        }
+        {
+            BAIDU_SCOPED_LOCK(_ack_retry_mutex);
+            _ack_retry_worker_active = false;
+            _ack_retry_fallback_delay_us = 0;
+            _ack_retry_cv.notify_all();
+        }
+    }
+}
+
 int UrmaExclusiveConnection::SendImm(uint32_t imm) {
     if (_closed.load(butil::memory_order_acquire)) {
         errno = EPIPE;
@@ -1602,7 +2135,11 @@ int UrmaExclusiveConnection::SendImm(uint32_t imm) {
     uint16_t available = _sq_imm_window_size.load(butil::memory_order_relaxed);
     while (true) {
         if (available == 0) {
-            _new_rq_wrs.fetch_add(imm, butil::memory_order_relaxed);
+            _new_rq_wrs.fetch_add(imm, butil::memory_order_acq_rel);
+            butil::subtle::MemoryBarrier();
+            if (_sq_imm_window_size.load(butil::memory_order_acquire) > 0) {
+                ScheduleAckRetry();
+            }
             errno = EAGAIN;
             return -1;
         }
@@ -1631,8 +2168,13 @@ int UrmaExclusiveConnection::SendImm(uint32_t imm) {
         urma_post_jetty_send_wr(_resources->jetty, &wr, &bad);
     if (status != URMA_SUCCESS) {
         const int provider_errno = errno;
-        _sq_imm_window_size.fetch_add(1, butil::memory_order_relaxed);
-        _new_rq_wrs.fetch_add(imm, butil::memory_order_relaxed);
+        _sq_imm_window_size.fetch_add(1, butil::memory_order_release);
+        _new_rq_wrs.fetch_add(imm, butil::memory_order_release);
+        if (status == URMA_EAGAIN) {
+            ScheduleAckRetry();
+            errno = EAGAIN;
+            return -1;
+        }
         LOG(WARNING) << "Failed to post URMA credit ACK: status=" << status
                      << " provider_errno=" << provider_errno << " ("
                      << berror(provider_errno) << ')'
@@ -1641,7 +2183,15 @@ int UrmaExclusiveConnection::SendImm(uint32_t imm) {
                      << " local_jetty_id=" << _resources->jetty->jetty_id.id
                      << " remote_jetty_id=" << _resources->remote_jetty->id.id
                      << " on " << _options.socket_id;
-        errno = status;
+        int error =
+            provider_errno != 0
+                ? provider_errno
+                : (status > 0 && status < URMA_FAIL ? static_cast<int>(status)
+                                                    : EIO);
+        if (error == EAGAIN) {
+            error = EIO;
+        }
+        errno = error;
         return -1;
     }
     return 0;
@@ -1649,12 +2199,20 @@ int UrmaExclusiveConnection::SendImm(uint32_t imm) {
 int UrmaExclusiveConnection::SendAck(int num) {
     const uint16_t old =
         _new_rq_wrs.fetch_add(num, butil::memory_order_relaxed);
-    // _remote_window_capacity is fixed at construction, so check the threshold
-    // first to avoid an acquire load on every receive completion.
-    if (BAIDU_UNLIKELY(old + num > _remote_window_capacity / 2) &&
-        _peer_imported.load(butil::memory_order_acquire) &&
-        _sq_imm_window_size.load(butil::memory_order_relaxed) > 0) {
-        return SendImm(_new_rq_wrs.exchange(0, butil::memory_order_relaxed));
+    // _local_rq_window_capacity is fixed at construction, so check the
+    // threshold first to avoid an acquire load on every receive completion.
+    if (BAIDU_UNLIKELY(old + num > _local_rq_window_capacity / 2) &&
+        _peer_imported.load(butil::memory_order_acquire)) {
+        if (_sq_imm_window_size.load(butil::memory_order_acquire) > 0) {
+            return SendImm(
+                _new_rq_wrs.exchange(0, butil::memory_order_acq_rel));
+        }
+        // Close any visibility gap with a concurrent pure-ACK TX completion.
+        butil::subtle::MemoryBarrier();
+        if (_sq_imm_window_size.load(butil::memory_order_acquire) > 0) {
+            return SendImm(
+                _new_rq_wrs.exchange(0, butil::memory_order_acq_rel));
+        }
     }
     return 0;
 }
@@ -1687,12 +2245,14 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
                 errno = EPROTO;
                 return -1;
             }
-            _sq_imm_window_size.fetch_add(1, butil::memory_order_relaxed);
-            SendAck(0);
+            _sq_imm_window_size.fetch_add(1, butil::memory_order_acq_rel);
+            if (SendAck(0) < 0 && errno != EAGAIN && errno != EPIPE) {
+                return -1;
+            }
             return 0;
         }
         const uint16_t old = _sq_window_size.load(butil::memory_order_relaxed);
-        if (old >= _local_window_capacity) {
+        if (old >= _sq_window_capacity) {
             errno = EPROTO;
             return -1;
         }
@@ -1705,9 +2265,13 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
             had_backpressure =
                 _send_backpressure.exchange(false, butil::memory_order_acq_rel);
         }
+        const uint16_t remote_wnd =
+            _remote_rq_window_size.load(butil::memory_order_relaxed);
+        const uint16_t wake_threshold =
+            std::min(_sq_window_capacity, _peer_rq_window_capacity) / 8;
         if ((had_backpressure ||
-             _remote_rq_window_size.load(butil::memory_order_relaxed) >=
-                 _local_window_capacity / 8) &&
+             (old == 0 && remote_wnd > 0) ||
+             remote_wnd >= wake_threshold) &&
             socket) {
             socket->WakeAsEpollOut();
         }
@@ -1715,7 +2279,7 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
     }
     // Recv completion.
     if (cr.opcode == URMA_CR_OPC_SEND_WITH_IMM && cr.imm_data > 0) {
-        if (cr.imm_data > _local_window_capacity) {
+        if (cr.imm_data > _peer_rq_window_capacity) {
             LOG(WARNING) << "Invalid URMA receive credit: " << cr.imm_data;
             errno = EPROTO;
             return -1;
@@ -1723,13 +2287,13 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
         const uint16_t acks = static_cast<uint16_t>(cr.imm_data);
         uint16_t old = _remote_rq_window_size.load(butil::memory_order_relaxed);
         while (true) {
-            if (old > _local_window_capacity - acks) {
+            if (old > _peer_rq_window_capacity - acks) {
                 LOG(WARNING)
                     << "URMA receive credit exceeds window: old=" << old
                     << " credit=" << acks
-                    << " capacity=" << _local_window_capacity
+                    << " peer_rq_window_capacity=" << _peer_rq_window_capacity
                     << " imm=" << cr.imm_data
-                    << " remote_window_capacity=" << _remote_window_capacity
+                    << " local_rq_window_capacity=" << _local_rq_window_capacity
                     << " on " << _options.socket_id;
                 errno = EPROTO;
                 return -1;
@@ -1775,7 +2339,9 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
         return -1;
     }
     if (cr.completion_len > 0) {
-        SendAck(1);
+        if (SendAck(1) < 0 && errno != EAGAIN && errno != EPIPE) {
+            return -1;
+        }
     }
     return static_cast<ssize_t>(cr.completion_len);
 }
@@ -2278,7 +2844,8 @@ int UrmaExclusiveConnectionProvider::Prepare() {
 
 void UrmaExclusiveConnection::DebugInfo(std::ostream& os) const {
     os << " resource=exclusive sq_size=" << _sq_size << " rq_size=" << _rq_size
-       << " window_capacity=" << _local_window_capacity
+       << " window_capacity=" << _peer_rq_window_capacity
+       << " sq_window_capacity=" << _sq_window_capacity
        << " remote_recv_block_size=" << _remote_recv_block_size
        << " sq_window=" << _sq_window_size.load(butil::memory_order_relaxed)
        << " remote_rq_window="
@@ -2432,6 +2999,14 @@ bool HasPendingOrphanExclusiveUrmaResources() {
 bool HasFailedOrphanExclusiveUrmaResources() {
     auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
     return reclaimer && reclaimer->HasFailed();
+}
+
+void InjectExclusiveReclaimScheduleFailureForTest(int timer_add_failures,
+                                                  int bthread_start_failures) {
+    g_fail_reclaim_timer_add.store(timer_add_failures,
+                                   butil::memory_order_release);
+    g_fail_reclaim_bthread_start.store(bthread_start_failures,
+                                       butil::memory_order_release);
 }
 
 }  // namespace urma
