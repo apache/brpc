@@ -443,6 +443,9 @@ UrmaConnectionHandle UrmaEndpoint::PinConnection() const {
     // Synchronize copying _connection with DeallocateResources/Reset under
     // the leaf _connection_mutex.
     BAIDU_SCOPED_LOCK(_connection_mutex);
+    if (_connection_closed.load(butil::memory_order_relaxed)) {
+        return {};
+    }
     return _connection;
 }
 
@@ -553,7 +556,10 @@ void UrmaEndpoint::OnConnectionError(
                 ep->_connection_closed.store(true, butil::memory_order_release);
                 ep->_published_connection.store(nullptr,
                                                 std::memory_order_release);
-                closing.swap(ep->_connection);
+                // Keep ep->_connection owned until DeallocateResources()/Reset()
+                // so Socket-pinned hot paths that borrowed it via
+                // BorrowConnection() stay valid until Socket recycling.
+                closing = ep->_connection;
                 cleared_errors.swap(ep->_early_connection_errors);
                 should_fail = true;
             } else if (ep->_allocating_connection && !ep->_connection) {

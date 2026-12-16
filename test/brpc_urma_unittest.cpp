@@ -2888,6 +2888,56 @@ TEST_F(UrmaConnectionTest, connection_error_and_tcp_fallback_transitions_are_mut
     }
 }
 
+TEST_F(UrmaConnectionTest,
+       on_connection_error_keeps_borrowed_connection_alive_until_reset) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    SocketId id = INVALID_SOCKET_ID;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    auto* transport = static_cast<UrmaTransport*>(socket->_transport.get());
+    auto* endpoint = transport->GetUrmaEp();
+
+    ASSERT_EQ(0, endpoint->AllocateResources(urma::UrmaConnectionRole::CLIENT));
+    // Simulate a Socket-pinned hot-path caller (CutFromIOBufList / WaitWritable
+    // / IsWritable) holding a raw pointer from BorrowConnection().
+    urma::UrmaConnection* borrowed = endpoint->BorrowConnection();
+    ASSERT_NE(nullptr, borrowed);
+    std::weak_ptr<urma::UrmaConnection> weak_conn;
+    {
+        auto pinned = endpoint->PinConnection();
+        ASSERT_TRUE(pinned);
+        weak_conn = pinned;
+        urma::UrmaEndpoint::OnConnectionError(id, pinned, EIO);
+    }
+
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(urma::UrmaEndpoint::FAILED,
+              endpoint->_state.load(butil::memory_order_acquire));
+    EXPECT_EQ(nullptr, endpoint->BorrowConnection());
+    EXPECT_FALSE(endpoint->PinConnection());
+    // Connection must stay alive while socket (and any in-flight borrowed hot
+    // path) is still pinned, though Close() already logically detached it.
+    ASSERT_FALSE(weak_conn.expired());
+    EXPECT_FALSE(borrowed->IsWritable());
+    butil::IOBuf payload;
+    payload.append("after-error");
+    butil::IOBuf* bufs[] = {&payload};
+    errno = 0;
+    EXPECT_EQ(-1, borrowed->CutFromIOBufList(bufs, 1));
+    EXPECT_EQ(EPIPE, errno);
+    EXPECT_EQ("after-error", payload.to_string());
+
+    // Recycling the socket detaches and releases the connection cleanly.
+    socket.reset();
+    const int64_t deadline = butil::monotonic_time_us() + 2000000;
+    while (!weak_conn.expired() && butil::monotonic_time_us() < deadline) {
+        bthread_usleep(1000);
+    }
+    EXPECT_TRUE(weak_conn.expired());
+}
+
 TEST_F(UrmaConnectionTest, asymmetric_sq64_rq256_one_way_transfer_makes_progress) {
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
 

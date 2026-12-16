@@ -20,6 +20,7 @@
 #if BRPC_WITH_URMA
 #include <atomic>
 #include <cerrno>
+#include <unistd.h>
 #include <gflags/gflags.h>
 #include "butil/logging.h"
 #include "brpc/urma/urma_dedicated_connection.h"
@@ -32,17 +33,27 @@ int UrmaConnection::AttachCqCarrier(const SocketOptions& options,
                                     bool own_fd,
                                     std::function<SocketUser*()> adopt_user,
                                     SocketId* out_sid) {
+    auto close_owned_fd = [&]() {
+        if (own_fd && fd >= 0) {
+            close(fd);
+        }
+    };
     if (!out_sid || !adopt_user) {
+        close_owned_fd();
         errno = EINVAL;
         return -1;
     }
     *out_sid = INVALID_SOCKET_ID;
     SocketId sid = INVALID_SOCKET_ID;
     if (Socket::Create(options, &sid) < 0) {
+        const int saved_errno = errno;
+        close_owned_fd();
+        errno = saved_errno;
         return -1;
     }
     SocketUniquePtr cq_socket;
     if (Socket::Address(sid, &cq_socket) != 0) {
+        close_owned_fd();
         errno = EPIPE;
         return -1;
     }
@@ -51,10 +62,10 @@ int UrmaConnection::AttachCqCarrier(const SocketOptions& options,
     cq_socket->_user = adopt_user();
     if (fd >= 0 && cq_socket->ResetFileDescriptor(fd) != 0) {
         const int saved_errno = errno ? errno : EIO;
-        if (!own_fd &&
-            cq_socket->_fd.load(butil::memory_order_acquire) == fd) {
+        if (cq_socket->_fd.load(butil::memory_order_acquire) == fd) {
             cq_socket->_fd.store(-1, butil::memory_order_release);
         }
+        close_owned_fd();
         cq_socket->SetFailed(saved_errno, "Fail to attach CQ fd");
         errno = saved_errno;
         return -1;
@@ -71,11 +82,11 @@ void UrmaConnection::DetachCqCarrier(SocketId* sid, bool close_fd) {
     *sid = INVALID_SOCKET_ID;
     SocketUniquePtr carrier;
     if (Socket::Address(target, &carrier) == 0) {
-        const int fd = carrier->_fd.load(butil::memory_order_acquire);
-        if (fd >= 0) {
-            carrier->_io_event.RemoveConsumer(fd);
-        }
         if (!close_fd) {
+            const int fd = carrier->_fd.load(butil::memory_order_acquire);
+            if (fd >= 0) {
+                carrier->_io_event.RemoveConsumer(fd);
+            }
             // The provider owns the fd; carrier owns only its user hook.
             carrier->_fd.store(-1, butil::memory_order_release);
         }

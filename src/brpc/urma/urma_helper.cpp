@@ -55,6 +55,7 @@ namespace iobuf {
 // declared in iobuf.cpp
 extern void* (*blockmem_allocate)(size_t);
 extern void  (*blockmem_deallocate)(void*);
+void remove_tls_block_chain();
 }
 }
 
@@ -426,6 +427,7 @@ static void GlobalRelease() {
     if (g_pool) {
         // Gate new pool allocations and synchronize with every shard before
         // checking outstanding blocks or unregistering/unmapping the pool.
+        butil::iobuf::remove_tls_block_chain();
         g_pool->accepting.store(false, butil::memory_order_release);
         for (size_t s = 0; s < kShardCount; ++s) {
             g_pool->mutexes[s].lock();
@@ -655,6 +657,10 @@ static bool GlobalUrmaInitializeImpl() {
     butil::iobuf::blockmem_allocate = PoolAllocate;
     butil::iobuf::blockmem_deallocate = PoolDeallocate;
     butil::SetDefaultBlockSize(g_pool_buffer_size);
+    // Drop any unregistered blocks cached in this thread's IOBuf TLS chain
+    // before pool installation so subsequent IOBuf::append() draws from the
+    // registered URMA pool.
+    butil::iobuf::remove_tls_block_chain();
 
     g_urma_available.store(true, butil::memory_order_release);
     // Do not register GlobalRelease with atexit. IOBuf keeps blocks in
