@@ -52,11 +52,12 @@ DEFINE_int32(timeout_cl_max_concurrency, 100,
              "When average latency statistics not refresh, this flag can keep "
              "requests not exceed this max concurrency");
 
+static TimeoutConcurrencyConf TimeoutConfFromFlags() {
+    return {FLAGS_timeout_cl_default_timeout_ms, FLAGS_timeout_cl_max_concurrency};
+}
+
 TimeoutConcurrencyLimiter::TimeoutConcurrencyLimiter()
-    : _avg_latency_us(FLAGS_timeout_cl_initial_avg_latency_us),
-      _last_sampling_time_us(0),
-      _timeout_ms(FLAGS_timeout_cl_default_timeout_ms),
-      _max_concurrency(FLAGS_timeout_cl_max_concurrency) {}
+    : TimeoutConcurrencyLimiter(TimeoutConfFromFlags()) {}
 
 TimeoutConcurrencyLimiter::TimeoutConcurrencyLimiter(
     const TimeoutConcurrencyConf &conf)
@@ -67,11 +68,8 @@ TimeoutConcurrencyLimiter::TimeoutConcurrencyLimiter(
 
 TimeoutConcurrencyLimiter *TimeoutConcurrencyLimiter::New(
     const AdaptiveMaxConcurrency &amc) const {
-    if (!amc.has_timeout_conf()) {
-        return new TimeoutConcurrencyLimiter();
-    }
-    return new TimeoutConcurrencyLimiter(
-        static_cast<TimeoutConcurrencyConf>(amc));
+    const TimeoutConcurrencyConf* conf = amc.timeout_conf();
+    return new TimeoutConcurrencyLimiter(conf ? *conf : TimeoutConfFromFlags());
 }
 
 bool TimeoutConcurrencyLimiter::OnRequested(int current_concurrency,
