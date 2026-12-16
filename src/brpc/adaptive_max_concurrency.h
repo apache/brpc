@@ -56,6 +56,7 @@ public:
     // <0 for type="user-defined"
     operator int() const { return _max_concurrency; }
     operator TimeoutConcurrencyConf() const { return _timeout_conf; }
+    bool has_timeout_conf() const { return _has_timeout_conf; }
 
     // "unlimited" for type="unlimited"
     // "10" "20" "30" for type="constant"
@@ -82,8 +83,8 @@ public:
 private:
     std::string _value;
     int _max_concurrency;
-    TimeoutConcurrencyConf
-        _timeout_conf;  // TODO std::varient for different type
+    bool _has_timeout_conf{false};
+    TimeoutConcurrencyConf _timeout_conf{};
     ConcurrencyLimiter* _cl{nullptr};
 };
 
