@@ -67,6 +67,9 @@ TimeoutConcurrencyLimiter::TimeoutConcurrencyLimiter(
 
 TimeoutConcurrencyLimiter *TimeoutConcurrencyLimiter::New(
     const AdaptiveMaxConcurrency &amc) const {
+    if (!amc.has_timeout_conf()) {
+        return new TimeoutConcurrencyLimiter();
+    }
     return new TimeoutConcurrencyLimiter(
         static_cast<TimeoutConcurrencyConf>(amc));
 }
@@ -114,7 +117,7 @@ void TimeoutConcurrencyLimiter::OnResponded(int error_code,
 }
 
 int TimeoutConcurrencyLimiter::MaxConcurrency() {
-    return FLAGS_timeout_cl_max_concurrency;
+    return _max_concurrency;
 }
 
 int TimeoutConcurrencyLimiter::ResetMaxConcurrency(
