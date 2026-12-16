@@ -113,10 +113,31 @@ public:
     // The caller reads expected before checking IsWritable; no pointer is retained.
     virtual int WaitWritable(butil::atomic<int>* butex, int expected,
                              const timespec* deadline) = 0;
-    // Reject new work and detach event sources without waiting for admitted
-    // sends/callbacks. Their handles retain hardware and buffers until exit.
+    // Detach this logical connection: reject new sends and deliveries, and wake
+    // any blocked writers without waiting for admitted sends or in-flight
+    // callbacks (their handles retain hardware and buffers until exit).
+    // Dedicated backends also detach their per-connection CQ carrier here;
+    // pooled backends leave shared queues and CQ registrations active for other
+    // live connections until UrmaConnectionProvider::Shutdown().
     virtual void Close() = 0;
     virtual void DebugInfo(std::ostream& out) const = 0;
+
+protected:
+    // Shared Socket carrier and wakeup helpers for connection backends so
+    // individual backend implementations do not require direct Socket friends.
+    // @adopt_user is invoked only after Socket creation and addressing succeed,
+    // transferring ownership unconditionally to the carrier's BeforeRecycle hook.
+    // When @fd >= 0, attaches @fd to the carrier; pass @own_fd=false when the
+    // URMA provider owns @fd so Socket recycling never closes it.
+    static int AttachCqCarrier(const SocketOptions& options,
+                               int fd,
+                               bool own_fd,
+                               std::function<SocketUser*()> adopt_user,
+                               SocketId* out_sid);
+    static void DetachCqCarrier(SocketId* sid, bool close_fd);
+    static bool MatchesSocketEpollOutButex(const Socket* socket,
+                                           const butil::atomic<int>* butex);
+    static void WakeSocketEpollOut(Socket* socket);
 };
 
 class UrmaConnectionProvider {

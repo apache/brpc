@@ -21,10 +21,79 @@
 #include <atomic>
 #include <cerrno>
 #include <gflags/gflags.h>
+#include "butil/logging.h"
 #include "brpc/urma/urma_exclusive_connection.h"
 
 namespace brpc {
 namespace urma {
+
+int UrmaConnection::AttachCqCarrier(const SocketOptions& options,
+                                    int fd,
+                                    bool own_fd,
+                                    std::function<SocketUser*()> adopt_user,
+                                    SocketId* out_sid) {
+    if (!out_sid || !adopt_user) {
+        errno = EINVAL;
+        return -1;
+    }
+    *out_sid = INVALID_SOCKET_ID;
+    SocketId sid = INVALID_SOCKET_ID;
+    if (Socket::Create(options, &sid) < 0) {
+        return -1;
+    }
+    SocketUniquePtr cq_socket;
+    if (Socket::Address(sid, &cq_socket) != 0) {
+        errno = EPIPE;
+        return -1;
+    }
+    // Ownership transfers unconditionally to cq_socket; BeforeRecycle cleans up
+    // the attached SocketUser exactly once when cq_socket is recycled.
+    cq_socket->_user = adopt_user();
+    if (fd >= 0 && cq_socket->ResetFileDescriptor(fd) != 0) {
+        const int saved_errno = errno ? errno : EIO;
+        if (!own_fd &&
+            cq_socket->_fd.load(butil::memory_order_acquire) == fd) {
+            cq_socket->_fd.store(-1, butil::memory_order_release);
+        }
+        cq_socket->SetFailed(saved_errno, "Fail to attach CQ fd");
+        errno = saved_errno;
+        return -1;
+    }
+    *out_sid = sid;
+    return 0;
+}
+
+void UrmaConnection::DetachCqCarrier(SocketId* sid, bool close_fd) {
+    if (!sid || *sid == INVALID_SOCKET_ID) {
+        return;
+    }
+    const SocketId target = *sid;
+    *sid = INVALID_SOCKET_ID;
+    SocketUniquePtr carrier;
+    if (Socket::Address(target, &carrier) == 0) {
+        const int fd = carrier->_fd.load(butil::memory_order_acquire);
+        if (fd >= 0) {
+            carrier->_io_event.RemoveConsumer(fd);
+        }
+        if (!close_fd) {
+            // The provider owns the fd; carrier owns only its user hook.
+            carrier->_fd.store(-1, butil::memory_order_release);
+        }
+        carrier->SetFailed();
+    }
+}
+
+bool UrmaConnection::MatchesSocketEpollOutButex(
+        const Socket* socket, const butil::atomic<int>* butex) {
+    return socket != nullptr && butex != nullptr &&
+           butex == socket->_epollout_butex;
+}
+
+void UrmaConnection::WakeSocketEpollOut(Socket* socket) {
+    if (socket) {
+        socket->WakeAsEpollOut();
+    }
+}
 
 // Intentionally process-lived, like the common registered-memory service.
 // No atexit cleanup: IOBuf TLS chains may outlive atexit handlers.
