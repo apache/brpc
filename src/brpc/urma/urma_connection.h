@@ -40,7 +40,7 @@ class UrmaConnection;
 class UrmaConnectionProvider;
 using UrmaConnectionHandle = std::shared_ptr<UrmaConnection>;
 
-enum class UrmaConnectionMode : uint8_t { EXCLUSIVE = 0, POOLED = 1 };
+enum class UrmaResourceMode : uint8_t { DEDICATED = 0, POOLED = 1 };
 enum class UrmaReceiveTargetKind : uint8_t { JETTY = 0, JFR = 1 };
 enum class UrmaReceiveCountKind : uint8_t {
     CONNECTION_CREDIT = 0,
@@ -65,7 +65,7 @@ struct UrmaSegmentDescription {
 
 // Host-order description, never serialized by copying this struct.
 struct UrmaConnectionDescription {
-    UrmaConnectionMode mode = UrmaConnectionMode::EXCLUSIVE;
+    UrmaResourceMode mode = UrmaResourceMode::DEDICATED;
     UrmaReceiveTargetKind receive_target_kind = UrmaReceiveTargetKind::JETTY;
     UrmaReceiveCountKind receive_count_kind =
         UrmaReceiveCountKind::CONNECTION_CREDIT;
@@ -76,7 +76,7 @@ struct UrmaConnectionDescription {
     uint32_t recv_buffer_size = 0;
     uint32_t recv_buffer_count = 0;
     UrmaSegmentDescription segment;
-    // Routing identity reserved for pooled backends; unused in exclusive mode.
+    // Routing identity reserved for pooled backends; unused in dedicated mode.
     bool has_socket_id = false;
     SocketId socket_id = INVALID_SOCKET_ID;
 };
@@ -86,7 +86,7 @@ struct UrmaConnectionCallbacks {
     bool (*on_bytes)(SocketUniquePtr& socket,
                      const UrmaConnection* source,
                      butil::IOBuf data) = nullptr;
-    // Parse accumulated bytes. When last_msg is nullptr (exclusive backend),
+    // Parse accumulated bytes. When last_msg is nullptr (dedicated backend),
     // Endpoint preserves the original internal InputMessageClosure scope.
     // When non-null (future pooled backend), the trailing message is returned
     // to the caller for deferred dispatch.
@@ -155,12 +155,12 @@ public:
 };
 
 // Parse the startup-only mode before initializing device and memory services.
-int ConfigureUrmaConnectionMode();
+int ConfigureUrmaResourceMode();
 // Read the mode fixed by common initialization; later flag changes have no effect.
-UrmaConnectionMode GetUrmaConnectionMode();
+UrmaResourceMode GetUrmaResourceMode();
 
 // Creates an uninitialized provider; unsupported modes return ENOTSUP.
-int CreateUrmaConnectionProvider(UrmaConnectionMode mode,
+int CreateUrmaConnectionProvider(UrmaResourceMode mode,
                                  std::unique_ptr<UrmaConnectionProvider>* out);
 
 // Process owner. Initialized after the common device and memory services.

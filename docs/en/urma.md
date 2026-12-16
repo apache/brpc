@@ -125,8 +125,8 @@ urma::UrmaEndpoint                        (urma/urma_endpoint.{h,cpp})
   +-- UrmaConnectionHandle (binds to the underlying connection resource backend)
 
 urma::UrmaConnection / Provider           (urma/urma_connection.{h,cpp})
-  +-- urma::UrmaExclusiveConnection       (urma/urma_exclusive_connection.{h,cpp})
-        +-- UrmaExclusiveResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
+  +-- urma::UrmaDedicatedConnection       (urma/urma_dedicated_connection.{h,cpp})
+        +-- UrmaDedicatedResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
         +-- send path: urma_post_jetty_send_wr(URMA_OPC_SEND)
         +-- recv path: urma_poll_jfc -> HandleCompletion -> on_bytes / on_input_ready
         +-- two-window credit flow control (_remote_rq_window_size / _sq_window_size)
@@ -166,7 +166,7 @@ All flags use the `urma_` prefix (mirroring RDMA's `rdma_` prefix):
 
 | Flag | Default | Purpose |
 |------|---------|---------|
-| `--urma_resource_mode` | `"exclusive"` | URMA connection resource backend (startup only; currently `exclusive`, with `pooled` planned in follow-up PRs) |
+| `--urma_resource_mode` | `"dedicated"` | URMA connection resource backend (startup only; currently `dedicated`, with `pooled` planned in follow-up PRs) |
 | `--urma_use_polling` | false | Busy-poll the JFC instead of event mode |
 | `--urma_poller_num` | 1 | Poller bthreads per bthread tag (polling mode) |
 | `--urma_disable_bthread` | false | Run message processing inline |

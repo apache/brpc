@@ -491,12 +491,12 @@ static void GlobalRelease() {
 // ============================================================================
 
 static bool GlobalUrmaInitializeImpl() {
-    if (ConfigureUrmaConnectionMode() != 0) {
-        LOG(ERROR) << "Invalid urma_resource_mode: expected exclusive or pooled";
+    if (ConfigureUrmaResourceMode() != 0) {
+        LOG(ERROR) << "Invalid urma_resource_mode: expected dedicated or pooled";
         return false;
     }
-    if (GetUrmaConnectionMode() != UrmaConnectionMode::EXCLUSIVE) {
-        LOG(ERROR) << "Unsupported urma_resource_mode: only exclusive is "
+    if (GetUrmaResourceMode() != UrmaResourceMode::DEDICATED) {
+        LOG(ERROR) << "Unsupported urma_resource_mode: only dedicated is "
                       "supported in this build";
         errno = ENOTSUP;
         return false;

@@ -15,17 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#ifndef BRPC_URMA_EXCLUSIVE_CONNECTION_H
-#define BRPC_URMA_EXCLUSIVE_CONNECTION_H
+#ifndef BRPC_URMA_DEDICATED_CONNECTION_H
+#define BRPC_URMA_DEDICATED_CONNECTION_H
 #include "brpc/urma/urma_connection.h"
 #if BRPC_WITH_URMA
 namespace brpc {
 namespace urma {
-int CreateExclusiveUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out);
-bool DrainOrphanExclusiveUrmaResources();
-bool HasPendingOrphanExclusiveUrmaResources();
-bool HasFailedOrphanExclusiveUrmaResources();
-void InjectExclusiveReclaimScheduleFailureForTest(int timer_add_failures,
+int CreateDedicatedUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out);
+bool DrainOrphanDedicatedUrmaResources();
+bool HasPendingOrphanDedicatedUrmaResources();
+bool HasFailedOrphanDedicatedUrmaResources();
+void InjectDedicatedReclaimScheduleFailureForTest(int timer_add_failures,
                                                   int bthread_start_failures);
 }  // namespace urma
 }  // namespace brpc

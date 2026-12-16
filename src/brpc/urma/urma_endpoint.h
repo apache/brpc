@@ -201,7 +201,7 @@ private:
                              const UrmaConnection* source,
                              butil::IOBuf data);
     // Parse accumulated input. Uses a local InputMessageClosure when last_msg
-    // is nullptr (preserving original exclusive scope), or populates *last_msg.
+    // is nullptr (preserving original dedicated scope), or populates *last_msg.
     void ProcessReceivedBytes(SocketUniquePtr& socket,
                               InputMessageClosure* last_msg = nullptr);
     // Forward on_bytes to the Endpoint using the already pinned Socket.

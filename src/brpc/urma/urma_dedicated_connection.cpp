@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "brpc/urma/urma_exclusive_connection.h"
+#include "brpc/urma/urma_dedicated_connection.h"
 
 #if BRPC_WITH_URMA
 #include <pthread.h>
@@ -61,8 +61,8 @@ DECLARE_bool(urma_poller_yield);
 static const size_t IOBUF_BLOCK_HEADER_LEN = sizeof(butil::IOBuf::Block);
 
 // Buffers are retained along with the hardware if data work-queue teardown fails.
-struct UrmaExclusiveResources {
-    UrmaExclusiveResources* next = nullptr;
+struct UrmaDedicatedResources {
+    UrmaDedicatedResources* next = nullptr;
     urma_jfc_t* jfc = nullptr;
     urma_jfce_t* jfce = nullptr;
     urma_jfr_t* jfr = nullptr;
@@ -176,24 +176,24 @@ int ReclaimStartBackground(bthread_t* tid, const bthread_attr_t* attr,
     return bthread_start_background(tid, attr, fn, arg);
 }
 
-// Timer-driven exponential-backoff reclaimer for retired UrmaExclusiveResources.
-// Owned by UrmaExclusiveProviderState for runtime reclamation and also used as
+// Timer-driven exponential-backoff reclaimer for retired UrmaDedicatedResources.
+// Owned by UrmaDedicatedProviderState for runtime reclamation and also used as
 // a process-wide fallback singleton when a standalone provider is destroyed
 // before external connection handles release their hardware records.
 // Dispatches a short-lived one-shot bthread per pass so idle/backoff periods
 // hold zero background bthreads and zero stacks, and never executes blocking
 // hardware delete ioctls on the global TimerThread.
-class ExclusiveResourceReclaimer
-    : public std::enable_shared_from_this<ExclusiveResourceReclaimer> {
+class DedicatedResourceReclaimer
+    : public std::enable_shared_from_this<DedicatedResourceReclaimer> {
 public:
-    explicit ExclusiveResourceReclaimer(const char* worker_name)
+    explicit DedicatedResourceReclaimer(const char* worker_name)
         : _worker_name(worker_name) {}
 
     void MarkStopping() {
         _stopping.store(true, butil::memory_order_release);
     }
 
-    void Retire(UrmaExclusiveResources* resources) {
+    void Retire(UrmaDedicatedResources* resources) {
         if (!resources) {
             return;
         }
@@ -220,7 +220,7 @@ public:
         }
     }
 
-    void RetainFailed(UrmaExclusiveResources* resources) {
+    void RetainFailed(UrmaDedicatedResources* resources) {
         if (!resources) {
             return;
         }
@@ -278,7 +278,7 @@ public:
 
     bool ReclaimOnce() {
         _active_reclaims.fetch_add(1, butil::memory_order_acq_rel);
-        std::vector<UrmaExclusiveResources*> batch;
+        std::vector<UrmaDedicatedResources*> batch;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             if (_pending.empty()) {
@@ -287,10 +287,10 @@ public:
             }
             batch.swap(_pending);
         }
-        std::vector<UrmaExclusiveResources*> retry_later;
-        std::vector<UrmaExclusiveResources*> permanent;
+        std::vector<UrmaDedicatedResources*> retry_later;
+        std::vector<UrmaDedicatedResources*> permanent;
         bool made_progress = false;
-        for (UrmaExclusiveResources* resources : batch) {
+        for (UrmaDedicatedResources* resources : batch) {
             if (resources->Release()) {
                 delete resources;
                 made_progress = true;
@@ -365,31 +365,31 @@ public:
         return all_clean;
     }
 
-    void TransferRemainingTo(ExclusiveResourceReclaimer* target) {
+    void TransferRemainingTo(DedicatedResourceReclaimer* target) {
         if (!target || target == this) {
             return;
         }
-        std::vector<UrmaExclusiveResources*> pending;
-        std::vector<UrmaExclusiveResources*> failed;
+        std::vector<UrmaDedicatedResources*> pending;
+        std::vector<UrmaDedicatedResources*> failed;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             pending.swap(_pending);
             failed.swap(_failed);
         }
-        for (UrmaExclusiveResources* resources : pending) {
+        for (UrmaDedicatedResources* resources : pending) {
             target->Retire(resources);
         }
         // Keep permanently failed records reachable until process exit so any
         // hardware object whose deletion failed permanently retains its
         // remaining pinned metadata/buffers.
-        for (UrmaExclusiveResources* resources : failed) {
+        for (UrmaDedicatedResources* resources : failed) {
             target->RetainFailed(resources);
         }
     }
 
 private:
     struct TimerArg {
-        std::shared_ptr<ExclusiveResourceReclaimer> self;
+        std::shared_ptr<DedicatedResourceReclaimer> self;
         uint64_t seq = 0;
     };
 
@@ -625,8 +625,8 @@ private:
     bthread::ConditionVariable _idle_cv;
     butil::atomic<bool> _stopping{false};
     butil::atomic<size_t> _active_reclaims{0};
-    std::vector<UrmaExclusiveResources*> _pending;
-    std::vector<UrmaExclusiveResources*> _failed;
+    std::vector<UrmaDedicatedResources*> _pending;
+    std::vector<UrmaDedicatedResources*> _failed;
     bool _timer_armed = false;
     bthread_timer_t _timer_id = 0;
     TimerArg* _timer_arg = nullptr;
@@ -640,11 +640,11 @@ private:
 
 class OrphanResourceReclaimer {
 public:
-    static ExclusiveResourceReclaimer* InstanceIfCreated() {
+    static DedicatedResourceReclaimer* InstanceIfCreated() {
         return g_instance.load(butil::memory_order_acquire);
     }
 
-    static ExclusiveResourceReclaimer* Instance() {
+    static DedicatedResourceReclaimer* Instance() {
         auto* inst = g_instance.load(butil::memory_order_acquire);
         if (inst) {
             return inst;
@@ -655,8 +655,8 @@ public:
         if (!inst) {
             // Intentionally process-lived holder so shared_from_this() remains
             // valid for any timer/worker callback until process exit.
-            auto* holder = new std::shared_ptr<ExclusiveResourceReclaimer>(
-                std::make_shared<ExclusiveResourceReclaimer>(
+            auto* holder = new std::shared_ptr<DedicatedResourceReclaimer>(
+                std::make_shared<DedicatedResourceReclaimer>(
                     "UrmaOrphanReclaim"));
             inst = holder->get();
             g_instance.store(inst, butil::memory_order_release);
@@ -665,14 +665,14 @@ public:
     }
 
 private:
-    static butil::atomic<ExclusiveResourceReclaimer*> g_instance;
+    static butil::atomic<DedicatedResourceReclaimer*> g_instance;
 };
 
-butil::atomic<ExclusiveResourceReclaimer*> OrphanResourceReclaimer::g_instance{
+butil::atomic<DedicatedResourceReclaimer*> OrphanResourceReclaimer::g_instance{
     nullptr};
 
-struct UrmaExclusiveProviderState
-    : public std::enable_shared_from_this<UrmaExclusiveProviderState> {
+struct UrmaDedicatedProviderState
+    : public std::enable_shared_from_this<UrmaDedicatedProviderState> {
     bthread::Mutex mutex;
     // Serializes Initialize()/Prepare() against Shutdown(). Never held across
     // per-connection CreateConnection() hardware initialization.
@@ -685,16 +685,16 @@ struct UrmaExclusiveProviderState
     UrmaConnectionCallbacks callbacks;
     butil::atomic<bool> initialized{false};
     butil::atomic<bool> stopping{false};
-    UrmaExclusiveResources* prepared_resources = nullptr;
+    UrmaDedicatedResources* prepared_resources = nullptr;
     int prepared_resource_count = 0;
     std::vector<UrmaPollerGroup> poller_groups;
     std::unordered_map<UrmaConnection*, std::weak_ptr<UrmaConnection>> connections;
-    std::shared_ptr<ExclusiveResourceReclaimer> reclaimer{
-        std::make_shared<ExclusiveResourceReclaimer>("UrmaReclaim")};
+    std::shared_ptr<DedicatedResourceReclaimer> reclaimer{
+        std::make_shared<DedicatedResourceReclaimer>("UrmaReclaim")};
 
-    ~UrmaExclusiveProviderState() {
+    ~UrmaDedicatedProviderState() {
         while (prepared_resources) {
-            UrmaExclusiveResources* resources = prepared_resources;
+            UrmaDedicatedResources* resources = prepared_resources;
             prepared_resources = resources->next;
             resources->next = nullptr;
             OrphanResourceReclaimer::Instance()->Retire(resources);
@@ -705,14 +705,14 @@ struct UrmaExclusiveProviderState
     }
 };
 
-class UrmaExclusiveConnection final
+class UrmaDedicatedConnection final
     : public UrmaConnection,
-      public std::enable_shared_from_this<UrmaExclusiveConnection> {
+      public std::enable_shared_from_this<UrmaDedicatedConnection> {
 public:
-    UrmaExclusiveConnection(
+    UrmaDedicatedConnection(
         const UrmaConnectionOptions& options,
-        const std::shared_ptr<UrmaExclusiveProviderState>& state);
-    ~UrmaExclusiveConnection() override;
+        const std::shared_ptr<UrmaDedicatedProviderState>& state);
+    ~UrmaDedicatedConnection() override;
     int Initialize();
     int GetLocalDescription(UrmaConnectionDescription* out) const override;
     int ImportPeer(const UrmaConnectionDescription& peer) override;
@@ -728,15 +728,15 @@ private:
     void DeliverReceivedBytes(SocketUniquePtr&, butil::IOBuf,
                               const UrmaConnectionCallbacks&);
     struct Carrier : SocketUser {
-        std::weak_ptr<UrmaExclusiveConnection> connection;
+        std::weak_ptr<UrmaDedicatedConnection> connection;
         void BeforeRecycle(Socket*) override { delete this; }
     };
     struct AckRetryTimerArg {
-        std::weak_ptr<UrmaExclusiveConnection> connection;
+        std::weak_ptr<UrmaDedicatedConnection> connection;
         uint64_t seq = 0;
     };
     struct AckRetryWorkerArg {
-        std::shared_ptr<UrmaExclusiveConnection> connection;
+        std::shared_ptr<UrmaDedicatedConnection> connection;
     };
     static void OnAckRetryTimer(void* arg);
     static void* RunAckRetryOnce(void* arg);
@@ -759,8 +759,8 @@ private:
     void ReportError(int error);
     void FinishClose();
     const UrmaConnectionOptions _options;
-    std::shared_ptr<UrmaExclusiveProviderState> _provider_state;
-    UrmaExclusiveResources* _resources = nullptr;
+    std::shared_ptr<UrmaDedicatedProviderState> _provider_state;
+    UrmaDedicatedResources* _resources = nullptr;
     SocketId _cq_sid = INVALID_SOCKET_ID;
     // Control path only: serialize initialization/binding with Close. Native
     // SEND/ACK posts use provider synchronization and never take this mutex.
@@ -803,11 +803,11 @@ private:
     static constexpr int kMaxAckRetryScheduleFailures = 8;
 };
 
-class UrmaExclusiveConnectionProvider final : public UrmaConnectionProvider {
+class UrmaDedicatedConnectionProvider final : public UrmaConnectionProvider {
 public:
-    UrmaExclusiveConnectionProvider()
-        : _state(std::make_shared<UrmaExclusiveProviderState>()) {}
-    ~UrmaExclusiveConnectionProvider() override;
+    UrmaDedicatedConnectionProvider()
+        : _state(std::make_shared<UrmaDedicatedProviderState>()) {}
+    ~UrmaDedicatedConnectionProvider() override;
     int Initialize(const UrmaConnectionCallbacks& callbacks) override;
     int CreateConnection(const UrmaConnectionOptions& options,
                          UrmaConnectionHandle* out) override;
@@ -821,7 +821,7 @@ private:
     bool RunningOnPoller() const;
     bool RunningOnPollerForTag(bthread_tag_t tag) const;
     int Prepare();
-    std::shared_ptr<UrmaExclusiveProviderState> _state;
+    std::shared_ptr<UrmaDedicatedProviderState> _state;
 };
 static int PreparedJettyCount() {
     const int requested =
@@ -851,9 +851,9 @@ static int PreparedJettyCount() {
     return static_cast<int>(max_prepared);
 }
 
-UrmaExclusiveConnection::UrmaExclusiveConnection(
+UrmaDedicatedConnection::UrmaDedicatedConnection(
     const UrmaConnectionOptions& options,
-    const std::shared_ptr<UrmaExclusiveProviderState>& state)
+    const std::shared_ptr<UrmaDedicatedProviderState>& state)
     : _options(options), _provider_state(state) {
     _provider_state->live_connections.fetch_add(1, butil::memory_order_relaxed);
     _sq_size =
@@ -866,7 +866,7 @@ UrmaExclusiveConnection::UrmaExclusiveConnection(
         _rq_size > RESERVED_WR_NUM ? _rq_size - RESERVED_WR_NUM : 0;
 }
 
-UrmaExclusiveConnection::~UrmaExclusiveConnection() {
+UrmaDedicatedConnection::~UrmaDedicatedConnection() {
     {
         BAIDU_SCOPED_LOCK(_provider_state->mutex);
         _provider_state->connections.erase(this);
@@ -880,7 +880,7 @@ UrmaExclusiveConnection::~UrmaExclusiveConnection() {
     _provider_state->live_connections.fetch_sub(1, butil::memory_order_release);
 }
 
-int UrmaExclusiveConnection::Initialize() {
+int UrmaDedicatedConnection::Initialize() {
     BAIDU_SCOPED_LOCK(_lifecycle_mutex);
     if (_closed.load(butil::memory_order_acquire)) {
         errno = EPIPE;
@@ -888,7 +888,7 @@ int UrmaExclusiveConnection::Initialize() {
     }
     return AllocateResources();
 }
-int UrmaExclusiveConnection::AllocateResources() {
+int UrmaDedicatedConnection::AllocateResources() {
     if (_resources) {
         return 0;
     }
@@ -911,7 +911,7 @@ int UrmaExclusiveConnection::AllocateResources() {
         }
     }
     if (!_resources) {
-        _resources = new (std::nothrow) UrmaExclusiveResources();
+        _resources = new (std::nothrow) UrmaDedicatedResources();
         if (!_resources) {
             errno = ENOMEM;
             return -1;
@@ -1011,7 +1011,7 @@ int UrmaExclusiveConnection::AllocateResources() {
     }
     return 0;
 }
-int UrmaExclusiveConnection::GetLocalDescription(
+int UrmaDedicatedConnection::GetLocalDescription(
     UrmaConnectionDescription* out) const {
     if (!out) {
         errno = EINVAL;
@@ -1045,7 +1045,7 @@ int UrmaExclusiveConnection::GetLocalDescription(
     }
     return 0;
 }
-int UrmaExclusiveConnection::ImportPeerResources(const UrmaConnectionDescription& peer) {
+int UrmaDedicatedConnection::ImportPeerResources(const UrmaConnectionDescription& peer) {
     urma_context_t* ctx = GetUrmaContext();
     if (!ctx) {
         errno = ENODEV;
@@ -1128,7 +1128,7 @@ int UrmaExclusiveConnection::ImportPeerResources(const UrmaConnectionDescription
     }
     return 0;
 }
-int UrmaExclusiveConnection::ImportPeer(const UrmaConnectionDescription& peer_description) {
+int UrmaDedicatedConnection::ImportPeer(const UrmaConnectionDescription& peer_description) {
     std::unique_lock<butil::Mutex> lifecycle(_lifecycle_mutex);
     if (_closed.load(butil::memory_order_acquire)) {
         errno = EPIPE;
@@ -1138,7 +1138,7 @@ int UrmaExclusiveConnection::ImportPeer(const UrmaConnectionDescription& peer_de
         errno = EALREADY;
         return -1;
     }
-    if (peer_description.mode != UrmaConnectionMode::EXCLUSIVE ||
+    if (peer_description.mode != UrmaResourceMode::DEDICATED ||
         peer_description.receive_target_kind != UrmaReceiveTargetKind::JETTY ||
         peer_description.receive_count_kind != UrmaReceiveCountKind::CONNECTION_CREDIT ||
         peer_description.has_socket_id || !peer_description.receive_target_id ||
@@ -1219,7 +1219,7 @@ public:
         return length;
     }
 };
-ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
+ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
     // Socket serializes data writers. The provider synchronizes native posts
     // against CQ-side ACKs; the caller's handle pins resources across Close.
     if (_closed.load(butil::memory_order_acquire)) {
@@ -1432,7 +1432,7 @@ ssize_t UrmaExclusiveConnection::CutFromIOBufList(butil::IOBuf** from, size_t nd
     return total_len;
 }
 
-bool UrmaExclusiveConnection::IsWritable() const {
+bool UrmaDedicatedConnection::IsWritable() const {
     return !_closed.load(butil::memory_order_acquire) &&
            _send_error.load(butil::memory_order_acquire) == 0 &&
            !_send_backpressure.load(butil::memory_order_acquire) &&
@@ -1441,7 +1441,7 @@ bool UrmaExclusiveConnection::IsWritable() const {
            _sq_window_size.load(butil::memory_order_acquire) > 0;
 }
 
-int UrmaExclusiveConnection::WaitWritable(butil::atomic<int>* butex,
+int UrmaDedicatedConnection::WaitWritable(butil::atomic<int>* butex,
                                           int expected,
                                           const timespec* deadline) {
     if (!butex) {
@@ -1511,7 +1511,7 @@ int UrmaExclusiveConnection::WaitWritable(butil::atomic<int>* butex,
     return rc;
 }
 
-void UrmaExclusiveConnection::NotifyWritable() {
+void UrmaDedicatedConnection::NotifyWritable() {
     // Resolve the versioned id for each notification. Never retain a raw
     // Socket/butex pointer: an in-flight CQ may outlive the Endpoint owner.
     SocketUniquePtr socket;
@@ -1520,14 +1520,14 @@ void UrmaExclusiveConnection::NotifyWritable() {
     }
 }
 
-void UrmaExclusiveConnection::ReportError(int error) {
+void UrmaDedicatedConnection::ReportError(int error) {
     if (!_closed.load(butil::memory_order_acquire)) {
         _provider_state->callbacks.on_error(_options.socket_id, shared_from_this(),
                                       error);
     }
 }
 
-void UrmaExclusiveConnection::FinishClose() {
+void UrmaDedicatedConnection::FinishClose() {
     CancelAckRetry();
     NotifyWritable();
     if (FLAGS_urma_use_polling) {
@@ -1538,7 +1538,7 @@ void UrmaExclusiveConnection::FinishClose() {
     // this point. Actual teardown waits for its Send/CQ/callback handle to exit.
 }
 
-void UrmaExclusiveConnection::Close() {
+void UrmaDedicatedConnection::Close() {
     {
         BAIDU_SCOPED_LOCK(_lifecycle_mutex);
         if (_closed.exchange(true, butil::memory_order_acq_rel))
@@ -1546,7 +1546,7 @@ void UrmaExclusiveConnection::Close() {
     }
     FinishClose();
 }
-int UrmaExclusiveConnection::DoPostRecv(void* block, size_t block_size) {
+int UrmaDedicatedConnection::DoPostRecv(void* block, size_t block_size) {
     urma_target_seg_t* tseg = GetPoolSegFor(block);
     if (!tseg) {
         errno = ERDMAMEM;
@@ -1575,7 +1575,7 @@ int UrmaExclusiveConnection::DoPostRecv(void* block, size_t block_size) {
     }
     return 0;
 }
-int UrmaExclusiveConnection::PostRecv(uint32_t num, bool zerocopy) {
+int UrmaDedicatedConnection::PostRecv(uint32_t num, bool zerocopy) {
     for (uint32_t i = 0; i < num; ++i) {
         size_t block_size = GetUrmaRecvBlockSize();
         if (zerocopy) {
@@ -1615,7 +1615,7 @@ int UrmaExclusiveConnection::PostRecv(uint32_t num, bool zerocopy) {
     }
     return 0;
 }
-void UrmaExclusiveConnection::CancelAckRetry() {
+void UrmaDedicatedConnection::CancelAckRetry() {
     bthread_timer_t timer_id = 0;
     AckRetryTimerArg* timer_arg = nullptr;
     {
@@ -1633,7 +1633,7 @@ void UrmaExclusiveConnection::CancelAckRetry() {
     }
 }
 
-void UrmaExclusiveConnection::OnAckRetryTimer(void* arg) {
+void UrmaDedicatedConnection::OnAckRetryTimer(void* arg) {
     std::unique_ptr<AckRetryTimerArg> timer_arg(
         static_cast<AckRetryTimerArg*>(arg));
     auto conn = timer_arg->connection.lock();
@@ -1700,7 +1700,7 @@ void UrmaExclusiveConnection::OnAckRetryTimer(void* arg) {
     worker_arg.release();
 }
 
-void* UrmaExclusiveConnection::RunAckRetryOnce(void* arg) {
+void* UrmaDedicatedConnection::RunAckRetryOnce(void* arg) {
     std::unique_ptr<AckRetryWorkerArg> worker_arg(
         static_cast<AckRetryWorkerArg*>(arg));
     auto& conn = worker_arg->connection;
@@ -1754,7 +1754,7 @@ void* UrmaExclusiveConnection::RunAckRetryOnce(void* arg) {
     return nullptr;
 }
 
-void UrmaExclusiveConnection::ScheduleAckRetry(bool allow_bthread_fallback) {
+void UrmaDedicatedConnection::ScheduleAckRetry(bool allow_bthread_fallback) {
     while (true) {
         if (_closed.load(butil::memory_order_acquire) ||
             !_peer_imported.load(butil::memory_order_acquire)) {
@@ -1762,7 +1762,7 @@ void UrmaExclusiveConnection::ScheduleAckRetry(bool allow_bthread_fallback) {
         }
         std::unique_ptr<AckRetryTimerArg> timer_arg(
             new (std::nothrow) AckRetryTimerArg{
-                std::weak_ptr<UrmaExclusiveConnection>(shared_from_this()), 0});
+                std::weak_ptr<UrmaDedicatedConnection>(shared_from_this()), 0});
         bool timer_failed = false;
         int64_t delay_us = kInitialAckRetryDelayUs;
         if (!timer_arg) {
@@ -1871,7 +1871,7 @@ void UrmaExclusiveConnection::ScheduleAckRetry(bool allow_bthread_fallback) {
     }
 }
 
-int UrmaExclusiveConnection::SendImm(uint32_t imm) {
+int UrmaDedicatedConnection::SendImm(uint32_t imm) {
     if (_closed.load(butil::memory_order_acquire)) {
         errno = EPIPE;
         return -1;
@@ -1949,7 +1949,7 @@ int UrmaExclusiveConnection::SendImm(uint32_t imm) {
     }
     return 0;
 }
-int UrmaExclusiveConnection::SendAck(int num) {
+int UrmaDedicatedConnection::SendAck(int num) {
     const uint16_t old =
         _new_rq_wrs.fetch_add(num, butil::memory_order_relaxed);
     // _local_rq_window_capacity is fixed at construction, so check the
@@ -1969,7 +1969,7 @@ int UrmaExclusiveConnection::SendAck(int num) {
     }
     return 0;
 }
-ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
+ssize_t UrmaDedicatedConnection::HandleCompletion(const urma_cr_t& cr,
                                                   butil::IOBuf* received,
                                                   Socket* socket) {
     bool zerocopy = FLAGS_urma_recv_zerocopy;
@@ -2099,7 +2099,7 @@ ssize_t UrmaExclusiveConnection::HandleCompletion(const urma_cr_t& cr,
     return static_cast<ssize_t>(cr.completion_len);
 }
 
-void UrmaExclusiveConnection::PollJfc(Socket* socket) {
+void UrmaDedicatedConnection::PollJfc(Socket* socket) {
     auto* carrier = static_cast<Carrier*>(socket->user());
     if (!carrier)
         return;
@@ -2109,7 +2109,7 @@ void UrmaExclusiveConnection::PollJfc(Socket* socket) {
     connection->DrainCq(socket);
 }
 
-void UrmaExclusiveConnection::DrainCq(Socket* m) {
+void UrmaDedicatedConnection::DrainCq(Socket* m) {
     const bool event_mode = !FLAGS_urma_use_polling;
     SocketUniquePtr socket;
     // Resolve the owner socket lazily so idle polling iterations do not
@@ -2223,7 +2223,7 @@ void UrmaExclusiveConnection::DrainCq(Socket* m) {
         // the inner queue is empty.
     }
 }
-int UrmaExclusiveConnection::WaitCqEvent(urma_jfc_t** event_jfc) {
+int UrmaDedicatedConnection::WaitCqEvent(urma_jfc_t** event_jfc) {
     if (!_resources || !_resources->jfce || !_resources->jfc) {
         errno = ENODEV;
         return -1;
@@ -2251,7 +2251,7 @@ int UrmaExclusiveConnection::WaitCqEvent(urma_jfc_t** event_jfc) {
     }
     return 1;
 }
-int UrmaExclusiveConnection::ReqNotifyCq() {
+int UrmaDedicatedConnection::ReqNotifyCq() {
     if (!_resources || !_resources->jfc) {
         errno = ENODEV;
         return -1;
@@ -2265,7 +2265,7 @@ int UrmaExclusiveConnection::ReqNotifyCq() {
     return 0;
 }
 static bool IsValidBthreadTag(bthread_tag_t tag,
-                              const UrmaExclusiveProviderState& state) {
+                              const UrmaDedicatedProviderState& state) {
     const int ntags = FLAGS_task_group_ntags > 0 ? FLAGS_task_group_ntags : 1;
     if (tag < BTHREAD_TAG_DEFAULT || tag >= ntags) {
         return false;
@@ -2278,7 +2278,7 @@ static bool IsValidBthreadTag(bthread_tag_t tag,
     return true;
 }
 
-void UrmaExclusiveConnection::PollerAddCqSid() {
+void UrmaDedicatedConnection::PollerAddCqSid() {
     if (_cq_sid == INVALID_SOCKET_ID || _options.tag < BTHREAD_TAG_DEFAULT ||
         static_cast<size_t>(_options.tag) >= _provider_state->poller_groups.size()) {
         return;
@@ -2290,7 +2290,7 @@ void UrmaExclusiveConnection::PollerAddCqSid() {
     const size_t index = butil::fmix32(_cq_sid) % pollers.size();
     pollers[index].op_queue.Enqueue(CqSidOp{CqSidOp::ADD, _cq_sid});
 }
-void UrmaExclusiveConnection::PollerRemoveCqSid() {
+void UrmaDedicatedConnection::PollerRemoveCqSid() {
     if (_cq_sid == INVALID_SOCKET_ID || _options.tag < BTHREAD_TAG_DEFAULT ||
         static_cast<size_t>(_options.tag) >= _provider_state->poller_groups.size()) {
         return;
@@ -2302,7 +2302,7 @@ void UrmaExclusiveConnection::PollerRemoveCqSid() {
     const size_t index = butil::fmix32(_cq_sid) % pollers.size();
     pollers[index].op_queue.Enqueue(CqSidOp{CqSidOp::REMOVE, _cq_sid});
 }
-UrmaExclusiveConnectionProvider::~UrmaExclusiveConnectionProvider() {
+UrmaDedicatedConnectionProvider::~UrmaDedicatedConnectionProvider() {
     if (!RunningOnPoller()) {
         Shutdown();
         return;
@@ -2311,7 +2311,7 @@ UrmaExclusiveConnectionProvider::~UrmaExclusiveConnectionProvider() {
     // active connections so writers wake and reject further sends, and signal
     // every poller and background reclaimer to exit asynchronously; each thread
     // pins _state until exit.
-    LOG(WARNING) << "Destroying UrmaExclusiveConnectionProvider from its own "
+    LOG(WARNING) << "Destroying UrmaDedicatedConnectionProvider from its own "
                     "poller; stopping connections and pollers asynchronously";
     std::vector<UrmaConnectionHandle> live;
     {
@@ -2335,7 +2335,7 @@ UrmaExclusiveConnectionProvider::~UrmaExclusiveConnectionProvider() {
     }
 }
 
-int UrmaExclusiveConnectionProvider::InitializePollingMode(
+int UrmaDedicatedConnectionProvider::InitializePollingMode(
     bthread_tag_t tag, std::function<void()> callback,
     std::function<void()> init_fn, std::function<void()> release_fn) {
     if (_state->stopping.load(butil::memory_order_acquire)) {
@@ -2383,7 +2383,7 @@ int UrmaExclusiveConnectionProvider::InitializePollingMode(
     }
     group.running.store(true, butil::memory_order_release);
     struct FnArgs {
-        std::shared_ptr<UrmaExclusiveProviderState> state;
+        std::shared_ptr<UrmaDedicatedProviderState> state;
         UrmaPoller* poller;
         butil::atomic<bool>* running;
     };
@@ -2409,7 +2409,7 @@ int UrmaExclusiveConnectionProvider::InitializePollingMode(
             for (SocketId sid : cq_sids) {
                 SocketUniquePtr s;
                 if (Socket::Address(sid, &s) == 0) {
-                    UrmaExclusiveConnection::PollJfc(s.get());
+                    UrmaDedicatedConnection::PollJfc(s.get());
                 }
             }
             if (poller->callback) {
@@ -2462,7 +2462,7 @@ int UrmaExclusiveConnectionProvider::InitializePollingMode(
     group.started.store(true, butil::memory_order_release);
     return 0;
 }
-bool UrmaExclusiveConnectionProvider::RunningOnPollerForTag(
+bool UrmaDedicatedConnectionProvider::RunningOnPollerForTag(
     bthread_tag_t tag) const {
     // poller_groups is populated once in Prepare() before initialized is
     // release-published and no poller can exist before then.
@@ -2481,7 +2481,7 @@ bool UrmaExclusiveConnectionProvider::RunningOnPollerForTag(
     }
     return false;
 }
-bool UrmaExclusiveConnectionProvider::RunningOnPoller() const {
+bool UrmaDedicatedConnectionProvider::RunningOnPoller() const {
     // Synchronize with Initialize()'s release publication of poller_groups so
     // Shutdown() racing the first Initialize() never reads an uninitialized
     // container.
@@ -2500,7 +2500,7 @@ bool UrmaExclusiveConnectionProvider::RunningOnPoller() const {
     return false;
 }
 
-void UrmaExclusiveConnectionProvider::ReleasePollingMode(bthread_tag_t tag) {
+void UrmaDedicatedConnectionProvider::ReleasePollingMode(bthread_tag_t tag) {
     if (RunningOnPoller()) {
         LOG(ERROR) << "ReleasePollingMode must run outside URMA pollers";
         return;
@@ -2520,7 +2520,7 @@ void UrmaExclusiveConnectionProvider::ReleasePollingMode(bthread_tag_t tag) {
         }
     }
 }
-int UrmaExclusiveConnectionProvider::Prepare() {
+int UrmaDedicatedConnectionProvider::Prepare() {
     // Pre-allocate the prepared jetty pool. Skipped if URMA init is skipped
     // (unit-test mode).
     if (FLAGS_urma_use_polling && _state->poller_groups.empty()) {
@@ -2544,7 +2544,7 @@ int UrmaExclusiveConnectionProvider::Prepare() {
     }
     const int prepared_jetty_count = PreparedJettyCount();
     for (int i = 0; i < prepared_jetty_count; ++i) {
-        auto* resources = new (std::nothrow) UrmaExclusiveResources();
+        auto* resources = new (std::nothrow) UrmaDedicatedResources();
         if (!resources) {
             break;
         }
@@ -2596,8 +2596,8 @@ int UrmaExclusiveConnectionProvider::Prepare() {
     return 0;
 }
 
-void UrmaExclusiveConnection::DebugInfo(std::ostream& os) const {
-    os << " resource=exclusive sq_size=" << _sq_size << " rq_size=" << _rq_size
+void UrmaDedicatedConnection::DebugInfo(std::ostream& os) const {
+    os << " resource=dedicated sq_size=" << _sq_size << " rq_size=" << _rq_size
        << " window_capacity=" << _peer_rq_window_capacity
        << " sq_window_capacity=" << _sq_window_capacity
        << " remote_recv_block_size=" << _remote_recv_block_size
@@ -2607,7 +2607,7 @@ void UrmaExclusiveConnection::DebugInfo(std::ostream& os) const {
        << " closed=" << _closed.load(butil::memory_order_relaxed);
 }
 
-int UrmaExclusiveConnectionProvider::Initialize(
+int UrmaDedicatedConnectionProvider::Initialize(
     const UrmaConnectionCallbacks& callbacks) {
     BAIDU_SCOPED_LOCK(_state->creation_mutex);
     if (_state->initialized.load(butil::memory_order_acquire) ||
@@ -2626,7 +2626,7 @@ int UrmaExclusiveConnectionProvider::Initialize(
     return 0;
 }
 
-int UrmaExclusiveConnectionProvider::CreateConnection(
+int UrmaDedicatedConnectionProvider::CreateConnection(
     const UrmaConnectionOptions& options, UrmaConnectionHandle* out) {
     if (!out || options.socket_id == INVALID_SOCKET_ID) {
         errno = EINVAL;
@@ -2645,7 +2645,7 @@ int UrmaExclusiveConnectionProvider::CreateConnection(
     // re-enter _state->mutex on early return or swap.
     UrmaConnectionHandle previous;
     auto connection =
-        std::make_shared<UrmaExclusiveConnection>(options, _state);
+        std::make_shared<UrmaDedicatedConnection>(options, _state);
     // Register before initialization outside any provider-wide lock so
     // concurrent handshakes initialize in parallel and Shutdown still sees
     // in-progress creates.
@@ -2676,7 +2676,7 @@ int UrmaExclusiveConnectionProvider::CreateConnection(
     return 0;
 }
 
-bool UrmaExclusiveConnectionProvider::Shutdown() {
+bool UrmaDedicatedConnectionProvider::Shutdown() {
     if (RunningOnPoller()) {
         errno = EDEADLK;
         return false;
@@ -2710,9 +2710,9 @@ bool UrmaExclusiveConnectionProvider::Shutdown() {
     // after live_connections and active_reclaims reach zero. Keep deleters
     // outside mutex, and continue cleaning remaining records even if one fails.
     bool all_released = true;
-    UrmaExclusiveResources** prev = &_state->prepared_resources;
+    UrmaDedicatedResources** prev = &_state->prepared_resources;
     while (*prev) {
-        UrmaExclusiveResources* resources = *prev;
+        UrmaDedicatedResources* resources = *prev;
         if (resources->Release()) {
             *prev = resources->next;
             delete resources;
@@ -2726,35 +2726,35 @@ bool UrmaExclusiveConnectionProvider::Shutdown() {
     return all_released && _state->reclaimer->IsClean();
 }
 
-void UrmaExclusiveConnection::DeliverReceivedBytes(SocketUniquePtr& socket,
+void UrmaDedicatedConnection::DeliverReceivedBytes(SocketUniquePtr& socket,
                                           butil::IOBuf data,
                                           const UrmaConnectionCallbacks& callbacks) {
     if (!callbacks.on_bytes(socket, this, data.movable())) return;
     callbacks.on_input_ready(socket, nullptr);
 }
 
-int CreateExclusiveUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out) {
+int CreateDedicatedUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out) {
     if (!out) { errno = EINVAL; return -1; }
-    out->reset(new UrmaExclusiveConnectionProvider);
+    out->reset(new UrmaDedicatedConnectionProvider);
     return 0;
 }
 
-bool DrainOrphanExclusiveUrmaResources() {
+bool DrainOrphanDedicatedUrmaResources() {
     auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
     return !reclaimer || reclaimer->DrainForGlobalRelease();
 }
 
-bool HasPendingOrphanExclusiveUrmaResources() {
+bool HasPendingOrphanDedicatedUrmaResources() {
     auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
     return reclaimer && reclaimer->HasPending();
 }
 
-bool HasFailedOrphanExclusiveUrmaResources() {
+bool HasFailedOrphanDedicatedUrmaResources() {
     auto* reclaimer = OrphanResourceReclaimer::InstanceIfCreated();
     return reclaimer && reclaimer->HasFailed();
 }
 
-void InjectExclusiveReclaimScheduleFailureForTest(int timer_add_failures,
+void InjectDedicatedReclaimScheduleFailureForTest(int timer_add_failures,
                                                   int bthread_start_failures) {
     g_fail_reclaim_timer_add.store(timer_add_failures,
                                    butil::memory_order_release);

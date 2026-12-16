@@ -22,7 +22,7 @@
 #include <cerrno>
 #include <gflags/gflags.h>
 #include "butil/logging.h"
-#include "brpc/urma/urma_exclusive_connection.h"
+#include "brpc/urma/urma_dedicated_connection.h"
 
 namespace brpc {
 namespace urma {
@@ -97,23 +97,23 @@ void UrmaConnection::WakeSocketEpollOut(Socket* socket) {
 
 // Intentionally process-lived, like the common registered-memory service.
 // No atexit cleanup: IOBuf TLS chains may outlive atexit handlers.
-DEFINE_string(urma_resource_mode, "exclusive",
-              "URMA resource backend: exclusive or pooled (startup only)");
+DEFINE_string(urma_resource_mode, "dedicated",
+              "URMA resource backend: dedicated or pooled (startup only)");
 
 namespace {
-std::atomic<UrmaConnectionMode> g_connection_mode{UrmaConnectionMode::EXCLUSIVE};
+std::atomic<UrmaResourceMode> g_resource_mode{UrmaResourceMode::DEDICATED};
 }  // namespace
 
-int CreateUrmaConnectionProvider(UrmaConnectionMode mode,
+int CreateUrmaConnectionProvider(UrmaResourceMode mode,
                                  std::unique_ptr<UrmaConnectionProvider>* out) {
     if (!out) {
         errno = EINVAL;
         return -1;
     }
     switch (mode) {
-    case UrmaConnectionMode::EXCLUSIVE:
-        return CreateExclusiveUrmaConnectionProvider(out);
-    case UrmaConnectionMode::POOLED:
+    case UrmaResourceMode::DEDICATED:
+        return CreateDedicatedUrmaConnectionProvider(out);
+    case UrmaResourceMode::POOLED:
         // Pooled backend will be added in follow-up PRs.
         errno = ENOTSUP;
         return -1;
@@ -122,22 +122,22 @@ int CreateUrmaConnectionProvider(UrmaConnectionMode mode,
     return -1;
 }
 
-int ConfigureUrmaConnectionMode() {
-    UrmaConnectionMode mode;
-    if (FLAGS_urma_resource_mode == "exclusive") {
-        mode = UrmaConnectionMode::EXCLUSIVE;
+int ConfigureUrmaResourceMode() {
+    UrmaResourceMode mode;
+    if (FLAGS_urma_resource_mode == "dedicated") {
+        mode = UrmaResourceMode::DEDICATED;
     } else if (FLAGS_urma_resource_mode == "pooled") {
-        mode = UrmaConnectionMode::POOLED;
+        mode = UrmaResourceMode::POOLED;
     } else {
         errno = EINVAL;
         return -1;
     }
-    g_connection_mode.store(mode, std::memory_order_relaxed);
+    g_resource_mode.store(mode, std::memory_order_relaxed);
     return 0;
 }
 
-UrmaConnectionMode GetUrmaConnectionMode() {
-    return g_connection_mode.load(std::memory_order_relaxed);
+UrmaResourceMode GetUrmaResourceMode() {
+    return g_resource_mode.load(std::memory_order_relaxed);
 }
 
 static auto* g_provider = new std::unique_ptr<UrmaConnectionProvider>;
@@ -147,7 +147,7 @@ int InitializeUrmaConnectionProvider(const UrmaConnectionCallbacks& callbacks) {
         errno = EALREADY;
         return -1;
     }
-    const auto mode = GetUrmaConnectionMode();
+    const auto mode = GetUrmaResourceMode();
     if (CreateUrmaConnectionProvider(mode, g_provider) != 0) {
         return -1;
     }
@@ -169,7 +169,7 @@ bool ShutdownUrmaConnectionProvider() {
         }
         g_provider->reset();
     }
-    return DrainOrphanExclusiveUrmaResources();
+    return DrainOrphanDedicatedUrmaResources();
 }
 
 }  // namespace urma

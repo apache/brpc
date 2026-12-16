@@ -37,7 +37,7 @@
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
 #include "brpc/urma/urma_connection.h"
-#include "brpc/urma/urma_exclusive_connection.h"
+#include "brpc/urma/urma_dedicated_connection.h"
 #include "brpc/urma/urma_endpoint.h"
 #include "brpc/urma_transport.h"
 #include "brpc/acceptor.h"
@@ -62,21 +62,21 @@ extern butil::atomic<bool> g_urma_available;
 }  // namespace urma
 }  // namespace brpc
 
-TEST(UrmaConnectionModeTest, mode_is_fixed_until_explicit_startup_configuration) {
+TEST(UrmaResourceModeTest, mode_is_fixed_until_explicit_startup_configuration) {
     const std::string saved = urma::FLAGS_urma_resource_mode;
     urma::FLAGS_urma_resource_mode = "pooled";
-    EXPECT_EQ(0, urma::ConfigureUrmaConnectionMode());
-    EXPECT_EQ(urma::UrmaConnectionMode::POOLED, urma::GetUrmaConnectionMode());
-    urma::FLAGS_urma_resource_mode = "exclusive";
-    EXPECT_EQ(urma::UrmaConnectionMode::POOLED, urma::GetUrmaConnectionMode());
-    EXPECT_EQ(0, urma::ConfigureUrmaConnectionMode());
-    EXPECT_EQ(urma::UrmaConnectionMode::EXCLUSIVE, urma::GetUrmaConnectionMode());
+    EXPECT_EQ(0, urma::ConfigureUrmaResourceMode());
+    EXPECT_EQ(urma::UrmaResourceMode::POOLED, urma::GetUrmaResourceMode());
+    urma::FLAGS_urma_resource_mode = "dedicated";
+    EXPECT_EQ(urma::UrmaResourceMode::POOLED, urma::GetUrmaResourceMode());
+    EXPECT_EQ(0, urma::ConfigureUrmaResourceMode());
+    EXPECT_EQ(urma::UrmaResourceMode::DEDICATED, urma::GetUrmaResourceMode());
     urma::FLAGS_urma_resource_mode = "invalid";
-    EXPECT_EQ(-1, urma::ConfigureUrmaConnectionMode());
+    EXPECT_EQ(-1, urma::ConfigureUrmaResourceMode());
     EXPECT_EQ(EINVAL, errno);
-    EXPECT_EQ(urma::UrmaConnectionMode::EXCLUSIVE, urma::GetUrmaConnectionMode());
+    EXPECT_EQ(urma::UrmaResourceMode::DEDICATED, urma::GetUrmaResourceMode());
     urma::FLAGS_urma_resource_mode = saved;
-    EXPECT_EQ(0, urma::ConfigureUrmaConnectionMode());
+    EXPECT_EQ(0, urma::ConfigureUrmaResourceMode());
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +704,7 @@ protected:
         urma::g_skip_urma_init = false;
         urma::GlobalUrmaInitializeOrDie();
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &provider));
+            urma::UrmaResourceMode::DEDICATED, &provider));
         urma::UrmaConnectionCallbacks callbacks;
         callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure* last_msg) {
@@ -1039,10 +1039,10 @@ TEST_F(UrmaConnectionTest, rejects_wrong_topology_before_binding) {
     EXPECT_FALSE(a->IsWritable());
 }
 
-TEST_F(UrmaConnectionTest, exclusive_provider_does_not_require_delivery_scope) {
+TEST_F(UrmaConnectionTest, dedicated_provider_does_not_require_delivery_scope) {
     std::unique_ptr<urma::UrmaConnectionProvider> other;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &other));
+        urma::UrmaResourceMode::DEDICATED, &other));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure* last_msg) {
@@ -1521,7 +1521,7 @@ TEST_F(UrmaConnectionTest, consumed_jfc_delete_failure_is_not_retried_and_retain
     {
         std::unique_ptr<urma::UrmaConnectionProvider> standalone;
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+            urma::UrmaResourceMode::DEDICATED, &standalone));
         urma::UrmaConnectionCallbacks callbacks;
         callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -1594,7 +1594,7 @@ TEST_F(UrmaConnectionTest, consumed_jfc_delete_failure_is_not_retried_and_retain
     {
         std::unique_ptr<urma::UrmaConnectionProvider> standalone;
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+            urma::UrmaResourceMode::DEDICATED, &standalone));
         urma::UrmaConnectionCallbacks callbacks;
         callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -1948,7 +1948,7 @@ TEST_F(UrmaConnectionTest, destroying_standalone_provider_with_active_polling_st
     if (!urma::FLAGS_urma_use_polling) GTEST_SKIP() << "Polling lifecycle test";
     std::unique_ptr<urma::UrmaConnectionProvider> standalone;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaResourceMode::DEDICATED, &standalone));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
     callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -2213,7 +2213,7 @@ TEST_F(UrmaConnectionTest, retryable_retired_resources_reclaim_at_runtime_while_
 
     std::unique_ptr<urma::UrmaConnectionProvider> standalone;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaResourceMode::DEDICATED, &standalone));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
     callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -2318,7 +2318,7 @@ TEST_F(UrmaConnectionTest, orphaned_retryable_resources_reclaim_after_provider_d
 
     std::unique_ptr<urma::UrmaConnectionProvider> standalone;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaResourceMode::DEDICATED, &standalone));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
     callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -2373,7 +2373,7 @@ TEST_F(UrmaConnectionTest, orphaned_retryable_resources_reclaim_after_provider_d
     standalone.reset();
 
     // Inject two consecutive temporary EBUSY failures: the first fails in
-    // Retire() and the second fails in ~UrmaExclusiveProviderState(). The
+    // Retire() and the second fails in ~UrmaDedicatedProviderState(). The
     // orphan fallback reclaimer must take ownership and eventually delete the
     // hardware and release the user buffer.
     reset_success();
@@ -2384,12 +2384,12 @@ TEST_F(UrmaConnectionTest, orphaned_retryable_resources_reclaim_after_provider_d
 
     for (int i = 0; i < 1000 &&
          (orphan_released.load(butil::memory_order_acquire) == 0 ||
-          urma::HasPendingOrphanExclusiveUrmaResources()); ++i) {
+          urma::HasPendingOrphanDedicatedUrmaResources()); ++i) {
         usleep(1000);
     }
     EXPECT_EQ(1, orphan_released.load(butil::memory_order_acquire));
     EXPECT_GE(get_success(), 1);
-    EXPECT_FALSE(urma::HasPendingOrphanExclusiveUrmaResources());
+    EXPECT_FALSE(urma::HasPendingOrphanDedicatedUrmaResources());
     sock->SetFailed();
 }
 
@@ -2418,7 +2418,7 @@ TEST_F(UrmaConnectionTest, orphan_reclaimer_backs_off_and_blocks_global_release_
 
     std::unique_ptr<urma::UrmaConnectionProvider> standalone;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaResourceMode::DEDICATED, &standalone));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
     callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -2484,17 +2484,17 @@ TEST_F(UrmaConnectionTest, orphan_reclaimer_backs_off_and_blocks_global_release_
     EXPECT_EQ(0, backoff_released.load(butil::memory_order_acquire));
 
     // GlobalRelease() must not proceed while orphan hardware is still busy.
-    EXPECT_FALSE(urma::DrainOrphanExclusiveUrmaResources());
-    EXPECT_TRUE(urma::HasPendingOrphanExclusiveUrmaResources());
+    EXPECT_FALSE(urma::DrainOrphanDedicatedUrmaResources());
+    EXPECT_TRUE(urma::HasPendingOrphanDedicatedUrmaResources());
 
-    // Once EBUSY clears, DrainOrphanExclusiveUrmaResources() reclaims the
+    // Once EBUSY clears, DrainOrphanDedicatedUrmaResources() reclaims the
     // orphan synchronously and frees its user buffer.
     fail_delete_status(0, EBUSY);
-    const bool all_clean = urma::DrainOrphanExclusiveUrmaResources();
-    EXPECT_FALSE(urma::HasPendingOrphanExclusiveUrmaResources());
+    const bool all_clean = urma::DrainOrphanDedicatedUrmaResources();
+    EXPECT_FALSE(urma::HasPendingOrphanDedicatedUrmaResources());
     EXPECT_EQ(1, backoff_released.load(butil::memory_order_acquire));
     EXPECT_GE(get_success(), 1);
-    EXPECT_EQ(!urma::HasFailedOrphanExclusiveUrmaResources(), all_clean);
+    EXPECT_EQ(!urma::HasFailedOrphanDedicatedUrmaResources(), all_clean);
     sock->SetFailed();
 }
 
@@ -2502,7 +2502,7 @@ TEST_F(UrmaConnectionTest, destroying_provider_from_poller_closes_active_connect
     if (!urma::FLAGS_urma_use_polling) GTEST_SKIP() << "Polling lifecycle test";
     std::unique_ptr<urma::UrmaConnectionProvider> standalone;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+        urma::UrmaResourceMode::DEDICATED, &standalone));
     urma::UrmaConnectionCallbacks callbacks;
     callbacks.on_bytes = ConnectionReceived;
     callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -2602,7 +2602,7 @@ TEST_F(UrmaConnectionTest, concurrent_initialize_and_shutdown_does_not_race_poll
     for (int round = 0; round < 20; ++round) {
         std::unique_ptr<urma::UrmaConnectionProvider> p;
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &p));
+            urma::UrmaResourceMode::DEDICATED, &p));
         butil::atomic<bool> go{false};
         std::thread t_init([&] {
             while (!go.load(butil::memory_order_acquire)) {}
@@ -3201,10 +3201,10 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
     auto run_provider_case = [&](int timer_add_failures,
                                  int bthread_start_failures,
                                  bool orphan_mode) {
-        urma::InjectExclusiveReclaimScheduleFailureForTest(0, 0);
+        urma::InjectDedicatedReclaimScheduleFailureForTest(0, 0);
         std::unique_ptr<urma::UrmaConnectionProvider> standalone;
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+            urma::UrmaResourceMode::DEDICATED, &standalone));
         urma::UrmaConnectionCallbacks callbacks;
         callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -3257,7 +3257,7 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
         // scheduling failures on timer_add or bthread_start_background.
         reset_success();
         fail_delete_status(orphan_mode ? 2 : 1, EBUSY);
-        urma::InjectExclusiveReclaimScheduleFailureForTest(
+        urma::InjectDedicatedReclaimScheduleFailureForTest(
             timer_add_failures, bthread_start_failures);
         retiring.reset();
 
@@ -3265,7 +3265,7 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
              released.load(butil::memory_order_acquire) == 0; ++i) {
             usleep(1000);
         }
-        urma::InjectExclusiveReclaimScheduleFailureForTest(0, 0);
+        urma::InjectDedicatedReclaimScheduleFailureForTest(0, 0);
         EXPECT_EQ(1, released.load(butil::memory_order_acquire))
             << "Resource remained stranded after scheduling failure "
             << "(timer_add=" << timer_add_failures
@@ -3273,9 +3273,9 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
             << ", orphan=" << orphan_mode << ")";
         EXPECT_GE(get_success(), 1);
         if (orphan_mode) {
-            const bool all_clean = urma::DrainOrphanExclusiveUrmaResources();
-            EXPECT_FALSE(urma::HasPendingOrphanExclusiveUrmaResources());
-            EXPECT_EQ(!urma::HasFailedOrphanExclusiveUrmaResources(), all_clean);
+            const bool all_clean = urma::DrainOrphanDedicatedUrmaResources();
+            EXPECT_FALSE(urma::HasPendingOrphanDedicatedUrmaResources());
+            EXPECT_EQ(!urma::HasFailedOrphanDedicatedUrmaResources(), all_clean);
         } else {
             EXPECT_TRUE(standalone->Shutdown());
         }
@@ -3297,7 +3297,7 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
     {
         std::unique_ptr<urma::UrmaConnectionProvider> standalone;
         ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-            urma::UrmaConnectionMode::EXCLUSIVE, &standalone));
+            urma::UrmaResourceMode::DEDICATED, &standalone));
         urma::UrmaConnectionCallbacks callbacks;
         callbacks.on_bytes = ConnectionReceived;
         callbacks.on_input_ready = [](SocketUniquePtr&, InputMessageClosure*) {};
@@ -3318,27 +3318,27 @@ TEST_F(UrmaConnectionTest, reclaim_scheduling_failure_retries_without_further_re
 
         reset_success();
         fail_delete_status(1, EBUSY);
-        urma::InjectExclusiveReclaimScheduleFailureForTest(100, 100);
+        urma::InjectDedicatedReclaimScheduleFailureForTest(100, 100);
         retiring.reset();
         EXPECT_EQ(0, get_success());
-        urma::InjectExclusiveReclaimScheduleFailureForTest(0, 0);
+        urma::InjectDedicatedReclaimScheduleFailureForTest(0, 0);
         EXPECT_TRUE(standalone->Shutdown());
         EXPECT_GE(get_success(), 1);
         sock->SetFailed();
     }
 }
 
-TEST(UrmaConnectionProviderFactoryTest, selects_exclusive_and_rejects_unimplemented_pooled) {
-    std::unique_ptr<urma::UrmaConnectionProvider> exclusive_provider;
+TEST(UrmaConnectionProviderFactoryTest, selects_dedicated_and_rejects_unimplemented_pooled) {
+    std::unique_ptr<urma::UrmaConnectionProvider> dedicated_provider;
     ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::EXCLUSIVE, &exclusive_provider));
-    ASSERT_NE(nullptr, exclusive_provider);
-    EXPECT_TRUE(exclusive_provider->Shutdown());
+        urma::UrmaResourceMode::DEDICATED, &dedicated_provider));
+    ASSERT_NE(nullptr, dedicated_provider);
+    EXPECT_TRUE(dedicated_provider->Shutdown());
 
     std::unique_ptr<urma::UrmaConnectionProvider> pooled_provider;
     errno = 0;
     EXPECT_EQ(-1, urma::CreateUrmaConnectionProvider(
-        urma::UrmaConnectionMode::POOLED, &pooled_provider));
+        urma::UrmaResourceMode::POOLED, &pooled_provider));
     EXPECT_EQ(ENOTSUP, errno);
     EXPECT_EQ(nullptr, pooled_provider);
 }
