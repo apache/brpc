@@ -16,12 +16,23 @@
 #include <string.h>
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && \
     !defined(IOS_CROSS_COMPILE)
+#if !defined(__clang__) ||                                              \
+    (defined(__apple_build_version__) && __clang_major__ >= 8) ||       \
+    (!defined(__apple_build_version__) &&                               \
+     (__clang_major__ > 3 ||                                            \
+      (__clang_major__ == 3 && __clang_minor__ >= 7)))
 #define BUTIL_X86_64_CRC32_ENABLED 1
-#if defined(__SSE2__)
+#if defined(__SSE2__) &&                                                \
+    (!defined(__clang__) ||                                             \
+     (defined(__apple_build_version__) && __clang_major__ >= 8) ||      \
+     (!defined(__apple_build_version__) &&                              \
+      (__clang_major__ > 3 ||                                           \
+       (__clang_major__ == 3 && __clang_minor__ >= 8))))
 #define BUTIL_X86_64_PCLMUL_ENABLED 1
 #include <emmintrin.h>
 #include <wmmintrin.h>
-#endif  // defined(__SSE2__)
+#endif  // defined(__SSE2__) && (GCC || Clang >= 3.8)
+#endif  // GCC || Clang >= 3.7 (Apple Clang >= 8)
 #endif  // __x86_64__ && (clang || gcc) && !IOS_CROSS_COMPILE
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && \
     defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&       \
@@ -856,28 +867,44 @@ static bool isSSE42() { return (X86CpuidLeaf1Ecx() & (1U << 20)) != 0; }
 static bool isPCLMULQDQ() { return (X86CpuidLeaf1Ecx() & (1U << 1)) != 0; }
 #endif
 
-__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u8(
-    uint32_t crc, uint8_t v) {
+#if (defined(__clang__) && __clang_major__ >= 14) || \
+    (!defined(__clang__) && defined(__GNUC__))
+#define BUTIL_X86_64_TARGET_SSE42 __attribute__((target("sse4.2,crc32")))
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#define BUTIL_X86_64_TARGET_SSE42_PCLMUL \
+    __attribute__((target("sse4.2,crc32,pclmul")))
+#endif
+#else
+#define BUTIL_X86_64_TARGET_SSE42 __attribute__((target("sse4.2")))
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#define BUTIL_X86_64_TARGET_SSE42_PCLMUL \
+    __attribute__((target("sse4.2,pclmul")))
+#endif
+#endif
+
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u8(uint32_t crc,
+                                                            uint8_t v) {
     return __builtin_ia32_crc32qi(crc, v);
 }
 
-__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u16(
-    uint32_t crc, uint16_t v) {
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u16(uint32_t crc,
+                                                             uint16_t v) {
     return __builtin_ia32_crc32hi(crc, v);
 }
 
-__attribute__((target("sse4.2"))) static inline uint32_t X86Crc32u32(
-    uint32_t crc, uint32_t v) {
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u32(uint32_t crc,
+                                                             uint32_t v) {
     return __builtin_ia32_crc32si(crc, v);
 }
 
-__attribute__((target("sse4.2"))) static inline uint64_t X86Crc32u64(
-    uint64_t crc, uint64_t v) {
+BUTIL_X86_64_TARGET_SSE42 static inline uint64_t X86Crc32u64(uint64_t crc,
+                                                             uint64_t v) {
     return __builtin_ia32_crc32di(crc, v);
 }
 
-__attribute__((target("sse4.2"))) static uint32_t X86ExtendCrc32(
-    uint32_t crc, const char* buf, size_t size) {
+BUTIL_X86_64_TARGET_SSE42 static uint32_t X86ExtendCrc32(uint32_t crc,
+                                                         const char* buf,
+                                                         size_t size) {
     if (size == 0) {
         return crc;
     }
@@ -932,7 +959,7 @@ __attribute__((target("sse4.2"))) static uint32_t X86ExtendCrc32(
 }
 
 #if defined(BUTIL_X86_64_PCLMUL_ENABLED)
-__attribute__((target("sse4.2,pclmul"))) static uint32_t X86ExtendCrc32Pclmul(
+BUTIL_X86_64_TARGET_SSE42_PCLMUL static uint32_t X86ExtendCrc32Pclmul(
     uint32_t crc, const char* buf, size_t size) {
     if (size == 0) {
         return crc;
@@ -1046,6 +1073,11 @@ __attribute__((target("sse4.2,pclmul"))) static uint32_t X86ExtendCrc32Pclmul(
     return static_cast<uint32_t>(l ^ 0xffffffffU);
 }
 #endif  // defined(BUTIL_X86_64_PCLMUL_ENABLED)
+
+#undef BUTIL_X86_64_TARGET_SSE42
+#if defined(BUTIL_X86_64_TARGET_SSE42_PCLMUL)
+#undef BUTIL_X86_64_TARGET_SSE42_PCLMUL
+#endif
 #endif  // defined(BUTIL_X86_64_CRC32_ENABLED)
 
 #if defined(BUTIL_ARM64_CRC32_ENABLED)
