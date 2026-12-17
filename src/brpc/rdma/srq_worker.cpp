@@ -28,6 +28,7 @@
 #include <vector>
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
+#include "bthread/butex.h"
 #include "bthread/condition_variable.h"
 #include "butil/containers/flat_map.h"
 #include "butil/containers/mpsc_queue.h"
@@ -226,13 +227,19 @@ class SrqWorker : public RdmaAsyncEventContext,
 
 public:
     explicit SrqWorker(bthread_tag_t tag)
-        : _tag(tag) { ++g_live_workers; }
+        : _tag(tag)
+        , _destroy_seq(bthread::butex_create_checked<butil::atomic<int>>()) {
+        CHECK(_destroy_seq);
+        _destroy_seq->store(0, butil::memory_order_relaxed);
+        ++g_live_workers;
+    }
 
     ~SrqWorker() override {
         CHECK(_connections.empty());
         CHECK(_creating_qps == 0 && _unpublished.empty());
         CHECK(_destroy_tid == INVALID_BTHREAD && _failed_destroys.empty());
         CHECK(_srq == nullptr && _tx_cq == nullptr && _rx_cq == nullptr);
+        bthread::butex_destroy(_destroy_seq);
         if (_kick_fd >= 0) {
             close(_kick_fd);
         }
@@ -348,7 +355,7 @@ private:
 friend class SrqConnection;
 #if defined(UNIT_TEST)
 friend bool SrqWorkerIdleForTest(const SrqWorker* worker);
-friend bthread::ConditionVariable* SrqDestroyWaiterForTest(SrqWorker* worker);
+friend bthread_t SrqDestroyWaiterForTest(SrqWorker* worker);
 friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker, ibv_cq* tx,
                                        ibv_cq* rx, ibv_srq* srq, SrqReceivePool* pool, uint32_t depth);
 #endif
@@ -386,7 +393,8 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     bool RunPending(RoundEffects& effects);
     // Only retire candidates from this pass, after a fresh RX drain.
     bool RetireConnections(RoundEffects& effects, size_t first);
-    bool QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& effects);
+    bool TryDetachQpForDestroyLocked(SrqConnection* connection);
+    void WakeQpDestroyer();
     static void* RunQpDestroys(void* arg);
     void StopQpDestroys();
     ReceiveResult HandleReceive(const ibv_wc& wc);
@@ -417,10 +425,13 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     bthread_t _destroy_tid{INVALID_BTHREAD};
     // Owner-only count of normal closes that had to run verbs inline.
     uint64_t _destroy_fallbacks{0};
-    bthread::Mutex _destroy_mutex;
-    bthread::ConditionVariable _destroy_cv;
+    // A contended bthread mutex unlock can switch the CQ owner directly
+    // into blocking verbs. Keep this native lock limited to queue operations
+    // and the sleep/stop handshake. Never yield or call verbs under it.
+    std::mutex _destroy_mutex;
+    butil::atomic<int>* const _destroy_seq;
 #if defined(UNIT_TEST)
-    bool _destroy_waiting{false};
+    bthread_t _destroy_waiter{INVALID_BTHREAD};
 #endif
     bool _stop_destroys{false};
     // Only the progress owner adds work. The consumer returns each slot
@@ -497,11 +508,9 @@ bool SrqWorkerIdleForTest(const SrqWorker* worker) {
     return worker->_events.load(butil::memory_order_acquire) == 0;
 }
 
-bthread::ConditionVariable* SrqDestroyWaiterForTest(SrqWorker* worker) {
-    // The consumer releases this mutex inside wait(), after sampling the
-    // condition variable's sequence. A subsequent wake cannot be missed.
-    std::lock_guard<bthread::Mutex> lock(worker->_destroy_mutex);
-    return worker->_destroy_waiting ? &worker->_destroy_cv : nullptr;
+bthread_t SrqDestroyWaiterForTest(SrqWorker* worker) {
+    std::lock_guard<std::mutex> lock(worker->_destroy_mutex);
+    return worker->_destroy_waiter;
 }
 #endif
 
@@ -1211,26 +1220,36 @@ bool SrqWorker::RetireConnections(RoundEffects& round, size_t first) {
     for (size_t i = first; i < round.retiring.size() && !broken(); ++i) {
         const auto& candidate = round.retiring[i];
         auto connection = candidate.get();
-        SrqConnection::PostLock lock(connection, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            // Queries or close may acquire the submit lock after candidate
-            // collection. Requeue and repeat the RX barrier on the next
-            // retirement attempt.
-            connection->EnqueueProgressLocked(false);
-            continue;
+        {
+            SrqConnection::PostLock lock(connection, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                // Queries or close may acquire the submit lock after candidate
+                // collection. Requeue and repeat the RX barrier on the next
+                // retirement attempt.
+                connection->EnqueueProgressLocked(false);
+                continue;
+            }
+            if (!TryDetachQpForDestroyLocked(connection)) {
+                ++_destroy_fallbacks;
+                if (!connection->DestroyQpLocked()) {
+                    // The QPN table retains the undestroyed connection for
+                    // worker-wide failure cleanup.
+                    MarkBroken();
+                    break;
+                }
+                _connections.erase(connection->_qpn);
+                --g_live_connections;
+                continue;
+            }
         }
-        if (QueueQpDestroy(candidate, round)) {
-            continue;
+        // An active consumer can take the QP before we notify it. Publish
+        // after releasing PostLock so its unlock cannot switch to the
+        // consumer. The progress lock still excludes shutdown.
+        std::lock_guard<std::mutex> lock(_destroy_mutex);
+        _destroy_queue.push_back(candidate);
+        if (_destroy_queue.size() == 1) {
+            round.wake_destroy = true;
         }
-        ++_destroy_fallbacks;
-        if (!connection->DestroyQpLocked()) {
-            // The QPN table retains the undestroyed connection for worker-wide
-            // failure cleanup.
-            MarkBroken();
-            break;
-        }
-        _connections.erase(connection->_qpn);
-        --g_live_connections;
     }
     // The retirement drain also consumes receive slots. Replenish them after
     // all candidates have been processed. `Refill()` skips a broken worker.
@@ -1238,11 +1257,13 @@ bool SrqWorker::RetireConnections(RoundEffects& round, size_t first) {
     return progressed;
 }
 
-bool SrqWorker::QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& round) {
+bool SrqWorker::TryDetachQpForDestroyLocked(SrqConnection* connection) {
     // The owner holds both transport locks, after TX reclamation, LAST_WQE
     // (if required) and a fresh RX drain. On overload or startup failure
     // leave the QP attached for synchronous destruction.
     if (_destroy_tid == INVALID_BTHREAD) {
+        // Reserve both sides of the swap outside the queue lock.
+        _destroy_queue.reserve(kMaxPendingQpDestroys);
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         attr.tag = _tag;
         int rc = StartTask(false, &_destroy_tid, &attr, RunQpDestroys, this);
@@ -1252,7 +1273,6 @@ bool SrqWorker::QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& ro
             return false;
         }
     }
-    std::lock_guard<bthread::Mutex> lock(_destroy_mutex);
     if (_pending_destroys.load(butil::memory_order_relaxed) == kMaxPendingQpDestroys) {
         return false;
     }
@@ -1262,27 +1282,38 @@ bool SrqWorker::QueueQpDestroy(const ConnectionPtr& connection, RoundEffects& ro
     connection->_retiring_qp = connection->_qp;
     connection->_qp = nullptr;
     _pending_destroys.fetch_add(1, butil::memory_order_relaxed);
-    _destroy_queue.push_back(connection);
-    if (_destroy_queue.size() == 1) {
-        round.wake_destroy = true;
-    }
     return true;
+}
+
+void SrqWorker::WakeQpDestroyer() {
+    // The CQ owner may still own _events. Queue the consumer without
+    // switching this pthread into a potentially blocking IbvDestroyQp.
+    _destroy_seq->fetch_add(1, butil::memory_order_release);
+    bthread::butex_wake_except(_destroy_seq, INVALID_BTHREAD);
 }
 
 void* SrqWorker::RunQpDestroys(void* arg) {
     auto* worker = static_cast<SrqWorker*>(arg);
     std::vector<ConnectionPtr> batch;
-    std::unique_lock<bthread::Mutex> lock(worker->_destroy_mutex);
+    batch.reserve(kMaxPendingQpDestroys);
+    std::unique_lock<std::mutex> lock(worker->_destroy_mutex);
     for (;;) {
-        worker->_destroy_cv.wait(lock, [worker] {
-            const bool ready = worker->_stop_destroys || !worker->_destroy_queue.empty();
+        while (worker->_destroy_queue.empty()) {
+            if (worker->_stop_destroys) {
+                return nullptr;
+            }
+            // Sample under the queue lock. A wake between unlock and wait
+            // changes the sequence, so the wait returns without sleeping.
+            const int seq = worker->_destroy_seq->load(butil::memory_order_relaxed);
 #if defined(UNIT_TEST)
-            worker->_destroy_waiting = !ready;
+            worker->_destroy_waiter = bthread_self();
 #endif
-            return ready;
-        });
-        if (worker->_destroy_queue.empty()) {
-            return nullptr;
+            lock.unlock();
+            bthread::butex_wait(worker->_destroy_seq, seq, nullptr);
+            lock.lock();
+#if defined(UNIT_TEST)
+            worker->_destroy_waiter = INVALID_BTHREAD;
+#endif
         }
         batch.swap(worker->_destroy_queue);
         lock.unlock();
@@ -1312,11 +1343,11 @@ void SrqWorker::StopQpDestroys() {
         return;
     }
     {
-        std::lock_guard<bthread::Mutex> lock(_destroy_mutex);
+        std::lock_guard<std::mutex> lock(_destroy_mutex);
         _stop_destroys = true;
     }
     // Shutdown can precede FinishRound's deferred notification.
-    _destroy_cv.notify_one();
+    WakeQpDestroyer();
     // No producer can enqueue while we hold _progress_mutex. The consumer
     // needs neither that lock nor a running event loop to finish its batch.
     CHECK_EQ(0, bthread_join(_destroy_tid, nullptr));
@@ -1488,10 +1519,8 @@ void* SrqWorker::RunEvent(void* arg) {
 }
 
 void SrqWorker::FinishRound(RoundEffects& round) {
-    // A same-tag notify can immediately switch to the consumer. Wake it
-    // once after both progress passes and outside all transport locks.
     if (round.wake_destroy) {
-        _destroy_cv.notify_one();
+        WakeQpDestroyer();
     }
     RoundEffects::Deduplicate(round.writers);
     RoundEffects::Deduplicate(round.deliveries);

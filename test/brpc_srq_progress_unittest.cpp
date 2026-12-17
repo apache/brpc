@@ -27,7 +27,6 @@
 #include <thread>
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
-#include "bthread/condition_variable.h"
 #include "bthread/id.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/time.h"
@@ -58,7 +57,7 @@ extern bool AddSrqConnectionForTest(const std::shared_ptr<SrqWorker>&,
 extern uint32_t ReserveSrqTxForTest(const std::shared_ptr<SrqWorker>&, uint32_t);
 extern size_t SrqDestroyQueueCapacityForTest();
 extern bool SrqWorkerIdleForTest(const SrqWorker*);
-extern bthread::ConditionVariable* SrqDestroyWaiterForTest(SrqWorker*);
+extern bthread_t SrqDestroyWaiterForTest(SrqWorker*);
 extern bool SrqWorkerBrokenForTest(const SrqWorker*);
 extern void WakeSrqWorkerForTest(const std::shared_ptr<SrqWorker>&);
 extern void StopSrqWorkerForTest(const std::shared_ptr<SrqWorker>&);
@@ -112,6 +111,8 @@ struct FakeVerbs {
     bool destroyed{false};
     butil::atomic<uint32_t> paused_destroy_qpn{0};
     butil::atomic<bool> destroy_entered{false};
+    butil::atomic<bool> block_destroy_pthread{false};
+    std::vector<std::thread::id> tx_poll_threads;
     butil::atomic<uint32_t> fail_destroy_qpn{0};
     butil::atomic<unsigned> destroy_failures{0};
     butil::atomic<unsigned> destroyed_qps{0};
@@ -182,8 +183,13 @@ int DestroyQp(ibv_qp* qp) {
     // The provider may block without preventing unrelated CQ operations.
     if (qp->qp_num == g_verbs->paused_destroy_qpn.load()) {
         g_verbs->destroy_entered.store(true);
-        while (g_verbs->paused_destroy_qpn.load() == qp->qp_num) {
-            bthread_usleep(1000);
+        if (g_verbs->block_destroy_pthread.load()) {
+            // Model a provider call that cannot yield its pthread to another bthread.
+            EXPECT_TRUE(WaitFor([&] { return g_verbs->paused_destroy_qpn.load() != qp->qp_num; }));
+        } else {
+            while (g_verbs->paused_destroy_qpn.load() == qp->qp_num) {
+                bthread_usleep(1000);
+            }
         }
         EXPECT_EQ(0u, g_verbs->destroyed_srqs.load());
         EXPECT_EQ(0u, g_verbs->destroyed_cqs.load());
@@ -259,6 +265,9 @@ int Poll(ibv_cq* cq, int count, ibv_wc* wc) {
         ready.pop_front();
     }
     g_verbs->completions[index] += n;
+    if (!receive && n != 0 && g_verbs->block_destroy_pthread.load()) {
+        g_verbs->tx_poll_threads.push_back(std::this_thread::get_id());
+    }
     if (draining) {
         g_verbs->drain_counts.push_back(n);
     }
@@ -514,7 +523,7 @@ protected:
     }
 
     void CheckStopDuringCreation(bool reject_inline);
-    void BlockFirstDestroy(size_t connection_count);
+    void BlockFirstDestroy(size_t connection_count, size_t index = 0);
     void CloseAndWaitForHandoff(size_t first, size_t end);
     void CheckDestroyFallbacks(unsigned expected);
 
@@ -944,6 +953,38 @@ TEST_F(RdmaSrqProgressTest, blocked_qp_destroy_allows_progress_but_stop_waits) {
     EXPECT_EQ(0u, rdma::SrqLiveConnections());
 }
 
+TEST_F(RdmaSrqProgressTest, waking_destroyer_keeps_cq_owner_on_its_pthread) {
+    // Leave connection 0 live. Finish the warm-up wake before letting the
+    // destroyer park so the next round must wake an existing consumer.
+    BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
+    ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(3, 1));
+    ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerIdleForTest(_worker.get()); }));
+    _verbs.paused_destroy_qpn.store(0);
+    ASSERT_TRUE(WaitFor([&] {
+        return rdma::SrqDestroyWaiterForTest(_worker.get()) != INVALID_BTHREAD;
+    }));
+
+    // Publish close without a kick. The TX event drives both retirement
+    // and two full polls, leaving one completion for the next round.
+    _verbs.destroy_entered.store(false);
+    _verbs.block_destroy_pthread.store(true);
+    _verbs.paused_destroy_qpn.store(_connections[2]->_qpn);
+    {
+        rdma::SrqConnection::PostLock lock(_connections[2].get());
+        _connections[2]->RequestCloseLocked(0);
+        _connections[2]->ScheduleProgressLocked(false);
+    }
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 65));
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(65, 0));
+
+    // A direct handoff blocks the polling pthread. Another worker might
+    // steal the owner and finish the last poll, masking the stall.
+    std::lock_guard<std::mutex> lock(_verbs.mutex);
+    ASSERT_EQ(3u, _verbs.tx_poll_threads.size());
+    EXPECT_EQ(_verbs.tx_poll_threads[1], _verbs.tx_poll_threads[2]);
+}
+
 TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
     // Finish the first round's notification while the consumer is still
     // inside verbs. It must wait again before we enqueue the second QP.
@@ -952,10 +993,10 @@ TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
         ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(2));
         ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerIdleForTest(_worker.get()); }));
     }
-    bthread::ConditionVariable* waiter = nullptr;
+    bthread_t waiter = INVALID_BTHREAD;
     ASSERT_TRUE(WaitFor([&] {
         waiter = rdma::SrqDestroyWaiterForTest(_worker.get());
-        return waiter != nullptr;
+        return waiter != INVALID_BTHREAD;
     }));
 
     // The next round queues a QP for the existing consumer, then fails
@@ -967,7 +1008,7 @@ TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
     _connections[1]->Close();
     if (!WaitFor([&] { return _connections[1]->worker_retired(); })) {
         // Unblock join so a missing shutdown wake fails instead of hanging TearDown.
-        waiter->notify_one();
+        bthread_interrupt(waiter);
         FAIL() << "Shutdown did not drain the queued QP";
     }
     EXPECT_EQ(2u, _verbs.destroyed_qps.load());
@@ -975,12 +1016,12 @@ TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
     EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
 }
 
-void RdmaSrqProgressTest::BlockFirstDestroy(size_t connection_count) {
+void RdmaSrqProgressTest::BlockFirstDestroy(size_t connection_count, size_t index) {
     while (_connections.size() < connection_count) {
         ASSERT_NO_FATAL_FAILURE(AddConnection());
     }
-    _verbs.paused_destroy_qpn.store(_connections[0]->_qpn);
-    _connections[0]->Close();
+    _verbs.paused_destroy_qpn.store(_connections[index]->_qpn);
+    _connections[index]->Close();
     ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
 }
 
