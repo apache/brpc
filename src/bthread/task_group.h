@@ -355,17 +355,25 @@ friend class TaskControl;
         return g->_main_tid == tid;
     }
 
+    // Only the owning worker updates _nsignaled and _nswitch. Writers to
+    // _remote_nsignaled hold _remote_rq._mutex. With writers serialized,
+    // relaxed loads and stores allow concurrent sampling without an atomic RMW.
+    static void add_to_counter(butil::atomic<int64_t>& counter, int64_t delta) {
+        int64_t old = counter.load(butil::memory_order_relaxed);
+        counter.store(old + delta, butil::memory_order_relaxed);
+    }
+
     TaskMeta* _cur_meta{nullptr};
     
     // the control that this group belongs to
     TaskControl* _control{nullptr};
-    int _num_nosignal{0};
-    int _nsignaled{0};
+    int64_t _num_nosignal{0};
+    butil::atomic<int64_t> _nsignaled{0};
     AtomicCPUTimeStat _cpu_time_stat;
     // last thread cpu clock
     int64_t _last_cpu_clock_ns{0};
 
-    size_t _nswitch{0};
+    butil::atomic<int64_t> _nswitch{0};
     RemainedFn _last_context_remained{nullptr};
     void* _last_context_remained_arg{nullptr};
 
@@ -379,8 +387,8 @@ friend class TaskControl;
     bthread_t _main_tid{INVALID_BTHREAD};
     WorkStealingQueue<bthread_t> _rq;
     RemoteTaskQueue _remote_rq;
-    int _remote_num_nosignal{0};  // Protected by _remote_rq._mutex.
-    int _remote_nsignaled{0};
+    int64_t _remote_num_nosignal{0};  // Protected by _remote_rq._mutex.
+    butil::atomic<int64_t> _remote_nsignaled{0};
 
     int _sched_recursive_guard{0};
     // tag of this taskgroup
