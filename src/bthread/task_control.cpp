@@ -24,9 +24,11 @@
 #include <set>
 #include <regex>
 #include <sys/syscall.h>                   // SYS_gettid
+#include "butil/auto_reset.h"
 #include "butil/scoped_lock.h"             // BAIDU_SCOPED_LOCK
 #include "butil/errno.h"                   // berror
 #include "butil/logging.h"
+#include "butil/thread_local.h"
 #include "butil/threading/platform_thread.h"
 #include "butil/third_party/murmurhash3/murmurhash3.h"
 #include "bthread/sys_futex.h"            // futex_wake_private
@@ -74,15 +76,24 @@ extern pthread_mutex_t g_task_control_mutex;
 void (*g_worker_startfn)() = nullptr;
 void (*g_tagged_worker_startfn)(bthread_tag_t) = nullptr;
 
+// Hooks run directly on the pthread, before it can schedule bthreads.
+static BUTIL_THREAD_LOCAL(bool, tls_in_worker_start_hook, false);
+
+bool IsInWorkerStartHook() {
+    return tls_in_worker_start_hook();
+}
+
 // May be called in other modules to run startfn in non-worker pthreads.
 void run_worker_startfn() {
     if (g_worker_startfn) {
+        butil::AutoReset<bool> in_hook(&tls_in_worker_start_hook(), true);
         g_worker_startfn();
     }
 }
 
 void run_tagged_worker_startfn(bthread_tag_t tag) {
     if (g_tagged_worker_startfn) {
+        butil::AutoReset<bool> in_hook(&tls_in_worker_start_hook(), true);
         g_tagged_worker_startfn(tag);
     }
 }
