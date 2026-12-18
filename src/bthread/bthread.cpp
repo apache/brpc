@@ -254,15 +254,21 @@ static bool validate_bthread_min_concurrency(const char*, int32_t val) {
     }
 }
 
+// Only consult the flag before a TaskControl has fixed the tag count.
+static bool valid_startup_tag(bthread_tag_t tag) {
+    return tag >= BTHREAD_TAG_DEFAULT && tag < FLAGS_task_group_ntags;
+}
+
 static bool validate_bthread_current_tag(const char*, int32_t val) {
     if (val == BTHREAD_TAG_INVALID) {
         return true;
-    } else if (val < BTHREAD_TAG_DEFAULT || val >= FLAGS_task_group_ntags) {
-        return false;
     }
     BAIDU_SCOPED_LOCK(g_task_control_mutex);
     auto c = get_task_control();
     if (c == nullptr) {
+        if (!valid_startup_tag(val)) {
+            return false;
+        }
         FLAGS_bthread_concurrency_by_tag = 8;
         return true;
     }
@@ -537,11 +543,13 @@ int bthread_getconcurrency_by_tag(bthread_tag_t tag) {
 int bthread_setconcurrency_by_tag(int num, bthread_tag_t tag) {
     if (tag == BTHREAD_TAG_INVALID) {
         return 0;
-    } else if (tag < BTHREAD_TAG_DEFAULT || tag >= FLAGS_task_group_ntags) {
-        return EINVAL;
     }
     if (num < BTHREAD_MIN_CONCURRENCY || num > BTHREAD_MAX_CONCURRENCY) {
         LOG(ERROR) << "Invalid concurrency_by_tag=" << num;
+        return EINVAL;
+    }
+    if (bthread::get_task_control() == nullptr &&
+        !bthread::valid_startup_tag(tag)) {
         return EINVAL;
     }
     auto c = bthread::get_or_new_task_control();
@@ -572,7 +580,8 @@ int bthread_add_reserved_concurrency_by_tag(int num, bthread_tag_t tag) {
         LOG(ERROR) << "Invalid reserved concurrency increment=" << num;
         return EINVAL;
     }
-    if (tag < BTHREAD_TAG_DEFAULT || tag >= FLAGS_task_group_ntags) {
+    if (bthread::get_task_control() == nullptr &&
+        !bthread::valid_startup_tag(tag)) {
         LOG(ERROR) << "Invalid tag=" << tag;
         return EINVAL;
     }

@@ -41,6 +41,8 @@ DECLARE_string(cpu_set);
 
 namespace bthread {
 DECLARE_bool(enable_bthread_priority_queue);
+DECLARE_int32(bthread_concurrency_by_tag);
+DECLARE_int32(bthread_current_tag);
 DECLARE_int32(bthread_parking_lot_of_each_tag);
 extern TaskControl* g_task_control;
 #if defined(UNIT_TEST)
@@ -146,6 +148,54 @@ TEST(TaskControlTest, rejects_tag_count_changes_before_init) {
             EXPECT_TRUE(control._workers.empty());
             EXPECT_EQ(static_cast<size_t>(original), control.tag_count());
             // Destruction must also use the original dimensions.
+        }
+    });
+}
+
+bool set_current_tag(bthread_tag_t tag) {
+    auto result = GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bthread_current_tag", std::to_string(tag).c_str());
+    return !result.empty();
+}
+
+TEST(TaskControlTest, invalid_tag_arguments_do_not_start_scheduler) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        ASSERT_EQ(nullptr, g_task_control);
+        for (bthread_tag_t tag : {-2, 2}) {
+            EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(
+                                  BTHREAD_MIN_CONCURRENCY, tag));
+            EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(1, tag));
+            EXPECT_FALSE(set_current_tag(tag));
+            ASSERT_EQ(nullptr, g_task_control);
+        }
+        EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(0, 1));
+        EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(0, 1));
+        EXPECT_TRUE(set_current_tag(1));
+        EXPECT_EQ(nullptr, g_task_control);
+    });
+}
+
+TEST(TaskControlTest, tag_apis_use_initialized_tag_count) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        int target = BTHREAD_MIN_CONCURRENCY;
+        for (int ntags : {1, 3}) {
+            SCOPED_TRACE(ntags);
+            FLAGS_task_group_ntags = ntags;
+            int reserved = g_task_control->reserved_concurrency(1);
+            EXPECT_EQ(0, bthread_setconcurrency_by_tag(target, 1));
+            EXPECT_EQ(target, bthread_getconcurrency_by_tag(1));
+            EXPECT_EQ(0, bthread_add_reserved_concurrency_by_tag(1, 1));
+            EXPECT_EQ(reserved + 1, g_task_control->reserved_concurrency(1));
+            EXPECT_TRUE(set_current_tag(1));
+            EXPECT_EQ(target, bthread::FLAGS_bthread_concurrency_by_tag);
+
+            EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(target, 2));
+            EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(1, 2));
+            EXPECT_FALSE(set_current_tag(2));
+            EXPECT_EQ(1, bthread::FLAGS_bthread_current_tag);
+            ++target;
         }
     });
 }
