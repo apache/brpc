@@ -24,6 +24,7 @@
 #include <set>
 #include <regex>
 #include <sys/syscall.h>                   // SYS_gettid
+#include "butil/containers/stack_container.h"  // butil::StackVector
 #include "butil/scoped_lock.h"             // BAIDU_SCOPED_LOCK
 #include "butil/errno.h"                   // berror
 #include "butil/logging.h"
@@ -738,23 +739,15 @@ void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
 }
 
 void TaskControl::print_rq_sizes(std::ostream& os) {
-    size_t ngroup = 0;
-    std::for_each(_tagged_ngroup.begin(), _tagged_ngroup.end(), [&](butil::atomic<size_t>& index) {
-        ngroup += index.load(butil::memory_order_relaxed);
-    });
-    DEFINE_SMALL_ARRAY(int, nums, ngroup, 128);
+    butil::StackVector<size_t, 128> sizes;
     {
         BAIDU_SCOPED_LOCK(_modify_group_mutex);
-        // ngroup > _ngroup: nums[_ngroup ... ngroup-1] = 0
-        // ngroup < _ngroup: just ignore _groups[_ngroup ... ngroup-1]
-        int i = 0;
         for_each_task_group([&](TaskGroup* g) {
-            nums[i] = (g ? g->_rq.volatile_size() : 0);
-            ++i;
+            sizes->push_back(g ? g->_rq.volatile_size() : 0);
         });
     }
-    for (size_t i = 0; i < ngroup; ++i) {
-        os << nums[i] << ' ';
+    for (size_t size : sizes.container()) {
+        os << size << ' ';
     }
 }
 
@@ -783,7 +776,7 @@ int64_t TaskControl::get_cumulated_switch_count() {
     BAIDU_SCOPED_LOCK(_modify_group_mutex);
     for_each_task_group([&](TaskGroup* g) {
         if (g) {
-            c += g->_nswitch;
+            c += g->_nswitch.load(butil::memory_order_relaxed);
         }
     });
     return c;
@@ -794,7 +787,8 @@ int64_t TaskControl::get_cumulated_signal_count() {
     BAIDU_SCOPED_LOCK(_modify_group_mutex);
     for_each_task_group([&](TaskGroup* g) {
         if (g) {
-            c += g->_nsignaled + g->_remote_nsignaled;
+            c += g->_nsignaled.load(butil::memory_order_relaxed) +
+                 g->_remote_nsignaled.load(butil::memory_order_relaxed);
         }
     });
     return c;
