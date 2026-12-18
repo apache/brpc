@@ -3549,6 +3549,42 @@ TEST_F(HttpTest, spring_protobuf_content_type) {
     ASSERT_EQ("application/x-protobuf", cntl2.http_response().content_type());
 }
 
+TEST_F(HttpTest, unknown_request_content_type_is_not_echoed_to_response) {
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    int port = server.listen_address().port;
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = "http";
+    ASSERT_EQ(0, channel.Init(butil::EndPoint(butil::my_ip(), port), &options));
+
+    // MyEchoService neither sets the response's content_type nor fills the
+    // body, so brpc serializes the pb response itself and the body it writes
+    // is json whatever the request declared. Echoing the request's own type
+    // back would let the peer pick the media type of a body that brpc
+    // generated.
+    const char* request_content_types[] = {
+        "text/html", "image/svg+xml", "application/xhtml+xml", ""
+    };
+    for (const char* ct : request_content_types) {
+        brpc::Controller cntl;
+        cntl.http_request().set_method(brpc::HTTP_METHOD_POST);
+        cntl.http_request().uri() = "/EchoService/Echo";
+        cntl.http_request().set_content_type(ct);
+        cntl.request_attachment().append("{\"message\":\"" + EXP_REQUEST + "\"}");
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << "request content_type=`" << ct
+                                   << "' " << cntl.ErrorText();
+        ASSERT_EQ("application/json", cntl.http_response().content_type())
+            << "request content_type=`" << ct << '\'';
+        ASSERT_NE(std::string::npos,
+                  cntl.response_attachment().to_string().find(EXP_RESPONSE))
+            << "request content_type=`" << ct << '\'';
+    }
+}
+
 TEST_F(HttpTest, dump_http_request) {
     // save origin value of gflag
     auto rpc_dump_dir = brpc::FLAGS_rpc_dump_dir;
