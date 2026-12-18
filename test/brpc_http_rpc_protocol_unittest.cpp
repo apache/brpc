@@ -747,6 +747,165 @@ TEST_F(HttpTest, process_response_error_code) {
     }
 }
 
+TEST_F(HttpTest, parse_skips_interim_responses) {
+    const std::string final_response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    // Interim responses before the final response in the same read are
+    // discarded so the final response is returned.
+    {
+        butil::IOBuf buf;
+        buf.append("HTTP/1.1 100 Continue\r\n\r\n"
+                   "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n");
+        buf.append(final_response);
+        brpc::ParseResult pr =
+            brpc::policy::ParseHttpMessage(&buf, _h2_client_sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_OK, pr.error());
+        brpc::DestroyingPtr<brpc::policy::HttpContext> msg(
+            static_cast<brpc::policy::HttpContext*>(pr.message()));
+        ASSERT_EQ(brpc::HTTP_STATUS_OK, msg->header().status_code());
+        ASSERT_EQ("hello", msg->body().to_string());
+        ASSERT_TRUE(buf.empty());
+    }
+    // An interim response in its own read does not complete the message; the
+    // final response in a later read does.
+    {
+        butil::IOBuf buf;
+        buf.append("HTTP/1.1 100 Continue\r\n\r\n");
+        brpc::ParseResult pr =
+            brpc::policy::ParseHttpMessage(&buf, _h2_client_sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        ASSERT_TRUE(buf.empty());
+        buf.append(final_response);
+        pr = brpc::policy::ParseHttpMessage(&buf, _h2_client_sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_OK, pr.error());
+        brpc::DestroyingPtr<brpc::policy::HttpContext> msg(
+            static_cast<brpc::policy::HttpContext*>(pr.message()));
+        ASSERT_EQ(brpc::HTTP_STATUS_OK, msg->header().status_code());
+        ASSERT_EQ("hello", msg->body().to_string());
+    }
+    // 101 Switching Protocols is discarded as well since bRPC does not
+    // support protocol upgrades.
+    {
+        butil::IOBuf buf;
+        buf.append("HTTP/1.1 101 Switching Protocols\r\n"
+                   "Upgrade: websocket\r\n\r\n");
+        buf.append(final_response);
+        brpc::ParseResult pr =
+            brpc::policy::ParseHttpMessage(&buf, _h2_client_sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_OK, pr.error());
+        brpc::DestroyingPtr<brpc::policy::HttpContext> msg(
+            static_cast<brpc::policy::HttpContext*>(pr.message()));
+        ASSERT_EQ(brpc::HTTP_STATUS_OK, msg->header().status_code());
+        ASSERT_EQ("hello", msg->body().to_string());
+    }
+}
+
+TEST_F(HttpTest, pooled_http_ignores_interim_response) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-1);
+            return;
+        }
+        butil::fd_guard fd_guard(fd);
+        auto read_request = [&]() -> bool {
+            std::string req;
+            char buf[1024];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n <= 0) {
+                    return false;
+                }
+                req.append(buf, n);
+            }
+            return true;
+        };
+        auto write_all = [&](const std::string& s) -> bool {
+            size_t off = 0;
+            while (off < s.size()) {
+                ssize_t n = ::write(fd, s.data() + off, s.size() - off);
+                if (n <= 0) {
+                    return false;
+                }
+                off += n;
+            }
+            return true;
+        };
+        if (!read_request()) {
+            server_result.store(-2);
+            return;
+        }
+        if (!write_all("HTTP/1.1 100 Continue\r\n\r\n")) {
+            server_result.store(-3);
+            return;
+        }
+        // Let the client act on the interim response before sending the
+        // final one, so that a client that fails the RPC on 1xx returns the
+        // desynchronized socket to the pool.
+        ::usleep(20 * 1000);
+        if (!write_all("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")) {
+            server_result.store(-4);
+            return;
+        }
+        if (!read_request()) {
+            server_result.store(-5);
+            return;
+        }
+        if (!write_all("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")) {
+            server_result.store(-6);
+            return;
+        }
+        server_result.store(1);
+    });
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-interim";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+
+    int error1 = 0;
+    std::string body1;
+    {
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/one";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        error1 = cntl.ErrorCode();
+        body1 = cntl.response_attachment().to_string();
+    }
+    int error2 = 0;
+    std::string body2;
+    {
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/two";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        error2 = cntl.ErrorCode();
+        body2 = cntl.response_attachment().to_string();
+    }
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
+    ASSERT_EQ(0, error1);
+    ASSERT_EQ("one", body1);
+    ASSERT_EQ(0, error2);
+    ASSERT_EQ("two", body2);
+}
+
 TEST_F(HttpTest, complete_flow) {
     butil::IOBuf request_buf;
     butil::IOBuf total_buf;
