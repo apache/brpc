@@ -719,6 +719,56 @@ TEST_F(ObjectPoolIdleTest, honors_item_budget_across_many_chunks) {
     check_count();
 }
 
+TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
+    fill(9);  // Two global chunks and one TLS object.
+    IdlePool* pool = IdlePool::singleton();
+    int64_t old_push_us = 0;
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        ASSERT_EQ(2u, pool->_free_chunks.size());
+        old_push_us = pool->_free_chunks[1]->push_us - 1000000;
+        pool->_free_chunks[0]->push_us = old_push_us;
+    }
+    std::atomic<bool> first_in_callback(false);
+    std::atomic<bool> second_done(false);
+    auto first = [&](IdleObject* obj) noexcept {
+        first_in_callback = true;
+        while (!second_done.load()) {
+            std::this_thread::yield();
+        }
+        obj->processed = true;
+    };
+    std::thread processor([&] {
+        EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, first));
+    });
+    while (!first_in_callback.load()) {
+        std::this_thread::yield();
+    }
+    auto second = [](IdleObject* obj) noexcept { obj->processed = true; };
+    EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, second));
+    second_done = true;
+    processor.join();
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        ASSERT_EQ(2u, pool->_cold_chunks.size());
+        EXPECT_LE(pool->_cold_chunks[0]->push_us,
+                  pool->_cold_chunks[1]->push_us);
+    }
+    // Reclaiming only the older chunk must not stop at the newer one.
+    int64_t idle_us =
+        butil::monotonic_time_us() - (old_push_us + 500000);
+    ASSERT_GT(idle_us, 0);
+    size_t calls = 0;
+    auto reclaim = [&calls](IdleObject* obj) noexcept {
+        EXPECT_FALSE(obj->in_use.load());
+        ++calls;
+    };
+    EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
+                      idle_us, 64, reclaim));
+    EXPECT_EQ(4u, calls);
+    check_count();
+}
+
 TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
     fill(1024);
     std::atomic<bool> stop(false);

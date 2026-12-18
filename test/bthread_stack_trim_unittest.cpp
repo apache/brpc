@@ -490,32 +490,35 @@ TEST_F(StackTrimTest, reclaim_releases_mapping_and_rebuilds) {
     }
 }
 
-TEST_F(StackTrimTest, cache_max_evicts_oldest_idle_stacks) {
-    clean_cached_stacks();
-    int64_t base = counter("bthread_stack_count");
-    auto stacks = cache_stacks(80);
-    ASSERT_EQ(80u, stacks.size());
-    EXPECT_EQ(base + 80, counter("bthread_stack_count"));
-    int64_t evicted_before = counter("bthread_stack_evicted_count");
+TEST_F(StackTrimDeathTest, cache_max_evicts_oldest_idle_stacks) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        int64_t base = counter("bthread_stack_count");
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        CHECK_EQ(base + 80, counter("bthread_stack_count"));
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
 
-    FLAGS_bthread_stack_cache_max = base + 16;
-    size_t n = bthread::internal::enforce_cache_max_for_test();
-    EXPECT_GE(n, 64u);
-    EXPECT_EQ(base + 16, counter("bthread_stack_count"));
-    EXPECT_EQ(counter("bthread_stack_evicted_count") - evicted_before, 64);
+        FLAGS_bthread_stack_cache_max = base + 16;
+        size_t n = bthread::internal::enforce_cache_max_for_test();
+        CHECK_GE(n, 64u);
+        CHECK_EQ(base + 16, counter("bthread_stack_count"));
+        CHECK_EQ(counter("bthread_stack_evicted_count") - evicted_before, 64);
 
-    // The oldest 64 stacks are unmapped; the newest 16 stay mapped.
-    for (size_t i = 0; i < 64; ++i) {
-        EXPECT_EQ(nullptr, stacks[i]->storage.bottom) << "i=" << i;
-    }
-    for (size_t i = 64; i < 80; ++i) {
-        EXPECT_NE(nullptr, stacks[i]->storage.bottom) << "i=" << i;
-    }
-    // Runtime disabling stops further cache-max eviction.
-    FLAGS_bthread_stack_cache_max = 0;
-    EXPECT_EQ(0u, bthread::internal::enforce_cache_max_for_test());
-    flush_stacks();
-    trim_all();
+        // The oldest 64 stacks are unmapped; the newest 16 stay mapped.
+        for (size_t i = 0; i < 64; ++i) {
+            CHECK(stacks[i]->storage.bottom == nullptr);
+        }
+        for (size_t i = 64; i < 80; ++i) {
+            CHECK(stacks[i]->storage.bottom != nullptr);
+        }
+        // Runtime disabling stops further cache-max eviction.
+        FLAGS_bthread_stack_cache_max = 0;
+        CHECK_EQ(0u, bthread::internal::enforce_cache_max_for_test());
+        flush_stacks();
+        trim_all();
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(StackTrimDeathTest, unmapped_stack_guard_is_protected_after_remap) {

@@ -357,7 +357,16 @@ public:
         }
         if (nchunk != 0) {
             BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+            // `batch` comes from the ordered prefix of `_free_chunks`, but
+            // callbacks run without the lock, so concurrent callers may finish
+            // out of order. Merge to keep `_cold_chunks` ordered by push_us.
             _cold_chunks.insert(_cold_chunks.end(), batch.begin(), batch.end());
+            std::inplace_merge(
+                _cold_chunks.begin(), _cold_chunks.end() - batch.size(),
+                _cold_chunks.end(),
+                [](GlobalFreeChunk* a, GlobalFreeChunk* b) {
+                    return a->push_us < b->push_us;
+                });
             publish_nchunks_locked();
         }
         return nitem;

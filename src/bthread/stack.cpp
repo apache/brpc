@@ -47,8 +47,10 @@ DEFINE_int32(bthread_stack_trim_batch_size, 64,
              "exceed it by up to 63 stacks (must be positive)");
 BUTIL_VALIDATE_GFLAG(bthread_stack_trim_batch_size, butil::PositiveInteger);
 DEFINE_int32(bthread_stack_cache_max, 0,
-             "Maximum number of mapped bthread stacks kept after idle; excess "
-             "idle stacks are unmapped by the background trimmer, 0 disables");
+             "Maximum number of mapped bthread stacks including active, "
+             "thread-cached and pooled ones; excess idle stacks in the global "
+             "pool are unmapped by the background trimmer, 0 disables "
+             "(Linux only, unsupported under ASan)");
 BUTIL_VALIDATE_GFLAG(bthread_stack_cache_max, butil::NonNegativeInteger);
 DEFINE_int32(bthread_stack_unmap_idle_s, 0,
              "Release virtual mapping of stacks idle in the global pool for "
