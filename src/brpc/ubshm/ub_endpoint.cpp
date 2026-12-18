@@ -889,6 +889,7 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm, const cha
     SocketUniquePtr poller_socket;
     if (Socket::Address(poller_sid, &poller_socket) != 0) {
         LOG(WARNING) << "Fail to address the socket for UBRing poller";
+        ReleasePollerSocket(poller_sid);
         return -1;
     }
     poller_socket->set_user(new PollerUser(_socket_id));
@@ -941,6 +942,7 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
     SocketUniquePtr poller_socket;
     if (Socket::Address(poller_sid, &poller_socket) != 0) {
         LOG(WARNING) << "Fail to address the socket for UBRing poller";
+        ReleasePollerSocket(poller_sid);
         return -1;
     }
     poller_socket->set_user(new PollerUser(_socket_id));
@@ -970,10 +972,9 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
 }
 
 void UBShmEndpoint::ReleasePollerSocket(SocketId poller_sid) {
-    SocketUniquePtr s;
-    if (Socket::Address(poller_sid, &s) == 0) {
-        s->SetFailed();
-    }
+    // SetFailed() addresses the socket first: when that fails the socket is
+    // already failed or recycled and only has to be dereferenced.
+    Socket::SetFailed(poller_sid);
 }
 
 void UBShmEndpoint::DeallocateResources() {
@@ -1130,6 +1131,8 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         auto running = args->running;
         // Socket id -> events to poll for.
         std::unordered_map<SocketId, uint32_t> poller_sids;
+        // Sids to forget after an iteration, see the loop below.
+        std::vector<SocketId> released_sids;
         PollerSidOp op;
 
         if (poller->init_fn) {
@@ -1146,10 +1149,10 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
                     poller_sids[op.sid] = op.events;
                 }
             }
-            // Sids to forget after the iteration: an endpoint can be released
-            // while a poller is resolving it, so its id must not stay
-            // registered and be resolved again on every poll.
-            std::vector<SocketId> released_sids;
+            // An endpoint can be released while a poller is resolving it, so
+            // its id must not stay registered and be resolved again on every
+            // poll.
+            released_sids.clear();
             for (const auto& entry : poller_sids) {
                 const SocketId sid = entry.first;
                 const uint32_t events = entry.second;
