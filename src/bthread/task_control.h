@@ -55,8 +55,18 @@ public:
     TaskControl();
     ~TaskControl();
 
-    // Must be called before using. All initial workers are normal workers.
-    int init(int normal_concurrency);
+    // Check before allocating per-tag storage in the constructor.
+    static bool validate_startup_config(int initial_concurrency);
+
+    // All initial workers are normal workers. Only configuration errors
+    // detected before resource initialization may be retried.
+    int init(int initial_concurrency);
+
+    size_t tag_count() const { return _tagged_ngroup.size(); }
+
+    bool valid_tag(bthread_tag_t tag) const {
+        return tag >= BTHREAD_TAG_DEFAULT && static_cast<size_t>(tag) < tag_count();
+    }
     
     // Create a TaskGroup in this control.
     TaskGroup* create_group(bthread_tag_t tag);
@@ -125,7 +135,7 @@ public:
     }
 
     // Choose one TaskGroup (randomly right now).
-    // If this method is called after init(), it never returns nullptr.
+    // After successful init(), a valid tag always has a group.
     TaskGroup* choose_one_group(bthread_tag_t tag);
 
     // Parse FLAGS_cpu_set into _tag_cpus.  Two formats are accepted:
@@ -173,13 +183,15 @@ private:
     WorkStealingQueue<bthread_t>& ed_priority_queue(
             bthread_tag_t tag, int index) {
         return _ed_priority_queues[
-            tag * _ed_priority_queue_num_of_each_tag + index];
+            static_cast<size_t>(tag) * _ed_priority_queue_num_of_each_tag + index];
     }
 
     int init_ed_priority_queues();
 
     static void delete_task_group(void* arg);
 
+    // BTHREAD_TAG_INVALID distributes initial workers round-robin.
+    int start_workers(int num, bthread_tag_t tag, bool reserved);
     static void* worker_thread(void* task_control);
 
     template <typename F>
@@ -194,8 +206,10 @@ private:
     std::vector<TaggedGroups> _tagged_groups;
     butil::Mutex _modify_group_mutex;
 
-    butil::atomic<bool> _init;  // if not init, bvar will case coredump
+    bool _init_started{false};
+    butil::atomic<bool> _init;  // Allow bvar sampling after startup completes.
     bool _stop;
+    size_t _runqueue_capacity;
     // Independent normal and reserved counts, globally and per tag.
     // After `init()`, only grow under `g_task_control_mutex`. Derive the total
     // from these two counts instead of maintaining a third set of counters.

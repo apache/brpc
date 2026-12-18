@@ -249,34 +249,20 @@ int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
 #endif // BUTIL_USE_ASAN
 
 int TaskGroup::init(size_t runqueue_capacity) {
-    if (_rq.init(runqueue_capacity) != 0) {
-        LOG(FATAL) << "Fail to init _rq";
-        return -1;
-    }
-    if (_remote_rq.init(runqueue_capacity / 2) != 0) {
-        LOG(FATAL) << "Fail to init _remote_rq";
-        return -1;
-    }
+    RELEASE_ASSERT(_rq.init(runqueue_capacity) == 0);
+    RELEASE_ASSERT(_remote_rq.init(runqueue_capacity / 2) == 0);
 
 #ifdef BUTIL_USE_ASAN
     void* stack_addr = nullptr;
     size_t stack_size = 0;
-    if (0 != PthreadAttrGetStack(stack_addr, stack_size)) {
-        return -1;
-    }
+    RELEASE_ASSERT(0 == PthreadAttrGetStack(stack_addr, stack_size));
 #endif // BUTIL_USE_ASAN
 
     ContextualStack* stk = get_stack(STACK_TYPE_MAIN, nullptr);
-    if (nullptr == stk) {
-        LOG(FATAL) << "Fail to get main stack container";
-        return -1;
-    }
+    RELEASE_ASSERT(nullptr != stk);
     butil::ResourceId<TaskMeta> slot;
     TaskMeta* m = butil::get_resource<TaskMeta>(&slot);
-    if (nullptr == m) {
-        LOG(FATAL) << "Fail to get TaskMeta";
-        return -1;
-    }
+    RELEASE_ASSERT(nullptr != m);
     m->sleep_failed = false;
     m->stop = false;
     m->interrupted = false;
