@@ -23,6 +23,7 @@
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/logging.h"
+#include "butil/memory/scope_guard.h"
 #include "brpc/socket.h"
 #include "brpc/ubshm/ub_endpoint.h"
 #include "brpc/ubshm/ub_helper.h"
@@ -37,9 +38,18 @@ bool g_skip_ub_init = false;
 butil::atomic<bool> g_ub_available(false);
 
 void GlobalRelease() {
+    static pthread_mutex_t release_mutex = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&release_mutex) != 0) {
+        return;
+    }
+    BRPC_SCOPE_EXIT { pthread_mutex_unlock(&release_mutex); };
+    if (!UBRingManager::UbrMgrFini(/*wait_for_transactions=*/false)) {
+        LOG(WARNING) << "Close UBSHM connections and drain deferred cleanup "
+                        "before releasing UBSHM";
+        return;
+    }
     g_ub_available.store(false, butil::memory_order_release);
     UBShmEndpoint::GlobalRelease();
-    UBRingManager::UbrMgrFini();
     ShmMgrFini();
 }
 
@@ -70,8 +80,7 @@ static void GlobalUBInitializeOrDieImpl() {
     }
 
     if (UBShmEndpoint::GlobalInitialize() < 0) {
-        LOG(ERROR) << "ubring_recv_block_type incorrect "
-                   << "(valid value: default/large/huge)";
+        LOG(ERROR) << "Fail to initialize UBSHM poller groups";
         ExitWithError();
     }
 

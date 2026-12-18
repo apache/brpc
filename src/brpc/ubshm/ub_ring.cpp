@@ -22,9 +22,12 @@
 #include <limits>
 #include "bthread/bthread.h"
 #include "butil/logging.h"
+#include "butil/scoped_lock.h"
+#include "brpc/socket.h"
 #include "brpc/ubshm/ub_ring.h"
 #include "brpc/ubshm/ub_ring_manager.h"
 #include "brpc/ubshm/shm/shm_ipc.h"
+#include "brpc/ubshm/shm/shm_mgr.h"
 #include "brpc/ubshm/ubr_msg_v2.h"
 
 namespace brpc {
@@ -41,10 +44,60 @@ DEFINE_int32(ub_hb_retry_cnt, 10,
 DEFINE_int32(ub_event_queue_timer_interval_us, 100,
              "UBRing disconnection check interval in microseconds.");
 
-UBRing::UBRing()
-{}
+namespace {
+// The upper bit hands cleanup to the last active I/O.
+constexpr int IO_CLEANUP_PENDING = 1 << 30;
+}  // namespace
+
+void UBRing::ScopedIo::Release(UbrTrx* trx) {
+    if (ATOMIC_SUB(trx->active_io, 1) == IO_CLEANUP_PENDING + 1) {
+        const int saved_errno = errno;
+        UBRingManager::ScheduleCleanup(trx, 0);
+        errno = saved_errno;
+    }
+}
+
+UBRing::ScopedIo::ScopedIo(UbrTrx* trx) {
+    if (trx == nullptr || ATOMIC_LOAD(trx->close_state) != UBR_CLOSE_FIRST) {
+        return;
+    }
+    int count = ATOMIC_LOAD(trx->active_io);
+    while (count < IO_CLEANUP_PENDING) {
+        if (trx->active_io.compare_exchange_weak(count, count + 1)) {
+            if (ATOMIC_LOAD(trx->close_state) == UBR_CLOSE_FIRST) {
+                _trx = trx;
+            } else {
+                Release(trx);
+            }
+            return;
+        }
+    }
+}
+
+UBRing::ScopedIo::~ScopedIo() {
+    if (_trx != nullptr) {
+        Release(_trx);
+    }
+}
+
+UBRing::UBRing(SocketId owner_sid, uint64_t owner_fd_version)
+    : _owner_sid(owner_sid), _owner_fd_version(owner_fd_version) {}
 UBRing::~UBRing()
 {}
+
+RETURN_CODE UBRing::RegisterShmName(SHM* target, const char* name) {
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
+    }
+    memcpy(target->name, name, sizeof(target->name));
+    return UBRING_OK;
+}
+
+void UBRing::RecordShm(SHM* target, const SHM& source) {
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    *target = source;
+}
 
 RETURN_CODE UBRing::UbrTrxMapShm(SHM *local_shm, SHM *remote_shm)
 {
@@ -61,69 +114,118 @@ RETURN_CODE UBRing::UbrTrxMapShm(SHM *local_shm, SHM *remote_shm)
     return UBRING_OK;
 }
 
-RETURN_CODE UBRing::UbrTrxClose() {
-    RETURN_CODE close_check_rc = UbrTrxCloseCheck(_trx);
-    if (UNLIKELY(close_check_rc != UBRING_OK)) {
-        if (close_check_rc == UBRING_REENTRY) {
-            LOG(INFO) << "Trx close skipped, already closing, local name=" << _trx->local_shm.name;
-            return UBRING_OK;
-        }
-        return UBRING_ERR;
+bool UBRing::CommitHandshake() {
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    if (ATOMIC_LOAD(_trx->close_state) != UBR_CLOSE_FIRST ||
+        ATOMIC_LOAD(_trx->device_fault)) {
+        return false;
     }
-    if (_trx->ubr_rx.remote_tx_event_q.addr != nullptr) {
-        ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CLOSING;
+    _trx->owner_sid = _owner_sid;
+    _trx->owner_fd_version = _owner_fd_version;
+    return true;
+}
+
+RETURN_CODE UBRing::UbrTrxAbort() {
+    if (_trx == nullptr) {
+        return UBRING_OK;
+    }
+    if (ATOMIC_LOAD(_trx->close_state) != UBR_CLOSE_FIRST) {
+        return ReleaseTrx();
+    }
+    if (_trx->ubr_tx.local_tx_event_q.addr != nullptr) {
+        const RETURN_CODE close_rc = UbrTrxCloseCheck(_trx);
+        if (close_rc != UBRING_OK) {
+            return close_rc;
+        }
+    }
+    int expected = UBR_CLOSE_FIRST;
+    if (!ATOMIC_COMPARE_EXCHANGE_STRONG(
+            _trx->close_state, expected, UBR_CLOSE_SECOND)) {
+        return ReleaseTrx();
+    }
+    // Drain timer callbacks before unmapping the queues they access.
+    DeleteTimerSafe(_trx->close_timer);
+    DeleteTimerSafe(_trx->heartbeat_timer);
+    DeleteTimerSafe(_trx->cleanup_timer);
+    UbrTrx* trx = _trx;
+    _trx = nullptr;
+    if (GetShmType() == SHM_TYPE_UBS) {
+        // Keep the transaction slot alive while the SDK releases its mappings.
+        UBRingManager::ScheduleCleanup(trx, 0);
+    } else {
+        UbrAsynClearCallback(trx);
+    }
+    return UBRING_OK;
+}
+
+RETURN_CODE UBRing::UbrTrxClose() {
+    if (_trx == nullptr) {
+        return UBRING_OK;
+    }
+    // Cleanup claims the transaction under this lock before it can unmap it.
+    std::unique_lock<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    UbrTrx* trx = _trx;
+    if (ATOMIC_LOAD(trx->close_state) != UBR_CLOSE_FIRST) {
+        lock.unlock();
+        return ReleaseTrx();
+    }
+    if (ATOMIC_LOAD(trx->initializing) || trx->remote_shm.addr == nullptr) {
+        lock.unlock();
+        return UbrTrxAbort();
+    }
+    const RETURN_CODE close_check_rc = UbrTrxCloseCheck(trx);
+    if (close_check_rc != UBRING_OK) {
+        return close_check_rc == UBRING_REENTRY ? UBRING_OK : close_check_rc;
+    }
+
+    auto* remote_tx = reinterpret_cast<UbrEventQMsg*>(
+        trx->ubr_rx.remote_tx_event_q.addr);
+    if (remote_tx != nullptr) {
+        remote_tx->StoreFlag(UBR_STATE_CLOSING);
+    }
+    auto* local_tx = reinterpret_cast<UbrEventQMsg*>(
+        trx->ubr_tx.local_tx_event_q.addr);
+    if (local_tx->LoadFlag() == UBR_STATE_CONNECTED) {
+        local_tx->StoreFlag(UBR_STATE_CLOSED);
+        trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
+    }
+    auto* remote_rx = reinterpret_cast<UbrEventQMsg*>(
+        trx->ubr_tx.remote_rx_event_q.addr);
+    if (remote_rx != nullptr) {
+        remote_rx->StoreFlag(UBR_STATE_CLOSED);
     }
 
     const uint32_t disconnect_timeout_s = FLAGS_ub_disconnect_timeout_s;
-    uint64_t start_time = GetCurNanoSeconds();
-
-    if (_trx->ubr_tx.local_tx_event_q.addr != nullptr && ((UbrEventQMsg *)_trx->ubr_tx.local_tx_event_q.addr)->flag == UBR_STATE_CONNECTED) {
-        ((UbrEventQMsg *)_trx->ubr_tx.local_tx_event_q.addr)->flag = UBR_STATE_CLOSED;
-        _trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-    }
-
-    if (_trx->ubr_tx.remote_rx_event_q.addr != nullptr) {
-        ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CLOSED;
-    }
-    while (_trx->ubr_rx.local_rx_event_q.addr != nullptr && ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag != UBR_STATE_CLOSED) {
-        UbrSetSleepTask(UBR_TASK_CLOSE);
+    const uint64_t start_time = GetCurNanoSeconds();
+    auto* local_rx = reinterpret_cast<UbrEventQMsg*>(
+        trx->ubr_rx.local_rx_event_q.addr);
+    bool timed_out = false;
+    while (ATOMIC_LOAD(trx->close_state) == UBR_CLOSE_FIRST &&
+           local_rx != nullptr && local_rx->LoadFlag() != UBR_STATE_CLOSED) {
         if (HasTimedOut(start_time, disconnect_timeout_s) != UBRING_OK) {
-            LOG(WARNING) << "Local shm " << _trx->local_shm.name
-            << " wait for the peer to close timed out, force cleanup.";
-            _trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
-            // Force synchronous cleanup instead of relying on async timer
-            DeleteTimerSafe((uint32_t)_trx->timer_fd);
-            DeleteTimerSafe((uint32_t)_trx->hb_timer_fd);
-            if (_trx->ubr_tx.remote_rx_event_q.addr != nullptr) {
-                ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CLOSED;
-            }
-            if (UNLIKELY(UbrTrxFreeShm(_trx) != UBRING_OK)) {
-                LOG(WARNING) << "Force close, local shm " << _trx->local_shm.name << " free failed.";
-            }
-            if (UNLIKELY(UBRingManager::ReleaseUbrTrxFromMgr(_trx) != UBRING_OK)) {
-                LOG(WARNING) << "Force close, release trx " << _trx->local_shm.name << " failed.";
-            }
-            return UBRING_ERR_TIMEOUT;
+            timed_out = true;
+            break;
         }
-        bthread_usleep(1000);  // 1ms, yield to other bthreads
+        lock.unlock();
+        UbrSetSleepTask(UBR_TASK_CLOSE);
+        bthread_usleep(1000);
+        lock.lock();
     }
-    _trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
-    RETURN_CODE rc;
-    if (UNLIKELY((rc = ClearTrxResource(_trx, start_time, UBR_SEND_CLOSE)) != UBRING_OK)) {
-        if (rc == UBRING_REENTRY) {
-            LOG(INFO) << "Trx close, peer is closing, trx local name=" << _trx->local_shm.name;
-            return UBRING_OK;
-        }
-        LOG(ERROR) << "Trx close, clear trx resource failed, trx local name=" << _trx->local_shm.name;
-        return UBRING_ERR;
+    lock.unlock();
+    LOG_IF(WARNING, timed_out) << "Local shm " << trx->local_shm.name
+        << " wait for the peer to close timed out, schedule cleanup.";
+    const RETURN_CODE rc = ClearTrxResource(trx, UBR_SEND_CLOSE);
+    ReleaseTrx();
+    if (timed_out) {
+        return UBRING_ERR_TIMEOUT;
     }
-    // Unlink local shm name immediately so process exit does not leave visible leftovers.
-    RETURN_CODE unlink_rc = ShmFree(&_trx->local_shm);
-    if (unlink_rc != UBRING_OK && unlink_rc != SHM_ERR_NOT_FOUND && unlink_rc != SHM_ERR_RESOURCE_ATTACHED) {
-        LOG(WARNING) << "Trx close, unlink local shm failed, trx local name=" << _trx->local_shm.name
-                     << ", rc=" << unlink_rc;
-    }
-    return UBRING_OK;
+    return rc == UBRING_REENTRY ? UBRING_OK : rc;
+}
+
+RETURN_CODE UBRing::ReleaseTrx() {
+    UbrTrx* trx = _trx;
+    _trx = nullptr;
+    return UBRingManager::ReleaseUbrTrxFromMgr(trx);
 }
 
 RETURN_CODE UBRing::UbrAddCloseTimer() {
@@ -138,12 +240,11 @@ RETURN_CODE UBRing::UbrAddCloseTimer() {
             .it_interval = {.tv_sec = 0, .tv_nsec = event_q_timer_interval_ns},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    int timer_fd = TimerStart(&time_spec, UbrTrxCloseCallback, (void*)_trx);
-    if (UNLIKELY(timer_fd == -1)) {
+    if (!TimerStart(&time_spec, UbrTrxCloseCallback, _trx, &_trx->close_timer,
+                    OnTimerError)) {
         LOG(ERROR) << "Start ubr close timer failed, trx local name=" << _trx->local_shm.name;
         return UBRING_ERR;
     }
-    _trx->timer_fd = timer_fd;
     return UBRING_OK;
 }
 
@@ -154,7 +255,8 @@ RETURN_CODE UBRing::UbrAddTimer() {
     }
 
     if (UNLIKELY(UbrAddHBTimer() != UBRING_OK)) {
-        DeleteTimerSafe((uint32_t)_trx->timer_fd);
+        DeleteTimerSafe(_trx->close_timer);
+        _trx->close_timer = {};
         LOG(ERROR) << "Ubr " << _trx->local_shm.name << " add heartbeat timer failed.";
         return UBRING_ERR;
     }
@@ -169,35 +271,16 @@ void* UBRing::UbrTrxCloseCallback(void* args) {
 
     auto* local_rx_event_q = (UbrEventQMsg *)trx->ubr_rx.local_rx_event_q.addr;
     auto* local_tx_event_q = (UbrEventQMsg *)trx->ubr_tx.local_tx_event_q.addr;
-    if (local_rx_event_q->flag != UBR_STATE_CLOSED || local_tx_event_q->flag == UBR_STATE_CLOSED) {
+    if (local_rx_event_q->LoadFlag() != UBR_STATE_CLOSED ||
+        local_tx_event_q->LoadFlag() == UBR_STATE_CLOSED) {
         return nullptr;
     }
-    trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
-    int fd = (int)trx->local_shm.fd;
-    do {
-        if (ATOMIC_LOAD(trx->close_cnt) == 0) {
-            break;
-        }
-        ATOMIC_SUB(trx->close_cnt, 1);
-
-        uint64_t start_time = GetCurNanoSeconds();
-
-        if (local_tx_event_q->flag == UBR_STATE_CONNECTED || ATOMIC_LOAD(trx->close_cnt) == 1) {
-            local_tx_event_q->flag = UBR_STATE_CLOSED;
-            trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-        }
-        UbrEventQMsg* remote_rx_event_q = (UbrEventQMsg *)trx->ubr_tx.remote_rx_event_q.addr;
-        if (remote_rx_event_q == nullptr) {
-            LOG(ERROR) << "Trx close callback failed, " << trx->local_shm.name << " remote_rx_event_q is NULL.";
-            break;
-        }
-        remote_rx_event_q->flag = UBR_STATE_CLOSED;
-        RETURN_CODE clear_rc = ClearTrxResource(trx, start_time, UBR_CALL_BACK_CLOSE, 1);
-        if (UNLIKELY(clear_rc != UBRING_OK && clear_rc != UBRING_REENTRY)) {
-            LOG(ERROR) << "Trx close callback failed, " << trx->local_shm.name << " clear trx resource failed.";
-            break;
-        }
-    } while (0);
+    UbrEventQMsg* remote_rx_event_q =
+        (UbrEventQMsg*)trx->ubr_tx.remote_rx_event_q.addr;
+    if (remote_rx_event_q != nullptr) {
+        remote_rx_event_q->StoreFlag(UBR_STATE_CLOSED);
+    }
+    ClearTrxResource(trx, UBR_CALL_BACK_CLOSE);
     return nullptr;
 }
 
@@ -211,50 +294,21 @@ RETURN_CODE UBRing::UbrAddHBTimer() {
             .it_interval = {.tv_sec = FLAGS_ub_hb_timer_interval_s, .tv_nsec = 0},
             .it_value = {.tv_sec = 0, .tv_nsec = 1}
     };
-    int timer_fd = TimerStart(&time_spec, UbrTrxHBCallback, (void*)_trx);
-    if (UNLIKELY(timer_fd == -1)) {
+    if (!TimerStart(&time_spec, UbrTrxHBCallback, _trx, &_trx->heartbeat_timer,
+                    OnTimerError)) {
         LOG(ERROR) << "Start ubr heartbeat timer failed.";
         return UBRING_ERR;
     }
-    _trx->hb_timer_fd = timer_fd;
     return UBRING_OK;
 }
 
-RETURN_CODE UBRing::UbrPassiveClearTrx(UbrTrx *trx, int fd, PASSIVE_DISC_TYPE type) {
-    RETURN_CODE passive_close_check_rc = UbrTrxCloseCheck(trx);
-    if (UNLIKELY(passive_close_check_rc != UBRING_OK)) {
-        if (passive_close_check_rc == UBRING_REENTRY) {
-            LOG(INFO) << "Passive close skipped, active close in progress, name=" << trx->local_shm.name;
-            uint64_t start_time = GetCurNanoSeconds();
-            return ClearTrxResource(trx, start_time, UBR_CALL_BACK_CLOSE);
-        }
-        return UBRING_ERR;
-    }
-    trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-    trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
-    DeleteTimerSafe((uint32_t)trx->timer_fd);
-    const char *type_name = nullptr;
-    if (type == UBR_HEARTBEAT) {
-        DeleteTimer((uint32_t)trx->hb_timer_fd);
-        type_name = "Trx heartbeat";
-    } else if (type == UBR_UB_EVENT) {
-        DeleteTimerSafe((uint32_t)trx->hb_timer_fd);
-        type_name = "Ub event callback";
-    }
-    constexpr int64_t kMicrosecondsPerSecond = 1000000LL;
-    bthread_usleep(FLAGS_ub_flying_io_timeout_s * kMicrosecondsPerSecond);
+void UBRing::OnTimerError(void* arg) {
+    UbrPassiveClearTrx(static_cast<UbrTrx*>(arg));
+}
 
-    int rc = ShmLocalFree(&trx->remote_shm);
-    if (rc != UBRING_OK) {
-        LOG(ERROR) << type_name << ", delete remote shm failed. ret=" << rc;
-    }
-    rc = ShmLocalFree(&trx->local_shm);
-    if (rc != UBRING_OK) {
-        LOG(ERROR) << type_name << ", delete local shm failed. ret=" << rc;
-    }
-
-    UBRingManager::ReleaseUbrTrxFromMgr(trx);
-    return UBRING_OK;
+RETURN_CODE UBRing::UbrPassiveClearTrx(UbrTrx* trx) {
+    const RETURN_CODE rc = ClearTrxResource(trx, UBR_PASSIVE_CLOSE);
+    return rc == UBRING_REENTRY ? UBRING_OK : rc;
 }
 
 void* UBRing::UbrTrxHBCallback(void* args) {
@@ -270,7 +324,10 @@ void* UBRing::UbrTrxHBCallback(void* args) {
         return nullptr;
     }
 
-    if (trx->ubr_tx.trx_state != UBR_STATE_CONNECTED || trx->ubr_rx.trx_state != UBR_STATE_CONNECTED) {
+    if (trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+            UBR_STATE_CONNECTED ||
+        trx->ubr_rx.trx_state.load(butil::memory_order_relaxed) !=
+            UBR_STATE_CONNECTED) {
         LOG_EVERY_SECOND(INFO) << "Heartbeat cannot be started, wait connected state.";
         return nullptr;
     }
@@ -289,7 +346,7 @@ void* UBRing::UbrTrxHBCallback(void* args) {
 
     int fd = (int)trx->local_shm.fd;
     LOG(INFO) << "Hlc heartbeat, start to clear trx resource. hb_timer_fd=" << fd << ", shm_name=" << trx->local_shm.name;
-    UbrPassiveClearTrx(trx, fd, UBR_HEARTBEAT);
+    UbrPassiveClearTrx(trx);
     LOG(INFO) << "Hlc heartbeat clear trx resource finish.";
     return nullptr;
 }
@@ -300,21 +357,24 @@ RETURN_CODE UBRing::UbrAddAsynClearTimer(UbrTrx *trx) {
         return UBRING_ERR;
     }
 
-    if (trx->clear_timer_fd > 0) {
+    if (trx->cleanup_timer) {
         return UBRING_OK;
     }
 
-    itimerspec time_spec = {
-            .it_interval = {.tv_sec = 0, .tv_nsec = 0},
-            .it_value = {.tv_sec = FLAGS_ub_flying_io_timeout_s, .tv_nsec = 0}
+    const int delay_s = FLAGS_ub_flying_io_timeout_s;
+    const itimerspec time_spec = {
+        {0, 0}, {delay_s, delay_s == 0 ? MSEC_TO_NSEC : 0}
     };
-
-    int timer_fd = TimerStart(&time_spec, UbrAsynClearCallback, (void*)trx);
-    if (UNLIKELY(timer_fd == -1)) {
-        LOG(ERROR) << "Start ubr close timer failed, trx name=%s.", trx->local_shm.name;
-        return UBRING_ERR;
+    auto enqueue_cleanup = [](void* args) -> void* {
+        UBRingManager::ScheduleCleanup(static_cast<UbrTrx*>(args), 0);
+        return nullptr;
+    };
+    if (TimerStart(&time_spec, enqueue_cleanup, trx, &trx->cleanup_timer)) {
+        return UBRING_OK;
     }
-    trx->clear_timer_fd = timer_fd;
+
+    UBRingManager::ScheduleCleanup(
+        trx, delay_s == 0 ? 1000 : static_cast<int64_t>(delay_s) * 1000000);
     return UBRING_OK;
 }
 
@@ -326,20 +386,42 @@ void *UBRing::UbrAsynClearCallback(void *args)
         return nullptr;
     }
 
-    if (UNLIKELY(UbrTrxFreeShm(trx) != UBRING_OK)) {
-        LOG(ERROR) << "Trx close, wait for local shm " << trx->local_shm.name << " free fail.";
+    // The last in-flight operation requeues cleanup using the same reference.
+    const int count = trx->active_io.fetch_or(IO_CLEANUP_PENDING);
+    if ((count & ~IO_CLEANUP_PENDING) == 0) {
+        FinishTrxCleanup(trx);
+    }
+    return nullptr;
+}
+
+void UBRing::FinishTrxCleanup(UbrTrx* trx) {
+    if (UbrTrxFreeShm(trx) != UBRING_OK) {
+        LOG_EVERY_SECOND(ERROR) << "Trx close, retry cleanup for "
+                               << trx->local_shm.name;
+        trx->cleanup_timer = {};
+        UbrAddAsynClearTimer(trx);
+        return;
     }
 
     if (UNLIKELY(UBRingManager::ReleaseUbrTrxFromMgr(trx) != UBRING_OK)) {
         LOG(ERROR) << "Trx close, release shm " << trx->local_shm.name << " trx failed.";
     }
-    return nullptr;
+}
+
+static uint32_t AvailableSlots(uint32_t capacity, uint32_t write_pos,
+                               uint32_t tail) {
+    return write_pos > tail ? capacity - (write_pos - tail) : tail - write_pos;
 }
 
 int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
 {
     if (_trx == nullptr || _trx->data_format != UBR_DATA_FORMAT_LEGACY_64) {
         errno = EPROTONOSUPPORT;
+        return UBRING_ERR;
+    }
+    ScopedIo io(_trx);
+    if (!io) {
+        errno = ENOTCONN;
         return UBRING_ERR;
     }
     if (UNLIKELY(CheckTrxSendPreCheck(_trx) != UBRING_OK)) {
@@ -349,9 +431,9 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
     auto *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     auto *data_msg = (UbrMsgFormat *)_trx->ubr_tx.remote_data_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
+    const uint32_t tail = data_status_msg->LoadTail();
+    const uint32_t remain_chunk_num = AvailableSlots(cap, write_pos, tail);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt(buf_len);
     if (need_msg_chunk_num >= cap) {
         LOG(ERROR) << "Ubr send failed, payload length=" << buf_len
@@ -374,11 +456,12 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
         msg->header[UBR_MSG_LEN_INDEX] = is_last_pkt ? (uint8_t)remain_buf_len : UBR_MSG_PAYLOAD_LEN;
         msg->header[UBR_MSG_CUR_INDEX] = 0;
         memcpy(msg->payload.inner, (const uint8_t *)buf + total_send_len, msg->header[UBR_MSG_LEN_INDEX]);
-        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
-        _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % cap;
+        Copy64Byte((int8_t *)&data_msg[write_pos], (int8_t *)msg);
+        write_pos = (write_pos + 1) % cap;
         total_send_len += msg->header[UBR_MSG_LEN_INDEX];
         remain_buf_len -= msg->header[UBR_MSG_LEN_INDEX];
     }
+    _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
     return (int)total_send_len;
 }
 
@@ -387,6 +470,10 @@ int UBRing::UbrTrxRecv(void *buf, uint32_t buf_len)
     if (_trx == nullptr || _trx->data_format != UBR_DATA_FORMAT_LEGACY_64) {
         errno = EPROTONOSUPPORT;
         return UBRING_ERR;
+    }
+    ScopedIo io(_trx);
+    if (!io) {
+        return 0;
     }
     RETURN_CODE rc = UBRING_OK;
     if (UNLIKELY((rc = CheckTrxRecvParam(_trx, buf, buf_len)) != UBRING_OK)) {
@@ -398,7 +485,7 @@ int UBRing::UbrTrxRecv(void *buf, uint32_t buf_len)
     if (flag == UBR_MSG_CHUNK_NONE) {
         return UBRING_RETRY;
     }
-    return UbrTrxRecvBlockMode(static_cast<uint8_t *>(buf), buf_len);
+    return RecvLegacy(static_cast<uint8_t*>(buf), buf_len);
 }
 
 int UBRing::UbrTrxRecvBlockMode(uint8_t *dest, uint32_t buf_len)
@@ -407,11 +494,19 @@ int UBRing::UbrTrxRecvBlockMode(uint8_t *dest, uint32_t buf_len)
         errno = EPROTONOSUPPORT;
         return UBRING_ERR;
     }
+    ScopedIo io(_trx);
+    if (!io) {
+        return 0;
+    }
     RETURN_CODE rc = UBRING_OK;
     if (UNLIKELY((rc = CheckTrxRecvParam(_trx, dest, buf_len)) != UBRING_OK)) {
         return (rc == UBR_NOT_CONNECTED) ? 0 : rc;
     }
 
+    return RecvLegacy(dest, buf_len);
+}
+
+int UBRing::RecvLegacy(uint8_t* dest, uint32_t buf_len) {
     int32_t total_copied = 0;
     int32_t remaining_len = (int32_t)buf_len;
     bool not_eof_encountered = true;
@@ -483,9 +578,10 @@ ssize_t UBRing::UbrIpcV2Writev(const struct iovec* iov, int iovcnt)
 
     UbrDataStatusQMsg* status = reinterpret_cast<UbrDataStatusQMsg*>(
         _trx->ubr_tx.local_data_status_q.addr);
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
     IpcV2TxView tx(
         reinterpret_cast<IpcV2Slot*>(_trx->ubr_tx.remote_data_q.addr),
-        &status->tail, _trx->ubr_tx.capacity, &_trx->ubr_tx.write_pos);
+        &status->tail, _trx->ubr_tx.capacity, &write_pos);
     size_t written = 0;
     const IpcV2RingResult result = tx.TryWritev(iov, iovcnt, written);
     if (result == IPC_V2_RING_RETRY) {
@@ -500,6 +596,7 @@ ssize_t UBRing::UbrIpcV2Writev(const struct iovec* iov, int iovcnt)
         return -1;
     }
     if (written != 0) {
+        _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
         ++_trx->ubr_tx.out_io_id;
         reinterpret_cast<UbrEventQMsg*>(
             _trx->ubr_tx.remote_rx_event_q.addr)->io_id =
@@ -549,6 +646,11 @@ ssize_t UBRing::UbrIpcV2Readv(const struct iovec* iov, int iovcnt)
 
 ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
 {
+    ScopedIo io(_trx);
+    if (!io) {
+        errno = ENOTCONN;
+        return UBRING_ERR;
+    }
     if (UNLIKELY(CheckTrxSendPreCheck(_trx) != UBRING_OK)) {
         return UBRING_ERR;
     }
@@ -579,6 +681,7 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
     size_t fulled = 0;
     uint8_t is_last_pkt = 0;
     uint8_t cur_pkt_len = 0;
+    uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
     _trx->ubr_tx.out_io_id++;
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->io_id = _trx->ubr_tx.out_io_id;
     while (buf_len > 0) {
@@ -602,16 +705,21 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
             }
         }
 
-        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
-        _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % _trx->ubr_tx.capacity;
+        Copy64Byte((int8_t *)&data_msg[write_pos], (int8_t *)msg);
+        write_pos = (write_pos + 1) % _trx->ubr_tx.capacity;
         total_send_len += (ssize_t)cur_pkt_len;
         buf_len -= (int)cur_pkt_len;
     }
+    _trx->ubr_tx.write_pos.store(write_pos, butil::memory_order_release);
     return total_send_len;
 }
 
 ssize_t UBRing::UbrTrxReadv(const struct iovec *iov, int iovcnt)
 {
+    ScopedIo io(_trx);
+    if (!io) {
+        return _trx == nullptr ? UBRING_ERR : 0;
+    }
     RETURN_CODE rc = UBRING_OK;
     if (UNLIKELY((rc = CheckTrxRecvParam(_trx, iov, (uint32_t)iovcnt)) != UBRING_OK)) {
         return (rc == UBR_NOT_CONNECTED) ? 0 : rc;
@@ -630,7 +738,7 @@ ssize_t UBRing::UbrTrxReadv(const struct iovec *iov, int iovcnt)
         errno = EAGAIN;
         return -1;
     }
-    ssize_t nr = UbrTrxReadvBlockMode(iov, iovcnt);
+    ssize_t nr = ReadvLegacy(iov, iovcnt);
     if (UNLIKELY(nr == -1)) {
         LOG(ERROR) << "Non-blocking readv msg in failed, connection has been closed.";
         errno = EPIPE;
@@ -645,11 +753,19 @@ ssize_t UBRing::UbrTrxReadvBlockMode(const struct iovec *iov, int iovcnt)
         errno = EPROTONOSUPPORT;
         return UBRING_ERR;
     }
+    ScopedIo io(_trx);
+    if (!io) {
+        return 0;
+    }
     RETURN_CODE rc = UBRING_OK;
     if (UNLIKELY((rc = CheckTrxRecvParam(_trx, iov, (uint32_t)iovcnt)) != UBRING_OK)) {
         return (rc == UBR_NOT_CONNECTED) ? 0 : rc;
     }
 
+    return ReadvLegacy(iov, iovcnt);
+}
+
+ssize_t UBRing::ReadvLegacy(const iovec* iov, int iovcnt) {
     size_t remain_buf_len = 0;
     for (int i = 0; i < iovcnt; i++) {
         remain_buf_len += iov[i].iov_len;
@@ -666,15 +782,16 @@ ssize_t UBRing::UbrTrxReadvBlockMode(const struct iovec *iov, int iovcnt)
 
 RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
 {
-    if (UNLIKELY(_trx == nullptr)) {
-        LOG(ERROR) << "The trx to be checked is NULL.";
+    ScopedIo io(_trx);
+    if (!io) {
         return UBRING_ERR;
     }
     if (UNLIKELY(_trx->local_shm.addr == nullptr)) {
         LOG(ERROR) << "The trx local_shm to be checked is NULL.";
         return UBRING_ERR;
     }
-    if (UNLIKELY(_trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+                 UBR_STATE_CONNECTED)) {
         return UBRING_ERR;
     }
     if (_trx->data_format == UBR_DATA_FORMAT_IPC_V2) {
@@ -705,10 +822,18 @@ RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
     return UBRING_OK;
 }
 
+static RETURN_CODE CheckWritableEdge(UbrTx& tx, uint32_t available,
+                                     uint32_t ep_event) {
+    const uint32_t previous =
+        tx.ep_last_cap.exchange(available, butil::memory_order_relaxed);
+    return available == 0 || ((ep_event & EPOLLET) && previous >= available)
+        ? MPA_MUXER_NOT_READY : UBRING_OK;
+}
+
 RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
 {
-    if (UNLIKELY(_trx == nullptr)) {
-        LOG(ERROR) << "The trx to be checked is NULL.";
+    ScopedIo io(_trx);
+    if (!io) {
         return UBRING_ERR;
     }
     if (UNLIKELY(_trx->local_shm.addr == nullptr)) {
@@ -724,7 +849,8 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
         return UBRING_ERR;
     }
 
-    if (UNLIKELY(_trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
+    if (UNLIKELY(_trx->ubr_tx.trx_state.load(butil::memory_order_relaxed) !=
+                 UBR_STATE_CONNECTED)) {
         LOG(ERROR) << "The trx is not connected state.";
         return UBRING_ERR;
     }
@@ -736,21 +862,11 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
     }
 
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
-    uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
-    if (remain_chunk_num == 0) {
-        _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-        return MPA_MUXER_NOT_READY;
-    }
-
-    if ((ep_event & EPOLLET) && (_trx->ubr_tx.ep_last_cap >= remain_chunk_num)) {
-        _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-        return MPA_MUXER_NOT_READY;
-    }
-    _trx->ubr_tx.ep_last_cap = remain_chunk_num;
-    return UBRING_OK;
+    UbrTx& tx = _trx->ubr_tx;
+    const uint32_t write_pos = tx.write_pos.load(butil::memory_order_acquire);
+    const uint32_t tail = data_status_msg->LoadTail();
+    return CheckWritableEdge(tx, AvailableSlots(tx.capacity, write_pos, tail),
+                             ep_event);
 }
 
 RETURN_CODE UBRing::IsIpcV2Readable(uint32_t ep_event)
@@ -789,44 +905,31 @@ RETURN_CODE UBRing::IsIpcV2Readable(uint32_t ep_event)
 
 RETURN_CODE UBRing::IsIpcV2Writeable(uint32_t ep_event)
 {
-    if (_trx->ubr_tx.remote_data_q.addr == nullptr ||
-        _trx->ubr_tx.local_data_status_q.addr == nullptr ||
-        _trx->ubr_tx.capacity < 2 ||
-        _trx->ubr_tx.write_pos >= _trx->ubr_tx.capacity) {
+    UbrTx& tx = _trx->ubr_tx;
+    const uint32_t write_pos = tx.write_pos.load(butil::memory_order_acquire);
+    if (tx.remote_data_q.addr == nullptr ||
+        tx.local_data_status_q.addr == nullptr ||
+        tx.capacity < 2 || write_pos >= tx.capacity) {
         return UBRING_ERR;
     }
-    IpcV2Slot* slots = reinterpret_cast<IpcV2Slot*>(
-        _trx->ubr_tx.remote_data_q.addr);
+    const auto* slots = reinterpret_cast<const IpcV2Slot*>(tx.remote_data_q.addr);
     const uint32_t current_state = __atomic_load_n(
-        &slots[_trx->ubr_tx.write_pos].header.state, __ATOMIC_ACQUIRE);
+        &slots[write_pos].header.state, __ATOMIC_ACQUIRE);
     if (current_state != IPC_V2_SLOT_EMPTY &&
         current_state != IPC_V2_SLOT_READY) {
         return UBRING_ERR;
     }
-    UbrDataStatusQMsg* status = reinterpret_cast<UbrDataStatusQMsg*>(
-        _trx->ubr_tx.local_data_status_q.addr);
-    const uint32_t tail = __atomic_load_n(&status->tail, __ATOMIC_ACQUIRE);
-    if (tail >= _trx->ubr_tx.capacity) {
+    const auto* status =
+        reinterpret_cast<const UbrDataStatusQMsg*>(tx.local_data_status_q.addr);
+    const uint32_t tail = status->LoadTail();
+    if (tail >= tx.capacity) {
         return UBRING_ERR;
     }
-    const uint32_t capacity = _trx->ubr_tx.capacity;
-    const uint64_t available = _trx->ubr_tx.write_pos > tail
-        ? static_cast<uint64_t>(tail) + capacity - _trx->ubr_tx.write_pos
-        : tail - _trx->ubr_tx.write_pos;
-    const uint32_t remain_slots = static_cast<uint32_t>(available);
-    if (remain_slots == 0) {
-        _trx->ubr_tx.ep_last_cap = 0;
-        return MPA_MUXER_NOT_READY;
-    }
-    if (current_state != IPC_V2_SLOT_EMPTY) {
+    const uint32_t available = AvailableSlots(tx.capacity, write_pos, tail);
+    if (available != 0 && current_state != IPC_V2_SLOT_EMPTY) {
         return UBRING_ERR;
     }
-    if ((ep_event & EPOLLET) && _trx->ubr_tx.ep_last_cap >= remain_slots) {
-        _trx->ubr_tx.ep_last_cap = remain_slots;
-        return MPA_MUXER_NOT_READY;
-    }
-    _trx->ubr_tx.ep_last_cap = remain_slots;
-    return UBRING_OK;
+    return CheckWritableEdge(tx, available, ep_event);
 }
 
 RETURN_CODE UBRing::UbrSetTimeout(UbrTaskStep task_type, int timeout)
@@ -848,44 +951,53 @@ RETURN_CODE UBRing::UbrTrxFreeShm(UbrTrx *trx)
         return UBRING_ERR;
     }
 
-    RETURN_CODE rc = UBRING_OK;
-    rc = ShmMunmap(&trx->local_shm);
-    if (UNLIKELY(rc != UBRING_OK)) {
-        LOG(ERROR) << "Trx close, local unmap " << trx->local_shm.name << " shm fail.";
-        return UBRING_ERR;
-    }
-
-    rc = ShmFree(&trx->local_shm);
-    if (UNLIKELY(rc != UBRING_OK)) {
-        if (rc != SHM_ERR_RESOURCE_ATTACHED && rc != SHM_ERR_NOT_FOUND) {
-            LOG(ERROR) << "Wait for " << trx->local_shm.name << " local shm free fail.";
-            return UBRING_ERR;
+    if (!trx->local_shm_released) {
+        int state = ATOMIC_LOAD(trx->local_name_state);
+        if (state != UBR_SHM_NAME_RELEASING &&
+            ATOMIC_COMPARE_EXCHANGE_STRONG(trx->local_name_state, state,
+                                          UBR_SHM_NAME_RELEASING)) {
+            // Device event lookup still reads the transaction's name.
+            SHM local_shm = trx->local_shm;
+            const RETURN_CODE rc = local_shm.len == 0 ? UBRING_OK
+                : state == UBR_SHM_NAME_RELEASED
+                    ? ShmRemoteFree(&local_shm) : ShmLocalFree(&local_shm);
+            trx->local_shm.addr = local_shm.addr;
+            trx->local_shm_released = rc == UBRING_OK ||
+                rc == SHM_ERR_NOT_FOUND;
+            ATOMIC_STORE(trx->local_name_state, trx->local_shm_released
+                ? UBR_SHM_NAME_RELEASED : state);
         }
-        LOG(INFO) << "Local shm " << trx->local_shm.name << " already freed, continue to free remote shm.";
     }
-
-    RETURN_CODE remote_rc = UBRING_OK;
-    if (trx->remote_shm.addr != nullptr) {
-        remote_rc = ShmRemoteFree(&trx->remote_shm);
+    if (!trx->remote_shm_released) {
+        // The peer owns its name. Releasing a mapping never deletes it.
+        const RETURN_CODE rc = trx->remote_shm.len == 0
+            ? UBRING_OK : ShmRemoteFree(&trx->remote_shm);
+        trx->remote_shm_released = rc == UBRING_OK || rc == SHM_ERR_NOT_FOUND;
     }
-    if (remote_rc != UBRING_OK) {
-        LOG(WARNING) << "Free remote shm " << trx->remote_shm.name << " failed, rc=" << remote_rc;
-    }
-
-    return UBRING_OK;
+    return trx->local_shm_released && trx->remote_shm_released
+        ? UBRING_OK : UBRING_ERR;
 }
 
-RETURN_CODE UBRing::UbrUnlinkLocalShm()
-{
-    if (UNLIKELY(_trx == nullptr)) {
-        return UBRING_ERR;
+RETURN_CODE UBRing::UnlinkLocalShm(UbrTrx* trx) {
+    int expected = UBR_SHM_NAME_OWNED;
+    if (!ATOMIC_COMPARE_EXCHANGE_STRONG(trx->local_name_state, expected,
+                                       UBR_SHM_NAME_RELEASING)) {
+        return expected == UBR_SHM_NAME_RELEASED ? UBRING_OK : UBRING_RETRY;
     }
-    RETURN_CODE rc = ShmFree(&_trx->local_shm);
-    if (rc != UBRING_OK && rc != SHM_ERR_NOT_FOUND && rc != SHM_ERR_RESOURCE_ATTACHED) {
-        LOG(WARNING) << "Unlink local shm " << _trx->local_shm.name << " failed, rc=" << rc;
+    SHM local_shm = trx->local_shm;
+    const RETURN_CODE rc = ShmFree(&local_shm);
+    const bool released = rc == UBRING_OK || rc == SHM_ERR_NOT_FOUND;
+    ATOMIC_STORE(trx->local_name_state,
+                 released ? UBR_SHM_NAME_RELEASED : UBR_SHM_NAME_OWNED);
+    if (!released && rc != SHM_ERR_RESOURCE_ATTACHED) {
+        LOG(WARNING) << "Unlink local shm " << local_shm.name << " failed, rc=" << rc;
         return rc;
     }
     return UBRING_OK;
+}
+
+RETURN_CODE UBRing::UbrUnlinkLocalShm() {
+    return _trx != nullptr ? UnlinkLocalShm(_trx) : UBRING_ERR;
 }
 
 void UBRing::PreWriteAddr(uint8_t *addr, size_t len)
@@ -938,7 +1050,7 @@ RETURN_CODE UBRing::UbrTrxMapLocalShm(SHM *local_shm)
         LOG(ERROR) << "Trx map Shared memory failed, local_shm is null or addr is NULL.";
         return UBRING_ERR;
     }
-    _trx->local_shm = *local_shm;
+    RecordShm(&_trx->local_shm, *local_shm);
     _trx->ubr_tx.local_tx_event_q.addr = local_shm->addr + TX_EVENTQ_ADDR_OFFSET;
     _trx->ubr_tx.local_tx_event_q.len = UBR_EVENTQ_LEN;
     _trx->ubr_rx.local_rx_event_q.addr = local_shm->addr + RX_EVENTQ_ADDR_OFFSET;
@@ -961,7 +1073,7 @@ RETURN_CODE UBRing::UbrTrxMapRemoteShm(SHM *remote_shm)
         LOG(ERROR) << "Trx map Shared memory failed, remote_shm is null or addr is NULL.";
         return UBRING_ERR;
     }
-    _trx->remote_shm = *remote_shm;
+    RecordShm(&_trx->remote_shm, *remote_shm);
     _trx->ubr_rx.remote_tx_event_q.addr = remote_shm->addr + TX_EVENTQ_ADDR_OFFSET;
     _trx->ubr_rx.remote_tx_event_q.len = UBR_EVENTQ_LEN;
     _trx->ubr_tx.remote_rx_event_q.addr = remote_shm->addr + RX_EVENTQ_ADDR_OFFSET;
@@ -989,14 +1101,19 @@ RETURN_CODE UBRing::InitializeServerLegacyFormat()
     PrewriteUbrRx(&_trx->ubr_rx);
     PrewriteUbrTx(&_trx->ubr_tx);
 
-    ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->tail = remote_data_msg_cap - 1;
-    ((UbrDataStatusQMsg *)(_trx->ubr_rx.remote_data_status_q.addr))->tail = local_data_msg_cap - 1;
+    reinterpret_cast<UbrDataStatusQMsg*>(_trx->ubr_tx.local_data_status_q.addr)
+        ->StoreTail(remote_data_msg_cap - 1);
+    reinterpret_cast<UbrDataStatusQMsg*>(_trx->ubr_rx.remote_data_status_q.addr)
+        ->StoreTail(local_data_msg_cap - 1);
     return UBRING_OK;
 }
 
 RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
                                      UbrDataFormat format)
 {
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
+    }
     RETURN_CODE rc = UbrTrxMapShm(local_shm, remote_shm);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx map shared memory failed.";
@@ -1019,16 +1136,23 @@ RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
         return UBRING_ERR;
     }
 
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
+    }
     ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->timeout =
         FLAGS_ub_connect_timeout_s;
     ((UbrDataStatusQMsg *)(_trx->ubr_rx.remote_data_status_q.addr))->timeout =
         FLAGS_ub_connect_timeout_s;
 
-    ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state = UBR_STATE_CONNECTED;
-    _trx->ubr_rx.trx_state = UBR_STATE_CONNECTED;
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_tx.remote_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.local_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
     _trx->data_format = format;
+    ATOMIC_STORE(_trx->initializing, false);
     return UBRING_OK;
 }
 
@@ -1068,8 +1192,8 @@ int UBRing::UbrPrepareIpcV2Format()
     }
 
     _trx->ubr_tx.capacity = tx_queue.capacity;
-    _trx->ubr_tx.write_pos = 0;
-    _trx->ubr_tx.ep_last_cap = 0;
+    _trx->ubr_tx.write_pos.store(0, butil::memory_order_relaxed);
+    _trx->ubr_tx.ep_last_cap.store(0, butil::memory_order_relaxed);
     _trx->ubr_rx.capacity = rx_queue.capacity;
     _trx->ubr_rx.read_pos = 0;
     _trx->ubr_rx.ep_eof_pos = 0;
@@ -1080,32 +1204,32 @@ int UBRing::UbrPrepareIpcV2Format()
 
 int UBRing::UbrAllocateServerShm(SHM* remote_trx_shm, SHM* local_trx_shm,
                                  UbrDataFormat format) {
-    UbrSetSleepTask(UBR_TASK_ACCEPT_MAP_FRONT);
-    if (UNLIKELY((ShmRemoteMalloc(remote_trx_shm)) != UBRING_OK)) {
-        LOG(ERROR) << "Trx apply remote shared memory failed.";
-        return -1;
-    }
-
-    if (UNLIKELY((ShmLocalCalloc(local_trx_shm)) != UBRING_OK)) {
-        LOG(ERROR) << "Trx apply local shared memory failed.";
-        ShmRemoteFree(remote_trx_shm);
-        return -1;
-    }
-
-    UbrTrx **ubr_trx_ptr = &_trx;
-    if (UNLIKELY((UBRingManager::AcquireUbrTrxFromMgr(ubr_trx_ptr)) != UBRING_OK)) {
-        LOG(ERROR) << "Acquire ubrtrx failed.";
-        ShmRemoteFree(remote_trx_shm);
-        ShmLocalFree(local_trx_shm);
+    if (UBRingManager::AcquireUbrTrxFromMgr(&_trx) != UBRING_OK) {
         return -1;
     }
     _trx->type = TCP_TRX;
-    if (UNLIKELY((UbrServerTrxInit(
-            local_trx_shm, remote_trx_shm, format)) != UBRING_OK)) {
+    if (RegisterShmName(&_trx->remote_shm, remote_trx_shm->name) != UBRING_OK ||
+        RegisterShmName(&_trx->local_shm, local_trx_shm->name) != UBRING_OK) {
+        UbrTrxAbort();
+        return -1;
+    }
+    UbrSetSleepTask(UBR_TASK_ACCEPT_MAP_FRONT);
+    if (ShmRemoteMalloc(remote_trx_shm) != UBRING_OK) {
+        LOG(ERROR) << "Trx apply remote shared memory failed.";
+        UbrTrxAbort();
+        return -1;
+    }
+    RecordShm(&_trx->remote_shm, *remote_trx_shm);
+    if (ATOMIC_LOAD(_trx->device_fault) ||
+        ShmLocalCalloc(local_trx_shm) != UBRING_OK) {
+        LOG(ERROR) << "Trx apply local shared memory failed.";
+        UbrTrxAbort();
+        return -1;
+    }
+    RecordShm(&_trx->local_shm, *local_trx_shm);
+    if (UbrServerTrxInit(local_trx_shm, remote_trx_shm, format) != UBRING_OK) {
         LOG(ERROR) << "Server trx init failed.";
-        UbrTrxFreeShm(_trx);
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
-        _trx = nullptr;
+        UbrTrxAbort();
         return -1;
     }
     return 0;
@@ -1122,7 +1246,7 @@ int UBRing::UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name)
     RETURN_CODE rc = ApplyAndMapLocalShm(local_trx_shm, shm_name);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx apply or map local shared memory failed, local_name=" << shm_name;
-        _trx = nullptr;
+        UbrTrxAbort();
         return -1;
     }
     return 0;
@@ -1167,14 +1291,22 @@ void UBRing::InitializeClientRemoteLegacyFormat()
         (uint32_t)(_trx->ubr_tx.remote_data_q.len / UBR_MSG_LEN);
 }
 
-void UBRing::ActivateClientFormat()
+RETURN_CODE UBRing::ActivateClientFormat()
 {
+    std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
+    }
     // Only publish the connected states here. UbrMapRemoteShmAddTimer has
     // already started the timers; preserve that legacy ordering.
-    ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
-    _trx->ubr_tx.trx_state = UBR_STATE_CONNECTED;
-    _trx->ubr_rx.trx_state = UBR_STATE_CONNECTED;
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.remote_tx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    reinterpret_cast<UbrEventQMsg*>(_trx->ubr_rx.local_rx_event_q.addr)
+        ->StoreFlag(UBR_STATE_CONNECTED);
+    _trx->ubr_tx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
+    _trx->ubr_rx.trx_state.store(UBR_STATE_CONNECTED, butil::memory_order_relaxed);
+    ATOMIC_STORE(_trx->initializing, false);
+    return UBRING_OK;
 }
 
 RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *local_name,
@@ -1210,6 +1342,9 @@ RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *loca
         LOG(ERROR) << "Connect Trx map shared memory failed, remote shm=" << remote_trx_shm.name;
         return rc;
     }
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
+    }
     if (format == UBR_DATA_FORMAT_LEGACY_64) {
         InitializeClientRemoteLegacyFormat();
         rc = InitializeClientLocalLegacyFormat();
@@ -1229,7 +1364,6 @@ RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *loca
 
     if (UNLIKELY(UbrAddTimer() != UBRING_OK)) {
         LOG(ERROR) << "Ubr add timer failed, local_name=" << local_name;
-        ShmRemoteFree(&_trx->remote_shm);
         return UBRING_ERR;
     }
 
@@ -1238,15 +1372,15 @@ RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *loca
     uint32_t timeout = ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->timeout;
     if (HasTimedOut(start_time, timeout) != UBRING_OK) {
         LOG(ERROR) << "Local shm " << local_trx_shm->name << " wait for connect remote map timeout.";
-        DeleteTimerSafe((uint32_t)_trx->hb_timer_fd);
-        DeleteTimerSafe((uint32_t)_trx->timer_fd);
-        ShmRemoteFree(&_trx->remote_shm);
+        DeleteTimerSafe(_trx->heartbeat_timer);
+        DeleteTimerSafe(_trx->close_timer);
+        _trx->heartbeat_timer = {};
+        _trx->close_timer = {};
         return UBRING_ERR_TIMEOUT;
     }
 
-    ActivateClientFormat();
     _trx->data_format = format;
-    return UBRING_OK;
+    return ActivateClientFormat();
 }
 
 RETURN_CODE UBRing::ApplyAndMapLocalShm(SHM *local_trx_shm, const char *local_name)
@@ -1263,24 +1397,27 @@ RETURN_CODE UBRing::ApplyAndMapLocalShm(SHM *local_trx_shm, const char *local_na
         CLIENT_SHM_NAME_SUFFIX);
     if (UNLIKELY(result < 0 || result >= SHM_MAX_NAME_BUFF_LEN)) {
         LOG(ERROR) << "Copy client localTrx shared memory name failed, local_name=" << local_name << ", ret=" << result;
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
         return UBRING_ERR;
     }
 
+    if (RegisterShmName(&_trx->local_shm, local_trx_shm->name) != UBRING_OK) {
+        return UBRING_ERR;
+    }
     RETURN_CODE rc = ShmLocalCalloc(local_trx_shm);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx apply local shared memory failed, local shm name=" << local_trx_shm->name << ", rc=" << rc;
         if (rc == SHM_ERR_EXIST || rc == SHM_ERR_NOT_FOUND) {
             rc = UBR_ERR_ADDR_IN_USE;
         }
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
         return rc;
+    }
+    RecordShm(&_trx->local_shm, *local_trx_shm);
+    if (ATOMIC_LOAD(_trx->device_fault)) {
+        return UBRING_ERR;
     }
     rc = UbrTrxMapLocalShm(local_trx_shm);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx map local shared memory failed, local shm name=" << local_trx_shm->name;
-        ShmLocalFree(local_trx_shm);
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
         return rc;
     }
     ((UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr)->timeout =
@@ -1290,15 +1427,18 @@ RETURN_CODE UBRing::ApplyAndMapLocalShm(SHM *local_trx_shm, const char *local_na
 
 RETURN_CODE UBRing::ApplyAndMapRemoteShm(SHM *remote_trx_shm)
 {
+    if (RegisterShmName(&_trx->remote_shm, remote_trx_shm->name) != UBRING_OK) {
+        return UBRING_ERR;
+    }
     RETURN_CODE rc = ShmRemoteMalloc(remote_trx_shm);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx apply remote shared memory failed.";
         return rc;
     }
+    RecordShm(&_trx->remote_shm, *remote_trx_shm);
     rc = UbrTrxMapRemoteShm(remote_trx_shm);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Trx map shared memory failed.";
-        ShmRemoteFree(remote_trx_shm);
         return rc;
     }
     return UBRING_OK;
@@ -1308,9 +1448,9 @@ RETURN_CODE UBRing::WritevHasEnoughSpace(size_t buf_len)
 {
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
-    uint32_t remain_chunk_num =
-        (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
+    const uint32_t write_pos = _trx->ubr_tx.write_pos.load(butil::memory_order_relaxed);
+    const uint32_t tail = data_status_msg->LoadTail();
+    const uint32_t remain_chunk_num = AvailableSlots(cap, write_pos, tail);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt((uint32_t)buf_len);
     if (need_msg_chunk_num >= cap) {
         LOG(ERROR) << "Ubr write failed, payload length=" << buf_len
@@ -1324,47 +1464,74 @@ RETURN_CODE UBRing::WritevHasEnoughSpace(size_t buf_len)
     return UBRING_OK;
 }
 
-RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type)
+RETURN_CODE UBRing::UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type)
 {
     if (UNLIKELY(trx == nullptr)) {
         LOG(ERROR) << "Trx close failed, trx is null.";
         return UBRING_ERR;
     }
 
+    {
+        std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
+        if (ATOMIC_LOAD(trx->initializing)) {
+            ATOMIC_STORE(trx->device_fault, true);
+            return UBRING_REENTRY;
+        }
+        int expected = UBR_CLOSE_FIRST;
+        if (!ATOMIC_COMPARE_EXCHANGE_STRONG(
+                trx->close_state, expected, UBR_CLOSE_SECOND)) {
+            return UBRING_REENTRY;
+        }
+        // ReleaseTrx uses the same lock, so it cannot race this reference.
+        ATOMIC_ADD(trx->ref_count, 1);
+    }
+
     UbrEventQMsg* local_tx_event_q = (UbrEventQMsg *)trx->ubr_tx.local_tx_event_q.addr;
-    if (local_tx_event_q->flag == UBR_STATE_CONNECTED) {
-        local_tx_event_q->flag = UBR_STATE_CLOSING;
+    if (local_tx_event_q->LoadFlag() == UBR_STATE_CONNECTED) {
+        local_tx_event_q->StoreFlag(UBR_STATE_CLOSING);
     }
 
-    if (close_type == UBR_SEND_CLOSE) {
-        DeleteTimerSafe((uint32_t)trx->timer_fd);
-    } else {
-        DeleteTimer((uint32_t)trx->timer_fd);
-    }
-    DeleteTimerSafe((uint32_t)trx->hb_timer_fd);
+    DeleteTimerSafe(trx->close_timer);
+    DeleteTimerSafe(trx->heartbeat_timer);
+    trx->close_timer = {};
+    trx->heartbeat_timer = {};
 
-    if (local_tx_event_q->flag == UBR_STATE_CLOSING) {
-        local_tx_event_q->flag = UBR_STATE_CLOSED;
-        trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
+    if (local_tx_event_q->LoadFlag() == UBR_STATE_CLOSING) {
+        local_tx_event_q->StoreFlag(UBR_STATE_CLOSED);
     }
+    if (trx->ubr_rx.local_rx_event_q.addr != nullptr) {
+        reinterpret_cast<UbrEventQMsg*>(trx->ubr_rx.local_rx_event_q.addr)
+            ->StoreFlag(UBR_STATE_CLOSED);
+    }
+    trx->ubr_tx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
+    trx->ubr_rx.trx_state.store(UBR_STATE_CLOSED, butil::memory_order_relaxed);
 
     return UBRING_OK;
 }
 
-RETURN_CODE UBRing::ClearTrxResource(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type, int op)
+RETURN_CODE UBRing::ClearTrxResource(UbrTrx* trx, UbrCloseType close_type)
 {
-    RETURN_CODE rc = UbrClearResourceCheck(trx, start_time, close_type);
+    RETURN_CODE rc = UbrClearResourceCheck(trx, close_type);
     if (rc != UBRING_OK) {
         return rc;
     }
 
-    rc = UbrAddAsynClearTimer(trx);
-    if (rc != UBRING_OK) {
-        LOG(ERROR) << "Trx close, add " << trx->local_shm.name << " close clear timer failed.";
-        return UBRING_ERR;
+    if (close_type == UBR_SEND_CLOSE) {
+        UnlinkLocalShm(trx);
     }
-
-    return UBRING_OK;
+    // The close claim prevents a pending handshake from binding an owner.
+    const SocketId owner_sid = trx->owner_sid;
+    const uint64_t owner_fd_version = trx->owner_fd_version;
+    rc = UbrAddAsynClearTimer(trx);
+    // Health checks can revive a SocketId before the old ring finishes closing.
+    // Address pins the live socket while we verify its TCP connection.
+    SocketUniquePtr owner;
+    if (close_type != UBR_SEND_CLOSE && owner_sid != INVALID_SOCKET_ID &&
+        Socket::Address(owner_sid, &owner) == 0 &&
+        owner->HasFileDescriptorVersion(owner_fd_version)) {
+        owner->SetFailed();
+    }
+    return rc;
 }
 
 RETURN_CODE UBRing::UbrTrxCloseCheck(UbrTrx *trx)

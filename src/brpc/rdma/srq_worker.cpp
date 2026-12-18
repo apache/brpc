@@ -41,7 +41,6 @@
 #include "brpc/rdma_transport.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
-#include "brpc/rdma/rdma_handshake.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_flow_control.h"
 #include "brpc/rdma/srq_receive_pool.h"
@@ -2447,6 +2446,7 @@ SrqConnection::CloseResult SrqConnection::RequestCloseLocked(int error) {
     // the final RX drain and destruction. Unactivated QPs skip these barriers.
     // Socket failures remain deferred until after the owner unlocks.
     CloseResult result;
+    const bool notify = error != 0 && RecordFailure();
     // Writes are serialized by `_post_mutex`. Atomic access also allows
     // completion, receive and delivery paths to observe close without
     // taking this lock.
@@ -2473,7 +2473,7 @@ SrqConnection::CloseResult SrqConnection::RequestCloseLocked(int error) {
             }
         }
     }
-    if (error != 0 && !_failure_reported) {
+    if (notify && !_failure_reported) {
         result.changed = true;
         _failure_reported = true;
         result.failure = [
@@ -2483,11 +2483,10 @@ SrqConnection::CloseResult SrqConnection::RequestCloseLocked(int error) {
                 return;
             }
             SocketUniquePtr socket;
-            // Acquire a Socket reference before checking the generation.
-            // It prevents health-check reset between this check and
-            // `SetFailed`. `Detach` invalidates old notifications even if
-            // `Revive` makes the same `SocketId` addressable again.
-            if (Socket::Address(self->_sid, &socket) == 0 && !self->detached()) {
+            // A Socket reference prevents health-check reset while we
+            // check that this committed connection is still attached.
+            if (Socket::Address(self->_sid, &socket) == 0 &&
+                self->CanNotifySocketFailure()) {
                 socket->SetFailed(error, "SRQ connection closed: %s", berror(error));
             }
         };
@@ -2653,7 +2652,7 @@ void SrqConnection::Consume(Socket* socket, butil::IOBuf data) {
             }
             if (!data.empty() && !_closing.load(butil::memory_order_acquire) &&
                 socket) {
-                auto* transport = static_cast<RdmaTransport*>(socket->_transport.get());
+                auto* transport = RdmaTransport::Get(socket);
                 auto* ep = transport->GetRdmaEp();
                 if (ep->Deliver(this, &data, data.size(), last_msg) < 0) {
                     Close(EPROTO);

@@ -20,9 +20,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/uio.h>
+#include "butil/atomicops.h"
+#include "brpc/socket_id.h"
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/common/common.h"
 #include "brpc/ubshm/common/thread_lock.h"
+#include "brpc/ubshm/timer/timer_mgr.h"
 #include "brpc/ubshm/ubr_data_format.h"
 #include "brpc/ubshm/ubr_msg.h"
 
@@ -60,7 +63,8 @@ typedef enum {
 
 typedef enum {
     UBR_SEND_CLOSE,
-    UBR_CALL_BACK_CLOSE
+    UBR_CALL_BACK_CLOSE,
+    UBR_PASSIVE_CLOSE
 } UbrCloseType;
 
 typedef enum {
@@ -88,11 +92,27 @@ typedef struct TagUbrDataStatusQMsg {
     uint32_t tail;
     uint32_t timeout;
     uint8_t heart_beat;
+
+    uint32_t LoadTail() const {
+        return __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+    }
+
+    void StoreTail(uint32_t pos) {
+        __atomic_store_n(&tail, pos, __ATOMIC_RELEASE);
+    }
 } UbrDataStatusQMsg;
 
 typedef struct TagUbrEventQMsg {
     uint64_t io_id;
     EventQState flag;
+
+    EventQState LoadFlag() const {
+        return __atomic_load_n(&flag, __ATOMIC_ACQUIRE);
+    }
+
+    void StoreFlag(EventQState state) {
+        __atomic_store_n(&flag, state, __ATOMIC_RELEASE);
+    }
 } UbrEventQMsg;
 
 typedef struct TagUbrAddrInfo {
@@ -106,12 +126,12 @@ typedef struct TagUbrTx {
     UbrAddrInfo local_data_status_q;
     UbrAddrInfo local_tx_event_q;
     uint64_t out_io_id;
-    uint32_t write_pos;
+    butil::atomic<uint32_t> write_pos{0};
     uint32_t capacity;
     UbrMsgFormat local_msg_space;
     uint32_t hb_retry_cnt;
-    uint32_t ep_last_cap;
-    volatile EventQState trx_state;
+    butil::atomic<uint32_t> ep_last_cap{0};
+    butil::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrTx;
 
 typedef struct TagUbrRx {
@@ -126,23 +146,43 @@ typedef struct TagUbrRx {
     uint32_t deal_msg_max_cnt;
     uint32_t ep_eof_pos;
     uint32_t ipc_v2_read_offset;
-    volatile EventQState trx_state;
+    butil::atomic<EventQState> trx_state{UBR_STATE_NONE};
 } UbrRx;
+
+enum UbrShmNameState {
+    UBR_SHM_NAME_OWNED,
+    UBR_SHM_NAME_RELEASING,
+    UBR_SHM_NAME_RELEASED  // Unlinked or owned by the SHM retry queue.
+};
 
 typedef struct TagUbrTrx {
     UbrTx ubr_tx;
     UbrRx ubr_rx;
     uint64_t ubr_id;
+    // Bound when the handshake commits, under the transaction manager lock.
+    SocketId owner_sid = INVALID_SOCKET_ID;
+    uint64_t owner_fd_version = 0;
     uint32_t trx_mgr_index;
     UbrTrxType type;
     UbrDataFormat data_format;
     SHM local_shm;
     SHM remote_shm;
-    int timer_fd;
-    int hb_timer_fd;
-    int clear_timer_fd;
-    AtomicInt close_cnt;
-    AtomicInt close_state;
+    TimerId close_timer;
+    TimerId heartbeat_timer;
+    TimerId cleanup_timer;
+    struct TagUbrTrx* cleanup_next;
+    int64_t cleanup_deadline_us;
+    // The ring, cleanup callback and device-event callback hold references.
+    butil::atomic<int> ref_count{0};
+    // SDK events defer cleanup until queue initialization has completed.
+    butil::atomic<bool> initializing{false};
+    butil::atomic<bool> device_fault{false};
+    butil::atomic<int> local_name_state{UBR_SHM_NAME_OWNED};
+    bool local_shm_released;
+    bool remote_shm_released;
+    butil::atomic<int> close_cnt{0};
+    butil::atomic<int> close_state{UBR_CLOSE_FIRST};
+    butil::atomic<int> active_io{0};
 } UbrTrx;
 
 typedef struct TagFileLock {
@@ -154,11 +194,6 @@ typedef struct TagUbrLinkLock {
     int file_lock_num;
     FileLock* file_lock;
 } UbrLinkLock;
-
-typedef enum {
-    UBR_UB_EVENT,
-    UBR_HEARTBEAT,
-}PASSIVE_DISC_TYPE;
 
 }
 }

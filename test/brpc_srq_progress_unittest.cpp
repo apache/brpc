@@ -332,7 +332,7 @@ protected:
         g_verbs = nullptr;
     }
 
-    void AddConnection() {
+    void AddConnection(bool committed = true) {
         SocketOptions options;
         SocketId sid;
         ASSERT_EQ(0, Socket::Create(options, &sid));
@@ -344,6 +344,9 @@ protected:
         _connections.push_back(connection);
         ASSERT_TRUE(rdma::AddSrqConnectionForTest(_worker, connection, 128));
         ASSERT_TRUE(connection->_fc.Init(512));
+        if (committed) {
+            ASSERT_TRUE(connection->CommitHandshake());
+        }
     }
 
     void Queue(bool receive, unsigned count) {
@@ -652,6 +655,23 @@ TEST_F(RdmaSrqProgressTest, stop_drains_commands_while_a_qp_event_is_publishing)
     _connections.clear();
     _worker.reset();
     EXPECT_TRUE(WaitFor([&] { return connection_ref.expired() && worker_ref.expired(); }));
+}
+
+TEST_F(RdmaSrqProgressTest, provisional_qp_error_cannot_commit_or_fail_socket) {
+    ASSERT_NO_FATAL_FAILURE(AddConnection(false));
+    auto& connection = _connections.back();
+    auto failure = connection->PrepareAsyncEvent(IBV_EVENT_QP_FATAL);
+    ASSERT_TRUE(failure);
+    failure();
+    ASSERT_TRUE(WaitFor([&] {
+        rdma::SrqConnection::PostLock lock(connection.get());
+        return connection->qp() == nullptr &&
+               rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+
+    EXPECT_FALSE(connection->CommitHandshake());
+    connection->Detach();
+    EXPECT_FALSE(_sockets.back()->Failed());
 }
 
 TEST_F(RdmaSrqProgressTest, late_error_reaches_socket_after_qp_and_worker_retire) {
