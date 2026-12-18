@@ -46,6 +46,14 @@ DEFINE_int32(bthread_stack_trim_batch_size, 64,
              "Object budget per idle stack trimming batch; whole chunks may "
              "exceed it by up to 63 stacks (must be positive)");
 BUTIL_VALIDATE_GFLAG(bthread_stack_trim_batch_size, butil::PositiveInteger);
+DEFINE_int32(bthread_stack_cache_max, 0,
+             "Maximum number of mapped bthread stacks kept after idle; excess "
+             "idle stacks are unmapped by the background trimmer, 0 disables");
+BUTIL_VALIDATE_GFLAG(bthread_stack_cache_max, butil::NonNegativeInteger);
+DEFINE_int32(bthread_stack_unmap_idle_s, 0,
+             "Release virtual mapping of stacks idle in the global pool for "
+             "this many seconds, 0 disables (Linux only, unsupported under ASan)");
+BUTIL_VALIDATE_GFLAG(bthread_stack_unmap_idle_s, butil::NonNegativeInteger);
 
 namespace bthread {
 
@@ -175,6 +183,13 @@ static int64_t get_trimmed_count(void*) {
 static bvar::PassiveStatus<int64_t> bvar_trimmed_count(
     "bthread_stack_trimmed_count", get_trimmed_count, nullptr);
 
+static butil::static_atomic<int64_t> s_evicted_count = BUTIL_STATIC_ATOMIC_INIT(0);
+static int64_t get_evicted_count(void*) {
+    return s_evicted_count.load(butil::memory_order_relaxed);
+}
+static bvar::PassiveStatus<int64_t> bvar_evicted_count(
+    "bthread_stack_evicted_count", get_evicted_count, nullptr);
+
 template <typename StackClass>
 static size_t trim_idle_stacks(int64_t idle_us) {
     typedef typename StackFactory<StackClass>::Wrapper Wrapper;
@@ -215,6 +230,23 @@ static size_t trim_idle_stacks(int64_t idle_us) {
 }
 
 template <typename StackClass>
+static size_t reclaim_idle_stacks(int64_t idle_us) {
+    typedef typename StackFactory<StackClass>::Wrapper Wrapper;
+    size_t released = 0;
+    auto fn = [&released](Wrapper* w) noexcept {
+        if (w->unmap_storage()) {
+            ++released;
+        }
+    };
+    size_t n = butil::reclaim_idle_objects<Wrapper>(
+        idle_us, FLAGS_bthread_stack_trim_batch_size, fn);
+    if (released != 0) {
+        s_evicted_count.fetch_add(released, butil::memory_order_relaxed);
+    }
+    return n;
+}
+
+template <typename StackClass>
 static size_t trim_one_batch() {
     // Runtime changes take effect at the next batch, including after sleeping.
     int idle_s = FLAGS_bthread_stack_trim_idle_s;
@@ -230,10 +262,49 @@ static size_t trim_one_batch() {
     return n;
 }
 
+template <typename StackClass>
+static size_t unmap_one_batch() {
+    int idle_s = FLAGS_bthread_stack_unmap_idle_s;
+    if (idle_s <= 0) {
+        return 0;
+    }
+    size_t n = reclaim_idle_stacks<StackClass>(
+        static_cast<int64_t>(idle_s) * 1000000);
+    if (n != 0) {
+        // Spread munmap work across batches when the idle backlog is large.
+        butil::PlatformThread::Sleep(butil::TimeDelta::FromMilliseconds(10));
+    }
+    return n;
+}
+
+template <typename StackClass>
+static size_t evict_cache_max_batch(int cache_max) {
+    if (cache_max <= 0 ||
+        s_stack_count.load(butil::memory_order_relaxed) <= cache_max) {
+        return 0;
+    }
+    return reclaim_idle_stacks<StackClass>(0);
+}
+
 static void* stack_trim_thread(void*) {
     butil::PlatformThread::SetNameSimple("bthread_trim");
     for (;;) {
-        size_t n = trim_one_batch<SmallStackClass>();
+        size_t n = 0;
+        int cache_max = FLAGS_bthread_stack_cache_max;
+        if (cache_max > 0) {
+            size_t e = evict_cache_max_batch<SmallStackClass>(cache_max);
+            e += evict_cache_max_batch<NormalStackClass>(cache_max);
+            e += evict_cache_max_batch<LargeStackClass>(cache_max);
+            if (e != 0) {
+                butil::PlatformThread::Sleep(
+                    butil::TimeDelta::FromMilliseconds(10));
+            }
+            n += e;
+        }
+        n += unmap_one_batch<SmallStackClass>();
+        n += unmap_one_batch<NormalStackClass>();
+        n += unmap_one_batch<LargeStackClass>();
+        n += trim_one_batch<SmallStackClass>();
         n += trim_one_batch<NormalStackClass>();
         n += trim_one_batch<LargeStackClass>();
         if (n == 0) {
@@ -265,6 +336,32 @@ size_t trim_idle_stacks_for_test(int64_t idle_us) {
     n += trim_idle_stacks<NormalStackClass>(idle_us);
     n += trim_idle_stacks<LargeStackClass>(idle_us);
     return n;
+}
+
+size_t reclaim_idle_stacks_for_test(int64_t idle_us) {
+    size_t n = reclaim_idle_stacks<SmallStackClass>(idle_us);
+    n += reclaim_idle_stacks<NormalStackClass>(idle_us);
+    n += reclaim_idle_stacks<LargeStackClass>(idle_us);
+    return n;
+}
+
+size_t enforce_cache_max_for_test() {
+    size_t total = 0;
+    for (;;) {
+        int cache_max = FLAGS_bthread_stack_cache_max;
+        if (cache_max <= 0 ||
+            s_stack_count.load(butil::memory_order_relaxed) <= cache_max) {
+            break;
+        }
+        size_t n = evict_cache_max_batch<SmallStackClass>(cache_max);
+        n += evict_cache_max_batch<NormalStackClass>(cache_max);
+        n += evict_cache_max_batch<LargeStackClass>(cache_max);
+        total += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    return total;
 }
 #endif
 

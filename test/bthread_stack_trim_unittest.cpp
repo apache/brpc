@@ -35,6 +35,8 @@
 
 DECLARE_int32(bthread_stack_trim_idle_s);
 DECLARE_int32(bthread_stack_trim_batch_size);
+DECLARE_int32(bthread_stack_cache_max);
+DECLARE_int32(bthread_stack_unmap_idle_s);
 DECLARE_int32(stack_size_small);
 DECLARE_int32(stack_size_normal);
 DECLARE_int32(stack_size_large);
@@ -44,6 +46,8 @@ namespace bthread {
 extern int (*g_stack_madvise)(void*, size_t, int);
 namespace internal {
 size_t trim_idle_stacks_for_test(int64_t idle_us);
+size_t reclaim_idle_stacks_for_test(int64_t idle_us);
+size_t enforce_cache_max_for_test();
 }
 }
 #endif
@@ -124,6 +128,13 @@ void flush_stacks(bthread::StackType type = bthread::STACK_TYPE_NORMAL) {
         butil::clear_objects<NormalFactory::Wrapper>();
         break;
     }
+}
+
+void clean_cached_stacks() {
+    flush_stacks(bthread::STACK_TYPE_SMALL);
+    flush_stacks(bthread::STACK_TYPE_NORMAL);
+    flush_stacks(bthread::STACK_TYPE_LARGE);
+    while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
 }
 
 std::vector<bthread::ContextualStack*> cache_stacks(
@@ -207,6 +218,8 @@ class StackTrimTest : public ::testing::Test {
 protected:
     void SetUp() override {
         FLAGS_bthread_stack_trim_idle_s = 0;
+        FLAGS_bthread_stack_cache_max = 0;
+        FLAGS_bthread_stack_unmap_idle_s = 0;
         flush_stacks();
         trim_all();
     }
@@ -433,6 +446,99 @@ TEST_F(StackTrimTest, burst_reclaim_and_second_burst) {
     RecordProperty("trim_elapsed_us", std::to_string(trim_elapsed_us));
     ASSERT_TRUE(run_burst(n, nullptr, attr, depth));
     EXPECT_GE(counter("bthread_stack_count"), static_cast<int64_t>(n));
+}
+
+TEST_F(StackTrimTest, reclaim_releases_mapping_and_rebuilds) {
+    clean_cached_stacks();
+    for (auto type : {bthread::STACK_TYPE_SMALL, bthread::STACK_TYPE_NORMAL,
+                      bthread::STACK_TYPE_LARGE}) {
+        clean_cached_stacks();
+        int64_t before_cache = counter("bthread_stack_count");
+        auto stacks = cache_stacks(80, type);
+        ASSERT_EQ(80u, stacks.size());
+        int64_t after_cache = counter("bthread_stack_count");
+        EXPECT_EQ(before_cache + 80, after_cache);
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
+
+        size_t n = 0;
+        for (;;) {
+            size_t batch = bthread::internal::reclaim_idle_stacks_for_test(0);
+            if (batch == 0) {
+                break;
+            }
+            n += batch;
+        }
+        EXPECT_GE(n, 80u);
+        for (auto* s : stacks) {
+            EXPECT_EQ(nullptr, s->storage.bottom);
+            EXPECT_EQ(nullptr, s->context);
+        }
+        int64_t after_reclaim = counter("bthread_stack_count");
+        EXPECT_EQ(after_cache - 80, after_reclaim);
+        EXPECT_GE(counter("bthread_stack_evicted_count") - evicted_before,
+                  80);
+
+        auto* reused = bthread::get_stack(type, bthread::TaskGroup::task_runner);
+        ASSERT_NE(nullptr, reused);
+        EXPECT_NE(nullptr, reused->storage.bottom);
+        EXPECT_NE(nullptr, reused->context);
+        EXPECT_EQ(after_reclaim + 1, counter("bthread_stack_count"));
+        // Remapped stack is writable.
+        memset(static_cast<char*>(reused->storage.bottom) - 16384, 0x3c, 8192);
+        bthread::return_stack(reused);
+        flush_stacks(type);
+    }
+}
+
+TEST_F(StackTrimTest, cache_max_evicts_oldest_idle_stacks) {
+    clean_cached_stacks();
+    int64_t base = counter("bthread_stack_count");
+    auto stacks = cache_stacks(80);
+    ASSERT_EQ(80u, stacks.size());
+    EXPECT_EQ(base + 80, counter("bthread_stack_count"));
+    int64_t evicted_before = counter("bthread_stack_evicted_count");
+
+    FLAGS_bthread_stack_cache_max = base + 16;
+    size_t n = bthread::internal::enforce_cache_max_for_test();
+    EXPECT_GE(n, 64u);
+    EXPECT_EQ(base + 16, counter("bthread_stack_count"));
+    EXPECT_EQ(counter("bthread_stack_evicted_count") - evicted_before, 64);
+
+    // The oldest 64 stacks are unmapped; the newest 16 stay mapped.
+    for (size_t i = 0; i < 64; ++i) {
+        EXPECT_EQ(nullptr, stacks[i]->storage.bottom) << "i=" << i;
+    }
+    for (size_t i = 64; i < 80; ++i) {
+        EXPECT_NE(nullptr, stacks[i]->storage.bottom) << "i=" << i;
+    }
+    // Runtime disabling stops further cache-max eviction.
+    FLAGS_bthread_stack_cache_max = 0;
+    EXPECT_EQ(0u, bthread::internal::enforce_cache_max_for_test());
+    flush_stacks();
+    trim_all();
+}
+
+TEST_F(StackTrimDeathTest, unmapped_stack_guard_is_protected_after_remap) {
+    ASSERT_EXIT({
+        auto stacks = cache_stacks(1);
+        CHECK_EQ(1u, stacks.size());
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        CHECK(stacks[0]->storage.bottom == nullptr);
+        auto* s = bthread::get_stack(bthread::STACK_TYPE_NORMAL,
+                                     bthread::TaskGroup::task_runner);
+        CHECK(s && s->storage.bottom && s->storage.guardsize != 0);
+        *static_cast<volatile char*>(
+            static_cast<void*>(static_cast<char*>(s->storage.bottom) -
+                               s->storage.stacksize - 1)) = 1;
+        _exit(0);
+    }, ::testing::KilledBySignal(SIGSEGV), "");
+}
+
+TEST_F(StackTrimTest, reject_invalid_reclaim_flags) {
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bthread_stack_cache_max", "-1").empty());
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bthread_stack_unmap_idle_s", "-1").empty());
 }
 
 TEST_F(StackTrimTest, reclaim_while_a_second_burst_is_running) {

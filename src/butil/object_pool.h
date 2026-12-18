@@ -127,6 +127,19 @@ inline size_t process_idle_objects(int64_t idle_us, size_t max_items, Fn& fn) {
     return ObjectPool<T>::singleton()->process_idle_objects(idle_us, max_items, fn);
 }
 
+// Reclaim objects cached globally (regular and cold chunks) for at least
+// idle_us (monotonic time), oldest first. Whole chunks are borrowed until at
+// least max_items objects are selected or no eligible chunks remain; fn runs
+// outside the pool lock. Reclaimed chunks become dormant and are reused only
+// after regular and cold chunks are empty. fn must be noexcept and release
+// resources held by each object while keeping it reusable; the object stays
+// alive in the pool. TLS caches are untouched.
+// Return the number of objects passed to fn.
+template <typename T, typename Fn>
+inline size_t reclaim_idle_objects(int64_t idle_us, size_t max_items, Fn& fn) {
+    return ObjectPool<T>::singleton()->reclaim_idle_objects(idle_us, max_items, fn);
+}
+
 }  // namespace butil
 
 #endif  // BUTIL_OBJECT_POOL_H
