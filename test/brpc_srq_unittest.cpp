@@ -1556,16 +1556,22 @@ TEST_F(RdmaSrqPoolTest, close_coalesces_worker_wakeups) {
             connection->Close(ERDMA);
         }
         ASSERT_TRUE(WaitUntil([&] { return socket->Failed(); }));
+        // Polling under PostLock can force a worker retry and add a Kick.
+        // Wait for retirement before taking the lock to inspect the QP.
+        ASSERT_TRUE(WaitUntil([&] {
+            return !connection->_progress_scheduled.load(butil::memory_order_acquire);
+        }));
         {
             rdma::SrqConnection::PostLock lock(connection.get());
             EXPECT_EQ(nullptr, connection->qp());
         }
-        // Only the external close or async failure publication wakes the
-        // worker. Close progress and its Socket notification share that wakeup.
-        EXPECT_EQ(1u, g_close_kicks.load(butil::memory_order_relaxed));
+        // A late error only notifies the Socket. The initial close above
+        // already woke the worker and completed QP retirement.
+        const unsigned expected_kicks = late_error ? 0u : 1u;
+        EXPECT_EQ(expected_kicks, g_close_kicks.load(butil::memory_order_relaxed));
         EXPECT_FALSE(connection->worker_retired());
         connection->Close(ERDMA);
-        EXPECT_EQ(1u, g_close_kicks.load(butil::memory_order_relaxed));
+        EXPECT_EQ(expected_kicks, g_close_kicks.load(butil::memory_order_relaxed));
         if (from_worker) {
             rdma::StopAllSrqWorkers();
             ASSERT_TRUE(connection->worker_retired());
@@ -1715,10 +1721,10 @@ protected:
             ASSERT_TRUE(WaitUntil([&] {
                 return _pause.reached.load(butil::memory_order_acquire);
             }));
-            // Queue a failure after the event owner's last progress check.
-            // Stop will generate failures for the other connections while
-            // both callers may finish their rounds outside the progress lock.
+            // External failure delivery must not wait for another progress
+            // pass. Stop will generate failures for the other connections.
             _pause.connection->Close(ERDMA);
+            ASSERT_TRUE(WaitUntil([&] { return sockets.front()->Failed(); }));
             std::thread stopper([] { rdma::StopAllSrqWorkers(); });
             auto join = butil::MakeScopeGuard([&] {
                 _pause.resume.store(true, butil::memory_order_release);
@@ -3024,8 +3030,7 @@ TEST_F(RdmaSrqResourceTest, connection_close_failure_retains_worker_until_retry)
         EXPECT_NE(nullptr, connection->qp());
     }
     EXPECT_GT(rdma::SrqReceivePool::RegisteredBytes(), 0u);
-    // The local retirement list is gone, but the QPN table still retains the
-    // connection and DMA references. Explicit Stop can retry.
+    // The destroy task retains the detached QP for an explicit Stop retry.
     g_srq_resource_faults.store(0);
     rdma::StopAllSrqWorkers();
     EXPECT_TRUE(connection->worker_retired());

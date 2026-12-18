@@ -42,7 +42,7 @@ DECLARE_int32(rdma_srq_window);
 DECLARE_int32(rdma_srq_sq_size);
 
 class SrqWorker;
-struct ProgressRound;
+struct RoundEffects;
 
 // Per-connection RC QP, send window and I/O state.
 //
@@ -61,8 +61,8 @@ struct ProgressRound;
 // See TxRecord for the two-way release/acquire handoff of send slots, and
 // SrqFlowControl for receive-event application at submission batch boundaries.
 //
-// The worker QPN table retains this object until QP teardown makes DMA safe.
-// Delivery tasks may retain the connection and Socket longer. Endpoint lifetime
+// The QPN table or the destroy queue retains the connection until QP
+// teardown stops DMA. Delivery can retain it and the Socket longer. Endpoint lifetime
 // does not determine QP or buffer lifetime. Closing stops new submissions.
 // Destroying the QP stops its DMA. Releasing the last exported BlockRef permits
 // receive-memory reuse. These are distinct lifetime boundaries.
@@ -149,22 +149,22 @@ friend class SrqWorker;
     bool CompleteSend(const ibv_wc& wc, butil::IOBuf& released);
     bool ReceiveControl(uint32_t flags, size_t bytes);
     bool EnqueueReceived(butil::IOBuf received);
-    // Returns grant, writability and close-progress results for the worker to
-    // accumulate into the current round. Returns no work after worker failure,
-    // allowing shutdown to drain pending commands without requeueing.
-    ProgressRound Progress();
+    // Append writer, delivery and close actions directly to this round.
+    // After failure shutdown drains pending references without requeueing.
+    void Progress(RoundEffects& round);
     // Worker only, under `_progress_mutex`. Record the first pending error and
     // let `Progress()` acquire `_post_mutex` without blocking other connections.
     void RequestCloseFromWorker(int error);
     struct CloseResult {
-        // Whether close state or the first failure notification changed.
-        bool changed{false};
+        // Only the first close needs worker progress. A later error can
+        // still produce a Socket notification independently.
+        bool started_closing{false};
         // Socket notification to run after releasing transport locks.
         std::function<void()> failure;
     };
 
-    // Locked methods below require _post_mutex. Teardown checks and destruction
-    // also require _progress_mutex. ReadyToDestroyLocked requires a closing
+    // Locked methods below require _post_mutex. Teardown checks and detaching
+    // the QP also require _progress_mutex. ReadyToDestroyLocked requires a closing
     // connection with a live QP. Even after it returns true, the worker must
     // drain the RX CQ before destroying the QP.
     // Publish close, move the QP to ERR and return the first Socket failure.
@@ -207,7 +207,7 @@ friend class SrqWorker;
     // Reclaims remaining send records only after all worker DMA resources have
     // been successfully destroyed.
     void RetireSendsLocked(butil::IOBuf& released);
-    // Requires either _post_mutex or _progress_mutex. QP destruction holds
+    // Requires either _post_mutex or _progress_mutex. QP detachment holds
     // both. Atomic coalescing lets the receive owner schedule progress without
     // waiting for _post_mutex.
     void ScheduleProgressLocked(bool wake);
@@ -254,9 +254,10 @@ friend class SrqWorker;
     // work may be waiting for resources rather than this mutex. A wakeup
     // reserves neither the lock nor SQ/CQ credits.
     mutable butil::atomic<bool> _post_retry{false};
-    // RC QP owned by this connection. Cleared only after successful verbs
-    // destruction.
+    // Detach the live QP under both locks. Only the destroy task or a
+    // subsequent shutdown retry may touch the detached handle.
     ibv_qp* _qp{nullptr};
+    ibv_qp* _retiring_qp{nullptr};
     // QP number used for shared-CQ and asynchronous-failure dispatch.
     uint32_t _qpn{0};
     // Usable SQ depth and number of entries in _records.
@@ -290,10 +291,10 @@ friend class SrqWorker;
     QpActivationStage _activation_stage{QpActivationStage::NONE};
     // An existing task owns progress for this connection, coalescing hard
     // requests, shared-CQ waits and close requests. Responsibility may reside
-    // in the command queue, a running callback or the round retirement list.
+    // in the pending queue, an active pass or the round retirement list.
     // Submitters set it under _post_mutex and receivers under _progress_mutex.
-    // Progress clears it while holding both. Requeueing keeps it set. The
-    // generic worker scheduler does not manage this connection state.
+    // Progress clears it while holding both, or the destroy task clears it
+    // after detachment. Requeueing keeps it set.
     // After worker failure, `DestroyAll` owns progress until successful QP
     // destruction clears this registration, including explicit Stop retries.
     butil::atomic<bool> _progress_scheduled{false};
