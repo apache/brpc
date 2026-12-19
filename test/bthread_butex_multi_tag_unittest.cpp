@@ -26,6 +26,10 @@
 
 DECLARE_int32(task_group_ntags);
 
+namespace bthread {
+extern TaskControl* g_task_control;
+}
+
 int main(int argc, char* argv[]) {
     FLAGS_task_group_ntags = 3;
     testing::InitGoogleTest(&argc, argv);
@@ -128,6 +132,50 @@ TEST(BthreadButexMultiTest, butex_wake_all) {
     ASSERT_EQ(1, butex_wake_all_return1[1]);
     ASSERT_EQ(2, butex_wake_all_return2[0]);
     ASSERT_EQ(2, butex_wake_all_return2[1]);
+}
+
+void* wait_on_butex(void* arg) {
+    bthread::butex_wait(static_cast<int*>(arg), 0, nullptr);
+    return nullptr;
+}
+
+TEST(BthreadButexMultiTest, butex_wake_all_flushes_each_task_group) {
+    int* butex = bthread::butex_create_checked<int>();
+    ASSERT_NE(nullptr, butex);
+    *butex = 0;
+
+    const int kWaiterCount = 32;
+    std::vector<bthread_t> tids(kWaiterCount);
+    for (int i = 0; i < kWaiterCount; ++i) {
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        attr.tag = 2;
+        ASSERT_EQ(0, bthread_start_background(&tids[i], &attr, wait_on_butex, butex));
+    }
+    for (bthread_t tid : tids) {
+        ASSERT_NO_FATAL_FAILURE(WaitForWaiter(tid));
+    }
+    // WaitForWaiter only observes current_waiter. Give every waiter time to
+    // link itself into the butex waiter list as well.
+    bthread_usleep(50000);
+
+    // A non-worker caller can select waiters from several TaskGroups that
+    // share a tag. Every group that received deferred wakeups must flush them.
+    ASSERT_EQ(kWaiterCount, bthread::butex_wake_all(butex, false));
+
+    bthread::TaskControl* control = bthread::g_task_control;
+    ASSERT_NE(nullptr, control);
+    const size_t ngroup = control->tag_ngroup(2).load(butil::memory_order_acquire);
+    ASSERT_GT(ngroup, 1u) << "need multiple task groups on tag 2";
+    int pending = 0;
+    for (size_t i = 0; i < ngroup; ++i) {
+        pending += control->tag_group(2)[i]->_remote_num_nosignal;
+    }
+    EXPECT_EQ(0, pending);
+
+    for (bthread_t tid : tids) {
+        ASSERT_EQ(0, bthread_join(tid, nullptr));
+    }
+    bthread::butex_destroy(butex);
 }
 
 std::vector<bthread_tag_t> butex_requeue_return1;
