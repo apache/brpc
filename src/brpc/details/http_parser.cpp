@@ -1887,6 +1887,15 @@ size_t http_parser_execute (http_parser *parser,
           MARK(header_value);
           parser->state = s_header_field_start;
           CALLBACK_DATA_NOADVANCE(header_value);
+          if (parser->header_state == h_content_length) {
+            /* RFC 9110 8.6: Content-Length = 1*DIGIT. An empty value must not
+             * be silently treated as absent, or the message framing becomes
+             * ambiguous (a request smuggling primitive). Reject it like any
+             * other invalid Content-Length.
+             */
+            SET_ERRNO(HPE_INVALID_CONTENT_LENGTH);
+            goto error;
+          }
           goto reexecute_byte;
         }
       }
