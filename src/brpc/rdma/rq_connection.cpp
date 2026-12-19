@@ -301,6 +301,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
     size_t total_len = 0;
     size_t current = 0;
+    uint16_t unsignaled_block_flags = 0;
     uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
     uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
@@ -323,23 +324,21 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         wr.sg_list = sglist;
         wr.opcode = IBV_WR_SEND_WITH_IMM;
 
-        butil::IOBuf* data = from[current];
         size_t sge_index = 0;
         bool in_pool = true;
-        while (sge_index < (uint32_t)max_sge &&
-                this_len < _remote_recv_block_size) {
+        while (current < ndata) {
+            butil::IOBuf* data = from[current];
             if (data->empty()) {
-                // The current IOBuf is empty, find next one
                 ++current;
-                if (current == ndata) {
-                    break;
-                }
-                data = from[current];
                 continue;
             }
+            if (sge_index == static_cast<size_t>(max_sge) ||
+                this_len == _remote_recv_block_size) {
+                break;
+            }
 
-            ssize_t len = CutRdmaSges(data, sglist, &sge_index, to, max_sge,
-                                      _remote_recv_block_size - this_len, &in_pool);
+            ssize_t len = CutRdmaSges(data, max_sge, _remote_recv_block_size - this_len,
+                                      sglist, &sge_index, to, &in_pool, &unsignaled_block_flags);
             if (len < 0) {
                 return -1;
             }
@@ -389,12 +388,19 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
         // Avoid too much send completion event to reduce the CPU overhead
         ++_sq_unsignaled;
-        if (_sq_unsignaled >= _local_window_capacity / 4) {
+        // Retire user and reserved blocks even if no more SENDs follow this batch.
+        const bool needs_completion =
+            (unsignaled_block_flags & (butil::IOBUF_BLOCK_FLAGS_USER_DATA |
+                                       butil::IOBUF_BLOCK_FLAGS_RDMA_RESERVED)) != 0;
+        const bool end_of_batch =
+            current == ndata || remote_rq_window_size == 1 || sq_window_size == 1;
+        if (_sq_unsignaled >= _local_window_capacity / 4 || (needs_completion && end_of_batch)) {
             // Refer to:
             // http::www.rdmamojo.com/2014/06/30/working-unsignaled-completions/
             wr.send_flags |= IBV_SEND_SIGNALED;
             wr.wr_id = _sq_unsignaled;
             _sq_unsignaled = 0;
+            unsignaled_block_flags = 0;
         }
 
         ibv_send_wr* bad = nullptr;

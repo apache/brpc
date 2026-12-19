@@ -24,13 +24,13 @@
 #include <string>
 #include <functional>
 #include "bthread/types.h"
-
+#include "butil/iobuf.h"
 
 namespace brpc {
 namespace rdma {
 
-// Initialize RDMA environment
-// Exit if failed
+// Initialize RDMA at startup before concurrent IOBuf use. Installs the
+// process-wide block allocators and exits on failure.
 void GlobalRdmaInitializeOrDie();
 
 // Initialize RDMA polling mode with tag
@@ -41,13 +41,42 @@ bool InitPollingModeWithTag(bthread_tag_t tag,
 
 void ReleasePollingModeWithTag(bthread_tag_t tag);
 
-// Register the given memory
-// Return the memory lkey for the given memory, Return 0 when fails
-// To use the memory in IOBuf, append_user_data_with_meta must be called
-// and take the lkey as the data meta
+// Register the given base address for local writes only. Return its lkey, or 0
+// on failure, including if the provider assigns lkey == 0. Prefer
+// RegisterLocalMemoryForRdma. A second registration at the same address
+// requires deregistration first. Supply the lkey to append_user_data_with_meta
+// when wrapping a subrange; for blocks wrapping the registration base, SEND
+// can look up the current MR.
 uint32_t RegisterMemoryForRdma(void* buf, size_t len);
 
-// Deregister the given memory
+// Register the entire range for local writes only. Sets *lkey and returns 0 on
+// success (even if *lkey is 0), or returns a positive errno on failure.
+// Attach to IOBuf via append_user_data_with_rdma_keys(..., RdmaAccess::LOCAL_ONLY)
+// so a zero lkey is preserved.
+int RegisterLocalMemoryForRdma(void* buf, size_t len, uint32_t* lkey);
+
+// Register the entire range for local writes and remote READ. Return both keys
+// and set *error to 0 on success. Either key may be zero. On failure set *error
+// to a positive errno value and return {}. Supply a nonnull error pointer and
+// keep the range registered while in use.
+butil::IOBuf::MemoryRegistration RegisterMemoryForRdma(void* buf, size_t len, int* error);
+
+// Deregister buf once and return 0 on success or a positive errno on failure
+// (retaining the MR entry on verbs failure so the owner may retry).
+int TryDeregisterMemoryForRdma(void* buf);
+
+// Deregister base once and invoke free_memory on success. While RDMA is
+// active, offload to a background bthread or, if scheduling fails, a pthread.
+// After shutdown, cleanup runs synchronously. Do not hold locks needed by
+// free_memory. If both scheduling attempts or deregistration fail, the range
+// and its owner stay pinned to prevent reuse while registered.
+void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory);
+
+// Deregister a malloc-backed oversized appender block and free it off the CQ
+// thread (its last SEND reference may drop during CQ polling).
+void ReclaimRegisteredAppenderBlock(void* base);
+
+// Best-effort synchronous deregistration.
 void DeregisterMemoryForRdma(void* buf);
 
 // Get global RDMA context
@@ -56,7 +85,8 @@ ibv_context* GetRdmaContext();
 // Get global RDMA protection domain
 ibv_pd* GetRdmaPd();
 
-// Return lkey of the given address
+// Return the lkey registered at exact base address buf, or 0 if not currently
+// active (cannot distinguish unregistered memory from a valid zero lkey).
 uint32_t GetLKey(void* buf);
 
 // Return GID Index

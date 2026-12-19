@@ -186,6 +186,10 @@ TEST_F(SrqReceivePoolTest, exhaustion_and_shared_slices_preserve_payload) {
     input.cutn(&attachment, 7);
     EXPECT_EQ(first_address, attachment.fetch1());
     EXPECT_EQ(1234u, brpc::rdma::GetRegionId(attachment.fetch1()));
+    uint32_t lkey = 0;
+    EXPECT_TRUE(SrqReceivePool::GetRegionLKey(attachment.fetch1(), attachment.size(), &lkey));
+    EXPECT_EQ(1234u, lkey);
+    EXPECT_FALSE(SrqReceivePool::GetRegionLKey(attachment.fetch1(), SIZE_MAX, &lkey));
     second->clear();
     pool->DrainReturned();
     EXPECT_EQ(1u, pool->available());
@@ -203,6 +207,31 @@ TEST_F(SrqReceivePoolTest, exhaustion_and_shared_slices_preserve_payload) {
         EXPECT_EQ(1234u, buffer->lkey());
         buffer->clear();
     }
+}
+
+TEST_F(SrqReceivePoolTest, pool_lookup_accepts_zero_lkey_within_srq_region) {
+    brpc::rdma::IbvRegMr = [](ibv_pd* pd, void* address, size_t bytes, int access) {
+        ibv_mr* mr = Register(pd, address, bytes, access);
+        if (mr != nullptr) {
+            mr->lkey = 0;
+        }
+        return mr;
+    };
+    auto* pool = SrqReceivePool::Create(nullptr, 8192, 1);
+    ASSERT_NE(nullptr, pool);
+    BUTIL_SCOPE_EXIT { pool->Release(); };
+    ReceiveBufferPtr buffer(pool->Acquire());
+    ASSERT_NE(nullptr, buffer);
+    EXPECT_EQ(0u, buffer->lkey());
+    const void* address = buffer->data();
+    const size_t size = buffer->capacity();
+    uint32_t lkey = 1;
+    uint32_t rkey = 1;
+    EXPECT_TRUE(brpc::rdma::GetPoolLKey(address, size, &lkey));
+    EXPECT_EQ(0u, lkey);
+    EXPECT_FALSE(brpc::rdma::GetPoolLKey(address, size + 1, &lkey));
+    EXPECT_FALSE(brpc::rdma::GetPoolLKey(address, 0, &lkey));
+    EXPECT_FALSE(brpc::rdma::GetPoolRKey(address, size, &rkey));
 }
 
 TEST_F(SrqReceivePoolTest, prefix_transfer_preserves_address_and_boundary_sizes) {
