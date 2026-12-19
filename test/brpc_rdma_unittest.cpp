@@ -3883,6 +3883,44 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
     StopServer();
 }
 
+TEST_F(RdmaRpcTest, exit_with_connected_static_channel) {
+    if (!FLAGS_rdma_test_enable) {
+        return;
+    }
+    // Run in a new process that has not registered rdma::GlobalRelease() with
+    // atexit() yet.
+#ifdef GTEST_FLAG_SET
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+#endif
+    ASSERT_EXIT({
+        // Constructed before rdma::GlobalRelease() is registered, so it is
+        // destroyed after that function has run.
+        static Channel channel;
+        StartServer();
+        ChannelOptions chan_options;
+        chan_options.socket_mode = SOCKET_MODE_RDMA;
+        chan_options.connect_timeout_ms = 500;
+        chan_options.timeout_ms = 5000;
+        chan_options.max_retry = 0;
+        if (channel.Init(g_ep, &chan_options) != 0 ||
+            SendEchoRpcs(channel, 1, 0) != 1) {
+            exit(1);
+        }
+        {
+            // exit() does not release references held by the stack.
+            SocketUniquePtr s;
+            if (Socket::Address(channel._server_id, &s) != 0 ||
+                RdmaTransportOf(s)->_rdma_state != RdmaTransport::RDMA_ON) {
+                exit(2);
+            }
+        }
+        exit(0);
+    }, ::testing::ExitedWithCode(0),
+       "Retaining RDMA context for live connections");
+}
+
 TEST_F(RdmaRpcTest, tcp_client_to_tcp_server) {
     StartServer(false);
 

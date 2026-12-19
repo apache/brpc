@@ -55,10 +55,14 @@ struct RdmaResource : public RdmaAsyncEventContext {
     // Largest message posted inline on `qp'.
     uint32_t max_inline_data{0};
 
-    RdmaResource() = default;
+    RdmaResource();
     ~RdmaResource();
     DISALLOW_COPY_AND_ASSIGN(RdmaResource);
 };
+
+// Number of RdmaResource objects alive, both unused ones kept in the pool and
+// ones owned by connections. Their verbs objects need the device to stay open.
+size_t RdmaResourceCount();
 
 // Private receive queues, completion queues and legacy ACK/window protocol.
 class RqConnection : public RdmaConnection,
@@ -257,7 +261,7 @@ private:
         butil::atomic<int>* startup_result;
     };
     // Independent polling groups indexed by bthread tag.
-    static std::vector<PollerGroup> _poller_groups;
+    static std::vector<PollerGroup>& _poller_groups;
 };
 }  // namespace rdma
 }  // namespace brpc

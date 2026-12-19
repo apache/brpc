@@ -31,6 +31,7 @@
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
 
@@ -148,6 +149,14 @@ static void GlobalRelease() {
         // Business-owned IOBufs and quarantined DMA references may outlive
         // workers. Keep their PD, context and registered memory valid.
         LOG(WARNING) << "Retaining RDMA context for outstanding SRQ references";
+        return;
+    }
+    if (RdmaResourceCount() != 0) {
+        // This runs at exit(), possibly before the destructors of objects that
+        // still own connections, e.g. a static Channel constructed before the
+        // first Init() registered this function. Destroying their QPs later
+        // needs the context to stay open.
+        LOG(WARNING) << "Retaining RDMA context for live connections";
         return;
     }
 
