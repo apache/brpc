@@ -71,6 +71,15 @@ protected:
         return brpc::rdma_test::AcceptPeer(_listener);
     }
 
+    // The client already targets the synthetic listener. Start the real
+    // server on that port before triggering the handshake retry.
+    void StartServerForRetry() {
+        const int port = TestEndpoint().port;
+        ASSERT_GT(port, 0);
+        _listener.reset(-1);
+        StartServerOnPort(port);
+    }
+
     void ExpectNoConnection() {
         pollfd pfd = {_listener, POLLIN, 0};
         ASSERT_EQ(0, poll(&pfd, 1, 0));
@@ -173,9 +182,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(StartRpc());
         butil::fd_guard first(AcceptPeer());
         ASSERT_GE(first, 0);
-        // Let a real server accept the retry and serve the queued RPC.
-        _listener.reset(-1);
-        StartServer();
+        ASSERT_NO_FATAL_FAILURE(StartServerForRetry());
         ASSERT_NO_FATAL_FAILURE(ExchangeSrqHello(reply, first));
         ASSERT_NO_FATAL_FAILURE(CheckEstablishedPrivateRq(3));
     }
@@ -260,10 +267,8 @@ TEST_F(RdmaHandshakeRetryTest, srq_client_retries_v2_with_a_dedicated_rq) {
     ASSERT_GE(first, 0);
     ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
 
-    // Let the real server receive the retry on the original port. Closing
-    // the first connection after listen() makes the v3 rejection deterministic.
-    _listener.reset(-1);
-    StartServer();
+    // Close the first connection only once the server can accept the v2 retry.
+    ASSERT_NO_FATAL_FAILURE(StartServerForRetry());
     first.reset(-1);
     ASSERT_NO_FATAL_FAILURE(CheckEstablishedPrivateRq(2));
 }

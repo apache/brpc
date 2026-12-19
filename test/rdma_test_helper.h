@@ -116,12 +116,10 @@ private:
 
 class RdmaTest : public ::testing::Test {
 protected:
-    RdmaTest() : RdmaTest(0) {}
-
-    explicit RdmaTest(int port) {
+    RdmaTest() {
         butil::ip_t ip;
         EXPECT_EQ(0, butil::str2ip("127.0.0.1", &ip));
-        TestEndpoint() = butil::EndPoint(ip, port);
+        TestEndpoint() = butil::EndPoint(ip, 0);
         _server.AddService(&_svc, SERVER_DOESNT_OWN_SERVICE);
     }
 
@@ -134,9 +132,11 @@ protected:
     }
 
 protected:
-    void StartServer() { StartServer(true); }
+    void StartServer(bool use_rdma = true) {
+        StartServerOnPort(0, use_rdma);
+    }
 
-    void StartServer(bool use_rdma) {
+    void StartServerOnPort(int port, bool use_rdma = true) {
         ServerOptions options;
         options.enabled_protocols = "baidu_std";
         options.has_builtin_services = false;
@@ -144,15 +144,14 @@ protected:
         options.idle_timeout_sec = 5;
         options.max_concurrency = 0;
         options.internal_port = -1;
-        // Independent test binaries can run in parallel. A retry after a
-        // synthetic handshake must rebind the port of the original listener.
-        ASSERT_EQ(0, _server.Start(TestEndpoint().port, &options));
+        ASSERT_EQ(0, _server.Start(port, &options));
         TestEndpoint().port = _server.listen_address().port;
     }
 
     void StopServer() {
         _server.Stop(0);
         _server.Join();
+        TestEndpoint().port = 0;
     }
 
     // Keep the `Socket` alive while inspecting it. Release the returned reference
