@@ -45,7 +45,13 @@ inline double Pow10(int n) {
         1e+281,1e+282,1e+283,1e+284,1e+285,1e+286,1e+287,1e+288,1e+289,1e+290,1e+291,1e+292,1e+293,1e+294,1e+295,1e+296,1e+297,1e+298,1e+299,1e+300,
         1e+301,1e+302,1e+303,1e+304,1e+305,1e+306,1e+307,1e+308
     };
-    RAPIDJSON_ASSERT(n >= 0 && n <= 308);
+    // The parser only passes 0 <= n <= 308 here. Check the range explicitly, because
+    // RAPIDJSON_ASSERT is compiled out in release builds and an out-of-range index
+    // would read memory outside of the table. The returned value is meaningless when
+    // the index is out of range, callers must not rely on it.
+    if (n < 0 || n > 308) {
+        return 0.0;
+    }
     return e[n];
 }
 

@@ -976,7 +976,8 @@ private:
         }
 
         // Parse frac = decimal-point 1*DIGIT
-        int expFrac = 0;
+        // 64-bit, because a fraction may contain more digits than an int can count.
+        int64_t expFrac = 0;
         size_t decimalPosition;
         if (s.Peek() == '.') {
             s.Take();
@@ -1053,8 +1054,15 @@ private:
                     }
                 }
                 else {  // positive exp
-                    int maxExp = 308 - expFrac;
+                    // exp + expFrac must not overflow int, so compare the sum computed in
+                    // 64 bits: expFrac can be very negative for a long fraction.
+                    int64_t maxExp = 308 - expFrac;
                     while (s.Peek() >= '0' && s.Peek() <= '9') {
+                        // exp * 10 + digit must not overflow int.
+                        if (exp > 214748364 ||
+                            (exp == 214748364 && s.Peek() > '7')) {
+                            RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
+                        }
                         exp = exp * 10 + (s.Take() - '0');
                         if (exp > maxExp)
                             RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, s.Tell());
@@ -1074,7 +1082,12 @@ private:
         const char* decimal = s.Pop();  // Pop stack no matter if it will be used or not.
 
         if (useDouble) {
-            int p = exp + expFrac;
+            // exp + expFrac may underflow int for extreme exponents such as
+            // "0.00000000001e-2147483639". Clamp it to keep the sum within int and to keep
+            // Pow10() in range: a decimal exponent below -1000 underflows to zero anyway,
+            // since the significand has at most 19 significant digits.
+            int64_t p64 = static_cast<int64_t>(exp) + expFrac;
+            int p = static_cast<int>(p64 < -1000 ? -1000 : p64);
             if (parseFlags & kParseFullPrecisionFlag)
                 d = internal::StrtodFullPrecision(d, p, decimal, length, decimalPosition, exp);
             else
