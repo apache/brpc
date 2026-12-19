@@ -553,7 +553,7 @@ void RedisReply::FormatStringImpl(const char* fmt, va_list args, RedisReplyType 
         LOG(FATAL) << "Fail to vsnprintf into buf=" << (void*)buf << " size=" << sizeof(buf);
         return;
     } else if (ret < (int)sizeof(buf)) {
-        return SetStringImpl(buf, type);
+        return SetStringImpl(butil::StringPiece(buf, ret), type);
     } else {
         std::string str;
         str.reserve(ret + 1);
