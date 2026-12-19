@@ -587,9 +587,9 @@ public:
     // Return 0 on success, error code on failure.
     int FightAuthentication(int* auth_error);
 
-    // Set the authentication result and signal all the waiters.
-    // This function can only be called after a successfule
-    // `FightAuthentication', otherwise it's regarded as an error
+    // Publish the authentication result and wake all waiters. A nonzero
+    // error_code also fails the socket before the waiters are woken.
+    // Only the winner of FightAuthentication() may call this method.
     void SetAuthentication(int error_code);
 
     // Returns true iff authentication over this socket has completed

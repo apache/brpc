@@ -31,6 +31,7 @@
 #include "butil/memory/scope_guard.h"
 #include "butil/unix_socket.h"
 #include "brpc/acceptor.h"
+#include "brpc/errno.pb.h"
 #include "brpc/global.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
 
@@ -74,6 +75,46 @@ TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
     handler.name = "dummy_hulu";
     ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
     ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
+}
+
+TEST_F(MessengerTest, authentication_failure_rejects_subsequent_messages) {
+    brpc::GlobalInitializeOrDie();
+    struct AuthState {
+        mutable int verify_calls = 0;
+    } state;
+    auto reject = [](const brpc::InputMessageBase* msg) {
+        ++static_cast<const AuthState*>(msg->arg())->verify_calls;
+        return false;
+    };
+    auto process = [](brpc::InputMessageBase* msg) {
+        msg->Destroy();
+        ADD_FAILURE() << "Dispatched a rejected message";
+    };
+    brpc::InputMessenger messenger(1);
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler(
+        {brpc::policy::ParseHuluMessage, process, reject, &state, "dummy_hulu"}));
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto& input = socket->fd_input_processor();
+    ASSERT_FALSE(socket->Failed());
+
+    // Keep the original reference to exercise the cached authentication
+    // error even after the first rejection prevents new socket lookups.
+    const char frame[12] = "HULU";
+    for (int i = 0; i < 2; ++i) {
+        brpc::InputMessageClosure last_msg;
+        input.read_buf().append(frame, sizeof(frame));
+        ASSERT_EQ(-1, input.ProcessNewMessage(sizeof(frame), false, 0, 0, &last_msg));
+        EXPECT_TRUE(input.read_buf().empty());
+        EXPECT_EQ(1, state.verify_calls);
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(brpc::ERPCAUTH, socket->non_zero_error_code());
+        brpc::SocketUniquePtr lookup;
+        EXPECT_EQ(-1, brpc::Socket::Address(id, &lookup));
+    }
 }
 
 TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {

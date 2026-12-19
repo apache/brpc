@@ -319,6 +319,7 @@ int InputMessengerProcessor::PrepareMessage(
             if (handler.verify(msg)) {
                 _socket->SetAuthentication(0);
             } else {
+                // SetAuthentication calls SetFailed before waking waiters.
                 _socket->SetAuthentication(ERPCAUTH);
                 LOG(WARNING) << "Fail to authenticate " << *_socket;
                 return -1;
