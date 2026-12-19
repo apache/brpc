@@ -68,7 +68,7 @@ protected:
     }
 
     int AcceptPeer() {
-        return ::AcceptPeer(_listener);
+        return brpc::rdma_test::AcceptPeer(_listener);
     }
 
     void ExpectNoConnection() {
