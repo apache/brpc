@@ -35,8 +35,19 @@
 #include "butil/time.h"
 #include "bvar/variable.h"
 
+DECLARE_int32(event_dispatcher_num);
+DECLARE_int32(task_group_runqueue_capacity);
+DECLARE_string(cpu_set);
+
 namespace bthread {
+DECLARE_bool(enable_bthread_priority_queue);
+DECLARE_int32(bthread_concurrency_by_tag);
+DECLARE_int32(bthread_current_tag);
+DECLARE_int32(bthread_parking_lot_of_each_tag);
 extern TaskControl* g_task_control;
+#if defined(UNIT_TEST)
+extern decltype(&pthread_create) g_worker_pthread_create;
+#endif
 }
 
 namespace {
@@ -125,6 +136,276 @@ void run_on_worker(Fn fn, bthread_tag_t tag = BTHREAD_TAG_DEFAULT) {
 void* noop(void*) {
     return nullptr;
 }
+
+TEST(TaskControlTest, rejects_tag_count_changes_before_init) {
+    run_isolated([] {
+        for (int original : {0, 1, 2}) {
+            FLAGS_task_group_ntags = original;
+            bthread::TaskControl control;
+            FLAGS_task_group_ntags = original == 1 ? 2 : 1;
+            ASSERT_EQ(-1, control.init(2));
+            EXPECT_FALSE(control._init_started);
+            EXPECT_TRUE(control._workers.empty());
+            EXPECT_EQ(static_cast<size_t>(original), control.tag_count());
+            // Destruction must also use the original dimensions.
+        }
+    });
+}
+
+bool set_current_tag(bthread_tag_t tag) {
+    auto result = GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bthread_current_tag", std::to_string(tag).c_str());
+    return !result.empty();
+}
+
+TEST(TaskControlTest, invalid_tag_arguments_do_not_start_scheduler) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        ASSERT_EQ(nullptr, g_task_control);
+        for (bthread_tag_t tag : {-2, 2}) {
+            EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(
+                                  BTHREAD_MIN_CONCURRENCY, tag));
+            EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(1, tag));
+            EXPECT_FALSE(set_current_tag(tag));
+            ASSERT_EQ(nullptr, g_task_control);
+        }
+        EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(0, 1));
+        EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(0, 1));
+        EXPECT_TRUE(set_current_tag(1));
+        EXPECT_EQ(nullptr, g_task_control);
+    });
+}
+
+TEST(TaskControlTest, tag_apis_use_initialized_tag_count) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        int target = BTHREAD_MIN_CONCURRENCY;
+        for (int ntags : {1, 3}) {
+            SCOPED_TRACE(ntags);
+            FLAGS_task_group_ntags = ntags;
+            int reserved = g_task_control->reserved_concurrency(1);
+            EXPECT_EQ(0, bthread_setconcurrency_by_tag(target, 1));
+            EXPECT_EQ(target, bthread_getconcurrency_by_tag(1));
+            EXPECT_EQ(0, bthread_add_reserved_concurrency_by_tag(1, 1));
+            EXPECT_EQ(reserved + 1, g_task_control->reserved_concurrency(1));
+            EXPECT_TRUE(set_current_tag(1));
+            EXPECT_EQ(target, bthread::FLAGS_bthread_concurrency_by_tag);
+
+            EXPECT_EQ(EINVAL, bthread_setconcurrency_by_tag(target, 2));
+            EXPECT_EQ(EINVAL, bthread_add_reserved_concurrency_by_tag(1, 2));
+            EXPECT_FALSE(set_current_tag(2));
+            EXPECT_EQ(1, bthread::FLAGS_bthread_current_tag);
+            ++target;
+        }
+    });
+}
+
+TEST(TaskControlTest, validates_cached_parking_lots_and_priority_queues) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::FLAGS_enable_bthread_priority_queue = true;
+        FLAGS_event_dispatcher_num = 2;
+        bthread::FLAGS_bthread_parking_lot_of_each_tag = BTHREAD_MIN_PARKINGLOT;
+        bthread::TaskControl control;
+        EXPECT_TRUE(control._ed_priority_queues.empty());
+        for (int count : {0, BTHREAD_MIN_PARKINGLOT - 1,
+                          BTHREAD_MAX_PARKINGLOT + 1}) {
+            bthread::FLAGS_bthread_parking_lot_of_each_tag = count;
+            EXPECT_FALSE(bthread::TaskControl::validate_startup_config(2));
+            EXPECT_EQ(-1, control.init(2));
+        }
+        bthread::FLAGS_bthread_parking_lot_of_each_tag = BTHREAD_MAX_PARKINGLOT;
+        EXPECT_TRUE(bthread::TaskControl::validate_startup_config(2));
+        EXPECT_EQ(-1, control.init(2));
+        bthread::FLAGS_bthread_parking_lot_of_each_tag = BTHREAD_MIN_PARKINGLOT;
+        for (int count : {-1, 0, 1, 3}) {
+            FLAGS_event_dispatcher_num = count;
+            EXPECT_EQ(count > 0, bthread::TaskControl::validate_startup_config(2));
+            EXPECT_EQ(-1, control.init(2));
+        }
+        FLAGS_event_dispatcher_num = 2;
+        bthread::FLAGS_enable_bthread_priority_queue = false;
+        EXPECT_EQ(-1, control.init(2));
+        EXPECT_TRUE(control._ed_priority_queues.empty());
+        bthread::FLAGS_enable_bthread_priority_queue = true;
+        ASSERT_EQ(0, control.init(2));
+        ASSERT_EQ(4u, control._ed_priority_queues.size());
+        EXPECT_EQ(static_cast<size_t>(BTHREAD_MAX_CONCURRENCY),
+                  control.ed_priority_queue(1, 1).capacity());
+    });
+}
+
+TEST(TaskControlTest, disabled_priority_queues_ignore_dispatcher_count) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 1;
+        FLAGS_event_dispatcher_num = -1;
+        bthread::FLAGS_enable_bthread_priority_queue = false;
+        bthread::TaskControl control;
+        ASSERT_EQ(0, control.init(1));
+        EXPECT_TRUE(control._ed_priority_queues.empty());
+    });
+}
+
+TEST(TaskControlTest, cpu_set_parse_is_transactional) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::TaskControl control;
+        ASSERT_EQ(0, control.parse_cpuset("0"));
+        auto original = control._tag_cpus;
+        ASSERT_EQ(-1, control.parse_cpuset("4294967295:0"));
+        ASSERT_EQ(-1, control.parse_cpuset("4294967295"));
+        ASSERT_EQ(-1, control.parse_cpuset("0:0;1:4294967294-4294967295"));
+        EXPECT_EQ(original, control._tag_cpus);
+        ASSERT_EQ(0, control.parse_cpuset("1:0"));
+        EXPECT_TRUE(control._tag_cpus[0].empty());
+        EXPECT_EQ(std::vector<unsigned>{0}, control._tag_cpus[1]);
+    });
+}
+
+TEST(TaskControlTest, invalid_cpu_set_allows_init_retry) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::TaskControl control;
+        FLAGS_cpu_set = "0:0;bad";
+        ASSERT_EQ(-1, control.init(2));
+        EXPECT_FALSE(control._init_started);
+        EXPECT_TRUE(control._tag_cpus[0].empty());
+        FLAGS_cpu_set.clear();
+        ASSERT_EQ(0, control.init(2));
+        EXPECT_TRUE(control._tag_cpus[0].empty());
+        EXPECT_TRUE(control._tag_cpus[1].empty());
+    });
+}
+
+TEST(TaskControlTest, caches_runqueue_capacity_across_runtime_growth) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 1;
+        FLAGS_task_group_runqueue_capacity = 4;
+        bthread::TaskControl control;
+        FLAGS_task_group_runqueue_capacity = 3;
+        ASSERT_EQ(-1, control.init(1));
+        EXPECT_FALSE(control._init_started);
+        FLAGS_task_group_runqueue_capacity = 8;
+        ASSERT_EQ(0, control.init(1));
+        FLAGS_task_group_runqueue_capacity = 3;
+        ASSERT_EQ(1, control.add_workers(1, 0, false));
+        ASSERT_TRUE(wait_until([&] {
+            return control.tag_ngroup(0).load() == 2;
+        }));
+        for (size_t i = 0; i < 2; ++i) {
+            auto* group = control.tag_group(0)[i];
+            ASSERT_NE(nullptr, group);
+            EXPECT_EQ(8u, group->_rq.capacity());
+            EXPECT_EQ(4u, group->_remote_rq.capacity());
+        }
+    });
+}
+
+TEST(TaskControlTest, task_group_init_failure_aborts_by_default) {
+#ifdef GTEST_FLAG_SET
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+#endif
+    ASSERT_EXIT({
+        bthread::TaskControl control;
+        TaskGroup group(&control);
+        group.init(3);
+    }, ::testing::KilledBySignal(SIGABRT), "");
+}
+
+TEST(TaskControlTest, remote_submission_validates_tags) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        for (bthread_attr_t base : {BTHREAD_ATTR_NORMAL,
+                                    BTHREAD_ATTR_NORMAL | BTHREAD_NOSIGNAL}) {
+            for (bthread_tag_t bad : {-2, 2, 99}) {
+                bthread_attr_t attr = base;
+                attr.tag = bad;
+                bthread_t tid = 0;
+                EXPECT_EQ(EINVAL, bthread_start_background(&tid, &attr, noop, nullptr));
+                EXPECT_EQ(EINVAL, bthread_start_urgent(&tid, &attr, noop, nullptr));
+            }
+        }
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        attr.tag = BTHREAD_TAG_INVALID;
+        bthread_t tid = 0;
+        ASSERT_EQ(0, bthread_start_background(&tid, &attr, noop, nullptr));
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+    });
+}
+
+#if defined(UNIT_TEST)
+// Only the creating thread touches these in each isolated process.
+std::vector<pthread_t> created_workers;
+int fail_create_at = 0;
+
+int record_worker_create(pthread_t* tid, const pthread_attr_t* attr,
+                         void* (*fn)(void*), void* arg) noexcept {
+    static int attempts = 0;
+    if (++attempts == fail_create_at) {
+        return EAGAIN;
+    }
+    int rc = pthread_create(tid, attr, fn, arg);
+    if (rc == 0) {
+        created_workers.push_back(*tid);
+    }
+    return rc;
+}
+
+TEST(TaskControlTest, pthread_create_failure_during_init) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::g_worker_pthread_create = record_worker_create;
+        fail_create_at = 3;
+        bthread::TaskControl control;
+        ASSERT_EQ(-1, control.init(5));
+        ASSERT_EQ(2u, created_workers.size());
+        EXPECT_EQ(created_workers, control._workers);
+        EXPECT_EQ(2, control.normal_concurrency());
+        EXPECT_EQ(1, control.normal_concurrency(0));
+        EXPECT_EQ(1, control.normal_concurrency(1));
+        EXPECT_EQ(0, control.reserved_concurrency());
+    });
+}
+
+TEST(TaskControlTest, first_pthread_create_failure_blocks_reinitialization) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::g_worker_pthread_create = record_worker_create;
+        fail_create_at = 1;
+        bthread::TaskControl control;
+        ASSERT_EQ(-1, control.init(4));
+        EXPECT_TRUE(control._workers.empty());
+        EXPECT_EQ(0, control.normal_concurrency());
+        EXPECT_TRUE(control._init_started);
+        ASSERT_EQ(-1, control.init(4));
+        EXPECT_TRUE(control._workers.empty());
+        EXPECT_EQ(2u, control._tagged_nworkers.size());
+        EXPECT_FALSE(control._init.load());
+    });
+}
+
+TEST(TaskControlTest, pthread_create_failure_during_growth) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 2;
+        bthread::g_worker_pthread_create = record_worker_create;
+        bthread::TaskControl control;
+        ASSERT_EQ(0, control.init(4));
+        fail_create_at = 6;
+        ASSERT_EQ(1, control.add_reserved_workers(3, 1));
+        ASSERT_EQ(5u, created_workers.size());
+        EXPECT_EQ(created_workers, control._workers);
+        EXPECT_EQ(4, control.normal_concurrency());
+        EXPECT_EQ(2, control.normal_concurrency(1));
+        EXPECT_EQ(1, control.reserved_concurrency());
+        EXPECT_EQ(1, control.reserved_concurrency(1));
+        ASSERT_EQ(1, control.add_reserved_workers(1, 1));
+        EXPECT_EQ(2, control.reserved_concurrency(1));
+        EXPECT_EQ(created_workers, control._workers);
+    });
+}
+#endif
 
 TEST(TaskControlTest, counters_cross_int32_max) {
     run_isolated([] {
