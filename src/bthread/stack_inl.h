@@ -136,7 +136,7 @@ template <typename StackClass> struct StackFactory {
             BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
         }
         ~Wrapper() {
-            // A trimmed stack has no context but still owns its mapping.
+            // A trimmed/unmapped stack has no context but may still own its mapping.
             if (storage.bottom) {
                 context = nullptr;
                 // Unpoison to avoid affecting other allocator.
@@ -145,12 +145,38 @@ template <typename StackClass> struct StackFactory {
                 storage.zeroize();
             }
         }
+        // Release the backing mapping (munmap/free) while keeping this Wrapper
+        // reusable in ObjectPool. get_stack() remaps it on next use.
+        bool unmap_storage() noexcept {
+            if (storage.bottom == nullptr) {
+                context = nullptr;
+                return false;
+            }
+            BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
+            context = nullptr;
+            deallocate_stack_storage(&storage);
+            storage.zeroize();
+            return true;
+        }
     };
     
     static ContextualStack* get_stack(void (*entry)(intptr_t)) {
         Wrapper* cs = butil::get_object<Wrapper>(entry);
         if (cs == nullptr) {
             return nullptr;
+        }
+        if (cs->storage.bottom == nullptr) {
+            // Reclaimed wrapper: remap storage lazily.
+            if (allocate_stack_storage(&cs->storage,
+                                       *StackClass::stack_size_flag,
+                                       FLAGS_guard_page_size) != 0) {
+                cs->storage.zeroize();
+                cs->context = nullptr;
+                butil::return_object(cs);
+                return nullptr;
+            }
+            cs->stacktype = (StackType)StackClass::stacktype;
+            cs->context = nullptr;
         }
         // Marks stack as addressable.
         BTHREAD_ASAN_UNPOISON_MEMORY_REGION(cs->storage);
