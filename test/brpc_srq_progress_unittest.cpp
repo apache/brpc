@@ -499,7 +499,7 @@ protected:
             _verbs.drain_after = _verbs.polls[1] + 1;
             _verbs.short_after = short_poll ? 1 : -1;
         }
-        _connections[1]->Close();
+        _connections[1]->Close(0);
         ASSERT_TRUE(WaitFor([&] {
             std::lock_guard<std::mutex> lock(_verbs.mutex);
             return _verbs.destroyed && rdma::SrqWorkerIdleForTest(_worker.get());
@@ -770,7 +770,7 @@ TEST_F(RdmaSrqProgressTest, socket_failure_callbacks_progress_independently) {
 TEST_F(RdmaSrqProgressTest, stop_drains_commands_while_a_qp_event_is_publishing) {
     auto connection = _connections[0];
     auto qp_error = connection->PrepareAsyncEvent(IBV_EVENT_QP_FATAL);
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitFor([&] {
         rdma::SrqConnection::PostLock lock(connection.get());
         return connection->qp() == nullptr && rdma::SrqWorkerIdleForTest(_worker.get());
@@ -832,7 +832,7 @@ TEST_F(RdmaSrqProgressTest, late_error_reaches_socket_after_qp_and_worker_retire
         notified->store(true, butil::memory_order_release);
     }));
     auto& connection = _connections[0];
-    connection->Close();
+    connection->Close(0);
     ASSERT_TRUE(WaitFor([&] {
         rdma::SrqConnection::PostLock lock(connection.get());
         return connection->qp() == nullptr;

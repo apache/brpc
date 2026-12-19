@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include "gperftools_helper.h"
 #include "butil/time.h"
 #include "butil/macros.h"
@@ -33,6 +34,7 @@
 #include "brpc/acceptor.h"
 #include "brpc/global.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
+#include "brpc/policy/rpc_message.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
     brpc::DestroyingPtr<brpc::InputMessageBase> a(msg_base);
@@ -76,6 +78,43 @@ TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
     ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
 }
 
+#if BRPC_WITH_RDMA || BRPC_WITH_URMA
+TEST_F(MessengerTest, rpc_message_consumes_read_completion_once) {
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->ReleaseAdditionalReference();
+
+    // Exercise the transport-independent completion without a device or a QP.
+    for (int error : {ENOBUFS, 0}) {
+        brpc::DestroyingPtr<brpc::policy::RpcMessage> msg(brpc::policy::RpcMessage::Get());
+        ASSERT_NE(nullptr, msg.get());
+        EXPECT_EQ(0u, msg->read_bulk_size);
+        EXPECT_EQ(0, msg->read_allocation_error);
+        EXPECT_FALSE(msg->read_handle.valid());
+        msg->payload.append("body");
+        msg->read_bulk_size = 4;
+        auto completion = std::make_shared<brpc::ReadCompletion>();
+        ASSERT_TRUE(completion->Init());
+        msg->read_handle = brpc::ReadReceiveHandle(completion);
+        completion->allocation_error = error;
+        if (error == 0) {
+            completion->target.append("bulk");
+        }
+        completion->Signal(brpc::ReadCompletion::SLOT_READY);
+        std::weak_ptr<brpc::ReadCompletion> observer = completion;
+        completion.reset();
+        ASSERT_TRUE(msg->WaitForRead(socket.get()));
+        EXPECT_TRUE(observer.expired());
+        EXPECT_FALSE(msg->read_handle.valid());
+        ASSERT_TRUE(msg->WaitForRead(socket.get()));
+        EXPECT_EQ(error, msg->read_allocation_error);
+        EXPECT_EQ(error == 0 ? "bodybulk" : "body", msg->payload.to_string());
+    }
+}
+#endif
+
 TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
     brpc::GlobalInitializeOrDie();
     brpc::InputMessenger messenger;
@@ -96,14 +135,61 @@ TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
 
     // Both parsers need more bytes after "P". RDMA gets the first probe.
     input.read_buf().append("P", 1);
-    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, last_msg));
+    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, &last_msg));
     EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
 
     // With the complete magic, RDMA hands the same bytes to baidu_std.
     input.read_buf().append("RPC", 3);
-    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, last_msg));
+    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, &last_msg));
     EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
 }
+
+#if BRPC_WITH_FLATBUFFERS
+TEST_F(MessengerTest, shared_client_selects_fragmented_responses_by_magic) {
+    brpc::GlobalInitializeOrDie();
+    auto messenger = brpc::get_client_side_messenger();
+    brpc::SocketOptions options;
+    options.user = messenger;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    auto& input = socket->fd_input_processor();
+    size_t index = 0;
+    auto cut = [&] { return input.CutInputMessage(messenger, false, &index); };
+
+    // Another request can rewrite the hint before either piece arrives.
+    for (auto incoming : {brpc::PROTOCOL_FLATBUFFERS_RPC, brpc::PROTOCOL_BAIDU_STD}) {
+        auto hint = incoming == brpc::PROTOCOL_BAIDU_STD ? brpc::PROTOCOL_FLATBUFFERS_RPC
+                                                        : brpc::PROTOCOL_BAIDU_STD;
+        char header[12]{};
+        memcpy(header, incoming == brpc::PROTOCOL_BAIDU_STD ? "PRPC" : "FRPC", 4);
+        socket->set_preferred_index(hint);
+        input.read_buf().append(header, 1);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        socket->set_preferred_index(brpc::PROTOCOL_STREAMING_RPC);
+        input.read_buf().append(header + 1, sizeof(header) - 1);
+        auto result = cut();
+        brpc::DestroyingPtr<brpc::InputMessageBase> message(result.message());
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_NE(nullptr, message.get());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        EXPECT_TRUE(input.read_buf().empty());
+    }
+
+    socket->set_preferred_index(brpc::PROTOCOL_FLATBUFFERS_RPC);
+    input.read_buf().append("ST", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+    EXPECT_EQ(static_cast<size_t>(brpc::PROTOCOL_STREAMING_RPC), index);
+    input.read_buf().append("OP", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+    input.read_buf().clear();
+    input.read_buf().append("HULU", 4);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+}
+#endif
 
 #define USE_UNIX_DOMAIN_SOCKET 1
 

@@ -40,6 +40,7 @@
 #include "bthread/unstable.h"
 #include "bthread/task_control.h"
 #include "brpc/socket.h"
+#include "brpc/tcp_transport.h"
 #include "brpc/describable.h"
 #include "brpc/errno.pb.h"
 #include "brpc/acceptor.h"
@@ -444,6 +445,36 @@ public:
     int completed = 0;
     int error = 0;
 };
+
+TEST_F(SocketTest, setup_write_failure_fails_socket_and_settles_bytes) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    class RejectTransport : public brpc::TcpTransport {
+    public:
+        int SetupWrite(size_t, butil::IOBuf* data) override {
+            return data->equals("bad") ? EPROTO : 0;
+        }
+    };
+    auto* transport = new RejectTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
+    butil::IOBuf bad;
+    bad.append("bad");
+    ASSERT_EQ(-1, socket->Write(&bad));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+    EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+}
 
 TEST_F(SocketTest, failed_socket_before_handshake_releases_queued_writes) {
     std::vector<brpc::SocketMode> modes;
@@ -2846,4 +2877,13 @@ TEST_F(SocketTest, packed_ptr) {
     ptr.reset_ptr_and_extra();
     ASSERT_EQ(nullptr, ptr.get());
     ASSERT_EQ(0, ptr.extra());
+
+    uint64_t tagged_size = (uint64_t{INT32_MAX} << 2) | 3;
+    ptr.set_extra(0xc005);
+    ptr.set_value(tagged_size);
+    ASSERT_EQ(tagged_size, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
+    ptr.reset();
+    ASSERT_EQ(0u, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
 }

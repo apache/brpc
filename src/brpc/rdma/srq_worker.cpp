@@ -1871,10 +1871,10 @@ int SrqConnection::Activate(const ParsedHello& peer, bool is_server,
         return -1;
     }
     bool use_ece = false;
-    if (InitializeRcQp(_qp, peer, &use_ece) != 0) {
+    if (InitializeRcQp(_qp, peer, /*allow_remote_read=*/false, &use_ece) != 0) {
         return -1;
     }
-    _activation_stage = ConnectRcQp(_qp, peer, is_server, 13, 7);
+    _activation_stage = ConnectRcQp(_qp, peer, is_server, 13, 7, /*read_depth=*/0);
     if (_activation_stage != QpActivationStage::RTS) {
         return -1;
     }
@@ -2295,16 +2295,16 @@ int SrqConnection::PrepareSendBatchLocked(SendInput& input, SendBatch& batch,
         // capacity. Cut payload references into the record without copying
         // large payloads, and retain them until completion or rollback.
         uint32_t slot = _sq_head % _sq_size;
-        auto* record = &_records[slot];
+        auto record = &_records[slot];
         uint32_t prepared = batch.prepared;
         size_t nsg = 0;
         size_t length = 0;
         bool in_pool = true;
-        bool has_user_data = false;
+        uint16_t block_flags = 0;
         while (input.index < input.count && nsg < _max_sge && length < _remote_block_size) {
-            ssize_t n = CutRdmaSges(input.from[input.index], batch.sges[prepared], &nsg,
-                                    &record->payload, _max_sge, _remote_block_size - length,
-                                    &in_pool, &has_user_data);
+            ssize_t n = CutRdmaSges(
+                input.from[input.index], _max_sge,  _remote_block_size - length,
+                batch.sges[prepared], &nsg, &record->payload, &in_pool, &block_flags);
             if (n < 0) {
                 int error = errno;
                 LOG(ERROR) << "Fail to prepare SRQ send SGEs, worker=" << _worker.get()
@@ -2340,7 +2340,7 @@ int SrqConnection::PrepareSendBatchLocked(SendInput& input, SendBatch& batch,
         batch.records[prepared] = record;
         batch.lengths[prepared] = length;
         record->control = false;
-        record->has_user_data = has_user_data;
+        record->has_user_data = (block_flags & butil::IOBUF_BLOCK_FLAGS_USER_DATA) != 0;
         ++_sq_head;
         input.remaining_bytes -= length;
         planned.DataPosted(batch.flags[prepared]);
@@ -2720,7 +2720,7 @@ void SrqConnection::Consume(Socket* socket, butil::IOBuf data) {
                 socket) {
                 auto* transport = static_cast<RdmaTransport*>(socket->_transport.get());
                 auto* ep = transport->GetRdmaEp();
-                if (ep->Deliver(this, &data, data.size(), last_msg) < 0) {
+                if (ep->Deliver(this, &data, data.size(), &last_msg) < 0) {
                     Close(EPROTO);
                 }
             }

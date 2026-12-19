@@ -55,6 +55,10 @@ struct RdmaLocalInfo {
     uint32_t srq_protocol{0};
     // Initial/restored peer data-send window, advertised only in SRQ mode.
     uint32_t fc_window{0};
+    // Outbound initiator READ depth before peer hello; negotiated depth afterwards.
+    uint16_t read_depth{0};
+    // Maximum READ segments per frame accepted locally; zero in SRQ mode.
+    uint32_t max_read_segments{0};
 };
 
 // A selected RDMA data path. The endpoint owns a reference while attached.
@@ -68,17 +72,21 @@ public:
                          butil::optional<ibv_ece>* outgoing_ece) = 0;
     // Enable parser delivery only after the TCP handshake parser has exited.
     virtual int EnableReceive() = 0;
+    // Optionally frame trailing registered `read_bulk_size` bytes of `*data` for
+    // one-sided RDMA READ before Send splits the write into WRs.
+    // Returns 0 on success (or inline fallback) and a positive errno on failure.
+    virtual int SetupWrite(size_t /*read_bulk_size*/, butil::IOBuf* /*data*/) { return 0; }
     virtual ssize_t Send(butil::IOBuf** data, size_t count) = 0;
     virtual bool IsWritable() = 0;
     // Idempotent. Stops new work. Final DMA retirement may be asynchronous.
-    virtual void Close(int error = 0) = 0;
-    virtual void Debug(std::ostream& out, butil::StringPiece connector = "\n") const = 0;
+    virtual void Close(int error) = 0;
+    virtual void Debug(std::ostream& out, butil::StringPiece connector) const = 0;
 
     // Endpoint reset revokes notifications from this connection before closing
     // it. Health checks may later revive the same `SocketId` with a new QP.
     void Detach() {
         _detached.store(true, butil::memory_order_release);
-        Close();
+        Close(0);
     }
 
     bool detached() const {
@@ -95,7 +103,8 @@ std::shared_ptr<RdmaConnection>
 CreateRdmaConnection(Socket* socket, RdmaQueueMode mode, bthread_tag_t tag);
 
 // Shared RC setup helpers. Callers own the QP and serialize its lifecycle.
-int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool* use_ece);
+int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool enable_read,
+                   bool* use_ece);
 
 // The last activation stage reached successfully, not the current hardware QP
 // state. Retained after close to determine the required teardown barriers.
@@ -109,15 +118,15 @@ enum class QpActivationStage : uint8_t {
 // was not reached.
 QpActivationStage ConnectRcQp(ibv_qp* qp, const ParsedHello& peer,
                              bool is_server, uint8_t min_rnr_timer,
-                             uint8_t rnr_retry);
+                             uint8_t rnr_retry, uint8_t read_depth);
 void QueryNegotiatedEce(ibv_qp* qp, const ParsedHello& peer,
                         bool is_server, bool use_ece,
                         butil::optional<ibv_ece>* outgoing_ece);
 
 // Registered-memory SGE conversion shared by both data paths.
-ssize_t CutRdmaSges(butil::IOBuf* from, ibv_sge* sges, size_t* index,
-                   butil::IOBuf* keepalive, size_t max_sge, size_t max_bytes,
-                   bool* in_pool, bool* has_user_data = nullptr);
+ssize_t CutRdmaSges(butil::IOBuf* from, size_t max_sge, size_t max_bytes,
+                    ibv_sge* sges, size_t* index, butil::IOBuf* keepalive,
+                    bool* in_pool, uint16_t* block_flags);
 bool ShouldPostInline(bool in_pool, size_t length, uint32_t inline_size);
 }  // namespace rdma
 }  // namespace brpc

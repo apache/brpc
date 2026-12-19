@@ -19,12 +19,19 @@
 #ifndef BRPC_POLICY_BRPC_PROTOCOL_H
 #define BRPC_POLICY_BRPC_PROTOCOL_H
 
+#include <limits.h>
 #include "brpc/protocol.h"
 
 namespace brpc {
 namespace policy {
 
-// Parse binary format of baidu_std
+// Both request and response processing represent the payload length as an int.
+inline bool IsRpcBodyTooLarge(uint32_t body_size, uint32_t meta_size, uint64_t limit) {
+    return body_size > limit || (body_size >= meta_size && body_size - meta_size > INT_MAX);
+}
+
+// Parse a baidu_std frame. On success, ParseResult::message() is always a
+// policy::RpcMessage (even on TCP), never policy::MostCommonMessage.
 ParseResult ParseRpcMessage(butil::IOBuf* source, Socket *socket, bool read_eof,
                             const void *arg);
 

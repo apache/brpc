@@ -33,13 +33,13 @@ namespace brpc {
 // the per-connection urma::UrmaEndpoint. Negotiation runs over the TCP fd and
 // resolves _urma_state to URMA_ON or URMA_OFF.
 class UrmaTransport : public Transport {
-    friend class TransportFactory;
-    friend class urma::UrmaEndpoint;
-    friend class urma::UrmaConnect;
-    friend class urma::UrmaHandshakeServerV2;
-    friend class urma::UrmaHandshakeClientV2;
-    friend class urma::UrmaHandshakeServerV3;
-    friend class urma::UrmaHandshakeClientV3;
+friend class TransportFactory;
+friend class urma::UrmaEndpoint;
+friend class urma::UrmaConnect;
+friend class urma::UrmaHandshakeServerV2;
+friend class urma::UrmaHandshakeClientV2;
+friend class urma::UrmaHandshakeServerV3;
+friend class urma::UrmaHandshakeClientV3;
 
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -51,8 +51,8 @@ public:
     int WaitEpollOut(butil::atomic<int>* epollout_butex, bool pollin,
                      const timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
-    void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created,
-                      bool last_msg) override;
+    void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                      int* num_bthread_created) override;
     void Debug(std::ostream& os) override;
 
     urma::UrmaEndpoint* GetUrmaEp() {

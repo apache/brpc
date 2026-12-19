@@ -24,8 +24,8 @@
 
 namespace brpc {
 class UBShmTransport : public Transport {
-    friend class TransportFactory;
-    friend class ubring::UBShmEndpoint;
+friend class TransportFactory;
+friend class ubring::UBShmEndpoint;
 friend class ubring::UBConnect;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -36,7 +36,8 @@ public:
     ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) override;
     int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, const timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
-    void QueueMessage(InputMessageClosure& inputMsg, int* num_bthread_created, bool last_msg) override;
+    void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                      int* num_bthread_created) override;
     void Debug(std::ostream &os) override;
     ubring::UBShmEndpoint* GetUBShmEp() {
         CHECK(_ub_ep != nullptr);

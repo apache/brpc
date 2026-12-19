@@ -120,12 +120,11 @@ void InputMessenger::OnNewMessages(Socket* m) {
     InputMessageClosure last_msg;
     bool read_eof = false;
     while (!read_eof) {
-        const int64_t received_us = butil::cpuwide_time_us();
-        const int64_t base_realtime = butil::gettimeofday_us() - received_us;
+        int64_t received_us = butil::cpuwide_time_us();
+        int64_t base_realtime = butil::gettimeofday_us() - received_us;
 
         // Read.
-        const ssize_t nr = m->DoRead(&processor.read_buf(),
-                                     processor.OnceReadSize());
+        ssize_t nr = m->DoRead(&processor.read_buf(), processor.OnceReadSize());
         if (nr <= 0) {
             if (0 == nr) {
                 // Set `read_eof' flag and proceed to feed EOF into `Protocol'
@@ -137,7 +136,7 @@ void InputMessenger::OnNewMessages(Socket* m) {
                 if (errno == EINTR) {
                     continue;  // just retry
                 }
-                const int saved_errno = errno;
+                int saved_errno = errno;
                 PLOG(WARNING) << "Fail to read from " << *m;
                 m->SetFailed(saved_errno, "Fail to read from %s: %s",
                              m->description().c_str(), berror(saved_errno));
@@ -149,8 +148,7 @@ void InputMessenger::OnNewMessages(Socket* m) {
             }
         }
 
-        if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                        base_realtime, last_msg) < 0) {
+        if (processor.ProcessNewMessage(nr, read_eof, received_us, base_realtime, &last_msg) < 0) {
             return;
         }
     }

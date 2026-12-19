@@ -912,9 +912,8 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     CHECK(!_remote_settings.IsInitialized());
     CHECK(_host_socket != nullptr);
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
-    ParseResult pr = policy::ParseRpcMessage(response_buffer, nullptr, true, nullptr);
+    ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
-        CHECK(false);
         Close(EPROTO, "Fail to parse rpc response message");
         return;
     }

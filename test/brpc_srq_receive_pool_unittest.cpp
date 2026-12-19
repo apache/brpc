@@ -186,6 +186,10 @@ TEST_F(SrqReceivePoolTest, exhaustion_and_shared_slices_preserve_payload) {
     input.cutn(&attachment, 7);
     EXPECT_EQ(first_address, attachment.fetch1());
     EXPECT_EQ(1234u, brpc::rdma::GetRegionId(attachment.fetch1()));
+    uint32_t lkey = 0;
+    EXPECT_TRUE(SrqReceivePool::GetRegionLKey(attachment.fetch1(), attachment.size(), &lkey));
+    EXPECT_EQ(1234u, lkey);
+    EXPECT_FALSE(SrqReceivePool::GetRegionLKey(attachment.fetch1(), SIZE_MAX, &lkey));
     second->clear();
     pool->DrainReturned();
     EXPECT_EQ(1u, pool->available());

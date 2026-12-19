@@ -255,19 +255,16 @@ void SingleIOBuf::append_to(IOBuf* buf) const {
 }
 
 int SingleIOBuf::assign_user_data(void* data, size_t size, std::function<void(void*)> deleter) {
-    if (size > 0xFFFFFFFFULL - 100) {
+    if (size > IOBuf::MAX_USER_DATA_SIZE) {
         LOG(FATAL) << "data_size=" << size << " is too large";
         return -1;
     }
-    char* mem = (char*)malloc(sizeof(IOBuf::Block) + sizeof(UserDataExtension));
-    if (mem == nullptr) {
+    IOBuf::Block* b = iobuf::create_user_block(
+        data, size, std::move(deleter), IOBuf::MemoryRegistration{}, 0, 0);
+    if (b == nullptr) {
         return -1;
     }
-    if (deleter == nullptr) {
-        deleter = ::free;
-    }
     reset();
-    IOBuf::Block* b = new (mem) IOBuf::Block((char*)data, size, std::move(deleter));
     _cur_ref.offset = 0;
     _cur_ref.length = b->cap;
     _cur_ref.block = b;

@@ -43,6 +43,8 @@ brpc中常见错误的打印内容列表如下：
 | ERESPONSE      | 2002 | 否    | response解析错误，client端和server端都可能设置        | 形式广泛"Missing required fields in response: ...""Fail to parse response message, ""Bad response" |
 | ELOGOFF        | 2003 | 是    | Server已经被Stop了                           | "Server is going to quit"                |
 | ELIMIT         | 2004 | 是    | 同时处理的请求数超过ServerOptions.max_concurrency了 | "Reached server's limit=%d on concurrent requests" |
+| EREADALLOC | 3003 | 是    | 服务端的单边 READ 接收分配器拒绝为请求附件分配内存，业务方法尚未执行。 | Failed to allocate one-sided READ request attachment |
+| EREADRESPALLOC | 3004 | 否 | 客户端无法为单边 READ 响应附件分配内存。业务方法可能已执行，该错误不计入熔断统计。 | Failed to allocate one-sided READ response attachment |
 
 # 自定义错误码
 

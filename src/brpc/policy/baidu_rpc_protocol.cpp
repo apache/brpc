@@ -25,7 +25,7 @@
 #include "butil/iobuf.h"                         // butil::IOBuf
 #include "butil/logging.h"                       // LOG()
 #include "butil/memory/scope_guard.h"
-#include "butil/raw_pack.h"                      // RawPacker RawUnpacker
+#include "butil/raw_pack.h"                      // RawPacker
 #include "butil/strings/string_util.h"
 
 #include "json2pb/json_to_pb.h"
@@ -41,7 +41,7 @@
 #include "brpc/rpc_pb_message_factory.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"      // RpcRequestMeta
 #include "brpc/policy/baidu_rpc_protocol.h"
-#include "brpc/policy/most_common_message.h"
+#include "brpc/policy/rpc_message.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "brpc/details/usercode_backup_pool.h"
 #include "brpc/details/controller_private_accessor.h"
@@ -104,42 +104,34 @@ static void SerializeRpcHeaderAndMeta(
 
 ParseResult ParseRpcMessage(butil::IOBuf* source, Socket* socket,
                             bool /*read_eof*/, const void*) {
-    char header_buf[12];
-    const size_t n = source->copy_to(header_buf, sizeof(header_buf));
-    if (n >= 4) {
-        void* dummy = header_buf;
-        if (*(const uint32_t*)dummy != *(const uint32_t*)"PRPC") {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
-    } else {
-        if (memcmp(header_buf, "PRPC", n) != 0) {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
+    uint32_t words[RpcHeader::SIZE / sizeof(uint32_t)];
+    size_t n = source->copy_to(words, sizeof(words));
+    RpcHeader header;
+    int rc = DecodeRpcHeader(words, n, PROTOCOL_BAIDU_STD, &header);
+    if (rc != 0) {
+        return MakeParseError(
+            rc == EAGAIN ? PARSE_ERROR_NOT_ENOUGH_DATA : PARSE_ERROR_TRY_OTHERS);
     }
-    if (n < sizeof(header_buf)) {
-        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-    }
-    uint32_t body_size;
-    uint32_t meta_size;
-    butil::RawUnpacker(header_buf + 4).unpack32(body_size).unpack32(meta_size);
-    if (body_size > FLAGS_max_body_size) {
+    uint32_t body_size = header.body_size;
+    uint32_t meta_size = header.meta_size;
+    if (IsRpcBodyTooLarge(body_size, meta_size, FLAGS_max_body_size)) {
         // We need this log to report the body_size to give users some clues
         // which is not printed in InputMessenger.
-        LOG(ERROR) << "body_size=" << body_size << " from "
-                   << socket->remote_side() << " is too large";
+        LOG(ERROR) << "Oversized PRPC body: body_size=" << body_size << " meta_size="
+                   << meta_size << " from " << socket->remote_side();
         return MakeParseError(PARSE_ERROR_TOO_BIG_DATA);
-    } else if (source->length() < sizeof(header_buf) + body_size) {
+    } else if (source->length() - RpcHeader::SIZE < body_size) {
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
     if (meta_size > body_size) {
         LOG(ERROR) << "meta_size=" << meta_size << " is bigger than body_size="
                    << body_size;
         // Pop the message
-        source->pop_front(sizeof(header_buf) + body_size);
+        source->pop_front(RpcHeader::SIZE + body_size);
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
-    source->pop_front(sizeof(header_buf));
-    MostCommonMessage* msg = MostCommonMessage::Get();
+    source->pop_front(RpcHeader::SIZE);
+    RpcMessage* msg = RpcMessage::Get();
     source->cutn(&msg->meta, meta_size);
     source->cutn(&msg->payload, body_size - meta_size);
     return MakeMessage(msg);
@@ -468,6 +460,7 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
         // users to set max_concurrency.
         Socket::WriteOptions wopt;
         wopt.ignore_eovercrowded = true;
+        wopt.set_read_bulk_size(attached_size);
         if (INVALID_BTHREAD_ID != response_id) {
             wopt.id_wait = response_id;
             wopt.notify_on_success = true;
@@ -596,24 +589,56 @@ bool DeserializeRpcMessage(const butil::IOBuf& data, Controller& cntl,
     return false;
 }
 
+// Validate RpcMeta and any one-sided READ bulk boundary. Callers pass
+// `fail_socket_on_error = (msg.read_bulk_size != 0)' where ordinary SEND
+// frames preserve legacy ERPCAUTH / drop-response handling, while malformed
+// READ frames must fail the socket with EPROTO.
+static bool ParseRpcMeta(const RpcMessage& msg, Socket* socket,
+                         bool fail_socket_on_error, RpcMeta* meta) {
+    if (!ParsePbFromIOBuf(meta, msg.meta)) {
+        if (fail_socket_on_error && socket != nullptr && !socket->Failed()) {
+            if (msg.read_bulk_size != 0) {
+                socket->SetFailed(EPROTO, "Invalid RpcMeta in one-sided READ frame");
+            } else {
+                LOG(WARNING) << "Fail to parse RpcMeta from " << *socket;
+                socket->SetFailed(EREQUEST, "Fail to parse RpcMeta from %s",
+                                  socket->description().c_str());
+            }
+        }
+        return false;
+    }
+    if (msg.read_bulk_size != 0 &&
+        meta->attachment_size() != static_cast<int64_t>(msg.read_bulk_size)) {
+        if (fail_socket_on_error && socket != nullptr) {
+            socket->SetFailed(EPROTO, "RPC attachment size %d differs from READ bulk size %u",
+                              meta->attachment_size(), msg.read_bulk_size);
+        }
+        return false;
+    }
+    return true;
+}
+
 void ProcessRpcRequest(InputMessageBase* msg_base) {
     const int64_t start_parse_us = butil::cpuwide_time_us();
-    DestroyingPtr<MostCommonMessage> msg(static_cast<MostCommonMessage*>(msg_base));
+    DestroyingPtr<RpcMessage> msg(static_cast<RpcMessage*>(msg_base));
     SocketUniquePtr socket_guard(msg->ReleaseSocket());
     Socket* socket = socket_guard.get();
     const Server* server = static_cast<const Server*>(msg_base->arg());
     ScopedNonServiceError non_service_error(server);
 
     RpcMeta meta;
-    if (!ParsePbFromIOBuf(&meta, msg->meta)) {
-        LOG(WARNING) << "Fail to parse RpcMeta from " << *socket;
-        socket->SetFailed(EREQUEST, "Fail to parse RpcMeta from %s",
-                          socket->description().c_str());
+    if (!ParseRpcMeta(*msg, socket, /*fail_socket_on_error=*/true, &meta)) {
+        return;
+    }
+    if (!msg->WaitForRead(socket)) {
+        // Transport disconnect mid-READ behaves like an incomplete TCP read, not a server error.
+        non_service_error.release();
         return;
     }
     const RpcRequestMeta &request_meta = meta.request();
 
-    SampledRequest* sample = AskToBeSampled();
+    // A sampled request must contain the complete host attachment for replay.
+    SampledRequest* sample = msg->read_allocation_error == 0 ? AskToBeSampled() : nullptr;
     if (sample) {
         sample->meta.set_service_name(request_meta.service_name());
         sample->meta.set_method_name(request_meta.method_name());
@@ -689,6 +714,10 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
 
     MethodStatus* method_status = nullptr;
     do {
+        if (msg->read_allocation_error != 0) {
+            msg->FailReadRequest(cntl.get());
+            break;
+        }
         if (!server->IsRunning()) {
             cntl->SetFailed(ELOGOFF, "Server is stopping");
             break;
@@ -835,12 +864,8 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                 static_cast<ChecksumType>(meta.checksum_type());
             messages =
                 server->options().rpc_pb_message_factory->Get(*svc, *method);
-            // request_attachment() has already been filled in above (swapped
-            // out of msg->payload) before we get here, so it's safe to fold
-            // it into the checksum now when the client asked us to.
-            const butil::IOBuf* checksum_attachment =
-                cntl->request_checksum_attachment() ?
-                &cntl->request_attachment() : nullptr;
+            butil::IOBuf* checksum_attachment = cntl->request_checksum_attachment()
+                ? &cntl->request_attachment() : nullptr;
             if (!DeserializeRpcMessage(req_buf, *cntl, content_type,
                                        compress_type, checksum_type,
                                        messages->Request(),
@@ -855,7 +880,6 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
                     ChecksumTypeToCStr(checksum_type), req_size);
                 break;
             }
-            req_buf.clear();
         }
 
         // `socket' will be held until response has been sent
@@ -900,14 +924,13 @@ void ProcessRpcRequest(InputMessageBase* msg_base) {
 }
 
 bool VerifyRpcRequest(const InputMessageBase* msg_base) {
-    const MostCommonMessage* msg =
-        static_cast<const MostCommonMessage*>(msg_base);
+    auto msg = static_cast<const RpcMessage*>(msg_base);
     const Server* server = static_cast<const Server*>(msg->arg());
     Socket* socket = msg->socket();
     
     RpcMeta request_meta;
-    if (!ParsePbFromIOBuf(&request_meta, msg->meta)) {
-        LOG(WARNING) << "Fail to parse RpcRequestMeta";
+    if (!ParseRpcMeta(*msg, socket, msg->read_bulk_size != 0, &request_meta)) {
+        LOG(WARNING) << "Invalid request RpcMeta during authentication";
         return false;
     }
     const Authenticator* auth = server->options().auth;
@@ -944,10 +967,15 @@ bool VerifyRpcRequest(const InputMessageBase* msg_base) {
 
 void ProcessRpcResponse(InputMessageBase* msg_base) {
     const int64_t start_parse_us = butil::cpuwide_time_us();
-    DestroyingPtr<MostCommonMessage> msg(static_cast<MostCommonMessage*>(msg_base));
+    DestroyingPtr<RpcMessage> msg(static_cast<RpcMessage*>(msg_base));
     RpcMeta meta;
-    if (!ParsePbFromIOBuf(&meta, msg->meta)) {
-        LOG(WARNING) << "Fail to parse from response meta";
+    if (!ParseRpcMeta(*msg, msg->socket(), msg->read_bulk_size != 0, &meta)) {
+        LOG(WARNING) << "Invalid response RpcMeta";
+        return;
+    }
+
+    // Let timeouts and other attempts proceed while the READ is in flight.
+    if (!msg->WaitForRead(msg->socket())) {
         return;
     }
 
@@ -1008,6 +1036,10 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     const RpcResponseMeta &response_meta = meta.response();
     const int saved_error = cntl->ErrorCode();
     do {
+        if (msg->read_allocation_error != 0) {
+            msg->FailReadResponse(cntl);
+            break;
+        }
         if (response_meta.error_code() != 0) {
             // If error_code is unset, default is 0 = success.
             cntl->SetFailed(response_meta.error_code(), 

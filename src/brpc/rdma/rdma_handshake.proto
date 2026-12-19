@@ -35,7 +35,7 @@ message RdmaHello {
     // Marked `required` because the handshake cannot proceed without
     // any of these. ParseFromArray() will reject a missing field at
     // the protobuf layer, so we don't need an extra has_xxx() check
-    // in RdmaHelloValid() for presence.
+    // in ValidRdmaHello() for presence.
     required uint32 block_size = 1;
     required uint32 sq_size    = 2;
     required uint32 rq_size    = 3;
@@ -76,6 +76,17 @@ message RdmaHello {
     // Set to true only in a server reply that declines this RDMA handshake.
     // Refusals keep the required fields zeroed for older clients.
     optional bool declined = 11;
+
+    // Field tag 12 is retired; do not reuse.
+    // A dedicated-RQ peer negotiates the READ frame format with fields 13-16.
+    optional uint32 read_frame_version = 13;
+    optional uint32 responder_read_depth = 14;
+    optional uint32 read_min_size = 15;
+    optional uint32 max_read_segments = 16;
+
+    // Independently advertise the largest READ this peer accepts, in bytes.
+    // An absent or zero limit selects SEND towards this peer.
+    optional uint32 read_max_size = 17;
 }
 
 // Mirrors ibv_ece with uint32 fields vendor_id, options and comp_mask.
