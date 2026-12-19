@@ -201,6 +201,16 @@ int HttpMessage::on_headers_complete(http_parser *parser) {
     // unlikely to check method of a response, we don't do anything.
     headers.set_method(static_cast<HttpMethod>(parser->method));
     bool is_http_request = parser->type == HTTP_REQUEST;
+    // bRPC does not tunnel CONNECT, so the parser completes the message at
+    // the end of its headers (see s_headers_done in http_parser.cpp) and any
+    // body bytes would be parsed as the next request on the connection.
+    // RFC 9110 section 9.3.6 gives CONNECT no content semantics, so reject
+    // requests that declare a body instead of forwarding those bytes.
+    if (is_http_request && parser->method == HTTP_CONNECT &&
+        (parser->uses_transfer_encoding || (parser->flags & F_CONTENTLENGTH))) {
+        LOG(ERROR) << "HTTP protocol error: CONNECT request with body";
+        return -1;
+    }
     if (is_http_request && headers.uri().SetHttpURL(http_message->_url) != 0) {
         LOG(ERROR) << "Fail to parse url=`" << http_message->_url << '\'';
         return -1;
