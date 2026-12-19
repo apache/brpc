@@ -4866,6 +4866,31 @@ static const uint32_t INTEL = 0x8086;
 static const uint32_t ALIBABA = 0x1ded;
 static const uint32_t OTHER = 0xffffff;  // e.g. rxe
 
+TEST(RdmaConnectionTest, initialize_rc_qp_disables_remote_access) {
+    auto modify_qp = rdma::IbvModifyQp;
+    BUTIL_SCOPE_EXIT {
+        rdma::IbvModifyQp = modify_qp;
+    };
+    bool called = false;
+    rdma::IbvModifyQp = [](ibv_qp* qp, ibv_qp_attr* attr,
+                           ibv_qp_attr_mask mask) -> int {
+        *static_cast<bool*>(qp->qp_context) = true;
+        EXPECT_EQ(IBV_QPS_INIT, attr->qp_state);
+        EXPECT_EQ(IBV_QP_STATE | IBV_QP_PKEY_INDEX |
+                  IBV_QP_PORT | IBV_QP_ACCESS_FLAGS,
+                  static_cast<int>(mask));
+        EXPECT_EQ(0, attr->qp_access_flags);
+        return 0;
+    };
+    rdma::ParsedHello peer{};
+    ibv_qp qp{};
+    qp.qp_context = &called;
+    bool use_ece = false;
+    EXPECT_EQ(0, rdma::InitializeRcQp(&qp, peer, &use_ece));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(use_ece);
+}
+
 TEST(RdmaMtuTest, connection_activation_applies_negotiated_mtu) {
     auto modify_qp = rdma::IbvModifyQp;
     BUTIL_SCOPE_EXIT {
