@@ -191,6 +191,12 @@ void* UserExtendBlockPool(void* region_base, size_t region_size,
     return ExtendBlockPoolByUser(region_base, region_size, block_type);
 }
 
+void* UserExtendBlockPool(void* region_base, size_t region_size,
+                          int block_type,
+                          const ExtendBlockPoolOptions& options) {
+    return ExtendBlockPoolByUser(region_base, region_size, block_type, options);
+}
+
 uint32_t RdmaRegisterMemory(void* buf, size_t size) {
     // Register the memory as callback in block_pool
     // The thread-safety should be guaranteed by the caller
