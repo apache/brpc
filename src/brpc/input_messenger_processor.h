@@ -156,7 +156,8 @@ private:
     bool _parser_has_partial_message{false};
     butil::IOPortal _read_buf;
 
-    // Bytes already consumed from this message, used to update _avg_msg_size.
+    // Bytes consumed since the last PARSE_OK by calls that returned
+    // PARSE_ERROR_NOT_ENOUGH_DATA.
     size_t _consumed_msg_bytes{0};
     // Average message size of last #MSG_SIZE_WINDOW messages (roughly)
     uint32_t _avg_msg_size{0};

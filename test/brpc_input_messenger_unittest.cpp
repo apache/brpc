@@ -24,6 +24,8 @@
 #include <netdb.h>
 #include <gtest/gtest.h>
 #include "gperftools_helper.h"
+#include "bthread/countdown_event.h"
+#include "butil/atomicops.h"
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/fd_utility.h"
@@ -33,6 +35,7 @@
 #include "brpc/acceptor.h"
 #include "brpc/errno.pb.h"
 #include "brpc/global.h"
+#include "brpc/policy/http_rpc_protocol.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
@@ -174,6 +177,70 @@ TEST_F(MessengerTest, tracks_message_boundary_after_consuming_http_headers) {
     EXPECT_NE(nullptr, message.get());
     EXPECT_TRUE(input.AtMessageBoundary());
     EXPECT_EQ(sizeof(headers) - 1 + 4, input.avg_msg_size());
+}
+
+TEST_F(MessengerTest, tracks_progressive_http_message_boundary_and_size) {
+    brpc::GlobalInitializeOrDie();
+    struct HandlerState {
+        mutable bthread::CountdownEvent pending{0};
+        mutable butil::atomic<int> calls{0};
+    } state;
+    auto parse = [](butil::IOBuf* buf, brpc::Socket* socket, bool eof, const void* arg) {
+        // ParseHttpMessage expects a null server argument for responses.
+        auto result = brpc::policy::ParseHttpMessage(buf, socket, eof, nullptr);
+        if (result.message() != nullptr) {
+            static_cast<const HandlerState*>(arg)->pending.add_count();
+        }
+        return result;
+    };
+    auto process = [](brpc::InputMessageBase* msg) {
+        const auto* state = static_cast<const HandlerState*>(msg->arg());
+        ++state->calls;
+        msg->Destroy();
+        state->pending.signal();
+    };
+    brpc::InputMessenger messenger(1);
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler({parse, process, nullptr, &state, "http"}));
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->read_will_be_progressive(brpc::CONNECTION_TYPE_SHORT);
+    auto& input = socket->fd_input_processor();
+    // Drain queued callbacks before releasing the socket, even on assertion failure.
+    BRPC_SCOPE_EXIT {
+        EXPECT_EQ(0, state.pending.wait());
+        EXPECT_EQ(1, state.calls.load());
+    };
+    brpc::InputMessageClosure last_msg;
+    EXPECT_TRUE(input.AtMessageBoundary());
+    EXPECT_EQ(0u, input.avg_msg_size());
+
+    const char headers[] = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n";
+    input.read_buf().append(headers, sizeof(headers) - 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(sizeof(headers) - 1, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1, input.avg_msg_size());
+
+    input.read_buf().append("abcd", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1, input.avg_msg_size());
+
+    input.read_buf().append("efgh", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.AtMessageBoundary());
+    // The second sample includes both body fragments and excludes the header.
+    EXPECT_EQ((9 * (sizeof(headers) - 1) + 8) / 10, input.avg_msg_size());
+
+    socket->UpdateStatsEverySecond(butil::cpuwide_time_ms());
+    brpc::SocketStat stat;
+    socket->GetStat(&stat);
+    EXPECT_EQ(2u, stat.in_num_messages_s);
+    EXPECT_EQ(sizeof(headers) - 1 + 8, stat.in_size_s);
 }
 
 #if BRPC_WITH_FLATBUFFERS
