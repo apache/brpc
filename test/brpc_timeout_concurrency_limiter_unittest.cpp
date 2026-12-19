@@ -18,6 +18,8 @@
 #include "brpc/policy/timeout_concurrency_limiter.h"
 #include "butil/time.h"
 #include "bthread/bthread.h"
+#include <memory>
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 namespace brpc {
@@ -25,6 +27,9 @@ namespace policy {
 DECLARE_int32(timeout_cl_sample_window_size_ms);
 DECLARE_int32(timeout_cl_min_sample_count);
 DECLARE_int32(timeout_cl_max_sample_count);
+DECLARE_int32(timeout_cl_initial_avg_latency_us);
+DECLARE_int32(timeout_cl_default_timeout_ms);
+DECLARE_int32(timeout_cl_max_concurrency);
 }  // namespace policy
 }  // namespace brpc
 
@@ -126,4 +131,31 @@ TEST(TimeoutConcurrencyLimiterTest, AdaptiveMaxConcurrencyTest) {
         ASSERT_EQ(time_conf.timeout_ms, 50);
         ASSERT_EQ(time_conf.max_concurrency, 100);
     }
+}
+
+TEST(TimeoutConcurrencyLimiterTest, NewUsesExplicitConfigOrCurrentFlags) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_timeout_cl_initial_avg_latency_us = 1500;
+    brpc::policy::FLAGS_timeout_cl_default_timeout_ms = 1;
+    brpc::policy::FLAGS_timeout_cl_max_concurrency = 3;
+    brpc::policy::TimeoutConcurrencyLimiter factory;
+
+    brpc::AdaptiveMaxConcurrency amc(brpc::TimeoutConcurrencyConf{10, 2});
+    std::unique_ptr<brpc::ConcurrencyLimiter> custom(factory.New(amc));
+    EXPECT_EQ(2, custom->MaxConcurrency());
+    EXPECT_TRUE(custom->OnRequested(2, nullptr));
+    EXPECT_FALSE(custom->OnRequested(3, nullptr));
+
+    // Switching back to the named strategy discards the override.
+    amc = "timeout";
+    std::unique_ptr<brpc::ConcurrencyLimiter> named(factory.New(amc));
+    EXPECT_FALSE(named->OnRequested(2, nullptr));  // 1.5 ms exceeds 1 ms.
+
+    brpc::policy::FLAGS_timeout_cl_default_timeout_ms = 2;
+    brpc::policy::FLAGS_timeout_cl_max_concurrency = 4;
+    std::unique_ptr<brpc::ConcurrencyLimiter> updated(factory.New(amc));
+    EXPECT_EQ(3, named->MaxConcurrency());
+    EXPECT_EQ(4, updated->MaxConcurrency());
+    EXPECT_TRUE(updated->OnRequested(4, nullptr));
+    EXPECT_FALSE(updated->OnRequested(5, nullptr));
 }
