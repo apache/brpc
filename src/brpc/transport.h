@@ -48,7 +48,11 @@ public:
     virtual ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) = 0;
     virtual int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, timespec duetime) = 0;
     virtual void ProcessEvent(bthread_attr_t attr) = 0;
-    virtual void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created, bool last_msg) = 0;
+    // Count workers started with BTHREAD_NOSIGNAL so MessageBatch can flush
+    // them together. For the last message, event-driven transports may leave
+    // input_msg with the caller for inline execution.
+    virtual void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                              int* num_bthread_created) = 0;
     virtual void Debug(std::ostream &os) = 0;
 
     bool HasOnEdgeTrigger() {

@@ -155,8 +155,8 @@ void UrmaTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 
-void UrmaTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+void UrmaTransport::QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                                 int* num_bthread_created) {
     if (last_msg && !urma::FLAGS_urma_use_polling) {
         return;
     }
