@@ -666,7 +666,8 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
             _pending_buf = nullptr;
             int rc = bthread::execution_queue_execute(_consumer_queue, tmp);
             if (rc != 0) {
-                CHECK(false) << "Fail to push into channel";
+                // The stream may be closed concurrently, which stops the
+                // consumer queue before this frame is pushed.
                 delete tmp;
                 Close(rc, "Fail to push into channel");
             }
@@ -914,13 +915,11 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     ParseResult pr = policy::ParseRpcMessage(response_buffer, nullptr, true, nullptr);
     if (!pr.is_ok()) {
-        CHECK(false);
         Close(EPROTO, "Fail to parse rpc response message");
         return;
     }
     InputMessageBase* msg = pr.message();
     if (msg == nullptr) {
-        CHECK(false);
         Close(ENOMEM, "Message is NULL");
         return;
     }
