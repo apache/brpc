@@ -24,6 +24,7 @@
 #ifndef BUTIL_IOBUF_INL_H
 #define BUTIL_IOBUF_INL_H
 
+#include <utility>
 #include "butil/atomicops.h"                // butil::atomic
 #include "butil/thread_local.h"             // thread_atexit
 #include "butil/logging.h"                  // CHECK, LOG
@@ -34,7 +35,10 @@ namespace butil {
 
 using UserDataDeleter = std::function<void(void*)>;
 
-struct UserDataExtension {
+struct UserBlockExt : IOBuf::MemoryRegistration {
+    UserBlockExt(IOBuf::MemoryRegistration registration, UserDataDeleter&& release)
+        : MemoryRegistration(registration), deleter(std::move(release)) {}
+
     UserDataDeleter deleter;
 };
 
@@ -43,6 +47,14 @@ void SubmitIOBufSample(IOBuf::Block* block, int64_t ref);
 
 const uint16_t IOBUF_BLOCK_FLAGS_USER_DATA = 1 << 0;
 const uint16_t IOBUF_BLOCK_FLAGS_SAMPLED = 1 << 1;
+// Valid only with USER_DATA: user_ext() holds explicit MR keys (allowing 0 keys).
+// LKEY without RKEY marks the block LOCAL_ONLY and forbids pool rkey fallback.
+constexpr uint16_t IOBUF_BLOCK_FLAGS_LKEY = 1 << 2;
+constexpr uint16_t IOBUF_BLOCK_FLAGS_RKEY = 1 << 3;
+// Signals that an RDMA SEND referencing this block should request prompt completion.
+constexpr uint16_t IOBUF_BLOCK_FLAGS_RDMA_RESERVED = 1 << 6;
+// Distinct from 0 because UserBlockExt prepends MemoryRegistration before deleter.
+constexpr uint16_t IOBUF_BLOCK_ABI_VERSION = 1;
 
 inline ssize_t IOBuf::cut_into_file_descriptor(int fd, size_t size_hint) {
     return pcut_into_file_descriptor(fd, -1, size_hint);
@@ -321,81 +333,6 @@ inline size_t IOBufCutter::cutn(std::string* out, size_t n) {
     return cutn(&(*out)[old_size], n);
 }
 
-/////////////// IOBufAppender /////////////////
-inline int IOBufAppender::append(const void* src, size_t n) {
-    do {
-        const size_t size = (char*)_data_end - (char*)_data;
-        if (n <= size) {
-            memcpy(_data, src, n);
-            _data = (char*)_data + n;
-            return 0;
-        }
-        if (size != 0) {
-            memcpy(_data, src, size);
-            src = (const char*)src + size;
-            n -= size;
-        }
-        if (add_block() != 0) {
-            return -1;
-        }
-    } while (true);
-}
-
-inline int IOBufAppender::append(const StringPiece& str) {
-    return append(str.data(), str.size());
-}
-
-inline int IOBufAppender::append_decimal(long d) {
-    char buf[24];  // enough for decimal 64-bit integers
-    size_t n = sizeof(buf);
-    bool negative = false;
-    if (d < 0) {
-        negative = true;
-        d = -d;
-    }
-    do {
-        const long q = d / 10;
-        buf[--n] = d - q * 10 + '0';
-        d = q;
-    } while (d);
-    if (negative) {
-        buf[--n] = '-';
-    }
-    return append(buf + n, sizeof(buf) - n);
-}
-
-inline int IOBufAppender::push_back(char c) {
-    if (_data == _data_end) {
-        if (add_block() != 0) {
-            return -1;
-        }
-    }
-    char* const p = (char*)_data;
-    *p = c;
-    _data = p + 1;
-    return 0;
-}
-
-inline int IOBufAppender::add_block() {
-    int size = 0;
-    if (_zc_stream.Next(&_data, &size)) {
-        _data_end = (char*)_data + size;
-        return 0;
-    }
-    _data = nullptr;
-    _data_end = nullptr;
-    return -1;
-}
-
-inline void IOBufAppender::shrink() {
-    const size_t size = (char*)_data_end - (char*)_data;
-    if (size != 0) {
-        _zc_stream.BackUp(size);
-        _data = nullptr;
-        _data_end = nullptr;
-    }
-}
-
 inline IOBufBytesIterator::IOBufBytesIterator(const butil::IOBuf& buf)
     : _block_begin(nullptr), _block_end(nullptr), _block_count(0),
       _bytes_left(buf.length()), _buf(&buf) {
@@ -501,71 +438,99 @@ void dec_g_num_hit_tls_threshold();
 extern void* (*blockmem_allocate)(size_t);
 extern void  (*blockmem_deallocate)(void*);
 
+// Fixed-size Appender blocks can exceed a transport's largest pooled block.
+// The size argument includes the ordinary block header, as in create_block().
+using CreateAppenderBlock = IOBuf::Block* (*)(size_t block_size);
+extern CreateAppenderBlock create_appender_block;
+
+// Legacy RDMA callers store a non-zero 32-bit lkey in data_meta; values above
+// UINT32_MAX (e.g. 64-bit URMA handles or opaque user metadata) are not RDMA lkeys.
+inline uint32_t rdma_lkey_from_meta(uint64_t meta) {
+    return meta <= UINT32_MAX ? static_cast<uint32_t>(meta) : 0;
+}
+
 } // namespace iobuf
 
+// 32-byte block header with two allocation layouts:
+// - Ordinary (!is_user_data()): allocated via blockmem_allocate/deallocate;
+//   u.portal_next links cached TLS blocks and data points to trailing payload.
+// - User (is_user_data()): malloc'd as [Block][UserBlockExt] (freed via ::free);
+//   u.data_meta holds 64-bit metadata and data points to external user memory.
 struct IOBuf::Block {
     butil::atomic<int> nshared;
     uint16_t flags;
-    uint16_t abi_check;  // original cap, never be zero.
+    uint16_t abi_check;
     uint32_t size;
     uint32_t cap;
-    // When flag is 0, portal_next is valid.
-    // When flag & IOBUF_BLOCK_FLAGS_USER_DATA is non-0, data_meta is valid.
     union {
         Block* portal_next;
         uint64_t data_meta;
     } u;
-    // When flag is 0, data points to `size` bytes starting at `(char*)this+sizeof(Block)'
-    // When flag & IOBUF_BLOCK_FLAGS_USER_DATA is non-0, data points to the user data and
-    // the deleter is put in UserDataExtension at `(char*)this+sizeof(Block)'
     char* data;
-        
-    Block(char* data_in, uint32_t data_size)
+
+    Block(char* data_in, uint32_t data_size, uint16_t block_flags = 0, uint64_t meta = 0)
         : nshared(1)
-        , flags(0)
-        , abi_check(0)
-        , size(0)
+        , flags(block_flags)
+        , abi_check(IOBUF_BLOCK_ABI_VERSION)
+        , size((block_flags & IOBUF_BLOCK_FLAGS_USER_DATA) != 0 ? data_size : 0)
         , cap(data_size)
         , u({nullptr})
         , data(data_in) {
-        iobuf::inc_g_nblock();
-        iobuf::inc_g_blockmem();
+        if (is_user_data()) {
+            u.data_meta = meta;
+        } else {
+            iobuf::inc_g_nblock();
+            iobuf::inc_g_blockmem();
+        }
         if (is_samplable()) {
             SubmitIOBufSample(this, 1);
         }
     }
 
-    Block(char* data_in, uint32_t data_size, UserDataDeleter&& deleter)
-        : nshared(1)
-        , flags(IOBUF_BLOCK_FLAGS_USER_DATA)
-        , abi_check(0)
-        , size(data_size)
-        , cap(data_size)
-        , u({0})
-        , data(data_in) {
-        new (get_user_data_extension()) UserDataExtension{std::move(deleter)};
-        if (is_samplable()) {
-            SubmitIOBufSample(this, 1);
-        }
-    }
-
-    // Undefined behavior when (flags & IOBUF_BLOCK_FLAGS_USER_DATA) is 0.
-    UserDataExtension* get_user_data_extension() {
-        char* p = (char*)this;
-        return (UserDataExtension*)(p + sizeof(Block));
-    }
-
-    inline void check_abi() {
+    const MemoryRegistration* ext() const {
 #ifndef NDEBUG
-    if (abi_check != 0) {
-        LOG(FATAL) << "Your program seems to wrongly contain two "
-            "ABI-incompatible implementations of IOBuf";
-    }
+        check_abi();
 #endif
-}
+        return is_user_data() ? user_ext() : nullptr;
+    }
+
+    UserBlockExt* user_ext() {
+        DCHECK(is_user_data());
+        return reinterpret_cast<UserBlockExt*>(this + 1);
+    }
+
+    const UserBlockExt* user_ext() const {
+        DCHECK(is_user_data());
+        return reinterpret_cast<const UserBlockExt*>(this + 1);
+    }
+
+    uint64_t get_user_meta() const {
+#ifndef NDEBUG
+        check_abi();
+#endif
+        return is_user_data() ? u.data_meta : 0;
+    }
+
+    Block* portal_next() const {
+        CHECK(!is_user_data());
+        return u.portal_next;
+    }
+
+    void set_portal_next(Block* next) {
+        CHECK(!is_user_data());
+        u.portal_next = next;
+    }
+
+    void check_abi() const {
+        if (BAIDU_UNLIKELY(abi_check != IOBUF_BLOCK_ABI_VERSION)) {
+            report_incompatible_abi();
+        }
+    }
 
     void inc_ref() {
+#ifndef NDEBUG
         check_abi();
+#endif
         nshared.fetch_add(1, butil::memory_order_relaxed);
         if (sampled()) {
             SubmitIOBufSample(this, 1);
@@ -573,21 +538,25 @@ struct IOBuf::Block {
     }
         
     void dec_ref() {
+#ifndef NDEBUG
         check_abi();
+#endif
         if (sampled()) {
             SubmitIOBufSample(this, -1);
         }
         if (nshared.fetch_sub(1, butil::memory_order_release) == 1) {
             butil::atomic_thread_fence(butil::memory_order_acquire);
+            check_abi();
             if (!is_user_data()) {
                 iobuf::dec_g_nblock();
                 iobuf::dec_g_blockmem();
                 this->~Block();
                 iobuf::blockmem_deallocate(this);
-            } else if (flags & IOBUF_BLOCK_FLAGS_USER_DATA) {
-                auto ext = get_user_data_extension();
-                ext->deleter(data);
-                ext->~UserDataExtension();
+            } else {
+                UserBlockExt* extension = user_ext();
+                // Invoke deleter before destroying UserBlockExt so captured owners stay alive.
+                extension->deleter(data);
+                extension->~UserBlockExt();
                 this->~Block();
                 free(this);
             }
@@ -601,7 +570,12 @@ struct IOBuf::Block {
     bool full() const { return size >= cap; }
     size_t left_space() const { return cap - size; }
 
+    bool is_user_data() const {
+        return (flags & IOBUF_BLOCK_FLAGS_USER_DATA) != 0;
+    }
+
 private:
+    void report_incompatible_abi() const;
     bool is_samplable() {
         if (IsIOBufProfilerSamplable()) {
             flags |= IOBUF_BLOCK_FLAGS_SAMPLED;
@@ -611,15 +585,27 @@ private:
     }
 
     bool sampled() const {
-        return flags & IOBUF_BLOCK_FLAGS_SAMPLED;
-    }
-
-    bool is_user_data() const {
-        return flags & IOBUF_BLOCK_FLAGS_USER_DATA;
+        return (flags & IOBUF_BLOCK_FLAGS_SAMPLED) != 0;
     }
 };
 
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(offsetof(IOBuf::Block, u) == 16 && offsetof(IOBuf::Block, data) == 24,
+              "Unexpected IOBuf block header offsets");
+static_assert(sizeof(IOBuf::Block) == 32, "Unexpected IOBuf block header size");
+#endif
+
+static_assert(sizeof(IOBuf::Block) % alignof(UserBlockExt) == 0,
+              "User block header must align the following extension");
+
 namespace iobuf {
+inline bool is_valid_user_block_size(size_t size) {
+    return size != 0 && size <= IOBuf::MAX_USER_DATA_SIZE;
+}
+
+IOBuf::Block* create_user_block(void* data, size_t size, UserDataDeleter&& deleter,
+                                IOBuf::MemoryRegistration registration, uint16_t flags, uint64_t meta);
+
 struct TLSData {
     // Head of the TLS block chain.
     IOBuf::Block* block_head;
@@ -658,7 +644,7 @@ inline void release_tls_block(IOBuf::Block* b) {
         // g_num_hit_tls_threshold.fetch_add(1, butil::memory_order_relaxed);
         inc_g_num_hit_tls_threshold();
     } else {
-        b->u.portal_next = tls_data->block_head;
+        b->set_portal_next(tls_data->block_head);
         tls_data->block_head = b;
         ++tls_data->num_blocks;
         if (!tls_data->registered) {
@@ -668,7 +654,11 @@ inline void release_tls_block(IOBuf::Block* b) {
     }
 }
 
-inline IOBuf::Block* create_block(const size_t block_size) {
+inline IOBuf::Block* create_block(size_t block_size) {
+    if (block_size <= sizeof(IOBuf::Block)) {
+        errno = EINVAL;
+        return nullptr;
+    }
     if (block_size > 0xFFFFFFFFULL) {
         LOG(FATAL) << "block_size=" << block_size << " is too large";
         return nullptr;
@@ -677,8 +667,7 @@ inline IOBuf::Block* create_block(const size_t block_size) {
     if (mem == nullptr) {
         return nullptr;
     }
-    return new (mem) IOBuf::Block(mem + sizeof(IOBuf::Block),
-                                  block_size - sizeof(IOBuf::Block));
+    return new (mem) IOBuf::Block(mem + sizeof(IOBuf::Block), block_size - sizeof(IOBuf::Block));
 }
 
 inline IOBuf::Block* create_block() {
@@ -688,6 +677,161 @@ inline IOBuf::Block* create_block() {
 void* cp(void *__restrict dest, const void *__restrict src, size_t n);
 
 };  // namespace iobuf;
+
+/////////////// IOBufAppender /////////////////
+inline IOBufAppender::IOBufAppender()
+    : _data(nullptr)
+    , _data_end(nullptr)
+    , _zc_stream(&_buf) {
+}
+
+inline IOBufAppender::IOBufAppender(Options options) : IOBufAppender() {
+    if (options.block_allocator && options.block_size == 0) {
+        options.block_size = GetDefaultBlockSize() - sizeof(IOBuf::Block);
+    }
+    if (options.block_size > IOBuf::MAX_USER_DATA_SIZE) {
+        options.block_size = IOBuf::MAX_USER_DATA_SIZE;
+    }
+    _options = std::move(options);
+}
+
+inline IOBufAppender::IOBufAppender(IOBufAppender&& other) noexcept : IOBufAppender() {
+    swap(other);
+}
+
+inline IOBufAppender& IOBufAppender::operator=(IOBufAppender&& other) noexcept {
+    IOBufAppender incoming(std::move(other));
+    swap(incoming);
+    return *this;
+}
+
+inline void IOBufAppender::swap(IOBufAppender& other) noexcept {
+    std::swap(_data, other._data);
+    std::swap(_data_end, other._data_end);
+    _buf.swap(other._buf);
+    // Each stream stays bound to its own _buf. Its current block reference
+    // and byte count follow the buffered data.
+    std::swap(_zc_stream._cur_block, other._zc_stream._cur_block);
+    std::swap(_zc_stream._byte_count, other._zc_stream._byte_count);
+    std::swap(_options, other._options);
+}
+
+inline int IOBufAppender::append(const void* src, size_t n) {
+    while (n != 0) {
+        if (_data == _data_end && add_block() != 0) {
+            return -1;
+        }
+        size_t space = static_cast<char*>(_data_end) - static_cast<char*>(_data);
+        size_t count = std::min(n, space);
+        memcpy(_data, src, count);
+        _data = static_cast<char*>(_data) + count;
+        src = static_cast<const char*>(src) + count;
+        n -= count;
+    }
+    return 0;
+}
+
+inline int IOBufAppender::append(const StringPiece& str) {
+    return append(str.data(), str.size());
+}
+
+inline int IOBufAppender::append_decimal(long d) {
+    char buf[24];  // enough for decimal 64-bit integers
+    size_t n = sizeof(buf);
+    bool negative = false;
+    if (d < 0) {
+        negative = true;
+        d = -d;
+    }
+    do {
+        long q = d / 10;
+        buf[--n] = d - q * 10 + '0';
+        d = q;
+    } while (d);
+    if (negative) {
+        buf[--n] = '-';
+    }
+    return append(buf + n, sizeof(buf) - n);
+}
+
+inline int IOBufAppender::push_back(char c) {
+    if (_data == _data_end) {
+        if (add_block() != 0) {
+            return -1;
+        }
+    }
+    char* p = (char*)_data;
+    *p = c;
+    _data = p + 1;
+    return 0;
+}
+
+inline IOBuf& IOBufAppender::buf() {
+    shrink();
+    return _buf;
+}
+
+inline void IOBufAppender::move_to(IOBuf& target) {
+    target = IOBuf::Movable(buf());
+}
+
+inline int IOBufAppender::add_block() {
+    if (_options.block_size != 0) {
+        return add_sized_block();
+    }
+    int size = 0;
+    if (_zc_stream.Next(&_data, &size)) {
+        _data_end = (char*)_data + size;
+        return 0;
+    }
+    _data = nullptr;
+    _data_end = nullptr;
+    return -1;
+}
+
+inline int IOBufAppender::add_sized_block() {
+    _data = _data_end = nullptr;
+    size_t size = _options.block_size;
+    if (_options.block_allocator) {
+        IOBuf block;
+        void* data = _options.block_allocator(size, &block);
+        if (data == nullptr) {
+            // Safe to switch modes: prior sized blocks are already full (_data == _data_end),
+            // so shrink() will never call _zc_stream.BackUp() on a sized block.
+            _options = Options();
+            return add_block();
+        }
+        StringPiece bytes = block.backing_block(0);
+        if (bytes.data() != data || bytes.size() != size || block.size() != size) {
+            errno = EINVAL;
+            return -1;
+        }
+        _buf.append(block.movable());
+        _data = data;
+    } else {
+        IOBuf::Block* block = iobuf::create_appender_block(sizeof(IOBuf::Block) + size);
+        if (block == nullptr) {
+            return -1;
+        }
+        block->size = block->cap;
+        _buf._move_back_ref({0, block->cap, block});
+        _data = block->data;
+    }
+    _data_end = static_cast<char*>(_data) + size;
+    return 0;
+}
+
+inline void IOBufAppender::shrink() {
+    if (_data != _data_end) {
+        size_t unused = (char*)_data_end - (char*)_data;
+        if (_options.block_size != 0) {
+            _buf.pop_back(unused);
+        } else {
+            _zc_stream.BackUp(unused);
+        }
+    }
+    _data = _data_end = nullptr;
+}
 
 }  // namespace butil
 

@@ -34,7 +34,7 @@ DECLARE_int32(rdma_rq_size);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);
 extern int (*IbvSetEce)(ibv_qp*, ibv_ece*);
-extern const size_t IOBUF_BLOCK_HEADER_LEN = 32;
+extern const size_t IOBUF_BLOCK_HEADER_LEN = sizeof(butil::IOBuf::Block);
 extern const uint16_t MIN_QP_SIZE = 16;
 extern const uint16_t MAX_QP_SIZE = 4096;
 extern const uint16_t MIN_BLOCK_SIZE = 1024;
@@ -200,42 +200,38 @@ class RdmaIOBuf : public butil::IOBuf {
 public:
     // Cut the current IOBuf to ibv_sge list and `to' for at most first max_sge
     // blocks or first max_len bytes. `*in_pool' is cleared if any block is
-    // outside the block pool (user registered memory).
+    // outside the block pool. Accumulate all flags seen in `*block_flags'.
     // Return: the bytes included in the sglist, or -1 if failed
-    ssize_t cut_into_sglist_and_iobuf(ibv_sge* sglist, size_t* sge_index,
-                                      butil::IOBuf* to, size_t max_sge,
-                                      size_t max_len, bool* in_pool,
-                                      bool* has_user_data = nullptr) {
+    ssize_t cut_into_sglist_and_iobuf(size_t max_sge, size_t max_len, ibv_sge* sglist,
+                                      size_t* sge_index, butil::IOBuf* to,
+                                      bool* in_pool, uint16_t* block_flags) {
         size_t len = 0;
         while (*sge_index < max_sge) {
             if (len == max_len || _ref_num() == 0) {
                 break;
             }
-            butil::IOBuf::BlockRef const& r = _ref_at(0);
-            if (has_user_data &&
-                (r.block->flags & butil::IOBUF_BLOCK_FLAGS_USER_DATA)) {
-                *has_user_data = true;
-            }
+            const BlockRef& r = _ref_at(0);
+            *block_flags |= r.block->flags;
             CHECK(r.length > 0);
-            const void* start = fetch1();
-            uint32_t lkey = GetRegionId(start);
-            if (lkey == 0) {  // get lkey for user registered memory
+            uint32_t lkey = 0;
+            if ((r.block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY) != 0) {
                 *in_pool = false;
-                uint64_t meta = get_first_data_meta();
-                if (meta <= UINT_MAX) {
-                    lkey = (uint32_t)meta;
+                lkey = r.block->user_ext()->lkey;
+            } else {
+                // Legacy callers can supply a SEND lkey when wrapping a subrange.
+                lkey = butil::iobuf::rdma_lkey_from_meta(r.block->get_user_meta());
+                if (lkey != 0) {
+                    *in_pool = false;
+                } else if (!GetPoolLKey(r.block->data + r.offset, r.length, &lkey)) {
+                    *in_pool = false;
+                    // A manual registration can change between two sends.
+                    lkey = GetLKey(r.block->data);
+                    if (lkey == 0) {
+                        LOG(WARNING) << "IOBuf has no local key for RDMA SEND";
+                        errno = ERDMAMEM;
+                        return -1;
+                    }
                 }
-            }
-            if (BAIDU_UNLIKELY(lkey == 0)) {  // only happens when meta is not specified
-                lkey = GetLKey((char*)start - r.offset);
-            }
-            if (lkey == 0) {
-                LOG(WARNING) << "Memory not registered for rdma. "
-                             << "Is this iobuf allocated before calling "
-                             << "GlobalRdmaInitializeOrDie? Or just forget to "
-                             << "call RegisterMemoryForRdma for your own buffer?";
-                errno = ERDMAMEM;
-                return -1;
             }
             size_t i = *sge_index;
             if (len + r.length > max_len) {
@@ -246,7 +242,7 @@ public:
                 sglist[i].length = r.length;
                 len += r.length;
             }
-            sglist[i].addr = (uint64_t)start;
+            sglist[i].addr = reinterpret_cast<uint64_t>(r.block->data + r.offset);
             sglist[i].lkey = lkey;
             cutn(to, sglist[i].length);
             (*sge_index)++;
@@ -255,11 +251,11 @@ public:
     }
 };
 
-ssize_t CutRdmaSges(butil::IOBuf* from, ibv_sge* sges, size_t* index,
-                   butil::IOBuf* keepalive, size_t max_sge,
-                   size_t max_bytes, bool* in_pool, bool* has_user_data) {
+ssize_t CutRdmaSges(butil::IOBuf* from, size_t max_sge, size_t max_bytes,
+                    ibv_sge* sges, size_t* index, butil::IOBuf* keepalive,
+                    bool* in_pool, uint16_t* block_flags) {
     return static_cast<RdmaIOBuf*>(from)->cut_into_sglist_and_iobuf(
-        sges, index, keepalive, max_sge, max_bytes, in_pool, has_user_data);
+        max_sge, max_bytes, sges, index, keepalive, in_pool, block_flags);
 }
 
 // Whether to post a message of len bytes inline. Only a message from the block

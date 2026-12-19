@@ -54,12 +54,14 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
     }
     // Registration failure must not prevent TCP use in an RDMA-enabled
     // process. An RDMA send of this unregistered buffer will fail with ERDMAMEM.
-    const uint32_t lkey = rdma::RegisterMemoryForRdma(data, size);
-    auto free_storage = [lkey](void* data) {
-        if (lkey != 0) {
-            rdma::DeregisterMemoryForRdma(data);
+    uint32_t lkey = 0;
+    const bool registered = (rdma::RegisterLocalMemoryForRdma(data, size, &lkey) == 0);
+    auto free_storage = [registered](void* data) {
+        if (registered) {
+            rdma::ReleaseRegisteredMemory(data, free);
+        } else {
+            free(data);
         }
-        free(data);
     };
     butil::IOBuf buffer;
     BUTIL_SCOPE_EXIT {
@@ -71,7 +73,14 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
             buffer.clear();
         }
     };
-    if (buffer.append_user_data_with_meta(data, size, free_storage, lkey) != 0) {
+    // FlatBuffers bodies travel inline (never as remote READ sources), so local
+    // access suffices. Use append_user_data_with_rdma_keys() when lkey == 0
+    // because append_user_data_with_meta() treats 0 as unregistered.
+    int append_rc = registered && lkey == 0
+        ? buffer.append_user_data_with_rdma_keys(
+              data, size, free_storage, {0, 0}, butil::IOBuf::RdmaAccess::LOCAL_ONLY)
+        : buffer.append_user_data_with_meta(data, size, free_storage, lkey);
+    if (append_rc != 0) {
         return nullptr;
     }
     // Retain the user-data block, including its lkey and deleter, through

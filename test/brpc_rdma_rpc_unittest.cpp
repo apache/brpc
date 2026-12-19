@@ -799,20 +799,15 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
         cntl[i].request_attachment().clear();
     }
 
-    // The private-RQ implementation can retain an unsignaled tail. Close the
-    // connection before requiring every user reference and MR to be released.
-    SocketUniquePtr socket;
-    if (Socket::Address(cntl[RPC_NUM - 1]._single_server_id, &socket) == 0) {
-        socket->SetFailed();
-        socket.reset();
-    }
-    StopServer();
+    // The last SEND referencing user data must complete even if the connection
+    // stays idle. Keep the connection open while checking that all MRs retire.
     EXPECT_TRUE(WaitUntil([&] {
         return released->load(butil::memory_order_acquire) == 2 * RPC_NUM;
     }));
     for (char* base : mr) {
         EXPECT_EQ(0u, rdma::GetLKey(base));
     }
+    StopServer();
 }
 
 void RdmaRpcTest::CheckPoolRecovery() {
