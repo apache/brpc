@@ -228,8 +228,6 @@ protected:
 // allocating gigabytes or mutating options while a worker is using them.
 class RdmaSrqPoolTest : public RdmaTest {
 protected:
-    RdmaSrqPoolTest() : RdmaTest(8714) {}
-
     void SetUp() override {
         if (!FLAGS_rdma_test_enable) {
             GTEST_SKIP();
@@ -276,7 +274,7 @@ protected:
         options.connection_group = group;
         options.timeout_ms = 15000;
         options.max_retry = 0;
-        ASSERT_EQ(0, channel->Init(g_ep, &options));
+        ASSERT_EQ(0, channel->Init(TestEndpoint(), &options));
         ASSERT_EQ(1, SendEchoRpcs(*channel, 1, 0));
     }
 
@@ -928,17 +926,17 @@ TEST_F(RdmaSrqReceiveTest, queued_data_waits_for_enable_receive) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     ASSERT_TRUE(receiver->EnqueueReceived(header.movable()));
     EXPECT_TRUE(header.empty());
     EXPECT_FALSE(receiver->StartDelivery(false));
     ASSERT_TRUE(WaitUntil([&] {
         return receiver->_delivery_events.load(butil::memory_order_acquire) == 0;
     }));
-    EXPECT_EQ(served, g_echo_served.load(butil::memory_order_relaxed));
+    EXPECT_EQ(served, EchoCount().load(butil::memory_order_relaxed));
     ASSERT_EQ(0, receiver->EnableReceive());
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -984,7 +982,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     butil::atomic<bool> failed{false};
     std::vector<std::thread> producers;
     // Each node contains a complete message. Concurrent producers must preserve
@@ -1008,7 +1006,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     }
     EXPECT_FALSE(failed.load(butil::memory_order_relaxed));
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 512 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 512 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -1027,7 +1025,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
     ASSERT_TRUE(WaitUntil([&] {
         return BufferedBytes(peer.get()) == static_cast<int64_t>(header.size());
     }));
-    const int served = g_echo_served.load(butil::memory_order_relaxed);
+    const int served = EchoCount().load(butil::memory_order_relaxed);
     size_t expected = header.size();
     for (int i = 0; i < 8; ++i) {
         bthread_usleep(10000);
@@ -1043,7 +1041,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
         ASSERT_EQ(0, SrqCounter(receiver, "rdma_srq_closing"));
     }
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1;
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1;
     }));
     EXPECT_EQ(1, SendEchoRpcs(channel, 1, 8192));
     EXPECT_EQ(sender, Connection(channel));
