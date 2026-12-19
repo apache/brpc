@@ -410,7 +410,7 @@ no known issues.
 bRPC uses some protobuf internal APIs, which may be changed upstream.
 Please [submit issue](https://github.com/apache/brpc/issues) if you have any problem.
 
-[#2406](https://github.com/apache/brpc/pull/2406) and [#2493](https://github.com/apache/brpc/pull/2493) in [version 1.8.0]((https://github.com/apache/brpc/releases/tag/1.8.0)) introduce some proto3 syntax, so currently bRPC is no longer compatible with pb 2.x version. If you want to use pb 2.x version, you can use bRPC version before 1.8.0.
+[#2406](https://github.com/apache/brpc/pull/2406) and [#2493](https://github.com/apache/brpc/pull/2493) in [version 1.8.0](https://github.com/apache/brpc/releases/tag/1.8.0) introduce some proto3 syntax, so currently bRPC is no longer compatible with pb 2.x version. If you want to use pb 2.x version, you can use bRPC version before 1.8.0.
 
 ## gflags: 2.0-2.2.2
 
