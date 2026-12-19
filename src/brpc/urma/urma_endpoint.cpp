@@ -1076,7 +1076,7 @@ void UrmaEndpoint::DispatchReceivedBytes(SocketUniquePtr& s, ssize_t bytes) {
     const int64_t base_realtime = butil::gettimeofday_us() - received_us;
     InputMessageClosure last_msg;
     _input_processor.ProcessNewMessage(static_cast<ssize_t>(pending), false,
-                                       received_us, base_realtime, last_msg);
+                                       received_us, base_realtime, &last_msg);
 }
 
 void UrmaEndpoint::PollCq(Socket* m) {

@@ -381,7 +381,7 @@ TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
     late_data.append("late data");
     InputMessageClosure last_msg;
     EXPECT_EQ(-1, ep->Deliver(connection.get(), &late_data,
-                             late_data.size(), last_msg));
+                             late_data.size(), &last_msg));
     EXPECT_EQ(ENOTCONN, errno);
     EXPECT_EQ("late data", late_data.to_string());
     EXPECT_TRUE(ep->_input_processor.read_buf().empty());
@@ -1223,7 +1223,7 @@ TEST_F(RdmaTest, server_parses_qp_stream_after_rdma_is_on) {
     const uint64_t received_us = butil::cpuwide_time_us();
     const uint64_t base_realtime = butil::gettimeofday_us() - received_us;
     ASSERT_EQ(0, qp_stream.ProcessNewMessage(
-                     4, false, received_us, base_realtime, last_msg));
+                     4, false, received_us, base_realtime, &last_msg));
     // baidu_std claimed the stream and is waiting for the rest of its header.
     ASSERT_EQ((int)PROTOCOL_BAIDU_STD, s->preferred_index());
     ASSERT_EQ(4u, qp_stream.read_buf().size());

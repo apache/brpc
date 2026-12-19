@@ -1420,12 +1420,7 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         _stream_creator != nullptr) { // let user decides the sending_sock
         // in the callback(according to connection_type) directly
         _current_call.sending_sock.reset(tmp_sock.release());
-        // TODO(gejun): Setting preferred index of single-connected socket
-        // has two issues:
-        //   1. race conditions. If a set perferred_index is overwritten by
-        //      another thread, the response back has to check protocols one
-        //      by one. This is a performance issue, correctness is unaffected.
-        //   2. thrashing between different protocols. Also a performance issue.
+        // Concurrent calls sharing this socket may update the response parser hint.
         _current_call.sending_sock->set_preferred_index(_preferred_index);
     } else {
         int rc = 0;

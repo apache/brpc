@@ -891,6 +891,35 @@ TEST_F(StreamingRpcTest, block) {
     ASSERT_EQ(N + N + N, handler._expected_next_value);
 }
 
+TEST_F(StreamingRpcTest, oversized_rpc_response_closes_only_the_stream) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_max_body_size = 64;
+#if !BRPC_WITH_GLOG
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "crash_on_fatal_log", "true").empty());
+#endif
+    brpc::SocketId socket_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &socket_id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+
+    brpc::StreamId stream_id;
+    ASSERT_EQ(0, brpc::Stream::Create(brpc::StreamOptions(), nullptr, &stream_id));
+    brpc::ScopedStream stream_guard(stream_id);
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(stream_id, &stream));
+    ASSERT_EQ(0, stream->SetHostSocket(socket.get()));
+
+    // The parser logs the peer address for a body larger than max_body_size.
+    auto* response_buffer = new butil::IOBuf;
+    response_buffer->append("PRPC\0\0\0\x41\0\0\0\0", 12);
+    stream->HandleRpcResponse(response_buffer);
+    EXPECT_TRUE(stream->Failed());
+    EXPECT_EQ(EPROTO, stream->_error_code);
+    EXPECT_FALSE(socket->Failed());
+}
+
 TEST_F(StreamingRpcTest, host_socket_fails_before_response_stream_binding) {
 #if !BRPC_WITH_GLOG
     GFLAGS_NAMESPACE::FlagSaver flag_saver;

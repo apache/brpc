@@ -1079,7 +1079,7 @@ void UBShmEndpoint::PollIn(UBShmEndpoint* ep, Socket* s, UBRing* ring,
             }
 
             if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                            base_realtime, last_msg) < 0) {
+                                            base_realtime, &last_msg) < 0) {
                 return;
             }
         }

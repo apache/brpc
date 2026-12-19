@@ -2702,6 +2702,23 @@ TEST_F(ChannelTest, init_as_single_server) {
     }
 }
 
+TEST(ChannelSignatureTest, separates_socket_modes) {
+    brpc::ChannelOptions options;
+    EXPECT_EQ(brpc::ChannelSignature(), brpc::Channel::ComputeChannelSignature(options));
+    const brpc::SocketMode modes[] = {
+        brpc::SOCKET_MODE_TCP, brpc::SOCKET_MODE_RDMA,
+        brpc::SOCKET_MODE_UBRING, brpc::SOCKET_MODE_URMA,
+    };
+    brpc::ChannelSignature signatures[arraysize(modes)];
+    for (size_t i = 0; i < arraysize(modes); ++i) {
+        options.socket_mode = modes[i];
+        signatures[i] = brpc::Channel::ComputeChannelSignature(options);
+        for (size_t j = 0; j < i; ++j) {
+            EXPECT_NE(signatures[i], signatures[j]);
+        }
+    }
+}
+
 TEST_F(ChannelTest, reject_reinitialization_after_successful_init) {
     butil::EndPoint first_endpoint;
     butil::EndPoint second_endpoint;
