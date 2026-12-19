@@ -328,6 +328,8 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         bool in_pool = true;
         while (current < ndata) {
             butil::IOBuf* data = from[current];
+            // Skip drained and trailing empty inputs before checking WR limits
+            // so current == ndata even when the last byte or SGE fills the WR.
             if (data->empty()) {
                 ++current;
                 continue;

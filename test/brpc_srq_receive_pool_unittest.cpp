@@ -325,6 +325,81 @@ TEST_F(SrqReceivePoolTest, owner_release_during_growth_cleans_unadopted_region) 
     EXPECT_EQ(2, deregistrations.load());
 }
 
+TEST_F(SrqReceivePoolTest, registration_failure_reports_only_the_last_attempt) {
+    brpc::rdma::IbvRegMr = [](ibv_pd*, void*, size_t, int access) -> ibv_mr* {
+        const int entry_errno = errno;
+        EXPECT_EQ(0, entry_errno);
+        const bool relaxed = ++registration_attempts == 1;
+        const int relaxed_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING;
+        EXPECT_EQ(relaxed ? relaxed_access : IBV_ACCESS_LOCAL_WRITE, access);
+        const int error = relaxed ? relaxed_order_error.load() : registration_error.load();
+        if (error != 0) {
+            errno = error;
+        }
+        return nullptr;
+    };
+    auto expect_failure = [](int first_error, int fallback_error, int expected) {
+        registration_attempts.store(0);
+        relaxed_order_error.store(first_error);
+        registration_error.store(fallback_error);
+        errno = EAGAIN;
+        auto* pool = SrqReceivePool::Create(nullptr, 8192, 1);
+        const int error = errno;
+        EXPECT_EQ(nullptr, pool);
+        EXPECT_EQ(expected, error);
+        EXPECT_EQ(2, registration_attempts.load());
+        EXPECT_EQ(0u, SrqReceivePool::RegisteredBytes());
+        EXPECT_EQ(0u, SrqReceivePool::LivePools());
+    };
+    expect_failure(0, 0, EIO);
+    expect_failure(EOPNOTSUPP, 0, EIO);
+    expect_failure(0, ENOMEM, ENOMEM);
+}
+
+TEST_F(SrqReceivePoolTest, silent_failure_does_not_disable_relaxed_order) {
+    brpc::rdma::IbvRegMr = [](ibv_pd* pd, void* address, size_t bytes, int access) -> ibv_mr* {
+        if (access & IBV_ACCESS_RELAXED_ORDERING) {
+            ++relaxed_order_attempts;
+            return nullptr;
+        }
+        return Register(pd, address, bytes, access);
+    };
+    errno = EINVAL;
+    auto* pool = SrqReceivePool::Create(nullptr, 8192, 2, 1);
+    ASSERT_NE(nullptr, pool);
+    BUTIL_SCOPE_EXIT { pool->Release(); };
+    ReceiveBufferPtr first(AcquireReady(pool));
+    ASSERT_NE(nullptr, first);
+    ReceiveBufferPtr second(AcquireReady(pool));
+    ASSERT_NE(nullptr, second);
+    EXPECT_EQ(2, relaxed_order_attempts.load());
+    EXPECT_EQ(2, registrations.load());
+}
+
+TEST_F(SrqReceivePoolTest, silent_growth_failure_with_relaxed_order_disabled_can_retry) {
+    relaxed_order_error.store(EINVAL);
+    auto* pool = SrqReceivePool::Create(nullptr, 8192, 2, 1);
+    ASSERT_NE(nullptr, pool);
+    BUTIL_SCOPE_EXIT { pool->Release(); };
+    // No growth task can start before the first Acquire().
+    brpc::rdma::IbvRegMr = [](ibv_pd* pd, void* address, size_t bytes, int access) -> ibv_mr* {
+        const int entry_errno = errno;
+        EXPECT_EQ(0, entry_errno);
+        EXPECT_EQ(IBV_ACCESS_LOCAL_WRITE, access);
+        if (registration_failures.load() == 1) {  // Only the initial RO rejection.
+            ++registration_failures;
+            return nullptr;
+        }
+        return Register(pd, address, bytes, access);
+    };
+    ReceiveBufferPtr first(AcquireReady(pool));
+    ASSERT_NE(nullptr, first);
+    ReceiveBufferPtr second(AcquireReady(pool));
+    ASSERT_NE(nullptr, second);
+    EXPECT_EQ(2, registration_failures.load());
+    EXPECT_EQ(2, registrations.load());
+}
+
 TEST_F(SrqReceivePoolTest, unsupported_relaxed_order_is_remembered_per_pool) {
     relaxed_order_error.store(EOPNOTSUPP);
     auto* pool = SrqReceivePool::Create(nullptr, 8192, 6, 2);

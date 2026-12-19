@@ -42,8 +42,12 @@ bool InitPollingModeWithTag(bthread_tag_t tag,
 void ReleasePollingModeWithTag(bthread_tag_t tag);
 
 // Register the given base address for local writes only. Return its lkey, or 0
-// on failure, including if the provider assigns lkey == 0. Prefer
-// RegisterLocalMemoryForRdma. A second registration at the same address
+// on failure, including if the provider assigns lkey == 0. If the return value
+// is 0 and errno is EBUSY, rollback failed and the range is still registered.
+// Keep the buffer alive and retry TryDeregisterMemoryForRdma(buf) until it
+// succeeds before freeing or reusing the buffer. This overload reports EAGAIN
+// for EBUSY from the registration provider. Prefer RegisterLocalMemoryForRdma
+// to accept zero keys. A second registration at the same address
 // requires deregistration first. Supply the lkey to append_user_data_with_meta
 // when wrapping a subrange; for blocks wrapping the registration base, SEND
 // can look up the current MR.

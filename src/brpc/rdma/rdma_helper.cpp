@@ -119,6 +119,7 @@ static std::vector<ibv_mr*>* g_mrs = nullptr; // mr registered by brpc
 enum class RegistrationKind { LEGACY_LOCAL, LOCAL, REMOTE_READ };
 static butil::IOBuf::MemoryRegistration RegisterUserMemory(
         void* buf, size_t len, RegistrationKind kind, int* error);
+static int FinishDeregisterMemory(void* buf, ibv_mr* mr, bool restore_on_error);
 
 // A null entry reserves the base while IbvRegMr/IbvDeregMr is in flight, or
 // permanently pins the address after an unrecoverable IbvDeregMr failure.
@@ -130,6 +131,10 @@ static pthread_mutex_t g_user_mrs_lock = PTHREAD_MUTEX_INITIALIZER;
 void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations) {
     BAIDU_SCOPED_LOCK(g_user_mrs_lock);
     g_user_mrs = registrations;
+}
+
+int SetRdmaMaxSgeForTest(int max_sge) {
+    return std::exchange(g_max_sge, max_sge);
 }
 #endif
 
@@ -218,12 +223,18 @@ static bool RegisterPoolRegion(void* buf, size_t size, butil::IOBuf::MemoryRegis
     if (remote_read) {
         access |= IBV_ACCESS_REMOTE_READ;
     }
+    errno = 0;
     ibv_mr* mr = IbvRegMr(g_pd, buf, size, access | IBV_ACCESS_RELAXED_ORDERING);
     if (mr == nullptr) {
-        PLOG(WARNING) << "Do not support IBV_ACCESS_RELAXED_ORDERING for RDMA!!!";
+        const int first_error = errno;
+        LOG(WARNING) << "Retrying pool registration without relaxed ordering: "
+                     << (first_error != 0 ? berror(first_error) : "provider did not set errno");
+        errno = 0;
         mr = IbvRegMr(g_pd, buf, size, access);
         if (mr == nullptr) {
-            PLOG(ERROR) << "Fail to register memory";
+            const int saved_errno = errno != 0 ? errno : EIO;
+            LOG(ERROR) << "Fail to register pool memory: " << berror(saved_errno);
+            errno = saved_errno;
             return false;
         }
     }
@@ -231,6 +242,16 @@ static bool RegisterPoolRegion(void* buf, size_t size, butil::IOBuf::MemoryRegis
     *keys = {mr->lkey, remote_read ? mr->rkey : 0};
     return true;
 }
+
+#if defined(UNIT_TEST)
+bool RegisterPoolRegionForTest(void* buf, size_t size, butil::IOBuf::MemoryRegistration* keys) {
+    std::vector<ibv_mr*> mrs;
+    auto* saved_mrs = std::exchange(g_mrs, &mrs);
+    const bool ok = RegisterPoolRegion<false>(buf, size, keys);
+    g_mrs = saved_mrs;
+    return ok;
+}
+#endif
 
 static void* BlockAllocate(size_t len) {
     if (len == 0) {
@@ -674,6 +695,10 @@ static butil::IOBuf::MemoryRegistration RegisterUserMemory(
         if (mr == nullptr) {
             int saved_errno = errno != 0 ? errno : EIO;
             LOG(ERROR) << "Fail to register memory: " << berror(saved_errno);
+            // Only a failed rollback can leave the legacy caller owning a new MR.
+            if (kind == RegistrationKind::LEGACY_LOCAL && saved_errno == EBUSY) {
+                saved_errno = EAGAIN;
+            }
             BAIDU_SCOPED_LOCK(g_user_mrs_lock);
             g_user_mrs->erase(buf);
             *error = errno = saved_errno;
@@ -683,17 +708,8 @@ static butil::IOBuf::MemoryRegistration RegisterUserMemory(
     // The legacy 2-arg API uses 0 as its error sentinel (and meta=0/GetLKey()=0
     // mean unregistered), so it cannot represent a valid zero lkey.
     if (kind == RegistrationKind::LEGACY_LOCAL && mr->lkey == 0) {
-        if (IbvDeregMr(mr) != 0) {
-            PLOG(ERROR) << "Fail to deregister zero-lkey MR at " << buf
-                        << "; keeping virtual address pinned";
-            // Retain the null reservation in g_user_mrs so GlobalRelease() keeps
-            // the PD alive and callers can observe EBUSY and avoid freeing buf.
-            *error = errno = EBUSY;
-            return {};
-        }
-        BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-        g_user_mrs->erase(buf);
-        *error = errno = EINVAL;
+        const int rc = FinishDeregisterMemory(buf, mr, /*restore_on_error=*/true);
+        *error = errno = rc == 0 ? EINVAL : EBUSY;
         return {};
     }
     BAIDU_SCOPED_LOCK(g_user_mrs_lock);

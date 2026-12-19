@@ -263,20 +263,24 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
     if (_try_relaxed_order) {
         access |= IBV_ACCESS_RELAXED_ORDERING;
     }
+    errno = 0;
     region->mr = IbvRegMr(_pd, region->memory, region->bytes, access);
     if (region->mr == nullptr && _try_relaxed_order) {
-        int error = errno;
+        const int first_error = errno;
+        errno = 0;
         region->mr = IbvRegMr(_pd, region->memory, region->bytes, IBV_ACCESS_LOCAL_WRITE);
         // Only cache a capability-like rejection followed by a successful
         // fallback. Resource exhaustion must not permanently disable RO.
-        if (region->mr != nullptr && (error == EINVAL || error == EOPNOTSUPP)) {
+        if (region->mr != nullptr && (first_error == EINVAL || first_error == EOPNOTSUPP)) {
             _try_relaxed_order = false;
         }
     }
     if (region->mr == nullptr) {
-        int error = errno;
-        PLOG_EVERY_SECOND(ERROR) << "Fail to register SRQ receive region, pool=" << this
-                                 << ", bytes=" << region->bytes << ", blocks=" << count;
+        const int error = errno != 0 ? errno : EIO;
+        LOG_EVERY_SECOND(ERROR) << "Fail to register SRQ receive region, pool=" << this
+                                << ", bytes=" << region->bytes << ", blocks=" << count
+                                << ": " << berror(error);
+        region.reset();
         errno = error;
         return nullptr;
     }

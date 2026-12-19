@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #if BRPC_WITH_RDMA
+#include <infiniband/verbs.h>
 #include "bthread/bthread.h"
 #include "butil/time.h"
 #include "butil/memory/scope_guard.h"
@@ -37,6 +38,8 @@ DECLARE_int32(rdma_memory_pool_initial_size_mb);
 DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_memory_pool_buckets);
+extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
+extern bool RegisterPoolRegionForTest(void*, size_t, butil::IOBuf::MemoryRegistration*);
 extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
@@ -97,6 +100,61 @@ TEST_F(BlockPoolTest, single_thread) {
     }
 
     DestroyBlockPool();
+}
+
+TEST_F(BlockPoolTest, registration_preserves_fallback_error) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 32;
+    FLAGS_rdma_memory_pool_increase_size_mb = 32;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    const auto old_register = IbvRegMr;
+    BRPC_SCOPE_EXIT { IbvRegMr = old_register; };
+
+    constexpr int kSilentFailure = -1;
+    static int first_error;
+    static int fallback_error;
+    static int attempts;
+    IbvRegMr = [](ibv_pd*, void*, size_t, int access) -> ibv_mr* {
+        const int entry_errno = errno;
+        const bool first = attempts++ == 0;
+        EXPECT_EQ(0, entry_errno);
+        EXPECT_EQ(IBV_ACCESS_LOCAL_WRITE | (first ? IBV_ACCESS_RELAXED_ORDERING : 0), access);
+        const int error = first ? first_error : fallback_error;
+        if (error == 0) {
+            static ibv_mr mr{};
+            return &mr;
+        }
+        if (error != kSilentFailure) {
+            errno = error;
+        }
+        return nullptr;
+    };
+    auto check = [](int first, int fallback, int expected) {
+        first_error = first;
+        fallback_error = fallback;
+        attempts = 0;
+        errno = EAGAIN;
+        const bool ok = InitBlockPool(RegisterPoolRegionForTest, RdmaAccess::LOCAL_ONLY);
+        const int error = errno;
+        BRPC_SCOPE_EXIT { DestroyBlockPool(); };
+        EXPECT_EQ(2, attempts);
+        ASSERT_EQ(expected == 0, ok);
+        if (!ok) {
+            EXPECT_EQ(expected, error);
+            EXPECT_EQ(0u, GetRegionNum());
+            return;
+        }
+        void* block = AllocBlock(GetRdmaBlockSize());
+        ASSERT_NE(nullptr, block);
+        uint32_t lkey = 1;
+        EXPECT_TRUE(GetPoolLKey(block, GetRdmaBlockSize(), &lkey));
+        EXPECT_EQ(0u, lkey);
+        EXPECT_EQ(0, DeallocBlock(block));
+    };
+    check(kSilentFailure, kSilentFailure, EIO);
+    check(EOPNOTSUPP, kSilentFailure, EIO);
+    check(kSilentFailure, ENOMEM, ENOMEM);
+    check(EOPNOTSUPP, 0, 0);
 }
 
 TEST_F(BlockPoolTest, keys_cover_only_the_registered_range) {

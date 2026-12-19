@@ -154,8 +154,15 @@ bool GetPoolRKey(const void* buf, size_t size, uint32_t* rkey) {
 }
 
 static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
+    IdleNode* node[RDMA_MEMORY_POOL_MAX_BUCKETS];
+    size_t allocated = 0;
+    auto cleanup = butil::MakeScopeGuard([&]() {
+        const int saved_errno = errno;
+        for (size_t i = 0; i < allocated; ++i) {
+            butil::return_object<IdleNode>(node[i]);
+        }
         free(region_base);
+        errno = saved_errno;
     });
 
     int count = g_region_num.load(butil::memory_order_relaxed);
@@ -167,13 +174,6 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
 
     // Acquire bookkeeping before registration. After a successful registration
     // the region must remain allocated for the lifetime of the MR.
-    IdleNode* node[RDMA_MEMORY_POOL_MAX_BUCKETS];
-    size_t allocated = 0;
-    auto node_guard = butil::MakeScopeGuard([&]() {
-        for (size_t i = 0; i < allocated; ++i) {
-            butil::return_object<IdleNode>(node[i]);
-        }
-    });
     for (; allocated < g_buckets; ++allocated) {
         node[allocated] = butil::get_object<IdleNode>();
         if (node[allocated] == nullptr) {
@@ -194,7 +194,7 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
     region->keys = keys;
     region->block_type = block_type;
     g_region_num.store(count + 1, butil::memory_order_release);
-    node_guard.dismiss();
+    cleanup.dismiss();
 
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i]->start = (void*)(region->start + i * (region_size / g_buckets));
@@ -204,9 +204,6 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
         g_info->expansion_size[block_type][i] += node[i]->len;
     }
     g_info->region_num[block_type]++;
-
-    // `region_base' is inuse, cannot be freed.
-    region_base_guard.dismiss();
 
     return region_base;
 }
