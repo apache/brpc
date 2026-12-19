@@ -422,12 +422,19 @@ jobs:
 
   clang-unittest-bazel-with-babylon-and-new-pb:
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - protobuf-version: "35.1"
+            bazel-version: "8.3.1"
+          # Bazel 8.6 accepts Protobuf 37's flag_alias declarations and
+          # retains the built-in ProtoInfo used by proto_gen.bzl.
+          - protobuf-version: "37.0"
+            bazel-version: "8.6.0"
     env:
-      TEST_PROTOBUF_VERSION: "35.1"
-      # protobuf >= 34.x uses new ProtoInfo fields (option_deps, extension_declarations)
-      # introduced in Bazel 8.x. The repo's .bazelversion (7.2.1) is too old. bazelisk
-      # honors USE_BAZEL_VERSION.
-      USE_BAZEL_VERSION: "8.3.1"
+      TEST_PROTOBUF_VERSION: ${{ matrix.protobuf-version }}
+      USE_BAZEL_VERSION: ${{ matrix.bazel-version }}
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/setup-build-cache
