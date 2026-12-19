@@ -338,7 +338,11 @@ cc_test(
 
 cc_library(
     name = "rdma_test_helper",
-    hdrs = ["rdma_test_helper.h"],
+    hdrs = [
+        "brpc_rdma_test_common.h",
+        "brpc_rdma_test_flags.h",
+        "rdma_test_helper.h",
+    ],
     deps = [
         ":cc_test_proto",
         "//:brpc",

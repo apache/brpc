@@ -21,12 +21,10 @@
 #include <unistd.h>
 #include <functional>
 #include <iostream>
-#include <string>
 #include <vector>
 #include <gtest/gtest.h>
 #include "butil/atomicops.h"
 #include "butil/endpoint.h"
-#include "butil/files/temp_file.h"
 #include "butil/iobuf.h"
 #include "butil/time.h"
 #include "brpc/acceptor.h"
@@ -37,13 +35,15 @@
 #include "brpc/socket.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma_transport.h"
-#include "echo.pb.h"
+#include <echo.pb.h>
 
 namespace brpc {
 namespace rdma_test {
 
-static std::string g_ip = "127.0.0.1";
-static butil::EndPoint g_ep;
+inline butil::EndPoint& TestEndpoint() {
+    static butil::EndPoint ep;
+    return ep;
+}
 
 // Number of Echo requests the server has actually served. The churn tests below
 // cut the connection while requests are in flight, and from the client side
@@ -51,7 +51,10 @@ static butil::EndPoint g_ep;
 // answered it and the reply died with the connection" -- both just look like a
 // failed RPC. Only this counter tells the two apart, and it is the server having
 // real work in flight that makes the race those tests hunt reachable at all.
-static butil::atomic<int> g_echo_served(0);
+inline butil::atomic<int>& EchoCount() {
+    static butil::atomic<int> count(0);
+    return count;
+}
 
 // The server side runs in its own threads, so the only thing a test can rely on
 // is that an expected transition happens *eventually*. Polling with a generous
@@ -61,7 +64,7 @@ static const int64_t WAIT_TIMEOUT_US = 5000000;
 static const int64_t WAIT_INTERVAL_US = 1000;
 
 // Returns true if `pred` turned true before the timeout expired.
-static bool WaitUntil(const std::function<bool()>& pred,
+inline bool WaitUntil(const std::function<bool()>& pred,
                       int64_t timeout_us = WAIT_TIMEOUT_US) {
     const int64_t deadline = butil::gettimeofday_us() + timeout_us;
     while (!pred()) {
@@ -74,13 +77,17 @@ static bool WaitUntil(const std::function<bool()>& pred,
 }
 
 class MyEchoService : public ::test::EchoService {
+public:
+    std::function<void(const ::test::EchoRequest&)> before_reply;
+
+private:
     void Echo(google::protobuf::RpcController* cntl_base,
               const ::test::EchoRequest* req,
               ::test::EchoResponse* res,
               google::protobuf::Closure* done) {
         Controller* cntl = static_cast<Controller*>(cntl_base);
         ClosureGuard done_guard(done);
-        g_echo_served.fetch_add(1, butil::memory_order_relaxed);
+        EchoCount().fetch_add(1, butil::memory_order_relaxed);
         if (req->server_fail()) {
             cntl->SetFailed(req->server_fail(), "Server fail1");
             cntl->SetFailed(req->server_fail(), "Server fail2");
@@ -101,18 +108,20 @@ class MyEchoService : public ::test::EchoService {
             res->add_code_list(req->code());
         }
         cntl->response_attachment().append(cntl->request_attachment());
+        if (before_reply) {
+            before_reply(*req);
+        }
     }
 };
 
 class RdmaTest : public ::testing::Test {
 protected:
-    explicit RdmaTest(int port = 8713) {
+    RdmaTest() : RdmaTest(0) {}
+
+    explicit RdmaTest(int port) {
         butil::ip_t ip;
-        EXPECT_EQ(0, butil::str2ip(g_ip.c_str(), &ip));
-        butil::EndPoint ep(ip, port);
-        g_ep = ep;
-        EXPECT_EQ(0, _server_list.save(butil::endpoint2str(g_ep).c_str()));
-        _naming_url = std::string("File://") + _server_list.fname();
+        EXPECT_EQ(0, butil::str2ip("127.0.0.1", &ip));
+        TestEndpoint() = butil::EndPoint(ip, port);
         _server.AddService(&_svc, SERVER_DOESNT_OWN_SERVICE);
     }
 
@@ -125,7 +134,9 @@ protected:
     }
 
 protected:
-    void StartServer(bool use_rdma = true) {
+    void StartServer() { StartServer(true); }
+
+    void StartServer(bool use_rdma) {
         ServerOptions options;
         options.enabled_protocols = "baidu_std";
         options.has_builtin_services = false;
@@ -133,7 +144,10 @@ protected:
         options.idle_timeout_sec = 5;
         options.max_concurrency = 0;
         options.internal_port = -1;
-        EXPECT_EQ(0, _server.Start(g_ep.port, &options));
+        // Independent test binaries can run in parallel. A retry after a
+        // synthetic handshake must rebind the port of the original listener.
+        ASSERT_EQ(0, _server.Start(TestEndpoint().port, &options));
+        TestEndpoint().port = _server.listen_address().port;
     }
 
     void StopServer() {
@@ -194,27 +208,24 @@ protected:
         return WaitUntil([this] { return GetSocketFromServer(0) == nullptr; });
     }
 
-    butil::TempFile _server_list;
-    std::string _naming_url;
-
     Server _server;
     MyEchoService _svc;
 };
 
 // Shorthand for the RDMA transport behind a Socket, which every endpoint state
 // check below has to go through.
-static RdmaTransport* RdmaTransportOf(Socket* s) {
+inline RdmaTransport* RdmaTransportOf(Socket* s) {
     return static_cast<RdmaTransport*>(s->_transport.get());
 }
 
-static RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {
+inline RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {
     return RdmaTransportOf(s.get());
 }
 
 // Returns the number of RPCs that succeeded. A test that severs the connection
 // cannot predict which ones make it, but the ones that do must still be right,
 // so failures are tolerated here and the caller decides how many it demands.
-static int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
+inline int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
                         const std::function<void(Controller&)>& disturb = nullptr,
                         int disturb_at = 0) {
     std::vector<Controller> cntl(rpc_num);
