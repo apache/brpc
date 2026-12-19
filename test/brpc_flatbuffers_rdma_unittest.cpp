@@ -50,6 +50,7 @@ DECLARE_bool(crash_on_fatal_log);
 namespace brpc {
 namespace rdma {
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
+extern int (*IbvDeregMr)(ibv_mr*);
 }  // namespace rdma
 }  // namespace brpc
 
@@ -63,6 +64,8 @@ using brpc_fbtest::Payload;
 
 thread_local bool g_fail_pool_allocation = false;
 thread_local bool g_fail_registration = false;
+thread_local bool g_use_zero_lkey = false;
+ibv_mr g_zero_lkey_mr{};
 
 class ScopedAllocationFailures {
 public:
@@ -96,7 +99,14 @@ void InstallAllocationHooks() {
             errno = ENOMEM;
             return nullptr;
         }
+        if (g_use_zero_lkey) {
+            return &g_zero_lkey_mr;
+        }
         return register_memory(pd, data, size, access);
+    };
+    static auto deregister_memory = brpc::rdma::IbvDeregMr;
+    brpc::rdma::IbvDeregMr = [](ibv_mr* mr) {
+        return mr == &g_zero_lkey_mr ? 0 : deregister_memory(mr);
     };
 }
 
@@ -313,6 +323,26 @@ protected:
     brpc::Channel channel;
 };
 
+bool HasLocalKey(const butil::IOBuf::Block* block) {
+    return (block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY) != 0 ||
+           brpc::rdma::GetLKey(block->data) != 0;
+}
+
+TEST_F(FlatBuffersRdmaTest, ZeroLocalKeyIsExplicitlyRegistered) {
+    // Force a single dedicated allocation without sending its mock MR to hardware.
+    brpc::flatbuffers::SlabAllocator allocator;
+    const size_t size = 3 * 1024 * 1024;
+    g_use_zero_lkey = true;
+    uint8_t* data = allocator.allocate(size);
+    g_use_zero_lkey = false;
+    const auto* block = allocator._iobuf.get_cur_ref().block;
+    ASSERT_TRUE(block->is_user_data());
+    ASSERT_NE(0, block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
+    EXPECT_EQ(0u, block->user_ext()->lkey);
+    EXPECT_EQ(0, block->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
+    allocator.deallocate(data, size);
+}
+
 TEST_F(FlatBuffersRdmaTest, PoolExhaustionFallsBackToRegisteredStorage) {
     Message request;
     {
@@ -324,7 +354,7 @@ TEST_F(FlatBuffersRdmaTest, PoolExhaustionFallsBackToRegisteredStorage) {
     ASSERT_TRUE(block->is_user_data());
     void* data = block->data;
     const uint32_t lkey = brpc::rdma::GetLKey(data);
-    ASSERT_NE(0u, lkey);
+    ASSERT_TRUE(HasLocalKey(block));
     butil::IOBuf wire;
     ASSERT_TRUE(request.append_msg_to_iobuf(wire));
     EXPECT_EQ(lkey, wire.get_first_data_meta());
@@ -354,8 +384,7 @@ protected:
 TEST_F(FlatBuffersRdmaDeathTest, MessageOutlivesRdmaCleanup) {
     ASSERT_EXIT({
         g_late_message = MakePayload(3 * 1024 * 1024);
-        void* data = g_late_message._iobuf.get_cur_ref().block->data;
-        ASSERT_NE(0u, brpc::rdma::GetLKey(data));
+        ASSERT_TRUE(HasLocalKey(g_late_message._iobuf.get_cur_ref().block));
         std::exit(0);  // Run RDMA cleanup, then the Message destructor.
     }, ::testing::ExitedWithCode(0), "");
 }
@@ -364,9 +393,10 @@ TEST_F(FlatBuffersRdmaDeathTest, MessageOutlivesRdmaCleanup) {
 TEST_F(FlatBuffersRdmaDeathTest, ReleasesRegisteredMessageAfterRdmaDisable) {
     ASSERT_EXIT({
         Message message = MakePayload(3 * 1024 * 1024);
-        void* data = message._iobuf.get_cur_ref().block->data;
+        const auto* block = message._iobuf.get_cur_ref().block;
+        void* data = block->data;
         const uint32_t lkey = brpc::rdma::GetLKey(data);
-        ASSERT_NE(0u, lkey);
+        ASSERT_TRUE(HasLocalKey(block));
         logging::FLAGS_crash_on_fatal_log = false;
         brpc::rdma::GlobalDisableRdma();
         ASSERT_FALSE(brpc::rdma::IsRdmaAvailable());
@@ -393,6 +423,7 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureStillSupportsTcp) {
         ASSERT_TRUE(request.Verify<Payload>());
         const auto* block = request._iobuf.get_cur_ref().block;
         ASSERT_TRUE(block->is_user_data());
+        EXPECT_FALSE(HasLocalKey(block));
         EXPECT_EQ(0u, brpc::rdma::GetLKey(block->data));
         butil::IOBuf wire;
         ASSERT_TRUE(request.append_msg_to_iobuf(wire));

@@ -45,7 +45,8 @@ DEFINE_bool(rdma_memory_pool_user_specified_memory, false,
 DEFINE_string(rdma_recv_block_type, "default", "Default size type for recv WR: "
               "default(8KB - 32B)/large(64KB - 32B)/huge(2MB - 32B)");
 
-static RegisterCallback g_cb = nullptr;
+static RegisterCallback g_register_cb = nullptr;
+static butil::IOBuf::RdmaAccess g_pool_access = butil::IOBuf::RdmaAccess::LOCAL_ONLY;
 
 // Number of bytes in 1MB
 static const size_t BYTES_IN_MB = 1048576;
@@ -63,17 +64,16 @@ struct IdleNode {
 };
 
 struct Region {
-    Region() { start = 0; }
-    uintptr_t start;
-    size_t size;
-    uint32_t block_type;
-    uint32_t id;  // lkey
+    uintptr_t start{};
+    size_t size{};
+    uint32_t block_type{BLOCK_DEFAULT};
+    butil::IOBuf::MemoryRegistration keys{};
 };
 
 static const int32_t RDMA_MEMORY_POOL_MIN_REGIONS = 1;
 static const int32_t RDMA_MEMORY_POOL_MAX_REGIONS = 16;
 static Region g_regions[RDMA_MEMORY_POOL_MAX_REGIONS];
-static int g_region_num = 0;
+static butil::atomic<int> g_region_num(0);
 
 static const int32_t RDMA_MEMORY_POOL_MIN_SIZE = 32;  // 16MB
 static const int32_t RDMA_MEMORY_POOL_MAX_SIZE = 1048576;  // 1TB
@@ -105,69 +105,96 @@ struct GlobalInfo {
 };
 static GlobalInfo* g_info = nullptr;
 
-static inline Region* GetRegion(const void* buf) {
-    if (!buf) {
+static Region* GetRegion(const void* buf) {
+    if (buf == nullptr) {
         errno = EINVAL;
         return nullptr;
     }
-    Region* r = nullptr;
-    uintptr_t addr = (uintptr_t)buf;
-    for (int i = 0; i < FLAGS_rdma_memory_pool_max_regions; ++i) {
-        if (g_regions[i].start == 0) {
-            break;
-        }
-        if (addr >= g_regions[i].start &&
-            addr < g_regions[i].start + g_regions[i].size) {
-            r = &g_regions[i];
-            break;
+
+    uintptr_t addr = reinterpret_cast<uintptr_t>(buf);
+    int count = g_region_num.load(butil::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
+        Region& region = g_regions[i];
+        if (addr >= region.start && addr - region.start < region.size) {
+            return &region;
         }
     }
-    return r;
+    return nullptr;
 }
 
 uint32_t GetRegionId(const void* buf) {
-    Region* r = GetRegion(buf);
-    if (!r) {
-        return SrqReceivePool::RegionId(buf);
+    Region* region = GetRegion(buf);
+    return region != nullptr ? region->keys.lkey : SrqReceivePool::RegionId(buf);
+}
+
+bool GetPoolLKey(const void* buf, size_t size, uint32_t* lkey) {
+    const Region* region = GetRegion(buf);
+    if (region != nullptr) {
+        if (size == 0 ||
+            size > region->size - (reinterpret_cast<uintptr_t>(buf) - region->start)) {
+            return false;
+        }
+        *lkey = region->keys.lkey;
+        return true;
     }
-    return r->id;
+    return SrqReceivePool::GetRegionLKey(buf, size, lkey);
+}
+
+bool GetPoolRKey(const void* buf, size_t size, uint32_t* rkey) {
+    // Acquire g_region_num inside GetRegion() before reading g_pool_access,
+    // which InitBlockPool() writes prior to releasing the first region.
+    const Region* region = GetRegion(buf);
+    if (region == nullptr || g_pool_access != butil::IOBuf::RdmaAccess::REMOTE_READ ||
+        size == 0 ||
+        size > region->size - (reinterpret_cast<uintptr_t>(buf) - region->start)) {
+        return false;
+    }
+    *rkey = region->keys.rkey;
+    return true;
 }
 
 static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
+    IdleNode* node[RDMA_MEMORY_POOL_MAX_BUCKETS];
+    size_t allocated = 0;
+    auto cleanup = butil::MakeScopeGuard([&]() {
+        const int saved_errno = errno;
+        for (size_t i = 0; i < allocated; ++i) {
+            butil::return_object<IdleNode>(node[i]);
+        }
         free(region_base);
+        errno = saved_errno;
     });
 
-    if (g_region_num == FLAGS_rdma_memory_pool_max_regions) {
+    int count = g_region_num.load(butil::memory_order_relaxed);
+    if (count == FLAGS_rdma_memory_pool_max_regions) {
         LOG_EVERY_SECOND(ERROR) << "Memory pool reaches max regions";
         errno = ENOMEM;
         return nullptr;
     }
 
-    uint32_t id = g_cb(region_base, region_size);
-    if (id == 0) {
-        errno = EINVAL;
-        return nullptr;
-    }
-
-    IdleNode* node[g_buckets];
-    for (size_t i = 0; i < g_buckets; ++i) {
-        node[i] = butil::get_object<IdleNode>();
-        if (!node[i]) {
+    // Acquire bookkeeping before registration. After a successful registration
+    // the region must remain allocated for the lifetime of the MR.
+    for (; allocated < g_buckets; ++allocated) {
+        node[allocated] = butil::get_object<IdleNode>();
+        if (node[allocated] == nullptr) {
             PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
-            for (size_t j = 0; j < i; ++j) {
-                butil::return_object<IdleNode>(node[j]);
-            }
             errno = ENOMEM;
             return nullptr;
         }
     }
 
-    Region* region = &g_regions[g_region_num++];
-    region->start = (uintptr_t)region_base;
+    butil::IOBuf::MemoryRegistration keys{};
+    if (!g_register_cb(region_base, region_size, &keys)) {
+        return nullptr;
+    }
+
+    Region* region = &g_regions[count];
+    region->start = reinterpret_cast<uintptr_t>(region_base);
     region->size = region_size;
-    region->id = id;
+    region->keys = keys;
     region->block_type = block_type;
+    g_region_num.store(count + 1, butil::memory_order_release);
+    cleanup.dismiss();
 
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i]->start = (void*)(region->start + i * (region_size / g_buckets));
@@ -178,13 +205,10 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
     }
     g_info->region_num[block_type]++;
 
-    // `region_base' is inuse, cannot be freed.
-    region_base_guard.dismiss();
-
     return region_base;
 }
 
-// Extend the block pool with a new region (with different region ID)
+// Extend the block pool with a newly allocated and registered region.
 static void* ExtendBlockPool(size_t region_size, int block_type) {
     if (region_size < 1 || block_type < 0) {
         errno = EINVAL;
@@ -237,17 +261,19 @@ void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_typ
     return ExtendBlockPoolImpl(region_base, region_size, block_type);
 }
 
-bool InitBlockPool(RegisterCallback cb) {
-    if (!cb) {
+bool InitBlockPool(RegisterCallback register_keys,
+                   butil::IOBuf::RdmaAccess access) {
+    if (register_keys == nullptr) {
         errno = EINVAL;
         return false;
     }
-    if (g_cb) {
+    if (g_register_cb != nullptr) {
         LOG(WARNING) << "Do not initialize block pool repeatedly";
         errno = EINVAL;
         return false;
     }
-    g_cb = cb;
+    g_register_cb = register_keys;
+    g_pool_access = access;
     if (FLAGS_rdma_memory_pool_max_regions < RDMA_MEMORY_POOL_MIN_REGIONS ||
         FLAGS_rdma_memory_pool_max_regions > RDMA_MEMORY_POOL_MAX_REGIONS) {
         LOG(WARNING) << "rdma_memory_pool_max_regions("
@@ -578,12 +604,13 @@ void DumpMemoryPoolInfo(std::ostream& os) {
     BAIDU_SCOPED_LOCK(*g_dump_mutex);
     os << "********************* Memory Pool Info Dump **********************\n";
     os << "Region Info:\n";
-    for (int i = 0; i < g_region_num; ++i) {
+    int count = g_region_num.load(butil::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
         os << "\tRegion " << i << ":\n"
            << "\t\tBase Addr: " << g_regions[i].start << "\n"
            << "\t\tSize: " << g_regions[i].size << "\n"
            << "\t\tBlock Type: " << g_regions[i].block_type << "\n"
-           << "\t\tId: " << g_regions[i].id << "\n";
+           << "\t\tId: " << g_regions[i].keys.lkey << "\n";
     }
     os << "Idle List Info:\n";
     for (int i = 0; i < BLOCK_SIZE_COUNT; ++i) {
@@ -624,15 +651,16 @@ void DestroyBlockPool() {
     g_dump_mutex = nullptr;
     delete g_tls_info_mutex;
     g_tls_info_mutex = nullptr;
-    for (int i = 0; i < g_region_num; ++i) {
+    int count = g_region_num.load(butil::memory_order_acquire);
+    for (int i = 0; i < count; ++i) {
         if (g_regions[i].start == 0) {
             break;
         }
         free((void*)g_regions[i].start);
         g_regions[i].start = 0;
     }
-    g_region_num = 0;
-    g_cb = nullptr;
+    g_region_num.store(0, butil::memory_order_relaxed);
+    g_register_cb = nullptr;
 }
 
 // Just for UT
@@ -659,7 +687,7 @@ size_t GetGlobalLen(int block_type) {
 
 // Just for UT
 size_t GetRegionNum() {
-    return g_region_num;
+    return g_region_num.load(butil::memory_order_acquire);
 }
 
 }  // namespace rdma
