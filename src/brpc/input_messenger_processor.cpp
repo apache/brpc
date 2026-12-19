@@ -263,10 +263,11 @@ int InputMessengerProcessor::ProcessBufferedMessages(bool read_eof, MessageBatch
             _read_buf.return_cached_blocks();
         }
         size_t size = _consumed_msg_bytes + (last_size - cur_size);
+        // Each PARSE_OK contributes one size sample, including a progressive
+        // HTTP header and the later null result when its body completes.
         _consumed_msg_bytes = 0;
-        // Progressive HTTP delivers the header while keeping the same message
-        // as the parsing context for its body. The boundary arrives when the
-        // parser releases that context and returns a successful empty message.
+        // Track the logical boundary separately. A progressive HTTP message
+        // remains partial until the parser releases its context.
         _parser_has_partial_message = _socket->is_read_progressive() &&
                                       pr.message() != nullptr &&
                                       _socket->parsing_context() == pr.message();
