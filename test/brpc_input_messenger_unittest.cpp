@@ -96,14 +96,91 @@ TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
 
     // Both parsers need more bytes after "P". RDMA gets the first probe.
     input.read_buf().append("P", 1);
-    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, last_msg));
+    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, &last_msg));
     EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
 
     // With the complete magic, RDMA hands the same bytes to baidu_std.
     input.read_buf().append("RPC", 3);
-    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, last_msg));
+    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, &last_msg));
     EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
 }
+
+TEST_F(MessengerTest, tracks_message_boundary_after_consuming_http_headers) {
+    brpc::GlobalInitializeOrDie();
+    brpc::SocketOptions options;
+    options.user = brpc::get_client_side_messenger();
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    socket->set_preferred_index(brpc::PROTOCOL_HTTP);
+    auto& input = socket->fd_input_processor();
+    brpc::InputMessageClosure last_msg;
+    ASSERT_TRUE(input.AtMessageBoundary());
+
+    // HTTP consumes the headers before the body arrives.
+    const char headers[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    input.read_buf().append(headers, sizeof(headers) - 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(sizeof(headers) - 1, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(0u, input.avg_msg_size());
+
+    input.read_buf().append("body", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    brpc::DestroyingPtr<brpc::InputMessageBase> message(last_msg.release());
+    EXPECT_NE(nullptr, message.get());
+    EXPECT_TRUE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1 + 4, input.avg_msg_size());
+}
+
+#if BRPC_WITH_FLATBUFFERS
+TEST_F(MessengerTest, shared_client_selects_fragmented_responses_by_magic) {
+    brpc::GlobalInitializeOrDie();
+    auto messenger = brpc::get_client_side_messenger();
+    brpc::SocketOptions options;
+    options.user = messenger;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    auto& input = socket->fd_input_processor();
+    size_t index = 0;
+    auto cut = [&] { return input.CutInputMessage(messenger, false, &index); };
+
+    // Another request can rewrite the hint before either piece arrives.
+    for (auto incoming : {brpc::PROTOCOL_FLATBUFFERS_RPC, brpc::PROTOCOL_BAIDU_STD}) {
+        auto hint = incoming == brpc::PROTOCOL_BAIDU_STD ? brpc::PROTOCOL_FLATBUFFERS_RPC
+                                                        : brpc::PROTOCOL_BAIDU_STD;
+        char header[12]{};
+        memcpy(header, incoming == brpc::PROTOCOL_BAIDU_STD ? "PRPC" : "FRPC", 4);
+        socket->set_preferred_index(hint);
+        input.read_buf().append(header, 1);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        socket->set_preferred_index(brpc::PROTOCOL_STREAMING_RPC);
+        input.read_buf().append(header + 1, sizeof(header) - 1);
+        auto result = cut();
+        brpc::DestroyingPtr<brpc::InputMessageBase> message(result.message());
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_NE(nullptr, message.get());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        EXPECT_TRUE(input.read_buf().empty());
+    }
+
+    socket->set_preferred_index(brpc::PROTOCOL_FLATBUFFERS_RPC);
+    input.read_buf().append("ST", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+    EXPECT_EQ(static_cast<size_t>(brpc::PROTOCOL_STREAMING_RPC), index);
+    input.read_buf().append("OP", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+    input.read_buf().clear();
+    input.read_buf().append("HULU", 4);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+}
+#endif
 
 #define USE_UNIX_DOMAIN_SOCKET 1
 
