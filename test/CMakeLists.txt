@@ -412,6 +412,33 @@ if(BUILD_FUZZ_TESTS)
             target_link_libraries(brpc_fuzz_gperftools INTERFACE
                 ${GPERFTOOLS_UNWIND_LIBRARY})
         endif()
+        if(GPERFTOOLS_UNWIND_LIBRARY MATCHES "\\.a$")
+            # Static libunwind can require compression libraries for ELF
+            # parsing. Keep the selected archive and append Libs.private.
+            find_package(PkgConfig QUIET)
+            if(PKG_CONFIG_FOUND)
+                pkg_check_modules(FUZZ_UNWIND QUIET libunwind)
+            endif()
+            # A manually selected archive can come from a different prefix
+            # than the libunwind.pc on the pkg-config search path.
+            get_filename_component(_unwind_archive "${GPERFTOOLS_UNWIND_LIBRARY}" REALPATH)
+            get_filename_component(_pc_archive "${FUZZ_UNWIND_LIBDIR}/libunwind.a" REALPATH)
+            if(PKG_CONFIG_FOUND AND FUZZ_UNWIND_FOUND AND
+               _unwind_archive STREQUAL _pc_archive)
+                list(REMOVE_ITEM FUZZ_UNWIND_STATIC_LDFLAGS "-lunwind")
+                target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                    ${FUZZ_UNWIND_STATIC_LDFLAGS})
+            else()
+                # No matching metadata. Check for the optional compression libraries.
+                foreach(_lib IN ITEMS lzma z)
+                    find_library(FUZZ_UNWIND_${_lib}_LIBRARY NAMES ${_lib})
+                    if(FUZZ_UNWIND_${_lib}_LIBRARY)
+                        target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                            ${FUZZ_UNWIND_${_lib}_LIBRARY})
+                    endif()
+                endforeach()
+            endif()
+        endif()
     endif()
 
     option(BRPC_FUZZ_USE_LEGACY_RPATH
@@ -420,12 +447,9 @@ if(BUILD_FUZZ_TESTS)
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
         target_link_libraries(${target} PRIVATE brpc-static-debug
             brpc_fuzz_gperftools ${LIB_FUZZING_ENGINE})
-        set_target_properties(${target} PROPERTIES
-            BUILD_WITH_INSTALL_RPATH TRUE
-            INSTALL_RPATH "$ORIGIN/lib")
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BRPC_FUZZ_USE_LEGACY_RPATH)
-            # RPATH also applies to dependencies of bundled shared libraries.
-            target_link_options(${target} PRIVATE "-Wl,--disable-new-dtags")
-        endif()
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BRPC_FUZZ_USE_LEGACY_RPATH)
+        include(fuzzing/FuzzPackaging.cmake)
+        brpc_install_fuzzers(${FUZZ_TARGETS})
+    endif()
 endif()

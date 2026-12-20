@@ -28,78 +28,31 @@ if [ "$SANITIZER" = "address" ]; then
     WITH_ASAN=ON
 fi
 
-mkdir -p build && cd build
+mkdir -p build && cd build || exit 1
 
 cmake \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_C_FLAGS="$CFLAGS" -DCMAKE_CXX_FLAGS="$CFLAGS" -DCMAKE_CPP_FLAGS="$CFLAGS" \
     -DCMAKE_EXE_LINKER_FLAGS="$CFLAGS" -DLIB_FUZZING_ENGINE="$LIB_FUZZING_ENGINE" \
-    -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF -DWITH_SNAPPY=ON -DBUILD_UNIT_TESTS=ON -DBUILD_FUZZ_TESTS=ON -DBRPC_FUZZ_USE_LEGACY_RPATH=ON -DWITH_THRIFT=ON -DWITH_ASAN="$WITH_ASAN" ../.
+    -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF -DWITH_SNAPPY=ON -DBUILD_UNIT_TESTS=ON -DBUILD_FUZZ_TESTS=ON \
+    -DBRPC_FUZZ_USE_LEGACY_RPATH=ON -DWITH_THRIFT=ON -DWITH_ASAN="$WITH_ASAN" ../. || exit 1
 
 # https://github.com/google/oss-fuzz/pull/10898
-make \
-    fuzz_butil fuzz_esp fuzz_hpack fuzz_http fuzz_hulu fuzz_json \
-    fuzz_redis fuzz_shead fuzz_sofa fuzz_uri \
-    fuzz_baidu_rpc fuzz_mongo fuzz_memcache \
-    fuzz_couchbase fuzz_streaming fuzz_http_parser \
-    fuzz_amf fuzz_rtmp fuzz_thrift --ignore-errors -j$(nproc)
+cmake --build . --target brpc_fuzzers -j"$(nproc)" || exit 1
 
-cp test/fuzz_* $OUT/
+sh "$SRC/brpc/test/fuzzing/package_fuzzers.sh" . || exit 1
 
-pushd /lib/x86_64-linux-gnu/
-mkdir -p $OUT/lib/
-cp libgflags* libprotobuf* libleveldb* libprotoc* libsnappy* libthrift* $OUT/lib/.
-popd
-
-for fuzzer in "$OUT"/fuzz_*; do
-    [ -f "$fuzzer" ] && [ -x "$fuzzer" ] || continue
-    if dependencies=$(LC_ALL=C ldd "$fuzzer" 2>&1); then
-        :
-    else
-        case "$dependencies" in
-            *"not a dynamic executable"*|*"statically linked"*)
-                # ldd also reports non-ELF files as non-dynamic. Only skip
-                # executable ELF files with an entry point, no interpreter,
-                # and no dynamic library dependencies.
-                if elf_info=$(LC_ALL=C readelf -h -l -d "$fuzzer" 2>&1) &&
-                   printf '%s\n' "$elf_info" | grep -Eq 'Type:[[:space:]]+(EXEC|DYN)' &&
-                   printf '%s\n' "$elf_info" | grep -Eq 'Entry point address:[[:space:]]+0x0*[1-9a-fA-F][0-9a-fA-F]*([[:space:]]|$)' &&
-                   ! printf '%s\n' "$elf_info" | grep -Eq '^[[:space:]]*INTERP[[:space:]]' &&
-                   ! printf '%s\n' "$elf_info" | grep -q '(NEEDED)'; then
-                    continue
-                fi
-                ;;
-        esac
-        echo "Failed to inspect runtime dependencies for $fuzzer:" >&2
-        printf '%s\n' "$dependencies" >&2
-        exit 1
-    fi
-    if printf '%s\n' "$dependencies" | grep -q 'not found'; then
-        echo "Missing runtime dependency for $fuzzer:" >&2
-        printf '%s\n' "$dependencies" >&2
-        exit 1
-    fi
-    printf '%s\n' "$dependencies" |
-        awk '$1 ~ /^lib((tcmalloc|profiler)(_[[:alnum:]_]+)?|unwind[^ ]*|lzma)\.so(\.|$)/ && $2 == "=>" && $3 ~ /^\// { print $1, $3 }' |
-        while read -r name path; do
-            if [ ! "$path" -ef "$OUT/lib/$name" ]; then
-                cp -L "$path" "$OUT/lib/$name" || exit 1
-            fi
-        done || exit 1
-done
-
-pushd $SRC/brpc/test/fuzzing
-zip $OUT/fuzz_json_seed_corpus.zip  fuzz_json_seed_corpus/*
-zip $OUT/fuzz_uri_seed_corpus.zip   fuzz_uri_seed_corpus/*
-zip $OUT/fuzz_redis_seed_corpus.zip fuzz_redis_seed_corpus/*
-zip $OUT/fuzz_http_seed_corpus.zip  fuzz_http_seed_corpus/*
-zip $OUT/fuzz_butil_seed_corpus.zip fuzz_butil_seed_corpus/*
-zip $OUT/fuzz_hpack_seed_corpus.zip fuzz_hpack_seed_corpus/*
+cd "$SRC/brpc/test/fuzzing" || exit 1
+zip "$OUT"/fuzz_json_seed_corpus.zip  fuzz_json_seed_corpus/*
+zip "$OUT"/fuzz_uri_seed_corpus.zip   fuzz_uri_seed_corpus/*
+zip "$OUT"/fuzz_redis_seed_corpus.zip fuzz_redis_seed_corpus/*
+zip "$OUT"/fuzz_http_seed_corpus.zip  fuzz_http_seed_corpus/*
+zip "$OUT"/fuzz_butil_seed_corpus.zip fuzz_butil_seed_corpus/*
+zip "$OUT"/fuzz_hpack_seed_corpus.zip fuzz_hpack_seed_corpus/*
 
 # Generate rtmp's seeds gen_rtmp_seed_corpus.py
 python3 gen_rtmp_seed_corpus.py fuzz_rtmp_seed_corpus
-zip $OUT/fuzz_rtmp_seed_corpus.zip  fuzz_rtmp_seed_corpus/*
+zip "$OUT"/fuzz_rtmp_seed_corpus.zip  fuzz_rtmp_seed_corpus/*
 # Generate thrift's seeds gen_thrift_seed_corpus.py
 python3 gen_thrift_seed_corpus.py fuzz_thrift_seed_corpus
-zip $OUT/fuzz_thrift_seed_corpus.zip fuzz_thrift_seed_corpus/*
-popd
+zip "$OUT"/fuzz_thrift_seed_corpus.zip fuzz_thrift_seed_corpus/*
