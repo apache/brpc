@@ -540,46 +540,60 @@ TEST_F(StreamingRpcTest, reject_malformed_rpc_response) {
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "crash_on_fatal_log", "true").empty());
 #endif
-    StreamFailureRecorder handler;
-    brpc::StreamOptions options;
-    options.handler = &handler;
+    auto check_malformed_response = [&](const butil::IOBuf& payload) {
+        StreamFailureRecorder handler;
+        brpc::StreamOptions options;
+        options.handler = &handler;
 
-    brpc::Controller cntl;
-    brpc::StreamId request_stream;
-    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &options));
-    brpc::ScopedStream stream_guard(request_stream);
+        brpc::Controller cntl;
+        brpc::StreamId request_stream;
+        ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &options));
+        brpc::ScopedStream stream_guard(request_stream);
 
-    brpc::StreamUniquePtr stream;
-    ASSERT_EQ(0, brpc::Stream::Address(request_stream, &stream));
+        brpc::StreamUniquePtr stream;
+        ASSERT_EQ(0, brpc::Stream::Address(request_stream, &stream));
 
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard response_fd(fds[0]);
-    butil::fd_guard peer_fd(fds[1]);
-    brpc::SocketOptions socket_options;
-    socket_options.fd = response_fd;
-    brpc::SocketId socket_id;
-    ASSERT_EQ(0, brpc::Socket::Create(socket_options, &socket_id));
-    response_fd.release();
-    brpc::SocketUniquePtr host_socket;
-    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &host_socket));
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard response_fd(fds[0]);
+        butil::fd_guard peer_fd(fds[1]);
+        brpc::SocketOptions socket_options;
+        socket_options.fd = response_fd;
+        brpc::SocketId socket_id;
+        ASSERT_EQ(0, brpc::Socket::Create(socket_options, &socket_id));
+        response_fd.release();
+        brpc::SocketUniquePtr host_socket;
+        ASSERT_EQ(0, brpc::Socket::Address(socket_id, &host_socket));
 
-    // The first DATA frame of the first client stream carries the RPC
-    // response, which is parsed by Stream::HandleRpcResponse().
-    brpc::StreamFrameMeta fm;
-    fm.set_stream_id(request_stream);
-    fm.set_frame_type(brpc::FRAME_TYPE_DATA);
-    fm.set_has_continuation(false);
-    butil::IOBuf payload;
-    payload.append("malformed rpc response");
-    ASSERT_EQ(0, stream->OnReceived(fm, &payload, host_socket.get()));
+        // The first DATA frame of the first client stream carries the RPC
+        // response, which is parsed by Stream::HandleRpcResponse().
+        brpc::StreamFrameMeta fm;
+        fm.set_stream_id(request_stream);
+        fm.set_frame_type(brpc::FRAME_TYPE_DATA);
+        fm.set_has_continuation(false);
+        butil::IOBuf buf(payload);
+        ASSERT_EQ(0, stream->OnReceived(fm, &buf, host_socket.get()));
 
-    ASSERT_TRUE(WaitForTrue([&handler]() {
-        return handler.failure_code.load(std::memory_order_acquire) != 0;
-    }, 2000));
-    ASSERT_EQ(EPROTO,
-              handler.failure_code.load(std::memory_order_relaxed));
-    ASSERT_TRUE(WaitForTrue(handler.closed, 2000));
+        ASSERT_TRUE(WaitForTrue([&handler]() {
+            return handler.failure_code.load(std::memory_order_acquire) != 0;
+        }, 2000));
+        ASSERT_EQ(EPROTO,
+                  handler.failure_code.load(std::memory_order_relaxed));
+        ASSERT_TRUE(WaitForTrue(handler.closed, 2000));
+    };
+
+    butil::IOBuf non_rpc;
+    non_rpc.append("malformed rpc response");
+    check_malformed_response(non_rpc);
+
+    // An oversized body_size must not dereference a NULL socket in the parser.
+    const uint32_t oversized_body = htonl(0xFFFFFFFFu);
+    const uint32_t meta_size = 0;
+    butil::IOBuf oversized_rpc;
+    oversized_rpc.append("PRPC", 4);
+    oversized_rpc.append(&oversized_body, sizeof(oversized_body));
+    oversized_rpc.append(&meta_size, sizeof(meta_size));
+    check_malformed_response(oversized_rpc);
 }
 
 TEST_F(StreamingRpcTest, ignore_data_frame_after_stream_closed) {
