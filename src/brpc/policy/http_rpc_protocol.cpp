@@ -1341,13 +1341,22 @@ ParseResult ParseHttpMessage(butil::IOBuf *source, Socket *socket,
                 if (socket->CreatedByConnect() &&
                     http_imsg->parser().type == HTTP_RESPONSE &&
                     sc >= 100 && sc < 200) {
+                    if (sc == HTTP_STATUS_SWITCHING_PROTOCOLS) {
+                        // 101 is not an interim response: the peer switches
+                        // protocols after the blank line and never sends an
+                        // HTTP response again. bRPC does not support protocol
+                        // upgrades, so treat it as fatal and close the socket
+                        // instead of misinterpreting upgraded bytes as HTTP.
+                        http_imsg->Destroy();
+                        return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG,
+                                              "HTTP 101 Switching Protocols is not supported");
+                    }
                     // https://www.rfc-editor.org/rfc/rfc9110#section-15.2
                     // A 1xx interim response precedes the final response. Discard
                     // it and keep parsing the final response instead of ending
                     // the RPC here, otherwise the final response is left in the
                     // connection and poisons the next request borrowing this
-                    // pooled socket. 101 is discarded as well since bRPC does not
-                    // support protocol upgrades.
+                    // pooled socket.
                     http_imsg->Destroy();
                     continue;
                 }

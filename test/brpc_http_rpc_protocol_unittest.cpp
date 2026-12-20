@@ -821,8 +821,8 @@ TEST_F(HttpTest, parse_skips_interim_responses) {
         ASSERT_EQ(brpc::HTTP_STATUS_OK, msg->header().status_code());
         ASSERT_EQ("hello", msg->body().to_string());
     }
-    // 101 Switching Protocols is discarded as well since bRPC does not
-    // support protocol upgrades.
+    // 101 Switching Protocols switches away from HTTP instead of preceding
+    // a final HTTP response; it must be rejected as fatal.
     {
         butil::IOBuf buf;
         buf.append("HTTP/1.1 101 Switching Protocols\r\n"
@@ -830,11 +830,8 @@ TEST_F(HttpTest, parse_skips_interim_responses) {
         buf.append(final_response);
         brpc::ParseResult pr =
             brpc::policy::ParseHttpMessage(&buf, _h2_client_sock.get(), false, nullptr);
-        ASSERT_EQ(brpc::PARSE_OK, pr.error());
-        brpc::DestroyingPtr<brpc::policy::HttpContext> msg(
-            static_cast<brpc::policy::HttpContext*>(pr.message()));
-        ASSERT_EQ(brpc::HTTP_STATUS_OK, msg->header().status_code());
-        ASSERT_EQ("hello", msg->body().to_string());
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ASSERT_EQ(nullptr, pr.message());
     }
 }
 
@@ -923,6 +920,65 @@ TEST_F(HttpTest, pooled_http_ignores_interim_response) {
     ASSERT_EQ("one", body1);
     ASSERT_EQ(0, error2);
     ASSERT_EQ("two", body2);
+}
+
+TEST_F(HttpTest, pooled_http_rejects_switching_protocols) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-1);
+            return;
+        }
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-2);
+            return;
+        }
+        butil::fd_guard fd_guard(fd);
+        if (!ReadHttpRequestHeaders(fd, 3000)) {
+            server_result.store(-3);
+            return;
+        }
+        if (!WriteAll(fd, "HTTP/1.1 101 Switching Protocols\r\n"
+                          "Upgrade: websocket\r\n\r\n"
+                          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")) {
+            server_result.store(-4);
+            return;
+        }
+        if (!WaitReadable(fd, 3000)) {
+            server_result.store(-5);
+            return;
+        }
+        char buf[64];
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        server_result.store(n <= 0 ? 1 : -6);
+    });
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-101";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(2000);
+    cntl.http_request().uri() = "/upgrade";
+    cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+    channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
 }
 
 TEST_F(HttpTest, progressive_read_closes_short_socket_after_interim_only) {
