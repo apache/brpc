@@ -40,7 +40,10 @@ enum SeriesFrequency {
 };
 
 namespace detail {
-// Just for constructor reusing of Window<>
+// Shared implementation of Window and PerSecond. Series sampling can call
+// virtual get_value(). Owners must call hide_and_stop_series() before the
+// most-derived object's destruction if sampling can run concurrently.
+// The base destructor alone is too late to protect derived state.
 template <typename R, SeriesFrequency series_freq>
 class WindowBase : public Variable {
 public:

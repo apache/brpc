@@ -258,7 +258,7 @@ TimerThread::TaskId TimerThread::schedule(
             BAIDU_SCOPED_LOCK(_mutex);
             if (run_time < _nearest_run_time) {
                 _nearest_run_time = run_time;
-                ++_nsignals;
+                _nsignals.fetch_add(1, butil::memory_order_relaxed);
                 earlier = true;
             }
         }
@@ -399,8 +399,7 @@ void TimerThread::run() {
         // Pull tasks from buckets.
         for (size_t i = 0; i < _options.num_buckets; ++i) {
             Bucket& bucket = _buckets[i];
-            for (Task* p = bucket.consume_tasks(); p != nullptr;
-                 nscheduled.store(++local_nscheduled, butil::memory_order_relaxed)) {
+            for (Task* p = bucket.consume_tasks(); p != nullptr; ++local_nscheduled) {
                 // p->next should be kept first
                 // in case of the deletion of Task p which is unscheduled
                 Task* next_task = p->next;
@@ -412,6 +411,8 @@ void TimerThread::run() {
                 p = next_task;
             }
         }
+        // Publish once per scan, including scans that retry before sleeping.
+        nscheduled.store(local_nscheduled, butil::memory_order_relaxed);
 
         // A task is only checked by try_delete() once, right when it is pulled
         // out of its bucket. If it gets unscheduled afterwards, it lingers in
@@ -497,7 +498,7 @@ void TimerThread::run() {
                 continue;
             } else {
                 _nearest_run_time = next_run_time;
-                expected_nsignals = _nsignals;
+                expected_nsignals = _nsignals.load(butil::memory_order_relaxed);
             }
         }
         timespec* ptimeout = nullptr;
@@ -540,7 +541,7 @@ void TimerThread::stop_and_join() {
             BAIDU_SCOPED_LOCK(_mutex);
              // trigger pull_again and wakeup TimerThread
             _nearest_run_time = 0;
-            ++_nsignals;
+            _nsignals.fetch_add(1, butil::memory_order_relaxed);
         }
         if (pthread_self() != _thread) {
             // stop_and_join was not called from a running task.

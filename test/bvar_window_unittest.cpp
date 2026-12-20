@@ -16,6 +16,7 @@
 // under the License.
 
 #include <pthread.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -58,9 +59,12 @@ public:
 };
 
 TEST_F(WindowTest, stop_series_waits_for_active_sample) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bvar::FLAGS_save_series = true;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bvar_enable_sampling", "true").empty());
     bvar::Adder<int> adder;
     BlockingPerSecond per_second(&adder);
-    ASSERT_TRUE(bvar::FLAGS_save_series);
     ASSERT_EQ(0, per_second.expose("window_stop_active_series_test"));
     const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
     while (!per_second.entered.load(std::memory_order_acquire) &&
