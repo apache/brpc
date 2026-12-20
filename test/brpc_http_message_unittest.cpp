@@ -708,8 +708,10 @@ TEST(HttpMessageTest, connect_request_with_body_framing_is_rejected) {
     }
 
     // A CONNECT without body framing still ends at the end of its headers.
+    // A header name that only starts with Transfer-Encoding is not framing.
     const std::string connect = "CONNECT a.com:443 HTTP/1.1\r\n"
-                                "Host: a.com:443\r\n\r\n";
+                                "Host: a.com:443\r\n"
+                                "Transfer-Encoding-X: a\r\n\r\n";
     butil::IOBuf data;
     data.append(connect + "GET /health HTTP/1.1\r\n\r\n");
     brpc::HttpMessage http_message;
@@ -717,6 +719,11 @@ TEST(HttpMessageTest, connect_request_with_body_framing_is_rejected) {
         << http_message._parser;
     ASSERT_TRUE(http_message.Completed());
     ASSERT_EQ(brpc::HTTP_METHOD_CONNECT, http_message.header().method());
+
+    // Transfer-Encoding-X does not set the transfer-encoding flag either.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno("POST / HTTP/1.1\r\n"
+                                           "Host: a.com\r\n"
+                                           "Transfer-Encoding-X: a\r\n\r\n"));
 }
 
 TEST(HttpMessageTest, ctl_in_chunk_extension) {
@@ -1325,6 +1332,28 @@ TEST(HttpMessageTest, serialize_http_request) {
     header.SetHeader("Content-Length", "100");
     MakeRawHttpRequest(&request, &header, ep, &content);
     ASSERT_EQ("GET / HTTP/1.1\r\nFoo: Bar\r\naccePT: blahblah\r\nHost: MyHost: 4321\r\nuser-AGENT: myUA\r\nauthorization: myAuthString\r\n\r\n", request);
+}
+
+TEST(HttpMessageTest, serialize_connect_request_round_trip) {
+    butil::EndPoint ep;
+    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1:1234", &ep));
+    brpc::HttpHeader header;
+    header.set_method(brpc::HTTP_METHOD_CONNECT);
+    header.SetHeader("Transfer-Encoding", "chunked");
+    butil::IOBuf request;
+    butil::IOBuf content;
+    content.append("data");
+    MakeRawHttpRequest(&request, &header, ep, &content);
+    // A CONNECT request carries neither framing headers nor content.
+    ASSERT_EQ("CONNECT / HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAccept: */*\r\n"
+              "User-Agent: brpc/1.0 curl/7.0\r\n\r\n", request);
+
+    brpc::HttpMessage http_message;
+    ASSERT_EQ((ssize_t)request.size(), http_message.ParseFromIOBuf(request))
+        << http_message._parser;
+    ASSERT_TRUE(http_message.Completed());
+    ASSERT_EQ(brpc::HTTP_METHOD_CONNECT, http_message.header().method());
+    ASSERT_TRUE(http_message.body().empty());
 }
 
 TEST(HttpMessageTest, serialize_http_response) {

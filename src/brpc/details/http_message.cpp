@@ -686,7 +686,11 @@ void MakeRawHttpRequest(butil::IOBuf* request,
     // Never use "Content-Length" set by user.
     h->RemoveHeader("Content-Length");
     const std::string* transfer_encoding = h->GetHeader("Transfer-Encoding");
-    if (h->method() == HTTP_METHOD_GET) {
+    // CONNECT has no content semantics (RFC 9110 9.3.6) and GET bodies are
+    // not supported, so omit body framing and content for both.
+    const bool is_contentless = h->method() == HTTP_METHOD_GET ||
+                                h->method() == HTTP_METHOD_CONNECT;
+    if (is_contentless) {
         h->RemoveHeader("Transfer-Encoding");
     } else if (!transfer_encoding) {
         // https://datatracker.ietf.org/doc/html/rfc7230#section-3.3.2
@@ -760,7 +764,7 @@ void MakeRawHttpRequest(butil::IOBuf* request,
     }
     os << BRPC_CRLF;  // CRLF before content
     os.move_to(*request);
-    if (h->method() != HTTP_METHOD_GET && content) {
+    if (!is_contentless && content) {
         request->append(*content);
     }
 }
