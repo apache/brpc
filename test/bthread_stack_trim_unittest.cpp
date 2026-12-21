@@ -1009,6 +1009,64 @@ TEST_F(StackTrimDeathTest, cache_max_skips_tls_and_active_stacks) {
     }, ::testing::ExitedWithCode(0), "");
 }
 
+TEST_F(StackTrimTest, cache_max_without_pooled_stacks_is_noop) {
+    clean_cached_stacks();
+    // The only stack is in this thread's TLS cache, which is never evicted.
+    auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+    ASSERT_NE(nullptr, warm);
+    int64_t before = counter("bthread_stack_count");
+    int64_t evicted = counter("bthread_stack_evicted_count");
+    FLAGS_bthread_stack_cache_max = 1;
+    EXPECT_EQ(0u, bthread::internal::enforce_cache_max_for_test());
+    EXPECT_EQ(before, counter("bthread_stack_count"));
+    EXPECT_EQ(evicted, counter("bthread_stack_evicted_count"));
+    EXPECT_NE(nullptr, warm->storage.bottom);
+    NormalFactory::return_stack(warm);
+    FLAGS_bthread_stack_cache_max = 0;
+    flush_stacks();
+    trim_all();
+}
+
+TEST_F(StackTrimTest, concurrent_trim_and_reclaim) {
+    clean_cached_stacks();
+    auto small = cache_stacks(80, bthread::STACK_TYPE_SMALL);
+    auto normal = cache_stacks(80);
+    auto large = cache_stacks(80, bthread::STACK_TYPE_LARGE);
+    ASSERT_EQ(240u, small.size() + normal.size() + large.size());
+    int64_t base = counter("bthread_stack_count");
+    int64_t evicted = counter("bthread_stack_evicted_count");
+    std::atomic<bool> start(false);
+    std::thread trimmer([&] {
+        while (!start.load()) { std::this_thread::yield(); }
+        for (int i = 0; i < 1000; ++i) {
+            bthread::internal::trim_idle_stacks_for_test(0);
+        }
+    });
+    std::thread reclaimer([&] {
+        while (!start.load()) { std::this_thread::yield(); }
+        for (int i = 0; i < 1000; ++i) {
+            bthread::internal::reclaim_idle_stacks_for_test(0);
+        }
+    });
+    start = true;
+    trimmer.join();
+    reclaimer.join();
+    trim_all();
+    while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+    // Every stack is released exactly once, whichever path handled it first.
+    EXPECT_EQ(evicted + 240, counter("bthread_stack_evicted_count"));
+    EXPECT_EQ(base - 240, counter("bthread_stack_count"));
+    for (auto* s : small) { EXPECT_EQ(nullptr, s->storage.bottom); }
+    for (auto* s : normal) { EXPECT_EQ(nullptr, s->storage.bottom); }
+    for (auto* s : large) { EXPECT_EQ(nullptr, s->storage.bottom); }
+    // Reclaimed wrappers are reusable afterwards.
+    ASSERT_EQ(0, bthread_setconcurrency(8));
+    ASSERT_TRUE(run_burst(128));
+    flush_stacks();
+    trim_all();
+    while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+}
+
 TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
     clean_cached_stacks();
     ASSERT_EQ(0, bthread_setconcurrency(8));
@@ -1177,7 +1235,29 @@ TEST_F(StackTrimDeathTest, background_trimmer_unmap_only) {
         CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
         CHECK_EQ(base, counter("bthread_stack_count"));
         CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
-        // Reclaimed stacks are remapped on demand by a real burst.
+        // Disabling again stops further unmapping.
+        FLAGS_bthread_stack_unmap_idle_s = 0;
+        {
+            std::thread producer([] {
+                CHECK_EQ(64u, cache_stacks(64).size());
+            });
+            producer.join();
+        }
+        int64_t cached = counter("bthread_stack_count");
+        CHECK_EQ(base + 64, cached);
+        sleep_ms(1500);
+        CHECK_EQ(cached, counter("bthread_stack_count"));
+        CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        // Re-enabling reclaims the new stacks; these are still released only
+        // once and are remapped on demand by a real burst.
+        FLAGS_bthread_stack_unmap_idle_s = 1;
+        int64_t deadline2 = butil::monotonic_time_us() + 10000000;
+        while (counter("bthread_stack_evicted_count") < evicted + 320 &&
+               butil::monotonic_time_us() < deadline2) {
+            sleep_ms(20);
+        }
+        CHECK_EQ(evicted + 320, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
         CHECK(warm->storage.bottom != nullptr);
         CHECK(run_burst(256));
         CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
@@ -1229,6 +1309,44 @@ TEST_F(StackTrimDeathTest, runtime_cache_max_evicts_existing_stacks) {
         sleep_ms(1500);
         CHECK_EQ(cached, counter("bthread_stack_count"));
         CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, background_trimmer_runs_during_bursts) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        CHECK_EQ(0, bthread_setconcurrency(8));
+        bthread_t tid;
+        CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
+            [](void*) -> void* { return nullptr; }, nullptr));
+        CHECK_EQ(0, bthread_join(tid, nullptr));
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);
+        NormalFactory::return_stack(warm);
+        int64_t base = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        // The limit is below active + TLS stacks, so the background thread
+        // must be evicting while bursts are borrowing and returning stacks.
+        FLAGS_bthread_stack_cache_max = 1;
+        FLAGS_bthread_stack_unmap_idle_s = 1;
+        FLAGS_bthread_stack_trim_idle_s = 1;
+        const int64_t tls_allowance = 9 * FLAGS_tc_stack_normal;
+        for (int round = 0; round < 3; ++round) {
+            CHECK(run_burst(1024));
+            int64_t deadline = butil::monotonic_time_us() + 15000000;
+            while (butil::monotonic_time_us() < deadline &&
+                   (untrimmed_global_stacks<bthread::NormalStackClass>() != 0 ||
+                    counter("bthread_stack_count") > base + tls_allowance)) {
+                sleep_ms(20);
+            }
+            CHECK_EQ(0u, untrimmed_global_stacks<bthread::NormalStackClass>())
+                << "round=" << round;
+            CHECK_LE(counter("bthread_stack_count"), base + tls_allowance)
+                << "round=" << round;
+        }
+        CHECK_GT(counter("bthread_stack_evicted_count"), evicted);
+        CHECK(warm->storage.bottom != nullptr);
         _exit(0);
     }, ::testing::ExitedWithCode(0), "");
 }

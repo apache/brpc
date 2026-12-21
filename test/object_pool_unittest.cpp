@@ -865,6 +865,29 @@ TEST_F(ObjectPoolIdleTest, retire_full_local_cache_splits_chunks) {
     check_count();
 }
 
+TEST_F(ObjectPoolIdleTest, reclaim_and_process_reject_invalid_arguments) {
+    fill(13);
+    IdlePool* pool = IdlePool::singleton();
+    size_t calls = 0;
+    auto cb = [&calls](IdleObject* obj) noexcept {
+        EXPECT_FALSE(obj->in_use.load());
+        EXPECT_FALSE(obj->processed);
+        ++calls;
+    };
+    EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(-1, 64, cb));
+    EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 0, cb));
+    EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(-1, 64, cb));
+    EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(0, 0, cb));
+    EXPECT_EQ(0u, calls);
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        EXPECT_EQ(3u, pool->_free_chunks.size());
+        EXPECT_EQ(0u, pool->_cold_chunks.size());
+        EXPECT_EQ(0u, pool->_dormant_chunks.size());
+    }
+    check_count();
+}
+
 TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
     fill(1024);
     std::atomic<bool> stop(false);
