@@ -680,6 +680,52 @@ TEST(HttpMessageTest, chunked_trailer_is_not_a_header) {
     ASSERT_EQ("10.0.0.1", *xff);
 }
 
+TEST(HttpMessageTest, connect_request_with_body_framing_is_rejected) {
+    // bRPC has no tunnel for CONNECT, so a body on CONNECT would be left in
+    // the connection and parsed as the next HTTP request.
+    const char* rejected[] = {
+        "CONNECT a.com:443 HTTP/1.1\r\n"
+        "Host: a.com:443\r\n"
+        "Content-Length: 25\r\n\r\n"
+        "GET /health HTTP/1.1\r\n\r\n",
+        "CONNECT a.com:443 HTTP/1.1\r\n"
+        "Host: a.com:443\r\n"
+        "Content-Length: 0\r\n\r\n",
+        "CONNECT a.com:443 HTTP/1.1\r\n"
+        "Host: a.com:443\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "0\r\n\r\n",
+    };
+    for (size_t i = 0; i < arraysize(rejected); ++i) {
+        butil::IOBuf data;
+        data.append(rejected[i]);
+        brpc::HttpMessage http_message;
+        ASSERT_EQ(-1, http_message.ParseFromIOBuf(data)) << rejected[i];
+        ASSERT_FALSE(http_message.Completed());
+        ASSERT_EQ(brpc::HPE_CB_headers_complete,
+                  (brpc::http_errno)http_message._parser.http_errno)
+            << rejected[i];
+    }
+
+    // A CONNECT without body framing still ends at the end of its headers.
+    // A header name that only starts with Transfer-Encoding is not framing.
+    const std::string connect = "CONNECT a.com:443 HTTP/1.1\r\n"
+                                "Host: a.com:443\r\n"
+                                "Transfer-Encoding-X: a\r\n\r\n";
+    butil::IOBuf data;
+    data.append(connect + "GET /health HTTP/1.1\r\n\r\n");
+    brpc::HttpMessage http_message;
+    ASSERT_EQ((ssize_t)connect.size(), http_message.ParseFromIOBuf(data))
+        << http_message._parser;
+    ASSERT_TRUE(http_message.Completed());
+    ASSERT_EQ(brpc::HTTP_METHOD_CONNECT, http_message.header().method());
+
+    // Transfer-Encoding-X does not set the transfer-encoding flag either.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno("POST / HTTP/1.1\r\n"
+                                           "Host: a.com\r\n"
+                                           "Transfer-Encoding-X: a\r\n\r\n"));
+}
+
 TEST(HttpMessageTest, ctl_in_chunk_extension) {
     const std::string valid =
         "POST /a HTTP/1.1\r\n"
@@ -1286,6 +1332,28 @@ TEST(HttpMessageTest, serialize_http_request) {
     header.SetHeader("Content-Length", "100");
     MakeRawHttpRequest(&request, &header, ep, &content);
     ASSERT_EQ("GET / HTTP/1.1\r\nFoo: Bar\r\naccePT: blahblah\r\nHost: MyHost: 4321\r\nuser-AGENT: myUA\r\nauthorization: myAuthString\r\n\r\n", request);
+}
+
+TEST(HttpMessageTest, serialize_connect_request_round_trip) {
+    butil::EndPoint ep;
+    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1:1234", &ep));
+    brpc::HttpHeader header;
+    header.set_method(brpc::HTTP_METHOD_CONNECT);
+    header.SetHeader("Transfer-Encoding", "chunked");
+    butil::IOBuf request;
+    butil::IOBuf content;
+    content.append("data");
+    MakeRawHttpRequest(&request, &header, ep, &content);
+    // A CONNECT request carries neither framing headers nor content.
+    ASSERT_EQ("CONNECT / HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAccept: */*\r\n"
+              "User-Agent: brpc/1.0 curl/7.0\r\n\r\n", request);
+
+    brpc::HttpMessage http_message;
+    ASSERT_EQ((ssize_t)request.size(), http_message.ParseFromIOBuf(request))
+        << http_message._parser;
+    ASSERT_TRUE(http_message.Completed());
+    ASSERT_EQ(brpc::HTTP_METHOD_CONNECT, http_message.header().method());
+    ASSERT_TRUE(http_message.body().empty());
 }
 
 TEST(HttpMessageTest, serialize_http_response) {
