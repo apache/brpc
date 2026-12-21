@@ -2720,7 +2720,7 @@ void SrqConnection::Consume(Socket* socket, butil::IOBuf data) {
                 socket) {
                 auto* transport = static_cast<RdmaTransport*>(socket->_transport.get());
                 auto* ep = transport->GetRdmaEp();
-                if (ep->Deliver(this, &data, data.size(), last_msg) < 0) {
+                if (ep->Deliver(this, &data, data.size(), &last_msg) < 0) {
                     Close(EPROTO);
                 }
             }

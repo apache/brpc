@@ -675,7 +675,7 @@ TEST_F(RdmaTest, server_parses_qp_stream_after_rdma_is_on) {
     const uint64_t received_us = butil::cpuwide_time_us();
     const uint64_t base_realtime = butil::gettimeofday_us() - received_us;
     ASSERT_EQ(0, qp_stream.ProcessNewMessage(
-                     4, false, received_us, base_realtime, last_msg));
+                     4, false, received_us, base_realtime, &last_msg));
     // baidu_std claimed the stream and is waiting for the rest of its header.
     ASSERT_EQ((int)PROTOCOL_BAIDU_STD, s->preferred_index());
     ASSERT_EQ(4u, qp_stream.read_buf().size());

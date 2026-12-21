@@ -1049,7 +1049,7 @@ void RqConnection::PollCq(Socket* m) {
 
         // Just call PrcessNewMessage once for all of these CQEs.
         // Otherwise it may call too many bthread_flush to affect performance.
-        if (ep->Deliver(c, &c->_received, bytes, last_msg) < 0) {
+        if (ep->Deliver(c, &c->_received, bytes, &last_msg) < 0) {
             return;
         }
     }

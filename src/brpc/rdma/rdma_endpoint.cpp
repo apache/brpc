@@ -935,7 +935,7 @@ bool RdmaEndpoint::OwnsConnection(const RdmaConnection* connection) const {
 }
 
 int RdmaEndpoint::Deliver(RdmaConnection* source, butil::IOBuf* data,
-                          ssize_t bytes, InputMessageClosure& last_msg) {
+                          ssize_t bytes, InputMessageClosure* last_msg) {
     if (!OwnsConnection(source)) {
         errno = ENOTCONN;
         return -1;

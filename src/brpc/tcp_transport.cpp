@@ -80,14 +80,13 @@ void TcpTransport::ProcessEvent(bthread_attr_t attr) {
         OnEdge(_socket);
     }
 }
-void TcpTransport::QueueMessage(InputMessageClosure& input_msg,
-                                int* num_bthread_created, bool) {
+void TcpTransport::QueueMessage(InputMessageClosure& input_msg, bool /*last_msg*/,
+                                int* num_bthread_created) {
     InputMessageBase* to_run_msg = input_msg.release();
     if (!to_run_msg) {
         return;
     }
-    // Create bthread for last_msg. The bthread is not scheduled
-    // until bthread_flush() is called (in the worse case).
+    // MessageBatch flushes the workers queued with BTHREAD_NOSIGNAL.
     bthread_t th;
     bthread_attr_t tmp =
         (FLAGS_usercode_in_pthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL) |
