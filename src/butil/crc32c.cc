@@ -868,7 +868,7 @@ static bool isPCLMULQDQ() { return (X86CpuidLeaf1Ecx() & (1U << 1)) != 0; }
 #endif
 
 #if (defined(__clang__) && __clang_major__ >= 14) || \
-    (!defined(__clang__) && defined(__GNUC__))
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 7)
 #define BUTIL_X86_64_TARGET_SSE42 __attribute__((target("sse4.2,crc32")))
 #if defined(BUTIL_X86_64_PCLMUL_ENABLED)
 #define BUTIL_X86_64_TARGET_SSE42_PCLMUL \
