@@ -220,6 +220,27 @@ TEST(CPU, SyntheticCpuidFeatureVectors) {
     EXPECT_EQ(no_avx2 & kExtFeatureAvx2, 0);
     EXPECT_NE(no_avx2 & kExtFeatureAvx512f, 0);
     EXPECT_EQ(no_avx2 & kExtFeatureFastAvx512, 0);
+
+    // 8. Darwin on-demand AVX-512: before first AVX-512 instruction use, XCR0
+    // is 0x07 (XMM + YMM only) while sysctl hw.optional.avx512f confirms OS
+    // support. Hardware CPUID bits (AVX, AVX512F, Ice Lake bundle) must still
+    // be enforced.
+    const uint8_t darwin_on_demand = ComputeX86ExtendedFeatures(
+        7, kLeaf1AvxFmaPclmulOsxsave, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx,
+        0x07ULL, true);
+    EXPECT_NE(darwin_on_demand & kExtFeatureAvx512f, 0);
+    EXPECT_NE(darwin_on_demand & kExtFeatureFastAvx512, 0);
+
+    const uint8_t darwin_skx = ComputeX86ExtendedFeatures(
+        7, kLeaf1AvxFmaPclmulOsxsave, kLeaf7SkylakeXEbx, kLeaf7SkylakeXEcx,
+        0x07ULL, true);
+    EXPECT_NE(darwin_skx & kExtFeatureAvx512f, 0);
+    EXPECT_EQ(darwin_skx & kExtFeatureFastAvx512, 0);
+
+    const uint8_t darwin_no_avx = ComputeX86ExtendedFeatures(
+        7, kLeaf1NoAvx, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx, 0x07ULL, true);
+    EXPECT_EQ(darwin_no_avx & kExtFeatureAvx512f, 0);
+    EXPECT_EQ(darwin_no_avx & kExtFeatureFastAvx512, 0);
 }
 
 TEST(CPU, ExtendedCpuidLeafUnsignedComparison) {
@@ -381,11 +402,11 @@ TEST(CPU, RunExtendedInstructions) {
 
 #if defined(ARCH_CPU_ARM64)
 TEST(CPU, CpuRelaxArm64UsesIsb) {
-  for (int i = 0; i < 16; ++i) {
-    cpu_relax();
-  }
-  std::string expansion = BAIDU_SYMBOLSTR(cpu_relax());
-  EXPECT_NE(std::string::npos, expansion.find("isb")) << expansion;
-  EXPECT_EQ(std::string::npos, expansion.find("yield")) << expansion;
+    for (int i = 0; i < 16; ++i) {
+        cpu_relax();
+    }
+    std::string expansion = BAIDU_SYMBOLSTR(cpu_relax());
+    EXPECT_NE(std::string::npos, expansion.find("isb")) << expansion;
+    EXPECT_EQ(std::string::npos, expansion.find("yield")) << expansion;
 }
 #endif

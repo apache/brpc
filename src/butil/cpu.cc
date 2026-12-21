@@ -21,6 +21,9 @@
 #include <immintrin.h>  // For _xgetbv()
 #include <intrin.h>
 #endif
+#if defined(OS_MACOSX)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 namespace butil {
@@ -34,7 +37,8 @@ static
 #endif
     uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids, uint32_t leaf1_ecx,
                                        uint32_t leaf7_ebx, uint32_t leaf7_ecx,
-                                       uint64_t xcr0) {
+                                       uint64_t xcr0,
+                                       bool os_avx512_on_demand) {
     uint8_t ext = 0;
     const bool has_osxsave =
         (leaf1_ecx & 0x04000000U) != 0 && (leaf1_ecx & 0x08000000U) != 0;
@@ -42,8 +46,12 @@ static
     const bool has_avx = (leaf1_ecx & 0x10000000U) != 0 && has_avx_os;
     // XCR0 bits 1 (XMM), 2 (YMM), 5 (opmask k0-k7), 6 (ZMM_Hi256), 7 (Hi16_ZMM)
     // = 0xe6. Require CPUID.1:ECX.AVX alongside OS ZMM state so masked VMs
-    // never report AVX-512 without AVX.
-    const bool has_avx512_os = has_avx && ((xcr0 & 0xe6U) == 0xe6U);
+    // never report AVX-512 without AVX. On Darwin, XNU enables AVX-512 state
+    // lazily on first use (XCR0 may still be 0x7), so os_avx512_on_demand
+    // confirms kernel support via sysctl hw.optional.avx512f while still
+    // requiring CPUID.1:ECX.AVX, XSAVE/OSXSAVE, and XMM/YMM XCR0 state.
+    const bool has_avx512_os =
+        has_avx && (((xcr0 & 0xe6U) == 0xe6U) || os_avx512_on_demand);
 
     if ((leaf1_ecx & (1U << 1)) != 0) {
         ext |= kExtFeaturePclmulqdq;
@@ -84,8 +92,7 @@ static
 #endif
     bool HasExtendedCpuLeaf(uint32_t max_extended_leaf, uint32_t target_leaf) {
     return max_extended_leaf >= 0x80000000U &&
-           max_extended_leaf <= 0x8000ffffU &&
-           max_extended_leaf >= target_leaf;
+           max_extended_leaf <= 0x8000ffffU && max_extended_leaf >= target_leaf;
 }
 
 #endif  // defined(ARCH_CPU_X86_FAMILY) || defined(UNIT_TEST)
@@ -174,6 +181,15 @@ uint64_t _xgetbv(uint32_t xcr) {
 }
 
 #endif  // !_MSC_VER
+
+#if defined(OS_MACOSX)
+bool HasDarwinAvx512Support() {
+    int val = 0;
+    size_t len = sizeof(val);
+    return sysctlbyname("hw.optional.avx512f", &val, &len, nullptr, 0) == 0 &&
+           val != 0;
+}
+#endif  // OS_MACOSX
 #endif  // ARCH_CPU_X86_FAMILY
 
 #if defined(ARCH_CPU_ARM_FAMILY) && (defined(OS_ANDROID) || defined(OS_LINUX))
@@ -287,10 +303,16 @@ void CPU::Initialize() {
         if (num_ids >= 7) {
             CpuidEx(cpu_info7, 7, 0);
         }
+        bool os_avx512_on_demand = false;
+#if defined(OS_MACOSX)
+        if (has_avx_ && (xcr0 & 0xe6U) != 0xe6U) {
+            os_avx512_on_demand = HasDarwinAvx512Support();
+        }
+#endif
         ext_features_ = internal::ComputeX86ExtendedFeatures(
             static_cast<uint32_t>(num_ids), static_cast<uint32_t>(cpu_info[2]),
             static_cast<uint32_t>(cpu_info7[1]),
-            static_cast<uint32_t>(cpu_info7[2]), xcr0);
+            static_cast<uint32_t>(cpu_info7[2]), xcr0, os_avx512_on_demand);
     }
 
     // Get the brand string of the cpu.
