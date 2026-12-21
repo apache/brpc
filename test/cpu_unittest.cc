@@ -83,6 +83,13 @@ __attribute__((target("avx2"))) void ExecuteAvx2() {
         : "ymm0");
 }
 
+#if (defined(__clang__) &&                                          \
+     ((defined(__apple_build_version__) && __clang_major__ >= 9) || \
+      (!defined(__apple_build_version__) &&                         \
+       (__clang_major__ > 3 ||                                      \
+        (__clang_major__ == 3 && __clang_minor__ >= 9))))) ||       \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 5)
+#define BUTIL_CPU_TEST_HAS_AVX512F_TARGET 1
 __attribute__((target("avx512f"))) void ExecuteAvx512f() {
     __asm__ __volatile__(
         "vpord %%zmm0, %%zmm0, %%zmm0\n"
@@ -92,15 +99,12 @@ __attribute__((target("avx512f"))) void ExecuteAvx512f() {
         : "zmm0");
 }
 
-#if (defined(__clang__) &&                                             \
-     ((defined(__apple_build_version__) && __clang_major__ >= 10) ||   \
-      (!defined(__apple_build_version__) && __clang_major__ >= 6))) || \
-    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8)
-#define BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET 1
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"))) void
-ExecuteFastAvx512() {
+// Encode `vpshldvd %zmm0, %zmm0, %zmm0` (AVX512_VBMI2) as raw EVEX bytes so
+// GCC paired with an older GNU binutils assembler (< 2.30) still assembles
+// this test cleanly across CMake, Make, and Bazel.
+__attribute__((target("avx512f"))) void ExecuteFastAvx512() {
     __asm__ __volatile__(
-        "vpshldvd %%zmm0, %%zmm0, %%zmm0\n"
+        ".byte 0x62, 0xf2, 0x7d, 0x48, 0x71, 0xc0\n"
         "vzeroupper\n"
         :
         :
@@ -370,7 +374,9 @@ TEST(CPU, RunExtendedInstructions) {
 
     if (cpu.has_avx512f()) {
         EXPECT_TRUE(cpu.has_avx());
+#if defined(BUTIL_CPU_TEST_HAS_AVX512F_TARGET)
         ExecuteAvx512f();
+#endif
         EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX512F);
     } else if (cpu.has_avx2()) {
         EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX2);
@@ -381,7 +387,7 @@ TEST(CPU, RunExtendedInstructions) {
     if (cpu.has_fast_avx512()) {
         EXPECT_TRUE(cpu.has_avx512f());
         EXPECT_TRUE(cpu.has_avx2());
-#if defined(BUTIL_CPU_TEST_HAS_AVX512VBMI2_TARGET)
+#if defined(BUTIL_CPU_TEST_HAS_AVX512F_TARGET)
         ExecuteFastAvx512();
 #endif
     }
