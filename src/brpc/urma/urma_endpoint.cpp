@@ -84,7 +84,7 @@ void UrmaEndpoint::Reset() {
             retired_connection.swap(_connection);
             cleared_errors.swap(_early_connection_errors);
             _allocating_connection = false;
-            _failed_error = 0;
+            _failed_error.store(0, butil::memory_order_release);
             _connection_closed.store(false, butil::memory_order_release);
             _state.store(UNINIT, butil::memory_order_release);
         }
@@ -547,12 +547,14 @@ void UrmaEndpoint::OnConnectionError(
             state != FALLBACK_TCP &&
             state != FAILED) {
             if (expected_connection.get() == ep->_connection.get()) {
-                // Commit FAILED atomically under _connection_mutex so a racing
-                // FallbackToTcp() cannot win before socket->SetFailed() runs.
-                tp->_urma_state.store(UrmaTransport::URMA_OFF,
+                // Commit terminal failure atomically under _connection_mutex so
+                // neither a racing FallbackToTcp() nor a concurrent writer can
+                // enter the TCP data path before socket->SetFailed() runs.
+                ep->_failed_error.store(effective_error,
+                                        butil::memory_order_release);
+                tp->_urma_state.store(UrmaTransport::URMA_FAILED,
                                       butil::memory_order_release);
                 ep->_state.store(FAILED, butil::memory_order_release);
-                ep->_failed_error = effective_error;
                 ep->_connection_closed.store(true, butil::memory_order_release);
                 ep->_published_connection.store(nullptr,
                                                 std::memory_order_release);
@@ -693,7 +695,7 @@ bool UrmaEndpoint::AdvanceHandshakeState(State next) {
         BAIDU_SCOPED_LOCK(_connection_mutex);
         const State cur = _state.load(butil::memory_order_relaxed);
         if (cur == FAILED || cur == FALLBACK_TCP) {
-            failed_error = _failed_error;
+            failed_error = _failed_error.load(butil::memory_order_acquire);
         } else {
             _state.store(next, butil::memory_order_release);
             return true;
@@ -711,7 +713,7 @@ bool UrmaEndpoint::CompleteHandshake(UrmaTransport* transport) {
         if (cur == FAILED || cur == FALLBACK_TCP ||
             _connection_closed.load(butil::memory_order_relaxed) ||
             !_connection) {
-            failed_error = _failed_error;
+            failed_error = _failed_error.load(butil::memory_order_acquire);
         } else {
             transport->_urma_state.store(UrmaTransport::URMA_ON,
                                          butil::memory_order_release);
@@ -732,7 +734,7 @@ void UrmaEndpoint::FallbackToTcp(UrmaTransport* transport, bool process_tcp) {
         BAIDU_SCOPED_LOCK(_connection_mutex);
         const State state = _state.load(butil::memory_order_relaxed);
         if (state == FAILED) {
-            failed_error = _failed_error;
+            failed_error = _failed_error.load(butil::memory_order_acquire);
         } else {
             transport->_urma_state.store(UrmaTransport::URMA_OFF,
                                          butil::memory_order_release);
@@ -767,12 +769,12 @@ void UrmaEndpoint::FailHandshake(UrmaTransport* transport, int error,
     const int effective_error = error ? error : EIO;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
-        transport->_urma_state.store(UrmaTransport::URMA_OFF,
-                                     butil::memory_order_release);
         if (_state.load(butil::memory_order_relaxed) != FAILED) {
+            _failed_error.store(effective_error, butil::memory_order_release);
             _state.store(FAILED, butil::memory_order_release);
-            _failed_error = effective_error;
         }
+        transport->_urma_state.store(UrmaTransport::URMA_FAILED,
+                                     butil::memory_order_release);
         _connection_closed.store(true, butil::memory_order_release);
         _published_connection.store(nullptr, std::memory_order_release);
         closing.swap(_connection);

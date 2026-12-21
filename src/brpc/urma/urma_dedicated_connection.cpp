@@ -203,17 +203,29 @@ public:
             return;
         }
         bool should_schedule = false;
+        DedicatedResourceReclaimer* forward_target = nullptr;
         {
             BAIDU_SCOPED_LOCK(_mutex);
-            if (resources->permanently_failed) {
+            if (_handoff_target) {
+                forward_target = _handoff_target;
+            } else if (resources->permanently_failed) {
                 _failed.push_back(resources);
                 return;
+            } else {
+                _pending.push_back(resources);
+                _delay_us = kInitialReclaimDelayUs;
+                _schedule_failures = 0;
+                should_schedule = !_stopping.load(butil::memory_order_acquire) &&
+                                  !_draining && !_timer_armed && !_worker_active;
             }
-            _pending.push_back(resources);
-            _delay_us = kInitialReclaimDelayUs;
-            _schedule_failures = 0;
-            should_schedule = !_stopping.load(butil::memory_order_acquire) &&
-                              !_draining && !_timer_armed && !_worker_active;
+        }
+        if (forward_target) {
+            if (resources->permanently_failed) {
+                forward_target->RetainFailed(resources);
+            } else {
+                forward_target->Retire(resources);
+            }
+            return;
         }
         if (should_schedule) {
             Schedule();
@@ -224,13 +236,23 @@ public:
         if (!resources) {
             return;
         }
-        BAIDU_SCOPED_LOCK(_mutex);
-        _failed.push_back(resources);
+        DedicatedResourceReclaimer* forward_target = nullptr;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            if (_handoff_target) {
+                forward_target = _handoff_target;
+            } else {
+                _failed.push_back(resources);
+                return;
+            }
+        }
+        forward_target->RetainFailed(resources);
     }
 
     bool HasPending() {
         BAIDU_SCOPED_LOCK(_mutex);
-        return !_pending.empty() || _worker_active;
+        return !_pending.empty() || _worker_active ||
+               _pending_handoffs.load(butil::memory_order_acquire) != 0;
     }
 
     bool HasFailed() {
@@ -240,7 +262,8 @@ public:
 
     bool IsClean() {
         BAIDU_SCOPED_LOCK(_mutex);
-        return _pending.empty() && _failed.empty();
+        return _pending.empty() && _failed.empty() &&
+               _pending_handoffs.load(butil::memory_order_acquire) == 0;
     }
 
     bool HasActiveReclaims() const {
@@ -271,20 +294,20 @@ public:
         CancelTimer();
         std::unique_lock<bthread::Mutex> lock(_mutex);
         _idle_cv.notify_all();
-        while (_worker_active) {
+        while (_worker_active ||
+               _active_reclaims.load(butil::memory_order_acquire) != 0) {
             _idle_cv.wait(lock);
         }
     }
 
     bool ReclaimOnce() {
-        _active_reclaims.fetch_add(1, butil::memory_order_acq_rel);
         std::vector<UrmaDedicatedResources*> batch;
         {
             BAIDU_SCOPED_LOCK(_mutex);
             if (_pending.empty()) {
-                _active_reclaims.fetch_sub(1, butil::memory_order_release);
                 return false;
             }
+            _active_reclaims.fetch_add(1, butil::memory_order_acq_rel);
             batch.swap(_pending);
         }
         std::vector<UrmaDedicatedResources*> retry_later;
@@ -300,24 +323,46 @@ public:
                 retry_later.push_back(resources);
             }
         }
+        DedicatedResourceReclaimer* forward_target = nullptr;
         {
             BAIDU_SCOPED_LOCK(_mutex);
-            if (!retry_later.empty()) {
-                _pending.insert(_pending.end(),
-                                retry_later.begin(), retry_later.end());
-            }
-            if (!permanent.empty()) {
-                _failed.insert(_failed.end(),
-                               permanent.begin(), permanent.end());
+            forward_target = _handoff_target;
+            if (!forward_target) {
+                if (!retry_later.empty()) {
+                    _pending.insert(_pending.end(),
+                                    retry_later.begin(), retry_later.end());
+                }
+                if (!permanent.empty()) {
+                    _failed.insert(_failed.end(),
+                                   permanent.begin(), permanent.end());
+                }
             }
         }
-        _active_reclaims.fetch_sub(1, butil::memory_order_release);
+        if (forward_target) {
+            for (UrmaDedicatedResources* resources : retry_later) {
+                forward_target->Retire(resources);
+            }
+            for (UrmaDedicatedResources* resources : permanent) {
+                forward_target->RetainFailed(resources);
+            }
+        }
+        DedicatedResourceReclaimer* completed_handoff = nullptr;
+        {
+            BAIDU_SCOPED_LOCK(_mutex);
+            _active_reclaims.fetch_sub(1, butil::memory_order_acq_rel);
+            completed_handoff = TakeCompletedHandoffLocked();
+            _idle_cv.notify_all();
+        }
+        if (completed_handoff) {
+            completed_handoff->EndIncomingHandoff();
+        }
         return made_progress;
     }
 
     // Called during GlobalRelease() before tearing down g_context/g_pool.
-    // Cancels any armed timer, waits for an in-flight pass, tries one final
-    // synchronous drain, and re-arms backoff retries if records remain busy.
+    // Cancels any armed timer, waits for an in-flight pass or incoming handoff,
+    // tries one final synchronous drain, and re-arms backoff retries if records
+    // remain busy.
     bool DrainForGlobalRelease() {
         BAIDU_SCOPED_LOCK(_drain_mutex);
         bthread_timer_t timer_id = 0;
@@ -339,7 +384,8 @@ public:
         {
             std::unique_lock<bthread::Mutex> lock(_mutex);
             _idle_cv.notify_all();
-            while (_worker_active) {
+            while (_worker_active ||
+                   _pending_handoffs.load(butil::memory_order_acquire) != 0) {
                 _idle_cv.wait(lock);
             }
         }
@@ -356,7 +402,8 @@ public:
                 _schedule_failures = 0;
                 need_reschedule = true;
             }
-            all_clean = _pending.empty() && _failed.empty();
+            all_clean = _pending.empty() && _failed.empty() &&
+                        _pending_handoffs.load(butil::memory_order_acquire) == 0;
             _draining = false;
         }
         if (need_reschedule) {
@@ -369,12 +416,36 @@ public:
         if (!target || target == this) {
             return;
         }
+        MarkStopping();
+        bthread_timer_t timer_id = 0;
+        TimerArg* timer_arg = nullptr;
         std::vector<UrmaDedicatedResources*> pending;
         std::vector<UrmaDedicatedResources*> failed;
+        bool wait_for_worker = false;
         {
+            BAIDU_SCOPED_LOCK(_schedule_mutex);
             BAIDU_SCOPED_LOCK(_mutex);
+            ++_timer_seq;
+            timer_id = _timer_id;
+            timer_arg = _timer_arg;
+            _timer_armed = false;
+            _timer_id = 0;
+            _timer_arg = nullptr;
+            _handoff_target = target;
             pending.swap(_pending);
             failed.swap(_failed);
+            _idle_cv.notify_all();
+            if (_worker_active ||
+                _active_reclaims.load(butil::memory_order_acquire) != 0) {
+                if (!_handoff_registered) {
+                    _handoff_registered = true;
+                    target->BeginIncomingHandoff();
+                }
+                wait_for_worker = !RunningOnGlobalTimerThread();
+            }
+        }
+        if (timer_id != 0 && bthread_timer_del(timer_id) == 0) {
+            delete timer_arg;
         }
         for (UrmaDedicatedResources* resources : pending) {
             target->Retire(resources);
@@ -384,6 +455,13 @@ public:
         // remaining pinned metadata/buffers.
         for (UrmaDedicatedResources* resources : failed) {
             target->RetainFailed(resources);
+        }
+        if (wait_for_worker) {
+            std::unique_lock<bthread::Mutex> lock(_mutex);
+            while (_worker_active ||
+                   _active_reclaims.load(butil::memory_order_acquire) != 0) {
+                _idle_cv.wait(lock);
+            }
         }
     }
 
@@ -420,9 +498,11 @@ private:
             bool should_retry = false;
             int failures = 0;
             size_t pending_cnt = 0;
+            DedicatedResourceReclaimer* completed_handoff = nullptr;
             {
                 BAIDU_SCOPED_LOCK(self->_mutex);
                 self->_worker_active = false;
+                completed_handoff = self->TakeCompletedHandoffLocked();
                 self->_idle_cv.notify_all();
                 if (!self->_stopping.load(butil::memory_order_acquire) &&
                     !self->_draining && !self->_pending.empty()) {
@@ -434,6 +514,9 @@ private:
                         should_retry = true;
                     }
                 }
+            }
+            if (completed_handoff) {
+                completed_handoff->EndIncomingHandoff();
             }
             if (should_retry) {
                 self->Schedule(/*allow_bthread_fallback=*/false);
@@ -473,6 +556,7 @@ private:
             active = !self->_stopping.load(butil::memory_order_acquire) &&
                      !self->_draining;
         }
+        DedicatedResourceReclaimer* completed_handoff = nullptr;
         if (active) {
             const bool made_progress = self->ReclaimOnce();
             BAIDU_SCOPED_LOCK(self->_mutex);
@@ -489,11 +573,16 @@ private:
                 should_reschedule = true;
             }
             self->_worker_active = false;
+            completed_handoff = self->TakeCompletedHandoffLocked();
             self->_idle_cv.notify_all();
         } else {
             BAIDU_SCOPED_LOCK(self->_mutex);
             self->_worker_active = false;
+            completed_handoff = self->TakeCompletedHandoffLocked();
             self->_idle_cv.notify_all();
+        }
+        if (completed_handoff) {
+            completed_handoff->EndIncomingHandoff();
         }
         if (should_reschedule) {
             self->Schedule();
@@ -609,13 +698,39 @@ private:
                 worker_arg.release();
                 return;
             }
+            DedicatedResourceReclaimer* completed_handoff = nullptr;
             {
                 BAIDU_SCOPED_LOCK(_mutex);
                 _worker_active = false;
                 _fallback_delay_us = 0;
+                completed_handoff = TakeCompletedHandoffLocked();
                 _idle_cv.notify_all();
             }
+            if (completed_handoff) {
+                completed_handoff->EndIncomingHandoff();
+            }
         }
+    }
+
+    void BeginIncomingHandoff() {
+        _pending_handoffs.fetch_add(1, butil::memory_order_acq_rel);
+    }
+
+    void EndIncomingHandoff() {
+        BAIDU_SCOPED_LOCK(_mutex);
+        if (_pending_handoffs.fetch_sub(1, butil::memory_order_acq_rel) == 1) {
+            _idle_cv.notify_all();
+        }
+    }
+
+    DedicatedResourceReclaimer* TakeCompletedHandoffLocked() {
+        if (!_worker_active &&
+            _active_reclaims.load(butil::memory_order_acquire) == 0 &&
+            _handoff_registered) {
+            _handoff_registered = false;
+            return _handoff_target;
+        }
+        return nullptr;
     }
 
     const char* const _worker_name;
@@ -625,6 +740,9 @@ private:
     bthread::ConditionVariable _idle_cv;
     butil::atomic<bool> _stopping{false};
     butil::atomic<size_t> _active_reclaims{0};
+    butil::atomic<size_t> _pending_handoffs{0};
+    DedicatedResourceReclaimer* _handoff_target = nullptr;
+    bool _handoff_registered = false;
     std::vector<UrmaDedicatedResources*> _pending;
     std::vector<UrmaDedicatedResources*> _failed;
     bool _timer_armed = false;

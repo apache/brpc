@@ -91,29 +91,37 @@ std::shared_ptr<AppConnect> UrmaTransport::Connect() {
 
 int UrmaTransport::CutFromIOBuf(butil::IOBuf* buf) {
     // The URMA endpoint is not usable until negotiation and peer-resource
-    // import have completed. Keep using TCP while the state is UNKNOWN, and
-    // switch the data path only after the handshake publishes URMA_ON.
-    if (_urma_ep &&
-        _urma_state.load(butil::memory_order_acquire) == URMA_ON) {
+    // import have completed. Keep using TCP while the state is UNKNOWN or
+    // URMA_OFF (deliberate fallback), switch to URMA after URMA_ON, and fail
+    // immediately on URMA_FAILED without touching the TCP control fd.
+    const UrmaState state = _urma_state.load(butil::memory_order_acquire);
+    if (_urma_ep && state == URMA_ON) {
         butil::IOBuf* data_arr[1] = {buf};
         return _urma_ep->CutFromIOBufList(data_arr, 1);
-    } else {
-        return _tcp_transport->CutFromIOBuf(buf);
     }
+    if (state == URMA_FAILED) {
+        errno = _urma_ep ? _urma_ep->FailedError() : EIO;
+        return -1;
+    }
+    return _tcp_transport->CutFromIOBuf(buf);
 }
 
 ssize_t UrmaTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
-    if (_urma_ep &&
-        _urma_state.load(butil::memory_order_acquire) == URMA_ON) {
+    const UrmaState state = _urma_state.load(butil::memory_order_acquire);
+    if (_urma_ep && state == URMA_ON) {
         return _urma_ep->CutFromIOBufList(buf, ndata);
-    } else {
-        return _tcp_transport->CutFromIOBufList(buf, ndata);
     }
+    if (state == URMA_FAILED) {
+        errno = _urma_ep ? _urma_ep->FailedError() : EIO;
+        return -1;
+    }
+    return _tcp_transport->CutFromIOBufList(buf, ndata);
 }
 
 int UrmaTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
                                 bool pollin, const timespec duetime) {
-    if (_urma_state.load(butil::memory_order_acquire) == URMA_ON) {
+    const UrmaState state = _urma_state.load(butil::memory_order_acquire);
+    if (state == URMA_ON) {
         const int expected_val =
             epollout_butex->load(butil::memory_order_acquire);
         CHECK(_urma_ep != nullptr);
@@ -136,6 +144,14 @@ int UrmaTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
             return 0;
         }
         return 0;
+    }
+    if (state == URMA_FAILED) {
+        // Ensure the socket is marked failed before returning 1 so KeepWrite's
+        // ReleaseAllFailedWriteRequests() precondition always holds without
+        // falling back to _tcp_transport.
+        const int err = _urma_ep ? _urma_ep->FailedError() : EIO;
+        _socket->SetFailed(err, "URMA connection failure");
+        return 1;
     }
     return _tcp_transport->WaitEpollOut(epollout_butex, pollin, duetime);
 }
