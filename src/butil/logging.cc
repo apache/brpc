@@ -630,7 +630,7 @@ void AsyncLogger::LogImpl(LogRequest* log_req) {
     log_req->next = LogRequest::UNCONNECTED;
     // Release fence makes sure the thread getting request sees *req
     LogRequest* const prev_head =
-        _log_head.exchange(log_req, butil::memory_order_release);
+        _log_head.exchange(log_req, butil::memory_order_acq_rel);
     if (prev_head != nullptr) {
         // Someone is logging. The async_log_thread thread may spin
         // until req->next to be non-UNCONNECTED. This process is not
@@ -730,7 +730,8 @@ bool AsyncLogger::IsLogComplete(LogRequest* old_head) {
     LogRequest* new_head = old_head;
     LogRequest* desired = nullptr;
     if (_log_head.compare_exchange_strong(
-        new_head, desired, butil::memory_order_acquire)) {
+        new_head, desired, butil::memory_order_acq_rel,
+        butil::memory_order_acquire)) {
         // No one added new requests.
         return true;
     }
