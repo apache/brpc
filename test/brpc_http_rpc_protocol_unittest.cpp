@@ -922,6 +922,170 @@ TEST_F(HttpTest, pooled_http_ignores_interim_response) {
     ASSERT_EQ("two", body2);
 }
 
+TEST_F(HttpTest, pooled_progressive_read_rejects_malformed_1xx) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-1);
+            return;
+        }
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-2);
+            return;
+        }
+        {
+            butil::fd_guard fd_guard(fd);
+            if (!ReadHttpRequestHeaders(fd, 3000)) {
+                server_result.store(-3);
+                return;
+            }
+            // A non-compliant 1xx response with Content-Length followed by
+            // the real response. With progressive read enabled the client
+            // must reject the 1xx headers and close the connection.
+            if (!WriteAll(fd,
+                          "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n"
+                          "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")) {
+                server_result.store(-4);
+                return;
+            }
+            // The poisoned socket must not go back to the pool; the client
+            // closes it once the RPC fails.
+            if (!WaitReadable(fd, 3000)) {
+                server_result.store(-5);
+                return;
+            }
+            char buf[64];
+            if (::read(fd, buf, sizeof(buf)) > 0) {
+                server_result.store(-5);
+                return;
+            }
+        }
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-6);
+            return;
+        }
+        int fd2 = accept(listenfd, nullptr, nullptr);
+        if (fd2 < 0) {
+            server_result.store(-7);
+            return;
+        }
+        butil::fd_guard fd2_guard(fd2);
+        if (!ReadHttpRequestHeaders(fd2, 3000)) {
+            server_result.store(-8);
+            return;
+        }
+        if (!WriteAll(fd2, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")) {
+            server_result.store(-9);
+            return;
+        }
+        server_result.store(1);
+    });
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-progressive-malformed-1xx";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+
+    {
+        brpc::Controller cntl;
+        cntl.response_will_be_read_progressively();
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/one";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(cntl.Failed());
+    }
+    // Use a separate connection group so the next RPC is served by a fresh
+    // connection instead of any state left behind by the failed one.
+    brpc::Channel channel2;
+    options.connection_group = "pooled-http-progressive-malformed-1xx-next";
+    ASSERT_EQ(0, channel2.Init(ep, &options));
+    {
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/two";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel2.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ("two", cntl.response_attachment().to_string());
+    }
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
+}
+
+TEST_F(HttpTest, pooled_progressive_read_rejects_switching_protocols) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-1);
+            return;
+        }
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-2);
+            return;
+        }
+        butil::fd_guard fd_guard(fd);
+        if (!ReadHttpRequestHeaders(fd, 3000)) {
+            server_result.store(-3);
+            return;
+        }
+        // 101 is not an interim response and must stay fatal.
+        if (!WriteAll(fd, "HTTP/1.1 101 Switching Protocols\r\n"
+                          "Upgrade: websocket\r\n\r\n"
+                          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")) {
+            server_result.store(-4);
+            return;
+        }
+        if (!WaitReadable(fd, 3000)) {
+            server_result.store(-5);
+            return;
+        }
+        char buf[64];
+        server_result.store(::read(fd, buf, sizeof(buf)) > 0 ? -5 : 1);
+    });
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-progressive-101";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+
+    brpc::Controller cntl;
+    cntl.response_will_be_read_progressively();
+    cntl.set_timeout_ms(2000);
+    cntl.http_request().uri() = "/upgrade";
+    cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+    channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+    EXPECT_TRUE(cntl.Failed());
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
+}
+
 TEST_F(HttpTest, pooled_http_rejects_switching_protocols) {
     butil::EndPoint ep(butil::IP_ANY, 0);
     butil::fd_guard listenfd(butil::tcp_listen(ep));

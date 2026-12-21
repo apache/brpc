@@ -252,6 +252,18 @@ int HttpMessage::on_headers_complete(http_parser *parser) {
         }
     }
 
+    // https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+    // A server MUST NOT send Transfer-Encoding or Content-Length in any 1xx
+    // (Informational) response. Otherwise http_parser reads a body for the
+    // interim response, consuming the following final response as body or
+    // leaving it on a pooled connection for the next RPC.
+    if (parser->type == HTTP_RESPONSE &&
+        parser->status_code >= 100 && parser->status_code < 200 &&
+        (parser->uses_transfer_encoding || (parser->flags & F_CONTENTLENGTH))) {
+        LOG(ERROR) << "HTTP protocol error: 1xx response with body framing";
+        return -1;
+    }
+
     // If server receives a response to a HEAD request, returns 1 and then
     // the parser will interpret that as saying that this message has no body.
     if (parser->type == HTTP_RESPONSE &&
