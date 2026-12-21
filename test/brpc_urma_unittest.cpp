@@ -1436,7 +1436,7 @@ TEST_F(UrmaConnectionTest, binding_flushes_credit_for_early_rx_without_another_c
 
     butil::IOBuf payload;
     {
-        butil::IOBufAsZeroCopyOutputStream stream(&payload);
+        butil::IOBufAsZeroCopyOutputStream stream(&payload, 4096);
         void* buffer = nullptr;
         int length = 0;
         ASSERT_TRUE(stream.Next(&buffer, &length));
@@ -3227,7 +3227,7 @@ TEST_F(UrmaConnectionTest, asymmetric_sq64_rq256_one_way_transfer_makes_progress
 
         butil::IOBuf seed;
         {
-            butil::IOBufAsZeroCopyOutputStream stream(&seed);
+            butil::IOBufAsZeroCopyOutputStream stream(&seed, 4096);
             void* buffer = nullptr;
             int length = 0;
             ASSERT_TRUE(stream.Next(&buffer, &length));
@@ -3336,7 +3336,7 @@ TEST_F(UrmaConnectionTest, credit_ack_eagain_on_last_wr_retries_without_more_cqe
 
     butil::IOBuf seed;
     {
-        butil::IOBufAsZeroCopyOutputStream stream(&seed);
+        butil::IOBufAsZeroCopyOutputStream stream(&seed, 4096);
         void* buffer = nullptr;
         int length = 0;
         ASSERT_TRUE(stream.Next(&buffer, &length));
