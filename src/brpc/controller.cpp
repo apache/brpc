@@ -1101,8 +1101,14 @@ void Controller::Call::OnComplete(
                 if (c->_stream_creator == nullptr) {
                     sending_sock->SetFailed();
                 }
-            } else {
+            } else if (responded) {
                 sending_sock->OnProgressiveReadCompleted();
+            } else {
+                // The RPC ended before the response headers arrived (e.g.
+                // timed out or cancelled after an interim 1xx response), so
+                // no progressive read will complete later to release the
+                // socket. Fail it now to avoid keeping the connection open.
+                sending_sock->SetFailed();
             }
         }
         if (does_error_affect_main_socket(error_code)) {
