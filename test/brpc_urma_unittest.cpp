@@ -3181,7 +3181,8 @@ TEST_F(UrmaConnectionTest,
     pause_delete(false);
 
     const int64_t deadline = butil::monotonic_time_us() + 2000000;
-    while (get_success() < 1 && butil::monotonic_time_us() < deadline) {
+    while ((get_success() < 1 || urma::HasPendingOrphanDedicatedUrmaResources()) &&
+           butil::monotonic_time_us() < deadline) {
         usleep(5000);
     }
     EXPECT_EQ(1, get_success());
