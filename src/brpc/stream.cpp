@@ -19,6 +19,7 @@
 #include "brpc/stream.h"
 
 #include <algorithm>
+#include <limits>
 #include <gflags/gflags.h>
 #include "butil/time.h"
 #include "butil/object_pool.h"
@@ -667,7 +668,7 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
     }
 
     switch (fm.frame_type()) {
-    case FRAME_TYPE_FEEDBACK:
+    case FRAME_TYPE_FEEDBACK: {
         if (!buf->empty()) {
             LOG(WARNING) << "Close stream=" << id()
                          << " whose feedback frame has payload_size="
@@ -675,13 +676,24 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
             Close(EPROTO, "Feedback frame must not contain a payload");
             return -1;
         }
-        if (SetRemoteConsumed(fm.feedback().consumed_size()) != 0) {
+        const int64_t consumed_size = fm.feedback().consumed_size();
+        if (consumed_size < 0 ||
+            static_cast<uint64_t>(consumed_size) >
+                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            LOG(WARNING) << "Close stream=" << id()
+                         << " whose feedback frame has invalid consumed_size="
+                         << consumed_size;
+            Close(EPROTO, "Feedback frame has invalid consumed_size");
+            return -1;
+        }
+        if (SetRemoteConsumed(static_cast<size_t>(consumed_size)) != 0) {
             LOG(WARNING) << "Close stream=" << id()
                          << " that received unexpected feedback";
             Close(EPROTO, "Feedback is disabled for this stream");
             return -1;
         }
         break;
+    }
     case FRAME_TYPE_DATA:
         if (buf->length() > FLAGS_max_body_size ||
             (_pending_buf != nullptr &&

@@ -1399,6 +1399,36 @@ TEST_F(StreamingRpcTest, early_replies_preserve_fifo_and_feedback_during_flush) 
     EXPECT_EQ(0, peer.extra_error);
 }
 
+TEST_F(StreamingRpcTest, reject_negative_feedback_consumed_size) {
+    for (bool during_flush : {true, false}) {
+        SCOPED_TRACE(during_flush);
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        if (during_flush) {
+            peer.on_message = [&] {
+                peer.Write("first");
+                peer.Write("second");
+            };
+            peer.on_reply = [&] {
+                peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, -1);
+                return 0;
+            };
+            peer.SendResponse([&] {
+                peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+                ASSERT_TRUE(peer.ConsumerIdle());
+            });
+        } else {
+            peer.SendResponse([] {});
+            peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, -1);
+        }
+        peer.CloseAndJoin();
+        EXPECT_TRUE(peer.extra->Failed());
+        EXPECT_EQ(EPROTO, peer.extra_error);
+        EXPECT_EQ(0u, peer.extra->_remote_consumed);
+        EXPECT_EQ(0u, peer.extra->_pending_remote_consumed);
+    }
+}
+
 TEST_F(StreamingRpcTest, early_consumption_arms_only_one_idle_timer) {
     EarlyStreamPeer peer;
     ASSERT_NO_FATAL_FAILURE(peer.Init(60000, false));
