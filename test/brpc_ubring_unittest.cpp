@@ -421,6 +421,57 @@ TEST(IpcV2FormatPreparationTest, failure_keeps_connection_unselected) {
     EXPECT_EQ(72u, remote_status.tail);
 }
 
+TEST(LegacyUbrRingTest, partial_receive_and_slot_reuse_after_wrap) {
+    using namespace brpc::ubring;
+    // Loop the sender back to the receiver. One slot stays reserved.
+    UbrMsgFormat slots[3] = {};
+    UbrDataStatusQMsg status = {};
+    UbrEventQMsg event = {};
+    UbrTrx trx = {};
+    status.tail = 2;
+    trx.data_format = UBR_DATA_FORMAT_LEGACY_64;
+    trx.ubr_tx.capacity = trx.ubr_rx.capacity = 3;
+    trx.ubr_tx.trx_state = UBR_STATE_CONNECTED;
+    trx.ubr_rx.trx_state = UBR_STATE_CONNECTED;
+    trx.ubr_tx.remote_data_q.addr = reinterpret_cast<uint8_t*>(slots);
+    trx.ubr_rx.local_data_q.addr = trx.ubr_tx.remote_data_q.addr;
+    trx.ubr_tx.local_data_status_q.addr = reinterpret_cast<uint8_t*>(&status);
+    trx.ubr_rx.remote_data_status_q.addr = trx.ubr_tx.local_data_status_q.addr;
+    trx.ubr_tx.remote_rx_event_q.addr = reinterpret_cast<uint8_t*>(&event);
+    trx.ubr_rx.local_rx_event_q.addr = trx.ubr_tx.remote_rx_event_q.addr;
+    UBRing ring;
+    ring.SetTrxForTest(&trx);
+
+    const int length = UBR_MSG_PAYLOAD_LEN + 5;
+    const std::string first(length, 'a');
+    ASSERT_EQ(length, ring.UbrTrxSend(first.data(), length));
+    EXPECT_EQ(UBR_MSG_CHUNK_EXIST, slots[0].header[UBR_MSG_FLAG_INDEX]);
+    EXPECT_EQ(UBR_MSG_CHUNK_EOF, slots[1].header[UBR_MSG_FLAG_INDEX]);
+    char buf[length];
+    ASSERT_EQ(7, ring.UbrTrxRecv(buf, 7));
+    EXPECT_EQ(2u, status.tail);
+    EXPECT_EQ(UBRING_RETRY, ring.UbrTrxSend("x", 1));
+    ASSERT_EQ(length - 7, ring.UbrTrxRecv(buf + 7, length - 7));
+    EXPECT_EQ(first, std::string(buf, sizeof(buf)));
+    EXPECT_EQ(1u, status.tail);
+    EXPECT_EQ(UBR_MSG_CHUNK_NONE, slots[0].header[UBR_MSG_FLAG_INDEX]);
+
+    // Write across slots 2 and 0, with the iovec split inside the first chunk.
+    char second[length];
+    for (int i = 0; i < length; ++i) {
+        second[i] = static_cast<char>(i);
+    }
+    iovec src[] = {{second, 11}, {second + 11, sizeof(second) - 11}};
+    ASSERT_EQ(length, ring.UbrTrxWritev(src, 2));
+    EXPECT_EQ(UBR_MSG_CHUNK_EOF, slots[0].header[UBR_MSG_FLAG_INDEX]);
+    iovec dst[] = {{buf, 17}, {buf + 17, sizeof(buf) - 17}};
+    ASSERT_EQ(length, ring.UbrTrxReadv(dst, 2));
+    EXPECT_EQ(0, memcmp(second, buf, sizeof(buf)));
+    EXPECT_EQ(0u, status.tail);
+    EXPECT_EQ(UBR_MSG_CHUNK_NONE, slots[0].header[UBR_MSG_FLAG_INDEX]);
+    EXPECT_EQ(UBRING_RETRY, ring.UbrTrxRecv(buf, sizeof(buf)));
+}
+
 struct IpcV2UbrTestContext {
     IpcV2UbrTestContext() {
         memset(local_slots, 0, sizeof(local_slots));
