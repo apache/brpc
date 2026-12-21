@@ -139,7 +139,73 @@ void* wait_on_butex(void* arg) {
     return nullptr;
 }
 
+// Sum the deferred wakeups of every TaskGroup sharing tag 2.
+int64_t pending_nosignal_on_tag(bthread::TaskControl* control) {
+    const size_t ngroup =
+        control->tag_ngroup(2).load(butil::memory_order_acquire);
+    int64_t pending = 0;
+    for (size_t i = 0; i < ngroup; ++i) {
+        pending += control->tag_group(2)[i]->_remote_num_nosignal;
+    }
+    return pending;
+}
+
 TEST(BthreadButexMultiTest, butex_wake_all_flushes_each_task_group) {
+    bthread::TaskControl* control = bthread::g_task_control;
+    ASSERT_NE(nullptr, control);
+    ASSERT_GT(control->tag_ngroup(2).load(butil::memory_order_acquire), 1u)
+        << "need multiple task groups on tag 2";
+
+    const int kWaiterCount = 32;
+    // The head waiter of butex_wake_n() is woken with a signal, which also
+    // resets the pending counter of the TaskGroup it landed in.  That can hide
+    // a missed flush in a single round, so repeat the scenario.
+    const int kRounds = 8;
+    for (int round = 0; round < kRounds; ++round) {
+        SCOPED_TRACE(round);
+        int* butex = bthread::butex_create_checked<int>();
+        ASSERT_NE(nullptr, butex);
+        *butex = 0;
+
+        std::vector<bthread_t> tids(kWaiterCount);
+        for (int i = 0; i < kWaiterCount; ++i) {
+            bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+            attr.tag = 2;
+            ASSERT_EQ(0, bthread_start_background(&tids[i], &attr,
+                                                  wait_on_butex, butex));
+        }
+        for (bthread_t tid : tids) {
+            ASSERT_NO_FATAL_FAILURE(WaitForWaiter(tid));
+        }
+
+        // WaitForWaiter observes current_waiter, which is published before
+        // wait_for_butex() links the waiter into the butex list.  Wake with a
+        // deadline loop instead of a fixed sleep so late registration is
+        // retried.  A non-worker caller can select waiters from several
+        // TaskGroups that share a tag.
+        int nwoken = 0;
+        int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+        while (nwoken < kWaiterCount) {
+            const int rc = bthread::butex_wake_all(butex, false);
+            ASSERT_GE(rc, 0);
+            nwoken += rc;
+            EXPECT_EQ(0, pending_nosignal_on_tag(control));
+            if (nwoken < kWaiterCount) {
+                ASSERT_LT(butil::cpuwide_time_us(), deadline)
+                    << "Timed out waiting for all waiters to register";
+                bthread_usleep(1000);
+            }
+        }
+        ASSERT_EQ(kWaiterCount, nwoken);
+
+        for (bthread_t tid : tids) {
+            ASSERT_EQ(0, bthread_join(tid, nullptr));
+        }
+        bthread::butex_destroy(butex);
+    }
+}
+
+TEST(BthreadButexMultiTest, butex_wake_except_flushes_each_task_group) {
     int* butex = bthread::butex_create_checked<int>();
     ASSERT_NE(nullptr, butex);
     *butex = 0;
@@ -154,23 +220,32 @@ TEST(BthreadButexMultiTest, butex_wake_all_flushes_each_task_group) {
     for (bthread_t tid : tids) {
         ASSERT_NO_FATAL_FAILURE(WaitForWaiter(tid));
     }
-    // WaitForWaiter only observes current_waiter. Give every waiter time to
-    // link itself into the butex waiter list as well.
-    bthread_usleep(50000);
-
-    // A non-worker caller can select waiters from several TaskGroups that
-    // share a tag. Every group that received deferred wakeups must flush them.
-    ASSERT_EQ(kWaiterCount, bthread::butex_wake_all(butex, false));
-
     bthread::TaskControl* control = bthread::g_task_control;
     ASSERT_NE(nullptr, control);
-    const size_t ngroup = control->tag_ngroup(2).load(butil::memory_order_acquire);
-    ASSERT_GT(ngroup, 1u) << "need multiple task groups on tag 2";
-    int pending = 0;
-    for (size_t i = 0; i < ngroup; ++i) {
-        pending += control->tag_group(2)[i]->_remote_num_nosignal;
+    ASSERT_GT(control->tag_ngroup(2).load(butil::memory_order_acquire), 1u)
+        << "need multiple task groups on tag 2";
+
+    // Leave one waiter in the queue and wake the others through a separately
+    // modified batched path.
+    const bthread_t excluded = tids[0];
+    int nwoken = 0;
+    int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+    while (nwoken < kWaiterCount - 1) {
+        const int rc = bthread::butex_wake_except(butex, excluded);
+        ASSERT_GE(rc, 0);
+        nwoken += rc;
+        EXPECT_EQ(0, pending_nosignal_on_tag(control));
+        if (nwoken < kWaiterCount - 1) {
+            ASSERT_LT(butil::cpuwide_time_us(), deadline)
+                << "Timed out waiting for all waiters to register";
+            bthread_usleep(1000);
+        }
     }
-    EXPECT_EQ(0, pending);
+    ASSERT_EQ(kWaiterCount - 1, nwoken);
+    ASSERT_NE(nullptr,
+              bthread::TaskGroup::address_meta(excluded)
+                  ->current_waiter.load(butil::memory_order_acquire));
+    ASSERT_EQ(1, bthread::butex_wake(butex));
 
     for (bthread_t tid : tids) {
         ASSERT_EQ(0, bthread_join(tid, nullptr));
