@@ -197,7 +197,9 @@ public:
 
     static inline void UpdateDataQTail(UbrTrx *trx)
     {
-        ((UbrDataStatusQMsg *)trx->ubr_rx.remote_data_status_q.addr)->tail = trx->ubr_rx.read_pos;
+        __atomic_store_n(
+            &((UbrDataStatusQMsg *)trx->ubr_rx.remote_data_status_q.addr)->tail,
+            trx->ubr_rx.read_pos, __ATOMIC_RELEASE);
     }
 
     static RETURN_CODE UbrTrxCallbackCheck(UbrTrx *trx)
