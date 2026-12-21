@@ -51,6 +51,7 @@ namespace internal {
 size_t trim_idle_stacks_for_test(int64_t idle_us);
 size_t reclaim_idle_stacks_for_test(int64_t idle_us);
 size_t enforce_cache_max_for_test();
+size_t evict_cache_max_batch_for_test(int cache_max);
 }
 }
 #endif
@@ -815,6 +816,440 @@ TEST_F(StackTrimTest, reject_nonpositive_batch_size) {
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "bthread_stack_trim_batch_size", "-1").empty());
     EXPECT_EQ(before, FLAGS_bthread_stack_trim_batch_size);
+}
+
+size_t mapping_count() {
+    FILE* file = fopen("/proc/self/maps", "r");
+    if (file == nullptr) {
+        ADD_FAILURE() << "Cannot read /proc/self/maps: " << strerror(errno);
+        return 0;
+    }
+    size_t lines = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        ++lines;
+    }
+    fclose(file);
+    return lines;
+}
+
+TEST_F(StackTrimDeathTest, reclaim_reduces_vma_count) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        size_t baseline = mapping_count();
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        // Each guarded stack owns a writable VMA and a guard VMA.
+        size_t mapped = mapping_count();
+        CHECK_GE(mapped, baseline + 80);
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        size_t reclaimed = mapping_count();
+        CHECK_LE(reclaimed + 2, mapped);
+        CHECK_LE(reclaimed, baseline + 2);
+        // Remapping brings the VMAs back.
+        auto* s = bthread::get_stack(bthread::STACK_TYPE_NORMAL,
+                                     bthread::TaskGroup::task_runner);
+        CHECK(s != nullptr && s->storage.bottom != nullptr);
+        CHECK_GE(mapping_count(), baseline + 1);
+        bthread::return_stack(s);
+        flush_stacks();
+        trim_all();
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, reclaim_respects_idle_timeout) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        int64_t before = counter("bthread_stack_count");
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
+        // Freshly cached stacks are not older than a large timeout.
+        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(
+                         int64_t(3600) * 1000000));
+        CHECK_EQ(before, counter("bthread_stack_count"));
+        CHECK_EQ(evicted_before, counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) { CHECK(s->storage.bottom != nullptr); }
+        sleep_ms(300);
+        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(1000000));
+        size_t n = 0;
+        while (size_t batch =
+                   bthread::internal::reclaim_idle_stacks_for_test(200000)) {
+            n += batch;
+        }
+        CHECK_EQ(80u, n);
+        CHECK_EQ(before - 80, counter("bthread_stack_count"));
+        CHECK_EQ(evicted_before + 80, counter("bthread_stack_evicted_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, reclaim_batch_size_updates_on_next_batch) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        // LARGE stacks have one object per chunk, so the budget is exact.
+        CHECK_EQ(256u, cache_stacks(256, bthread::STACK_TYPE_LARGE).size());
+        int64_t before = counter("bthread_stack_evicted_count");
+        CHECK(!GFLAGS_NAMESPACE::SetCommandLineOption(
+            "bthread_stack_trim_batch_size", "1").empty());
+        CHECK_EQ(1u, bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(before + 1, counter("bthread_stack_evicted_count"));
+        CHECK(!GFLAGS_NAMESPACE::SetCommandLineOption(
+            "bthread_stack_trim_batch_size", "128").empty());
+        CHECK_EQ(128u, bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(before + 129, counter("bthread_stack_evicted_count"));
+        CHECK(!GFLAGS_NAMESPACE::SetCommandLineOption(
+            "bthread_stack_trim_batch_size", "256").empty());
+        CHECK_EQ(127u, bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(before + 256, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(0));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, trimmer_does_not_reclaim_malloc_stacks) {
+    ASSERT_EXIT({
+        FLAGS_guard_page_size = 0;
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        for (auto* s : stacks) {
+            CHECK_EQ(0u, s->storage.guardsize);
+        }
+        int64_t before = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        // Background trimming must leave malloc-backed stacks untouched.
+        FLAGS_bthread_stack_trim_idle_s = 1;
+        CHECK_EQ(0, bthread_setconcurrency(8));
+        bthread_t tid;
+        CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
+            [](void*) -> void* { return nullptr; }, nullptr));
+        CHECK_EQ(0, bthread_join(tid, nullptr));
+        sleep_ms(1500);
+        CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
+        CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(before, counter("bthread_stack_count"));
+        for (auto* s : stacks) {
+            CHECK(s->storage.bottom != nullptr);
+            CHECK(s->context != nullptr);
+            CHECK_EQ(0x5a, *(static_cast<unsigned char*>(
+                s->storage.bottom) - 16384));
+        }
+        // Explicit reclamation still frees malloc storage and keeps the
+        // wrapper reusable: the stack is reallocated on next use.
+        FLAGS_bthread_stack_trim_idle_s = 0;
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        CHECK_EQ(before - 80, counter("bthread_stack_count"));
+        CHECK_EQ(evicted + 80, counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) {
+            CHECK(s->storage.bottom == nullptr);
+        }
+        auto* reused = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(reused != nullptr && reused->storage.bottom != nullptr);
+        CHECK(reused->context != nullptr);
+        CHECK_EQ(before - 79, counter("bthread_stack_count"));
+        memset(static_cast<char*>(reused->storage.bottom) - 16384, 0x3c, 8192);
+        NormalFactory::return_stack(reused);
+        flush_stacks();
+        trim_all();
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, cache_max_skips_tls_and_active_stacks) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        // Keep the warm stack in this thread's TLS cache for the whole test.
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        // A bthread that is blocked on a butex owns a mapped stack.
+        Burst burst(1);
+        bthread_t active;
+        CHECK_EQ(0, bthread_start_background(&active, &BTHREAD_ATTR_NORMAL,
+            [](void* p) -> void* {
+                auto* burst = static_cast<Burst*>(p);
+                touch_stack(burst, burst->depth);
+                return nullptr;
+            }, &burst));
+        int64_t deadline = butil::monotonic_time_us() + 5000000;
+        while (burst.ready.load() != 1 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(1);
+        }
+        CHECK_EQ(1, burst.ready.load());
+        int64_t mapped = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        // The limit is below active + TLS stacks, so only the global pool is
+        // reclaimed and the limit may be overshot by whole chunks.
+        FLAGS_bthread_stack_cache_max = 1;
+        bthread::internal::enforce_cache_max_for_test();
+        CHECK_EQ(0u, untrimmed_global_stacks<bthread::NormalStackClass>());
+        // Only warm and active are still mapped here; the worker running the
+        // active bthread may hold one chunk in its own TLS cache.
+        CHECK_GE(counter("bthread_stack_count"), 2);
+        CHECK_LE(counter("bthread_stack_count"), 2 + FLAGS_tc_stack_normal);
+        CHECK_EQ(mapped - counter("bthread_stack_count"),
+                 counter("bthread_stack_evicted_count") - evicted);
+        CHECK(warm->storage.bottom != nullptr);
+        // cache_stacks() leaves the newest chunk (up to one chunk) in the
+        // producer thread's TLS cache; everything else was in the global pool.
+        for (size_t i = 0; i + FLAGS_tc_stack_normal < stacks.size(); ++i) {
+            CHECK(stacks[i]->storage.bottom == nullptr) << "i=" << i;
+        }
+        burst.gate->store(1);
+        bthread::butex_wake_all(burst.gate);
+        CHECK_EQ(0, bthread_join(active, nullptr));
+        CHECK_EQ(0, burst.errors.load());
+        FLAGS_bthread_stack_cache_max = 0;
+        flush_stacks();
+        trim_all();
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
+    clean_cached_stacks();
+    ASSERT_EQ(0, bthread_setconcurrency(8));
+    const int64_t base = counter("bthread_stack_count");
+    int64_t evicted_before = counter("bthread_stack_evicted_count");
+    // Below active + TLS stacks: every stack reaching the global pool is in
+    // excess, so eviction runs during the bursts and drains the pool after.
+    FLAGS_bthread_stack_cache_max = 1;
+    std::atomic<bool> stop(false);
+    std::thread evictor([&] {
+        while (!stop.load()) {
+            bthread::internal::enforce_cache_max_for_test();
+            std::this_thread::yield();
+        }
+    });
+    // Worker threads keep up to one chunk each in TLS, which cache_max never
+    // evicts.
+    const int64_t tls_allowance = 9 * FLAGS_tc_stack_normal;
+    for (int round = 0; round < 4; ++round) {
+        ASSERT_TRUE(run_burst(512));
+        int64_t deadline = butil::monotonic_time_us() + 3000000;
+        while (untrimmed_global_stacks<bthread::NormalStackClass>() != 0 &&
+               butil::monotonic_time_us() < deadline) {
+            bthread::internal::enforce_cache_max_for_test();
+            sleep_ms(1);
+        }
+        EXPECT_EQ(0u, untrimmed_global_stacks<bthread::NormalStackClass>())
+            << "round=" << round;
+        EXPECT_LE(counter("bthread_stack_count"), base + tls_allowance)
+            << "round=" << round;
+    }
+    stop = true;
+    evictor.join();
+    EXPECT_GT(counter("bthread_stack_evicted_count"), evicted_before);
+    FLAGS_bthread_stack_cache_max = 0;
+    flush_stacks();
+    trim_all();
+}
+
+TEST_F(StackTrimDeathTest, concurrent_reclaimers_release_each_stack_once) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        int64_t base = counter("bthread_stack_count");
+        auto stacks = cache_stacks(256);
+        CHECK_EQ(256u, stacks.size());
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
+        std::atomic<size_t> total(0);
+        std::vector<std::thread> reclaimers;
+        for (int i = 0; i < 4; ++i) {
+            reclaimers.emplace_back([&total] {
+                for (;;) {
+                    size_t n =
+                        bthread::internal::reclaim_idle_stacks_for_test(0);
+                    if (n == 0) {
+                        break;
+                    }
+                    total += n;
+                }
+            });
+        }
+        for (std::thread& t : reclaimers) { t.join(); }
+        CHECK_EQ(256u, total.load());
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        CHECK_EQ(evicted_before + 256,
+                 counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) {
+            CHECK(s->storage.bottom == nullptr);
+        }
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, cache_max_eviction_batch_size_is_bounded) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        // LARGE stacks have one object per chunk, so the budget is exact.
+        CHECK_EQ(256u, cache_stacks(256, bthread::STACK_TYPE_LARGE).size());
+        int64_t base = counter("bthread_stack_count") - 256;
+        CHECK(!GFLAGS_NAMESPACE::SetCommandLineOption(
+            "bthread_stack_trim_batch_size", "8").empty());
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
+        // Each batch evicts at most the batch size, even far above the limit.
+        CHECK_EQ(8u, bthread::internal::evict_cache_max_batch_for_test(
+                         static_cast<int>(base + 248)));
+        CHECK_EQ(base + 248, counter("bthread_stack_count"));
+        CHECK_EQ(evicted_before + 8, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(8u, bthread::internal::evict_cache_max_batch_for_test(
+                         static_cast<int>(base + 240)));
+        CHECK_EQ(base + 240, counter("bthread_stack_count"));
+        // Budget is min(excess, batch size).
+        CHECK_EQ(4u, bthread::internal::evict_cache_max_batch_for_test(
+                         static_cast<int>(base + 236)));
+        CHECK_EQ(base + 236, counter("bthread_stack_count"));
+        CHECK_EQ(0u, bthread::internal::evict_cache_max_batch_for_test(
+                         static_cast<int>(base + 236)));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, background_trimmer_handles_cache_max_and_unmap) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        CHECK_EQ(0, bthread_setconcurrency(8));
+        bthread_t tid;
+        CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
+            [](void*) -> void* { return nullptr; }, nullptr));
+        CHECK_EQ(0, bthread_join(tid, nullptr));
+        // Warm TLS stack is never reclaimed.
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);
+        NormalFactory::return_stack(warm);
+        int64_t base = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        int64_t trimmed = counter("bthread_stack_trimmed_count");
+        {
+            std::thread producer([] {
+                CHECK_EQ(256u, cache_stacks(256).size());
+            });
+            producer.join();
+        }
+        CHECK_EQ(base + 256, counter("bthread_stack_count"));
+        // cache_max leaves 16 mapped stacks that unmap_idle_s then releases.
+        FLAGS_bthread_stack_cache_max = base + 16;
+        FLAGS_bthread_stack_unmap_idle_s = 1;
+        int64_t deadline = butil::monotonic_time_us() + 15000000;
+        while (counter("bthread_stack_evicted_count") < evicted + 256 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(20);
+        }
+        CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        // Trim and unmap never count the same stack twice.
+        CHECK_EQ(trimmed, counter("bthread_stack_trimmed_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        CHECK(warm->storage.bottom != nullptr);
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, background_trimmer_unmap_only) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        CHECK_EQ(0, bthread_setconcurrency(8));
+        bthread_t tid;
+        CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
+            [](void*) -> void* { return nullptr; }, nullptr));
+        CHECK_EQ(0, bthread_join(tid, nullptr));
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);
+        NormalFactory::return_stack(warm);
+        int64_t base = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        {
+            std::thread producer([] {
+                CHECK_EQ(256u, cache_stacks(256).size());
+            });
+            producer.join();
+        }
+        CHECK_EQ(base + 256, counter("bthread_stack_count"));
+        FLAGS_bthread_stack_unmap_idle_s = 1;
+        int64_t deadline = butil::monotonic_time_us() + 15000000;
+        while (counter("bthread_stack_evicted_count") < evicted + 256 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(20);
+        }
+        CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
+        // Reclaimed stacks are remapped on demand by a real burst.
+        CHECK(warm->storage.bottom != nullptr);
+        CHECK(run_burst(256));
+        CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, runtime_cache_max_evicts_existing_stacks) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        CHECK_EQ(0, bthread_setconcurrency(8));
+        bthread_t tid;
+        CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
+            [](void*) -> void* { return nullptr; }, nullptr));
+        CHECK_EQ(0, bthread_join(tid, nullptr));
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);
+        NormalFactory::return_stack(warm);
+        int64_t base = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        {
+            std::thread producer([] {
+                CHECK_EQ(256u, cache_stacks(256).size());
+            });
+            producer.join();
+        }
+        // Trimmer already runs but the limit is disabled.
+        sleep_ms(1200);
+        CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base + 256, counter("bthread_stack_count"));
+        FLAGS_bthread_stack_cache_max = base;
+        int64_t deadline = butil::monotonic_time_us() + 10000000;
+        while (counter("bthread_stack_evicted_count") < evicted + 256 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(20);
+        }
+        CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        // Disabling again stops further eviction.
+        FLAGS_bthread_stack_cache_max = 0;
+        {
+            std::thread producer([] {
+                CHECK_EQ(64u, cache_stacks(64).size());
+            });
+            producer.join();
+        }
+        int64_t cached = counter("bthread_stack_count");
+        CHECK_EQ(base + 64, cached);
+        sleep_ms(1500);
+        CHECK_EQ(cached, counter("bthread_stack_count"));
+        CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimTest, reclaim_races_with_bursts) {
+    cache_stacks(2048);
+    ASSERT_EQ(0, bthread_setconcurrency(8));
+    std::atomic<bool> stop(false);
+    std::thread reclaimer([&] {
+        while (!stop.load()) {
+            bthread::internal::reclaim_idle_stacks_for_test(0);
+            std::this_thread::yield();
+        }
+    });
+    bool ok = true;
+    for (int round = 0; round < 4 && ok; ++round) {
+        ok = run_burst(1024);
+    }
+    stop = true;
+    reclaimer.join();
+    ASSERT_TRUE(ok);
 }
 
 #endif // BTHREAD_STACK_TRIM_SUPPORTED

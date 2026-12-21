@@ -391,6 +391,13 @@ size_t enforce_cache_max_for_test() {
     }
     return total;
 }
+
+size_t evict_cache_max_batch_for_test(int cache_max) {
+    size_t n = evict_cache_max_batch<SmallStackClass>(cache_max);
+    n += evict_cache_max_batch<NormalStackClass>(cache_max);
+    n += evict_cache_max_batch<LargeStackClass>(cache_max);
+    return n;
+}
 #endif
 
 }  // namespace internal
