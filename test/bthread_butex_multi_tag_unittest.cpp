@@ -151,11 +151,6 @@ int64_t pending_nosignal_on_tag(bthread::TaskControl* control) {
 }
 
 TEST(BthreadButexMultiTest, butex_wake_all_flushes_each_task_group) {
-    bthread::TaskControl* control = bthread::g_task_control;
-    ASSERT_NE(nullptr, control);
-    ASSERT_GT(control->tag_ngroup(2).load(butil::memory_order_acquire), 1u)
-        << "need multiple task groups on tag 2";
-
     const int kWaiterCount = 32;
     // The head waiter of butex_wake_n() is woken with a signal, which also
     // resets the pending counter of the TaskGroup it landed in.  That can hide
@@ -177,6 +172,10 @@ TEST(BthreadButexMultiTest, butex_wake_all_flushes_each_task_group) {
         for (bthread_t tid : tids) {
             ASSERT_NO_FATAL_FAILURE(WaitForWaiter(tid));
         }
+        bthread::TaskControl* control = bthread::g_task_control;
+        ASSERT_NE(nullptr, control);
+        ASSERT_GT(control->tag_ngroup(2).load(butil::memory_order_acquire), 1u)
+            << "need multiple task groups on tag 2";
 
         // WaitForWaiter observes current_waiter, which is published before
         // wait_for_butex() links the waiter into the butex list.  Wake with a
