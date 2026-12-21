@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <memory>
 #include <atomic>
 #include <thread>
@@ -766,6 +767,101 @@ TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
     EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
                       idle_us, 64, reclaim));
     EXPECT_EQ(4u, calls);
+    check_count();
+}
+
+TEST_F(ObjectPoolIdleTest, retire_moves_matching_local_objects_to_dormant) {
+    fill(9);  // Two global chunks and one TLS object.
+    IdlePool* pool = IdlePool::singleton();
+    // Take everything so the TLS cache can be filled in a known order.
+    std::vector<IdleObject*> held;
+    for (int i = 0; i < 9; ++i) {
+        held.push_back(butil::get_object<IdleObject>());
+    }
+    ASSERT_TRUE(butil::local_pool_free_empty<IdleObject>());
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        ASSERT_EQ(0u, pool->_free_chunks.size());
+    }
+    // TLS holds [0..3]; 1 and 3 are "unusable", like unmapped stacks.
+    held[1]->processed = true;
+    held[3]->processed = true;
+    held[4]->processed = true;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(0, butil::return_object(held[i]));
+    }
+    size_t calls = 0;
+    auto unusable = [&calls](IdleObject* obj) noexcept {
+        ++calls;
+        return obj->processed;
+    };
+    ASSERT_EQ(0, butil::retire_local_objects(held[4], unusable));
+    EXPECT_EQ(4u, calls);
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        EXPECT_EQ(0u, pool->_free_chunks.size());
+        EXPECT_EQ(0u, pool->_cold_chunks.size());
+        ASSERT_EQ(1u, pool->_dormant_chunks.size());
+        ASSERT_EQ(3u, pool->_dormant_chunks[0]->nfree);
+    }
+    check_count();
+    // A usable object returned to the global pool by another thread is
+    // preferred over retired ones once the usable TLS objects are gone.
+    std::thread other([&] {
+        ASSERT_EQ(0, butil::return_object(held[5]));
+        butil::clear_objects<IdleObject>();  // Flush TLS to the global pool.
+    });
+    other.join();
+    EXPECT_EQ(held[2], butil::get_object<IdleObject>());
+    EXPECT_EQ(held[0], butil::get_object<IdleObject>());
+    EXPECT_EQ(held[5], butil::get_object<IdleObject>());
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(butil::get_object<IdleObject>()->processed);
+    }
+    for (IdleObject* obj : held) { obj->processed = false; }
+    for (IdleObject* obj : held) { butil::return_object(obj); }
+    check_count();
+}
+
+TEST_F(ObjectPoolIdleTest, retire_full_local_cache_splits_chunks) {
+    // FREE_CHUNK_NITEM objects in TLS plus one more must not form a global
+    // chunk larger than a FreeChunk.
+    ASSERT_EQ(4u, IdlePool::FREE_CHUNK_NITEM);
+    std::vector<IdleObject*> held;
+    for (int i = 0; i < 5; ++i) {
+        held.push_back(butil::get_object<IdleObject>());
+        held.back()->processed = true;
+    }
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(0, butil::return_object(held[i]));
+    }
+    auto all = [](IdleObject*) noexcept { return true; };
+    ASSERT_EQ(0, butil::retire_local_objects(held[4], all));
+    EXPECT_TRUE(butil::local_pool_free_empty<IdleObject>());
+    IdlePool* pool = IdlePool::singleton();
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        ASSERT_EQ(2u, pool->_dormant_chunks.size());
+        size_t total = 0;
+        for (auto* chunk : pool->_dormant_chunks) {
+            EXPECT_LE(chunk->nfree, IdlePool::FREE_CHUNK_NITEM);
+            total += chunk->nfree;
+        }
+        EXPECT_EQ(5u, total);
+    }
+    check_count();
+    std::vector<IdleObject*> again;
+    for (int i = 0; i < 5; ++i) {
+        again.push_back(butil::get_object<IdleObject>());
+        EXPECT_TRUE(again.back()->processed);
+    }
+    std::sort(held.begin(), held.end());
+    std::sort(again.begin(), again.end());
+    EXPECT_EQ(held, again);
+    for (IdleObject* obj : again) {
+        obj->processed = false;
+        butil::return_object(obj);
+    }
     check_count();
 }
 

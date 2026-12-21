@@ -48,9 +48,10 @@ DEFINE_int32(bthread_stack_trim_batch_size, 64,
 BUTIL_VALIDATE_GFLAG(bthread_stack_trim_batch_size, butil::PositiveInteger);
 DEFINE_int32(bthread_stack_cache_max, 0,
              "Maximum number of mapped bthread stacks including active, "
-             "thread-cached and pooled ones; excess idle stacks in the global "
-             "pool are unmapped by the background trimmer, 0 disables "
-             "(Linux only, unsupported under ASan)");
+             "thread-cached and pooled ones; the background trimmer unmaps "
+             "idle stacks in the global pool to get back under the limit, "
+             "possibly overshooting by less than one thread-cache chunk, "
+             "0 disables (Linux only, unsupported under ASan)");
 BUTIL_VALIDATE_GFLAG(bthread_stack_cache_max, butil::NonNegativeInteger);
 DEFINE_int32(bthread_stack_unmap_idle_s, 0,
              "Release virtual mapping of stacks idle in the global pool for "
@@ -149,20 +150,35 @@ int allocate_stack_storage(StackStorage* s, int stacksize_in, int guardsize_in) 
     }
 }
 
-void deallocate_stack_storage(StackStorage* s) {
-    if (RunningOnValgrind()) {
-        VALGRIND_STACK_DEREGISTER(s->valgrind_stack_id);
-    }
+#if defined(UNIT_TEST)
+// Replace only when no other thread is releasing stacks.
+int (*g_stack_munmap)(void*, size_t) = ::munmap;
+#endif
+
+int deallocate_stack_storage(StackStorage* s) {
     const int memsize = s->stacksize + s->guardsize;
     if ((uintptr_t)s->bottom <= (uintptr_t)memsize) {
-        return;
+        return 0;
     }
-    s_stack_count.fetch_sub(1, butil::memory_order_relaxed);
     if (s->guardsize == 0) {
         free((char*)s->bottom - memsize);
     } else {
-        munmap((char*)s->bottom - memsize, memsize);
+#if defined(UNIT_TEST)
+        int rc = g_stack_munmap((char*)s->bottom - memsize, memsize);
+#else
+        int rc = munmap((char*)s->bottom - memsize, memsize);
+#endif
+        if (rc != 0) {
+            PLOG_EVERY_SECOND(ERROR) << "Fail to munmap stack size=" << memsize;
+            // The mapping is still alive; keep it owned and counted.
+            return -1;
+        }
     }
+    if (RunningOnValgrind()) {
+        VALGRIND_STACK_DEREGISTER(s->valgrind_stack_id);
+    }
+    s_stack_count.fetch_sub(1, butil::memory_order_relaxed);
+    return 0;
 }
 
 int* SmallStackClass::stack_size_flag = &FLAGS_stack_size_small;
@@ -232,7 +248,7 @@ static size_t trim_idle_stacks(int64_t idle_us) {
 }
 
 template <typename StackClass>
-static size_t reclaim_idle_stacks(int64_t idle_us) {
+static size_t reclaim_idle_stacks(int64_t idle_us, size_t max_items) {
     typedef typename StackFactory<StackClass>::Wrapper Wrapper;
     size_t released = 0;
     auto fn = [&released](Wrapper* w) noexcept {
@@ -240,8 +256,7 @@ static size_t reclaim_idle_stacks(int64_t idle_us) {
             ++released;
         }
     };
-    size_t n = butil::reclaim_idle_objects<Wrapper>(
-        idle_us, FLAGS_bthread_stack_trim_batch_size, fn);
+    size_t n = butil::reclaim_idle_objects<Wrapper>(idle_us, max_items, fn);
     if (released != 0) {
         s_evicted_count.fetch_add(released, butil::memory_order_relaxed);
     }
@@ -271,7 +286,8 @@ static size_t unmap_one_batch() {
         return 0;
     }
     size_t n = reclaim_idle_stacks<StackClass>(
-        static_cast<int64_t>(idle_s) * 1000000);
+        static_cast<int64_t>(idle_s) * 1000000,
+        FLAGS_bthread_stack_trim_batch_size);
     if (n != 0) {
         // Spread munmap work across batches when the idle backlog is large.
         butil::PlatformThread::Sleep(butil::TimeDelta::FromMilliseconds(10));
@@ -281,11 +297,20 @@ static size_t unmap_one_batch() {
 
 template <typename StackClass>
 static size_t evict_cache_max_batch(int cache_max) {
-    if (cache_max <= 0 ||
-        s_stack_count.load(butil::memory_order_relaxed) <= cache_max) {
+    if (cache_max <= 0) {
         return 0;
     }
-    return reclaim_idle_stacks<StackClass>(0);
+    // Shared by all stack types, so re-read before each type.
+    const int64_t excess =
+        s_stack_count.load(butil::memory_order_relaxed) - cache_max;
+    if (excess <= 0) {
+        return 0;
+    }
+    // Only evict the excess. Whole chunks are reclaimed, so this may still
+    // overshoot by less than one thread-cache chunk of this stack type.
+    const size_t budget = std::min<int64_t>(
+        excess, FLAGS_bthread_stack_trim_batch_size);
+    return reclaim_idle_stacks<StackClass>(0, budget);
 }
 
 static void* stack_trim_thread(void*) {
@@ -341,9 +366,10 @@ size_t trim_idle_stacks_for_test(int64_t idle_us) {
 }
 
 size_t reclaim_idle_stacks_for_test(int64_t idle_us) {
-    size_t n = reclaim_idle_stacks<SmallStackClass>(idle_us);
-    n += reclaim_idle_stacks<NormalStackClass>(idle_us);
-    n += reclaim_idle_stacks<LargeStackClass>(idle_us);
+    const size_t batch = FLAGS_bthread_stack_trim_batch_size;
+    size_t n = reclaim_idle_stacks<SmallStackClass>(idle_us, batch);
+    n += reclaim_idle_stacks<NormalStackClass>(idle_us, batch);
+    n += reclaim_idle_stacks<LargeStackClass>(idle_us, batch);
     return n;
 }
 

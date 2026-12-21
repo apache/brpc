@@ -273,6 +273,37 @@ public:
             return -1;
         }
 
+        // Move ptr and locally cached free objects matching pred to the
+        // dormant list; the others stay cached in their original order.
+        template <typename Pred>
+        inline int retire_object(T* ptr, Pred& pred) {
+            OBJECT_POOL_ASAN_POISON_MEMORY_REGION(ptr);
+            FreeChunk kept;
+            T* retired[FREE_CHUNK_NITEM + 1];
+            size_t nretired = 0;
+            kept.nfree = 0;
+            for (size_t i = 0; i < _cur_free.nfree; ++i) {
+                T* obj = _cur_free.ptrs[i];
+                OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
+                const bool retire = pred(obj);
+                OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+                if (retire) {
+                    retired[nretired++] = obj;
+                } else {
+                    kept.ptrs[kept.nfree++] = obj;
+                }
+            }
+            retired[nretired++] = ptr;
+            if (!_pool->push_dormant_objects(retired, nretired)) {
+                // Leave the local cache unchanged; fall back to a plain return.
+                return return_object(ptr);
+            }
+            _cur_free.nfree = kept.nfree;
+            memcpy(_cur_free.ptrs, kept.ptrs, sizeof(*kept.ptrs) * kept.nfree);
+            BAIDU_OBJECT_POOL_FREE_ITEM_NUM_ADD1;
+            return 0;
+        }
+
         inline bool free_empty() const {
             return 0 == _cur_free.nfree;
         }
@@ -307,6 +338,15 @@ public:
         LocalPool* lp = get_or_new_local_pool();
         if (BAIDU_LIKELY(lp != nullptr)) {
             return lp->return_object(ptr);
+        }
+        return -1;
+    }
+
+    template <typename Pred>
+    inline int retire_local_objects(T* ptr, Pred& pred) {
+        LocalPool* lp = get_or_new_local_pool();
+        if (BAIDU_LIKELY(lp != nullptr)) {
+            return lp->retire_object(ptr, pred);
         }
         return -1;
     }
@@ -716,6 +756,40 @@ private:
         // Timestamp under the lock so the list is ordered by idle age.
         p->push_us = monotonic_time_us();
         _free_chunks.push_back(p);
+        publish_nchunks_locked();
+        pthread_mutex_unlock(&_free_chunks_mutex);
+        return true;
+    }
+
+    // Global chunks are copied into a FreeChunk by pop_free_chunk(), so each
+    // must hold at most FREE_CHUNK_NITEM objects. Accepts up to one local
+    // cache plus one object. Pushes all or nothing.
+    bool push_dormant_objects(T* const* ptrs, size_t n) {
+        const size_t nchunk = (n + FREE_CHUNK_NITEM - 1) / FREE_CHUNK_NITEM;
+        GlobalFreeChunk* chunks[2];
+        if (n == 0 || nchunk > 2) {
+            return false;
+        }
+        for (size_t i = 0; i < nchunk; ++i) {
+            const size_t m = std::min(n - i * FREE_CHUNK_NITEM, FREE_CHUNK_NITEM);
+            chunks[i] = (GlobalFreeChunk*)malloc(
+                offsetof(GlobalFreeChunk, ptrs) + sizeof(*ptrs) * m);
+            if (!chunks[i]) {
+                for (size_t j = 0; j < i; ++j) {
+                    free(chunks[j]);
+                }
+                return false;
+            }
+            chunks[i]->nfree = m;
+            memcpy(chunks[i]->ptrs, ptrs + i * FREE_CHUNK_NITEM,
+                   sizeof(*ptrs) * m);
+        }
+        pthread_mutex_lock(&_free_chunks_mutex);
+        const int64_t now = monotonic_time_us();
+        for (size_t i = 0; i < nchunk; ++i) {
+            chunks[i]->push_us = now;
+            _dormant_chunks.push_back(chunks[i]);
+        }
         publish_nchunks_locked();
         pthread_mutex_unlock(&_free_chunks_mutex);
         return true;

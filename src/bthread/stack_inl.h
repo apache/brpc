@@ -141,22 +141,30 @@ template <typename StackClass> struct StackFactory {
                 context = nullptr;
                 // Unpoison to avoid affecting other allocator.
                 BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
-                deallocate_stack_storage(&storage);
+                // Failure is logged; nothing else can own the mapping now.
+                (void)deallocate_stack_storage(&storage);
                 storage.zeroize();
             }
         }
         // Release the backing mapping (munmap/free) while keeping this Wrapper
-        // reusable in ObjectPool. get_stack() remaps it on next use.
+        // reusable in ObjectPool. get_stack() remaps it on next use. Returns
+        // false if nothing was released; the Wrapper stays valid either way.
         bool unmap_storage() noexcept {
+            // Never resume the old continuation, even if release fails.
+            context = nullptr;
             if (storage.bottom == nullptr) {
-                context = nullptr;
                 return false;
             }
             BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
-            context = nullptr;
-            deallocate_stack_storage(&storage);
+            if (deallocate_stack_storage(&storage) != 0) {
+                BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
+                return false;
+            }
             storage.zeroize();
             return true;
+        }
+        static bool is_unmapped(Wrapper* w) noexcept {
+            return w->storage.bottom == nullptr;
         }
     };
     
@@ -172,7 +180,12 @@ template <typename StackClass> struct StackFactory {
                                        FLAGS_guard_page_size) != 0) {
                 cs->storage.zeroize();
                 cs->context = nullptr;
-                butil::return_object(cs);
+                // Returning it to the thread cache would hand it out again on
+                // the next request and hide mapped stacks returned to the
+                // global pool by other threads. Retire it and other unmapped
+                // stacks cached by this thread instead.
+                auto unmapped = &Wrapper::is_unmapped;
+                butil::retire_local_objects(cs, unmapped);
                 return nullptr;
             }
             cs->stacktype = (StackType)StackClass::stacktype;

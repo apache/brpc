@@ -96,6 +96,19 @@ template <typename T> inline int return_object(T* ptr) {
     return ObjectPool<T>::singleton()->return_object(ptr);
 }
 
+// Return |ptr| like return_object(), but put it, together with the objects
+// cached by the calling thread for which |pred| returns true, into the dormant
+// list, which is reused only after the regular and cold global free lists are
+// empty. Other cached objects stay in the thread cache. Use this when |ptr|
+// could not restore resources released by reclaim_idle_objects(), so that it
+// and similar cached objects do not shadow usable objects in the global pool.
+// The objects are NOT destructed. pred must not modify the objects.
+// Returns 0 when successful, -1 otherwise.
+template <typename T, typename Pred>
+inline int retire_local_objects(T* ptr, Pred& pred) {
+    return ObjectPool<T>::singleton()->retire_local_objects(ptr, pred);
+}
+
 // Reclaim all allocated objects typed T if caller is the last thread called
 // this function, otherwise do nothing. You rarely need to call this function
 // manually because it's called automatically when each thread quits.

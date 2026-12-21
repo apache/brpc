@@ -17,11 +17,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
@@ -44,6 +46,7 @@ DECLARE_int32(stack_size_large);
 #if defined(BTHREAD_STACK_TRIM_SUPPORTED)
 namespace bthread {
 extern int (*g_stack_madvise)(void*, size_t, int);
+extern int (*g_stack_munmap)(void*, size_t);
 namespace internal {
 size_t trim_idle_stacks_for_test(int64_t idle_us);
 size_t reclaim_idle_stacks_for_test(int64_t idle_us);
@@ -448,46 +451,49 @@ TEST_F(StackTrimTest, burst_reclaim_and_second_burst) {
     EXPECT_GE(counter("bthread_stack_count"), static_cast<int64_t>(n));
 }
 
-TEST_F(StackTrimTest, reclaim_releases_mapping_and_rebuilds) {
-    clean_cached_stacks();
-    for (auto type : {bthread::STACK_TYPE_SMALL, bthread::STACK_TYPE_NORMAL,
-                      bthread::STACK_TYPE_LARGE}) {
-        clean_cached_stacks();
-        int64_t before_cache = counter("bthread_stack_count");
-        auto stacks = cache_stacks(80, type);
-        ASSERT_EQ(80u, stacks.size());
-        int64_t after_cache = counter("bthread_stack_count");
-        EXPECT_EQ(before_cache + 80, after_cache);
-        int64_t evicted_before = counter("bthread_stack_evicted_count");
+// Exact counts need a subprocess: in this process, workers of earlier bursts
+// may return their stacks after bthread_join() returns.
+TEST_F(StackTrimDeathTest, reclaim_releases_mapping_and_rebuilds) {
+    ASSERT_EXIT({
+        for (auto type : {bthread::STACK_TYPE_SMALL, bthread::STACK_TYPE_NORMAL,
+                          bthread::STACK_TYPE_LARGE}) {
+            clean_cached_stacks();
+            int64_t before_cache = counter("bthread_stack_count");
+            auto stacks = cache_stacks(80, type);
+            CHECK_EQ(80u, stacks.size());
+            int64_t after_cache = counter("bthread_stack_count");
+            CHECK_EQ(before_cache + 80, after_cache);
+            int64_t evicted_before = counter("bthread_stack_evicted_count");
 
-        size_t n = 0;
-        for (;;) {
-            size_t batch = bthread::internal::reclaim_idle_stacks_for_test(0);
-            if (batch == 0) {
-                break;
+            size_t n = 0;
+            for (;;) {
+                size_t batch = bthread::internal::reclaim_idle_stacks_for_test(0);
+                if (batch == 0) {
+                    break;
+                }
+                n += batch;
             }
-            n += batch;
-        }
-        EXPECT_GE(n, 80u);
-        for (auto* s : stacks) {
-            EXPECT_EQ(nullptr, s->storage.bottom);
-            EXPECT_EQ(nullptr, s->context);
-        }
-        int64_t after_reclaim = counter("bthread_stack_count");
-        EXPECT_EQ(after_cache - 80, after_reclaim);
-        EXPECT_GE(counter("bthread_stack_evicted_count") - evicted_before,
-                  80);
+            CHECK_EQ(80u, n);
+            for (auto* s : stacks) {
+                CHECK(s->storage.bottom == nullptr);
+                CHECK(s->context == nullptr);
+            }
+            int64_t after_reclaim = counter("bthread_stack_count");
+            CHECK_EQ(after_cache - 80, after_reclaim);
+            CHECK_EQ(80, counter("bthread_stack_evicted_count") - evicted_before);
 
-        auto* reused = bthread::get_stack(type, bthread::TaskGroup::task_runner);
-        ASSERT_NE(nullptr, reused);
-        EXPECT_NE(nullptr, reused->storage.bottom);
-        EXPECT_NE(nullptr, reused->context);
-        EXPECT_EQ(after_reclaim + 1, counter("bthread_stack_count"));
-        // Remapped stack is writable.
-        memset(static_cast<char*>(reused->storage.bottom) - 16384, 0x3c, 8192);
-        bthread::return_stack(reused);
-        flush_stacks(type);
-    }
+            auto* reused = bthread::get_stack(type, bthread::TaskGroup::task_runner);
+            CHECK(reused != nullptr);
+            CHECK(reused->storage.bottom != nullptr);
+            CHECK(reused->context != nullptr);
+            CHECK_EQ(after_reclaim + 1, counter("bthread_stack_count"));
+            // Remapped stack is writable.
+            memset(static_cast<char*>(reused->storage.bottom) - 16384, 0x3c, 8192);
+            bthread::return_stack(reused);
+            flush_stacks(type);
+        }
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(StackTrimDeathTest, cache_max_evicts_oldest_idle_stacks) {
@@ -517,6 +523,155 @@ TEST_F(StackTrimDeathTest, cache_max_evicts_oldest_idle_stacks) {
         CHECK_EQ(0u, bthread::internal::enforce_cache_max_for_test());
         flush_stacks();
         trim_all();
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, cache_max_evicts_only_the_excess) {
+    ASSERT_EXIT({
+        // Normal stacks are reclaimed in thread-cache chunks, so exceeding
+        // the limit by one evicts exactly one (the oldest) chunk.
+        clean_cached_stacks();
+        const int64_t chunk = FLAGS_tc_stack_normal;
+        CHECK_GT(chunk, 1);
+        int64_t base = counter("bthread_stack_count");
+        auto stacks = cache_stacks(80);
+        CHECK_EQ(80u, stacks.size());
+        int64_t evicted_before = counter("bthread_stack_evicted_count");
+        FLAGS_bthread_stack_cache_max = base + 79;
+        CHECK_EQ(static_cast<size_t>(chunk),
+                 bthread::internal::enforce_cache_max_for_test());
+        CHECK_EQ(base + 80 - chunk, counter("bthread_stack_count"));
+        CHECK_EQ(chunk, counter("bthread_stack_evicted_count") - evicted_before);
+        for (size_t i = 0; i < stacks.size(); ++i) {
+            CHECK_EQ(i < static_cast<size_t>(chunk),
+                     stacks[i]->storage.bottom == nullptr) << "i=" << i;
+        }
+
+        // Large stacks are cached one per chunk: evict exactly one stack.
+        FLAGS_bthread_stack_cache_max = 0;
+        clean_cached_stacks();
+        base = counter("bthread_stack_count");
+        auto large = cache_stacks(4, bthread::STACK_TYPE_LARGE);
+        CHECK_EQ(4u, large.size());
+        evicted_before = counter("bthread_stack_evicted_count");
+        FLAGS_bthread_stack_cache_max = base + 3;
+        CHECK_EQ(1u, bthread::internal::enforce_cache_max_for_test());
+        CHECK_EQ(base + 3, counter("bthread_stack_count"));
+        CHECK_EQ(1, counter("bthread_stack_evicted_count") - evicted_before);
+        CHECK(large[0]->storage.bottom == nullptr);
+        for (size_t i = 1; i < large.size(); ++i) {
+            CHECK(large[i]->storage.bottom != nullptr) << "i=" << i;
+        }
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+int64_t vm_size_kb() {
+    FILE* file = fopen("/proc/self/status", "r");
+    CHECK(file != nullptr);
+    char line[256];
+    long long value = -1;
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        if (sscanf(line, "VmSize: %lld kB", &value) == 1) {
+            break;
+        }
+    }
+    fclose(file);
+    CHECK_GT(value, 0);
+    return value;
+}
+
+TEST_F(StackTrimDeathTest, failed_remap_does_not_shadow_mapped_stacks) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        // A mapped stack that another thread will return later.
+        auto* mapped = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(mapped != nullptr && mapped->storage.bottom != nullptr);
+        auto stacks = cache_stacks(2 * FLAGS_tc_stack_normal);
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        for (auto* s : stacks) { CHECK(s->storage.bottom == nullptr); }
+
+        std::atomic<int> step(0);
+        std::thread other([&] {
+            // Create the thread-local pool and malloc arena before the limit.
+            free(malloc(64));
+            butil::local_pool_free_empty<NormalFactory::Wrapper>();
+            step = 1;
+            while (step.load() != 2) { std::this_thread::yield(); }
+            NormalFactory::return_stack(mapped);
+            flush_stacks();  // Publish it to the global pool.
+            step = 3;
+        });
+        while (step.load() != 1) { std::this_thread::yield(); }
+
+        // Make mmap of a new stack fail, like hitting vm.max_map_count.
+        struct rlimit old_limit;
+        CHECK_EQ(0, getrlimit(RLIMIT_AS, &old_limit));
+        struct rlimit limit = old_limit;
+        limit.rlim_cur = (vm_size_kb() + 256) * 1024;
+        CHECK_EQ(0, setrlimit(RLIMIT_AS, &limit));
+        int64_t count = counter("bthread_stack_count");
+        CHECK(NormalFactory::get_stack(bthread::TaskGroup::task_runner) == nullptr);
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        // The failed stack and the other unmapped stacks borrowed with it are
+        // no longer cached by this thread.
+        CHECK(butil::local_pool_free_empty<NormalFactory::Wrapper>());
+
+        step = 2;
+        while (step.load() != 3) { std::this_thread::yield(); }
+        // The mapped stack returned by the other thread is used, without mmap.
+        auto* s = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK_EQ(static_cast<bthread::ContextualStack*>(mapped), s);
+        CHECK(s->context != nullptr);
+        CHECK_EQ(0, setrlimit(RLIMIT_AS, &old_limit));
+        other.join();
+        NormalFactory::return_stack(s);
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+int fail_munmap(void*, size_t) {
+    errno = ENOMEM;
+    return -1;
+}
+
+TEST_F(StackTrimDeathTest, failed_unmap_keeps_mapping_and_count) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto stacks = cache_stacks(FLAGS_tc_stack_normal);
+        CHECK_EQ(static_cast<size_t>(FLAGS_tc_stack_normal), stacks.size());
+        std::vector<void*> bottoms;
+        for (auto* s : stacks) { bottoms.push_back(s->storage.bottom); }
+        int64_t count = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        {
+            auto old = bthread::g_stack_munmap;
+            bthread::g_stack_munmap = fail_munmap;
+            CHECK_EQ(stacks.size(),
+                     bthread::internal::reclaim_idle_stacks_for_test(0));
+            bthread::g_stack_munmap = old;
+        }
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
+        for (size_t i = 0; i < stacks.size(); ++i) {
+            // Still owned, but never resumed from the old continuation.
+            CHECK_EQ(bottoms[i], stacks[i]->storage.bottom);
+            CHECK(stacks[i]->context == nullptr);
+        }
+        // Reuse needs no new mapping and rebuilds the context.
+        auto* s = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(s != nullptr && s->context != nullptr);
+        CHECK(std::find(bottoms.begin(), bottoms.end(), s->storage.bottom) !=
+              bottoms.end());
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        memset(static_cast<char*>(s->storage.bottom) - 16384, 0x3c, 8192);
+        NormalFactory::return_stack(s);
+        // A later successful unmap still releases them.
+        flush_stacks();
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        CHECK_EQ(count - static_cast<int64_t>(stacks.size()),
+                 counter("bthread_stack_count"));
         _exit(0);
     }, ::testing::ExitedWithCode(0), "");
 }
