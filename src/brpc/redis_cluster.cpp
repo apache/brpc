@@ -425,6 +425,15 @@ bool RedisClusterChannel::ExecuteSingleCommand(const std::vector<std::string>& a
             return true;
         }
 
+        // Refresh the topology before persisting the redirect target. A
+        // CLUSTER SLOTS reply from another node may still be stale while a
+        // slot is being migrated or failed over; applying it afterwards would
+        // overwrite the target just learned from MOVED and make every later
+        // request repeat the MOVED round trip.
+        if (!redirect.asking) {
+            RefreshTopology();
+        }
+
         if (!redirect.endpoint.empty()) {
             next_endpoint = redirect.endpoint;
             GetOrCreateChannel(next_endpoint);
@@ -447,9 +456,6 @@ bool RedisClusterChannel::ExecuteSingleCommand(const std::vector<std::string>& a
                 redirect.slot, redirect.endpoint);
         }
 
-        if (!redirect.asking) {
-            RefreshTopology();
-        }
         asking = redirect.asking;
     }
 

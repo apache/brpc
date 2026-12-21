@@ -616,6 +616,39 @@ TEST_F(RedisClusterChannelTest, moved_redirection) {
     ASSERT_EQ("moved-value", resp.reply(0).data());
 }
 
+TEST_F(RedisClusterChannelTest, moved_redirection_survives_stale_topology_refresh) {
+    const std::string key = FindKeyForNode(0);
+    const int slot = HashSlot(key);
+    // node0 redirects this key to node1, while every node's CLUSTER SLOTS
+    // response still reports node0: the topology view is stale, as happens
+    // during resharding or failover.
+    _meta->owner_override[key] = 1;
+    _meta->slots_override_slot.store(slot);
+    _meta->slots_override_owner.store(0);
+    {
+        BAIDU_SCOPED_LOCK(_node[1].mutex);
+        _node[1].kv[key] = "moved-value";
+    }
+
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+    for (int i = 0; i < 3; ++i) {
+        brpc::RedisRequest req;
+        brpc::RedisResponse resp;
+        brpc::Controller cntl;
+        ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+        channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, resp.reply_size());
+        ASSERT_TRUE(resp.reply(0).is_string());
+        ASSERT_EQ("moved-value", resp.reply(0).data());
+    }
+    // The MOVED target must survive the synchronous RefreshTopology() that
+    // follows it; otherwise every request pays another MOVED round trip.
+    EXPECT_EQ(1, _meta->moved_error_calls.load(std::memory_order_relaxed))
+        << "slot=" << slot << " slots_calls=" << _meta->slots_calls.load();
+}
+
 TEST_F(RedisClusterChannelTest, ask_redirection) {
     brpc::RedisClusterChannel channel;
     InitChannel(&channel);
