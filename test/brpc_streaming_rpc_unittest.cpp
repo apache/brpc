@@ -967,6 +967,9 @@ TEST_F(StreamingRpcTest, host_socket_fails_before_response_stream_binding) {
 
 namespace {
 
+constexpr int64_t CLIENT_FIRST = 201;
+constexpr int64_t CLIENT_EXTRA = 202;
+
 // A socketpair with a synchronous writer lets each test deliver peer frames
 // inside SendStreamData, after the RPC is visible but before SetConnected.
 class EarlyStreamPeer : public brpc::SocketConnection,
@@ -1189,8 +1192,6 @@ public:
     int extra_error = 0;
 
 private:
-    static constexpr int64_t CLIENT_FIRST = 201;
-    static constexpr int64_t CLIENT_EXTRA = 202;
     brpc::Server _server;
     std::unique_ptr<brpc::Controller> _cntl = std::make_unique<brpc::Controller>();
     brpc::StreamUniquePtr _first;
