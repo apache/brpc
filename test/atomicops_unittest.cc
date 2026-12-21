@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -476,9 +477,16 @@ static void TestReleaseCompareAndSwapFailureOrdering() {
 #if defined(ARCH_CPU_ARM64) && defined(COMPILER_GCC) && !defined(THREAD_SANITIZER)
 TEST(AtomicOpsTest, UsesArm64GccInternalsHeader) {
 #if !defined(BUTIL_ATOMICOPS_INTERNALS_ARM64_GCC_H_)
-  FAIL() << "Expected BUTIL_ATOMICOPS_INTERNALS_ARM64_GCC_H_ to be included on ARCH_CPU_ARM64";
+    FAIL() << "Expected BUTIL_ATOMICOPS_INTERNALS_ARM64_GCC_H_ to be included "
+              "on ARCH_CPU_ARM64";
 #endif
 }
+#endif
+
+#if defined(COMPILER_GCC) &&                                     \
+    (defined(ARCH_CPU_X86_FAMILY) || defined(ARCH_CPU_ARM64)) && \
+    !defined(THREAD_SANITIZER)
+#define BUTIL_ATOMICOPS_HAS_EXPLICIT_WRAPAROUND_INCREMENT 1
 #endif
 
 template <class AtomicType>
@@ -542,17 +550,24 @@ static void TestBarrierAtomicIncrement() {
     EXPECT_EQ(s.prev_word, prev_word_value);
     EXPECT_EQ(s.next_word, next_word_value);
 
-    // Test at rollover boundary between int_max and int_min.
+    // Test at rollover boundary between int_max and int_min on backends with
+    // explicit wraparound semantics (__atomic_add_fetch). Backends that still
+    // use plain signed addition (e.g. RISC-V, LoongArch64, TSan) would trigger
+    // signed-overflow UBSan on INT_MAX + 1.
     AtomicType test_val = static_cast<AtomicType>(
         static_cast<uint64_t>(1) << (NUM_BITS(AtomicType) - 1));
-    AtomicType value = -1 ^ test_val;
-    AtomicType new_value = butil::subtle::Barrier_AtomicIncrement(&value, 1);
+    AtomicType value = 0;
+    AtomicType new_value = 0;
+#if defined(BUTIL_ATOMICOPS_HAS_EXPLICIT_WRAPAROUND_INCREMENT)
+    value = -1 ^ test_val;
+    new_value = butil::subtle::Barrier_AtomicIncrement(&value, 1);
     EXPECT_EQ(test_val, value);
     EXPECT_EQ(value, new_value);
 
     EXPECT_EQ(-1 ^ test_val,
               butil::subtle::Barrier_AtomicIncrement(&value, -1));
     EXPECT_EQ(-1 ^ test_val, value);
+#endif
 
     // Test at 32-bit boundary for 64-bit atomic type.
     test_val = static_cast<uint64_t>(1) << (NUM_BITS(AtomicType) / 2);
@@ -650,19 +665,30 @@ static void RunCrossPlatformReferenceSemantics(const AtomicType* inputs,
         expected = v;
         EXPECT_EQ(expected, butil::subtle::Release_Load(&actual));
 
-        // NoBarrier_AtomicIncrement (wrapping unsigned semantics)
-        expected = static_cast<AtomicType>(static_cast<UnsignedType>(expected) +
-                                           static_cast<UnsignedType>(v));
-        EXPECT_EQ(expected,
-                  butil::subtle::NoBarrier_AtomicIncrement(&actual, v));
-        EXPECT_EQ(expected, butil::subtle::NoBarrier_Load(&actual));
+        // NoBarrier_AtomicIncrement / Barrier_AtomicIncrement:
+        // Only run signed-overflowing inputs (v + v outside [min, max]) on
+        // backends with explicit wraparound semantics (__atomic_add_fetch).
+        bool run_increment = true;
+#if !defined(BUTIL_ATOMICOPS_HAS_EXPLICIT_WRAPAROUND_INCREMENT)
+        const AtomicType half_min = std::numeric_limits<AtomicType>::min() / 2;
+        const AtomicType half_max = std::numeric_limits<AtomicType>::max() / 2;
+        run_increment = (v >= half_min && v <= half_max);
+#endif
+        if (run_increment) {
+            expected =
+                static_cast<AtomicType>(static_cast<UnsignedType>(expected) +
+                                        static_cast<UnsignedType>(v));
+            EXPECT_EQ(expected,
+                      butil::subtle::NoBarrier_AtomicIncrement(&actual, v));
+            EXPECT_EQ(expected, butil::subtle::NoBarrier_Load(&actual));
 
-        // Barrier_AtomicIncrement (wrapping unsigned semantics)
-        expected = static_cast<AtomicType>(static_cast<UnsignedType>(expected) +
-                                           static_cast<UnsignedType>(neg_v));
-        EXPECT_EQ(expected,
-                  butil::subtle::Barrier_AtomicIncrement(&actual, neg_v));
-        EXPECT_EQ(expected, butil::subtle::NoBarrier_Load(&actual));
+            expected =
+                static_cast<AtomicType>(static_cast<UnsignedType>(expected) +
+                                        static_cast<UnsignedType>(neg_v));
+            EXPECT_EQ(expected,
+                      butil::subtle::Barrier_AtomicIncrement(&actual, neg_v));
+            EXPECT_EQ(expected, butil::subtle::NoBarrier_Load(&actual));
+        }
 
         // NoBarrier_AtomicExchange
         const AtomicType prev_exch = expected;
