@@ -122,7 +122,7 @@ struct LargeStackClass {
 };
 
 template <typename StackClass> struct StackFactory {
-    struct Wrapper : public ContextualStack {
+    struct Wrapper : public ContextualStack, public butil::ObjectPoolReclaimable<Wrapper> {
         explicit Wrapper(void (*entry)(intptr_t)) {
             if (allocate_stack_storage(&storage, *StackClass::stack_size_flag,
                                        FLAGS_guard_page_size) != 0) {

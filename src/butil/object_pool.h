@@ -65,7 +65,15 @@ template <typename T> struct ObjectPoolValidator {
     static bool validate(const T*) { return true; }
 };
 
-//
+// Opt in to reclamation by publicly deriving T from ObjectPoolReclaimable<T>.
+// Its link lets the pool retire objects without allocating, even under ENOMEM.
+// Ordinary pooled types need no extra storage.
+template <typename T>
+class ObjectPoolReclaimable {
+    template <typename> friend class ObjectPool;
+    T* _next = nullptr;
+};
+
 template <typename T>
 struct ObjectPoolWithASanPoison : true_type {};
 
@@ -102,11 +110,11 @@ template <typename T> inline int return_object(T* ptr) {
 // empty. Other cached objects stay in the thread cache. Use this when |ptr|
 // could not restore resources released by reclaim_idle_objects(), so that it
 // and similar cached objects do not shadow usable objects in the global pool.
-// The objects are NOT destructed. pred must not modify the objects.
-// Returns 0 when successful, -1 otherwise.
+// T must derive from ObjectPoolReclaimable<T>. No allocation or destruction
+// is required. pred must be noexcept and must not modify the objects.
 template <typename T, typename Pred>
-inline int retire_local_objects(T* ptr, Pred& pred) {
-    return ObjectPool<T>::singleton()->retire_local_objects(ptr, pred);
+inline void retire_local_objects(T* ptr, Pred& pred) {
+    ObjectPool<T>::singleton()->retire_local_objects(ptr, pred);
 }
 
 // Reclaim all allocated objects typed T if caller is the last thread called
@@ -143,11 +151,12 @@ inline size_t process_idle_objects(int64_t idle_us, size_t max_items, Fn& fn) {
 // Reclaim objects cached globally (regular and cold chunks) for at least
 // idle_us (monotonic time), oldest first. Whole chunks are borrowed until at
 // least max_items objects are selected or no eligible chunks remain; fn runs
-// outside the pool lock. Reclaimed chunks become dormant and are reused only
-// after regular and cold chunks are empty. fn must be noexcept and release
-// resources held by each object while keeping it reusable; the object stays
-// alive in the pool. TLS caches are untouched.
-// Return the number of objects passed to fn.
+// outside the pool lock. fn must be noexcept and return true when the object
+// no longer needs reclamation, or false to retry it later. Successful objects
+// become dormant; only failures return to the original free or cold list with
+// a refreshed timestamp. Dormant objects are reused after both lists are empty.
+// T must derive from ObjectPoolReclaimable<T>; fn must keep each object alive
+// and reusable. TLS caches are untouched. Return the number passed to fn.
 template <typename T, typename Fn>
 inline size_t reclaim_idle_objects(int64_t idle_us, size_t max_items, Fn& fn) {
     return ObjectPool<T>::singleton()->reclaim_idle_objects(idle_us, max_items, fn);

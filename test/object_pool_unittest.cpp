@@ -16,9 +16,11 @@
 // under the License.
 
 #include <algorithm>
-#include <memory>
 #include <atomic>
+#include <memory>
+#include <set>
 #include <thread>
+#include <vector>
 #include <gtest/gtest.h>
 #include "butil/time.h"
 #include "butil/macros.h"
@@ -560,7 +562,7 @@ TEST_F(ObjectPoolTest, verify_get) {
 namespace {
 std::atomic<int> idle_objects_alive(0);
 size_t idle_chunk_size = 4;
-struct IdleObject {
+struct IdleObject : public butil::ObjectPoolReclaimable<IdleObject> {
     IdleObject() : in_use(false), processed(false) { ++idle_objects_alive; }
     ~IdleObject() { --idle_objects_alive; }
     std::atomic<bool> in_use;
@@ -587,21 +589,45 @@ protected:
         EXPECT_EQ(0, idle_objects_alive.load());
         idle_chunk_size = 4;
     }
-    void fill(size_t n) {
+    void fill(size_t n, std::vector<IdleObject*>* originals = nullptr) {
         std::vector<IdleObject*> objects;
         for (size_t i = 0; i < n; ++i) {
             objects.push_back(butil::get_object<IdleObject>());
+            ASSERT_NE(nullptr, objects.back());
         }
         for (IdleObject* obj : objects) {
             ASSERT_EQ(0, butil::return_object(obj));
         }
+        if (originals) {
+            originals->swap(objects);
+        }
     }
-    void check_count() {
+    // Read chunk pointers in oldest-first order while the caller holds the lock.
+    static std::vector<IdlePool::GlobalFreeChunk*> chunks(
+            const butil::LinkedList<IdlePool::GlobalFreeChunk>& list) {
+        std::vector<IdlePool::GlobalFreeChunk*> result;
+        for (auto* node = list.head(); node != list.end(); node = node->next()) {
+            result.push_back(node->value());
+        }
+        return result;
+    }
+    void check_availability() {
         IdlePool* pool = IdlePool::singleton();
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(pool->_free_chunks.size() + pool->_cold_chunks.size() +
-                      pool->_dormant_chunks.size(),
-                  pool->_nchunks.load(butil::memory_order_relaxed));
+        EXPECT_EQ(!pool->_free_chunks.empty() || !pool->_cold_chunks.empty() ||
+                      pool->_dormant != nullptr,
+                  pool->_has_global_free.load(butil::memory_order_relaxed));
+    }
+    // With all other objects held, exhaust the pool without returning anything
+    // in between: a missing, duplicate, or newly constructed object must fail.
+    void borrow_exactly(std::set<IdleObject*> remaining) {
+        while (!remaining.empty()) {
+            ASSERT_EQ(1u, remaining.erase(butil::get_object<IdleObject>()));
+        }
+        EXPECT_TRUE(butil::local_pool_free_empty<IdleObject>());
+        check_availability();
+        EXPECT_FALSE(IdlePool::singleton()->_has_global_free.load(
+            butil::memory_order_relaxed));
     }
 };
 
@@ -619,10 +645,11 @@ TEST_F(ObjectPoolIdleTest, age_budget_and_tls) {
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 0, process));
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(3u, pool->_free_chunks.size());
-        EXPECT_LE(pool->_free_chunks[0]->push_us, pool->_free_chunks[1]->push_us);
-        EXPECT_LE(pool->_free_chunks[1]->push_us, pool->_free_chunks[2]->push_us);
-        pool->_free_chunks[0]->push_us -= 2000000;
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(3u, free.size());
+        EXPECT_LE(free[0]->push_us, free[1]->push_us);
+        EXPECT_LE(free[1]->push_us, free[2]->push_us);
+        free[0]->push_us -= 2000000;
     }
     EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(1000000, 1, process));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(1000000, 64, process));
@@ -633,12 +660,13 @@ TEST_F(ObjectPoolIdleTest, age_budget_and_tls) {
     IdleObject* local = butil::get_object<IdleObject>();
     EXPECT_FALSE(local->processed);
     butil::return_object(local);
-    check_count();
+    check_availability();
     // TearDown drains both global lists and destroys every object exactly once.
 }
 
-TEST_F(ObjectPoolIdleTest, reclaim_moves_chunks_to_dormant_and_reuses) {
-    fill(13);  // Three global chunks and one TLS object.
+TEST_F(ObjectPoolIdleTest, reclaim_moves_objects_to_dormant_and_reuses) {
+    std::vector<IdleObject*> originals;
+    ASSERT_NO_FATAL_FAILURE(fill(13, &originals));  // Three global chunks, one TLS.
     IdlePool* pool = IdlePool::singleton();
     size_t calls = 0;
     auto reclaim = [&calls](IdleObject* obj) noexcept {
@@ -646,29 +674,25 @@ TEST_F(ObjectPoolIdleTest, reclaim_moves_chunks_to_dormant_and_reuses) {
         EXPECT_FALSE(obj->processed);
         obj->processed = true;
         ++calls;
+        return true;
     };
     EXPECT_EQ(12u, butil::reclaim_idle_objects<IdleObject>(0, 64, reclaim));
     EXPECT_EQ(12u, calls);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(0u, pool->_free_chunks.size());
-        EXPECT_EQ(0u, pool->_cold_chunks.size());
-        EXPECT_EQ(3u, pool->_dormant_chunks.size());
+        EXPECT_TRUE(pool->_free_chunks.empty());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_NE(nullptr, pool->_dormant);
     }
-    check_count();
-    // Reclaimed objects stay alive and are reused after regular/cold/TLS ones.
-    std::vector<IdleObject*> held;
-    for (int i = 0; i < 13; ++i) {
-        IdleObject* obj = butil::get_object<IdleObject>();
-        ASSERT_NE(nullptr, obj);
-        held.push_back(obj);
+    check_availability();
+    // The one TLS object is still first; every other original is dormant.
+    ASSERT_EQ(originals.back(), butil::get_object<IdleObject>());
+    ASSERT_FALSE(originals.back()->processed);
+    ASSERT_NO_FATAL_FAILURE(borrow_exactly({originals.begin(), originals.end() - 1}));
+    for (size_t i = 0; i + 1 < originals.size(); ++i) {
+        EXPECT_TRUE(originals[i]->processed);
     }
     EXPECT_EQ(13, idle_objects_alive.load());
-    size_t processed = 0;
-    for (IdleObject* obj : held) { processed += obj->processed; }
-    EXPECT_EQ(12u, processed);
-    for (IdleObject* obj : held) { butil::return_object(obj); }
-    check_count();
 }
 
 TEST_F(ObjectPoolIdleTest, prefer_unprocessed_and_reuse_without_construction) {
@@ -690,7 +714,7 @@ TEST_F(ObjectPoolIdleTest, prefer_unprocessed_and_reuse_without_construction) {
     }
     EXPECT_EQ(13, idle_objects_alive.load());
     for (IdleObject* obj : held) { butil::return_object(obj); }
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, zero_cache_does_not_publish_empty_chunks) {
@@ -699,7 +723,7 @@ TEST_F(ObjectPoolIdleTest, zero_cache_does_not_publish_empty_chunks) {
     auto process = [](IdleObject*) noexcept {};
     EXPECT_EQ(8u, butil::process_idle_objects<IdleObject>(0, 64, process));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 64, process));
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, honors_item_budget_across_many_chunks) {
@@ -713,11 +737,11 @@ TEST_F(ObjectPoolIdleTest, honors_item_budget_across_many_chunks) {
     };
     EXPECT_EQ(200u, butil::process_idle_objects<IdleObject>(0, 200, process));
     EXPECT_EQ(200u, calls);
-    check_count();
+    check_availability();
     EXPECT_EQ(100u, butil::process_idle_objects<IdleObject>(0, SIZE_MAX, process));
     EXPECT_EQ(300u, calls);
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, SIZE_MAX, process));
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
@@ -726,9 +750,10 @@ TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
     int64_t old_push_us = 0;
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(2u, pool->_free_chunks.size());
-        old_push_us = pool->_free_chunks[1]->push_us - 1000000;
-        pool->_free_chunks[0]->push_us = old_push_us;
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(2u, free.size());
+        old_push_us = free[1]->push_us - 1000000;
+        free[0]->push_us = old_push_us;
     }
     std::atomic<bool> first_in_callback(false);
     std::atomic<bool> second_done(false);
@@ -751,9 +776,9 @@ TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
     processor.join();
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(2u, pool->_cold_chunks.size());
-        EXPECT_LE(pool->_cold_chunks[0]->push_us,
-                  pool->_cold_chunks[1]->push_us);
+        auto cold = chunks(pool->_cold_chunks);
+        ASSERT_EQ(2u, cold.size());
+        EXPECT_LE(cold[0]->push_us, cold[1]->push_us);
     }
     // Reclaiming only the older chunk must not stop at the newer one.
     int64_t idle_us =
@@ -763,11 +788,12 @@ TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
     auto reclaim = [&calls](IdleObject* obj) noexcept {
         EXPECT_FALSE(obj->in_use.load());
         ++calls;
+        return true;
     };
     EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
                       idle_us, 64, reclaim));
     EXPECT_EQ(4u, calls);
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, retire_moves_matching_local_objects_to_dormant) {
@@ -781,7 +807,7 @@ TEST_F(ObjectPoolIdleTest, retire_moves_matching_local_objects_to_dormant) {
     ASSERT_TRUE(butil::local_pool_free_empty<IdleObject>());
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(0u, pool->_free_chunks.size());
+        ASSERT_TRUE(pool->_free_chunks.empty());
     }
     // TLS holds [0..3]; 1 and 3 are "unusable", like unmapped stacks.
     held[1]->processed = true;
@@ -795,37 +821,29 @@ TEST_F(ObjectPoolIdleTest, retire_moves_matching_local_objects_to_dormant) {
         ++calls;
         return obj->processed;
     };
-    ASSERT_EQ(0, butil::retire_local_objects(held[4], unusable));
+    butil::retire_local_objects(held[4], unusable);
     EXPECT_EQ(4u, calls);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(0u, pool->_free_chunks.size());
-        EXPECT_EQ(0u, pool->_cold_chunks.size());
-        ASSERT_EQ(1u, pool->_dormant_chunks.size());
-        ASSERT_EQ(3u, pool->_dormant_chunks[0]->nfree);
+        EXPECT_TRUE(pool->_free_chunks.empty());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_NE(nullptr, pool->_dormant);
     }
-    check_count();
-    // A usable object returned to the global pool by another thread is
-    // preferred over retired ones once the usable TLS objects are gone.
-    std::thread other([&] {
-        ASSERT_EQ(0, butil::return_object(held[5]));
-        butil::clear_objects<IdleObject>();  // Flush TLS to the global pool.
-    });
-    other.join();
+    check_availability();
     EXPECT_EQ(held[2], butil::get_object<IdleObject>());
     EXPECT_EQ(held[0], butil::get_object<IdleObject>());
+    std::set<IdleObject*> retired = {held[1], held[3], held[4]};
+    ASSERT_EQ(1u, retired.erase(butil::get_object<IdleObject>()));
+    // Borrowing one dormant object must not leave the others in TLS ahead
+    // of a usable object published later when a different thread exits.
+    std::thread other([&] { ASSERT_EQ(0, butil::return_object(held[5])); });
+    other.join();
     EXPECT_EQ(held[5], butil::get_object<IdleObject>());
-    for (int i = 0; i < 3; ++i) {
-        EXPECT_TRUE(butil::get_object<IdleObject>()->processed);
-    }
-    for (IdleObject* obj : held) { obj->processed = false; }
-    for (IdleObject* obj : held) { butil::return_object(obj); }
-    check_count();
+    borrow_exactly(retired);
 }
 
-TEST_F(ObjectPoolIdleTest, retire_full_local_cache_splits_chunks) {
-    // FREE_CHUNK_NITEM objects in TLS plus one more must not form a global
-    // chunk larger than a FreeChunk.
+TEST_F(ObjectPoolIdleTest, retire_full_local_cache_plus_one) {
+    // The extra object cannot fit even in a completely full TLS cache.
     ASSERT_EQ(4u, IdlePool::FREE_CHUNK_NITEM);
     std::vector<IdleObject*> held;
     for (int i = 0; i < 5; ++i) {
@@ -836,33 +854,102 @@ TEST_F(ObjectPoolIdleTest, retire_full_local_cache_splits_chunks) {
         ASSERT_EQ(0, butil::return_object(held[i]));
     }
     auto all = [](IdleObject*) noexcept { return true; };
-    ASSERT_EQ(0, butil::retire_local_objects(held[4], all));
+    butil::retire_local_objects(held[4], all);
     EXPECT_TRUE(butil::local_pool_free_empty<IdleObject>());
     IdlePool* pool = IdlePool::singleton();
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(2u, pool->_dormant_chunks.size());
-        size_t total = 0;
-        for (auto* chunk : pool->_dormant_chunks) {
-            EXPECT_LE(chunk->nfree, IdlePool::FREE_CHUNK_NITEM);
-            total += chunk->nfree;
+        EXPECT_TRUE(pool->_free_chunks.empty());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_NE(nullptr, pool->_dormant);
+    }
+    check_availability();
+    borrow_exactly({held.begin(), held.end()});
+    EXPECT_EQ(5, idle_objects_alive.load());
+}
+
+TEST_F(ObjectPoolIdleTest, mixed_reclaim_retries_only_failed_objects) {
+    std::vector<IdleObject*> original;
+    ASSERT_NO_FATAL_FAILURE(fill(13, &original));  // Three global chunks, one TLS.
+    auto process = [](IdleObject* obj) noexcept { obj->processed = true; };
+    ASSERT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, process));
+
+    IdlePool* pool = IdlePool::singleton();
+    const int64_t idle_us = 60000000;
+    const int64_t before = butil::monotonic_time_us();
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        for (auto* chunk : chunks(pool->_cold_chunks)) {
+            chunk->push_us = before - 2 * idle_us;
         }
-        EXPECT_EQ(5u, total);
+        for (auto* chunk : chunks(pool->_free_chunks)) {
+            chunk->push_us = before - 2 * idle_us;
+        }
     }
-    check_count();
-    std::vector<IdleObject*> again;
-    for (int i = 0; i < 5; ++i) {
-        again.push_back(butil::get_object<IdleObject>());
-        EXPECT_TRUE(again.back()->processed);
+    // Alternate successes and failures in both the cold and regular chunks;
+    // the last regular chunk is entirely successful.
+    const std::set<IdleObject*> failed_cold = {original[1], original[3]};
+    const std::set<IdleObject*> failed_free = {original[4], original[6]};
+    std::set<IdleObject*> pending(original.begin(), original.end() - 1);
+    auto reclaim = [&](IdleObject* obj) noexcept {
+        EXPECT_EQ(1u, pending.erase(obj));
+        return !failed_cold.count(obj) && !failed_free.count(obj);
+    };
+    ASSERT_EQ(12u, butil::reclaim_idle_objects<IdleObject>(idle_us, 64, reclaim));
+    EXPECT_TRUE(pending.empty());
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        auto cold = chunks(pool->_cold_chunks);
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(1u, cold.size());
+        ASSERT_EQ(1u, free.size());
+        ASSERT_EQ(2u, cold[0]->nfree);
+        ASSERT_EQ(2u, free[0]->nfree);
+        EXPECT_EQ(failed_cold, std::set<IdleObject*>(cold[0]->ptrs, cold[0]->ptrs + 2));
+        EXPECT_EQ(failed_free, std::set<IdleObject*>(free[0]->ptrs, free[0]->ptrs + 2));
+        EXPECT_GE(cold[0]->push_us, before);
+        EXPECT_GE(free[0]->push_us, before);
+        EXPECT_NE(nullptr, pool->_dormant);
     }
-    std::sort(held.begin(), held.end());
-    std::sort(again.begin(), again.end());
-    EXPECT_EQ(held, again);
-    for (IdleObject* obj : again) {
-        obj->processed = false;
-        butil::return_object(obj);
-    }
-    check_count();
+    check_availability();
+
+    pending = failed_cold;
+    pending.insert(failed_free.begin(), failed_free.end());
+    auto retry = [&](IdleObject* obj) noexcept {
+        EXPECT_EQ(1u, pending.erase(obj));  // No repeated success or duplicate.
+        return obj != original[3] && obj != original[6];
+    };
+    EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(idle_us, 64, retry));
+    EXPECT_EQ(4u, pending.size());
+    ASSERT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(0, 64, retry));
+    EXPECT_TRUE(pending.empty());
+    // The two remaining failures are still usable ahead of dormant objects.
+    EXPECT_EQ(original[12], butil::get_object<IdleObject>());  // TLS
+    EXPECT_EQ(original[6], butil::get_object<IdleObject>());   // regular
+    EXPECT_EQ(original[3], butil::get_object<IdleObject>());   // cold
+    std::set<IdleObject*> dormant(original.begin(), original.end() - 1);
+    dormant.erase(original[6]);
+    dormant.erase(original[3]);
+    borrow_exactly(dormant);
+    EXPECT_EQ(13, idle_objects_alive.load());
+}
+
+TEST_F(ObjectPoolIdleTest, retire_from_thread_without_local_pool) {
+    IdleObject* original = butil::get_object<IdleObject>();
+    ASSERT_NE(nullptr, original);
+    std::thread other([&] {
+        auto pred = [](IdleObject*) noexcept {
+            ADD_FAILURE() << "there are no cached objects in this thread";
+            return false;
+        };
+        butil::retire_local_objects(original, pred);
+        // No LocalPool allocation is needed just to publish a dormant object.
+        EXPECT_EQ(1u, butil::describe_objects<IdleObject>().local_pool_num);
+    });
+    other.join();
+    check_availability();
+    borrow_exactly({original});
+    EXPECT_EQ(1, idle_objects_alive.load());
 }
 
 TEST_F(ObjectPoolIdleTest, reclaim_and_process_reject_invalid_arguments) {
@@ -873,6 +960,7 @@ TEST_F(ObjectPoolIdleTest, reclaim_and_process_reject_invalid_arguments) {
         EXPECT_FALSE(obj->in_use.load());
         EXPECT_FALSE(obj->processed);
         ++calls;
+        return true;
     };
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(-1, 64, cb));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 0, cb));
@@ -881,11 +969,11 @@ TEST_F(ObjectPoolIdleTest, reclaim_and_process_reject_invalid_arguments) {
     EXPECT_EQ(0u, calls);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(3u, pool->_free_chunks.size());
-        EXPECT_EQ(0u, pool->_cold_chunks.size());
-        EXPECT_EQ(0u, pool->_dormant_chunks.size());
+        EXPECT_EQ(3u, chunks(pool->_free_chunks).size());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_EQ(nullptr, pool->_dormant);
     }
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
@@ -902,7 +990,7 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
         // Run at least once: the workers may finish before this is scheduled.
         do {
             butil::process_idle_objects<IdleObject>(0, 32, process);
-            check_count();
+            check_availability();
             std::this_thread::yield();
         } while (!stop.load());
     });
@@ -928,7 +1016,7 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
     processor.join();
     EXPECT_GT(calls.load(), 0u);
     EXPECT_EQ(1024, idle_objects_alive.load());
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
@@ -937,10 +1025,11 @@ TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
     int64_t now = butil::monotonic_time_us();
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(3u, pool->_free_chunks.size());
-        pool->_free_chunks[0]->push_us = now - 3000000;
-        pool->_free_chunks[1]->push_us = now - 2000000;
-        pool->_free_chunks[2]->push_us = now - 1000000;
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(3u, free.size());
+        free[0]->push_us = now - 3000000;
+        free[1]->push_us = now - 2000000;
+        free[2]->push_us = now - 1000000;
     }
     size_t calls = 0;
     auto reclaim = [&calls](IdleObject* obj) noexcept {
@@ -948,6 +1037,7 @@ TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
         EXPECT_FALSE(obj->processed);
         obj->processed = true;
         ++calls;
+        return true;
     };
     // No chunk is old enough.
     EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(
@@ -962,11 +1052,11 @@ TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
     EXPECT_EQ(12u, calls);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(0u, pool->_free_chunks.size());
-        EXPECT_EQ(0u, pool->_cold_chunks.size());
-        EXPECT_EQ(3u, pool->_dormant_chunks.size());
+        EXPECT_TRUE(pool->_free_chunks.empty());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_NE(nullptr, pool->_dormant);
     }
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, reclaim_orders_free_and_cold_chunks_together) {
@@ -985,50 +1075,52 @@ TEST_F(ObjectPoolIdleTest, reclaim_orders_free_and_cold_chunks_together) {
     int64_t now = butil::monotonic_time_us();
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        ASSERT_EQ(1u, pool->_cold_chunks.size());
-        ASSERT_EQ(2u, pool->_free_chunks.size());
-        pool->_cold_chunks[0]->push_us = now - 3000000;
-        pool->_free_chunks[0]->push_us = now - 2000000;
-        pool->_free_chunks[1]->push_us = now - 1000000;
+        auto cold = chunks(pool->_cold_chunks);
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(1u, cold.size());
+        ASSERT_EQ(2u, free.size());
+        cold[0]->push_us = now - 3000000;
+        free[0]->push_us = now - 2000000;
+        free[1]->push_us = now - 1000000;
     }
     std::vector<IdleObject*> reclaimed;
     auto reclaim = [&reclaimed](IdleObject* obj) noexcept {
         EXPECT_FALSE(obj->in_use.load());
+        EXPECT_EQ(reclaimed.size() < 4, obj->processed);
         reclaimed.push_back(obj);
+        return true;
     };
     // The cold chunk is older than every free chunk and is taken first.
     EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
                       2500000, 64, reclaim));
     ASSERT_EQ(4u, reclaimed.size());
-    for (IdleObject* obj : reclaimed) {
-        EXPECT_TRUE(obj->processed);
-    }
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        EXPECT_EQ(0u, pool->_cold_chunks.size());
-        EXPECT_EQ(2u, pool->_free_chunks.size());
-        EXPECT_EQ(1u, pool->_dormant_chunks.size());
+        EXPECT_TRUE(pool->_cold_chunks.empty());
+        EXPECT_EQ(2u, chunks(pool->_free_chunks).size());
+        EXPECT_NE(nullptr, pool->_dormant);
     }
-    // Dormant chunks are not selected again until they are reused.
+    // Dormant objects are not selected again until they are reused.
     EXPECT_EQ(8u, butil::reclaim_idle_objects<IdleObject>(0, 64, reclaim));
     EXPECT_EQ(12u, reclaimed.size());
     EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(0, 64, reclaim));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 64, process));
-    check_count();
+    check_availability();
 }
 
 TEST_F(ObjectPoolIdleTest, clear_objects_destroys_reclaimed_objects) {
     fill(13);
-    auto reclaim = [](IdleObject*) noexcept {};
+    auto reclaim = [](IdleObject*) noexcept { return true; };
     EXPECT_EQ(12u, butil::reclaim_idle_objects<IdleObject>(0, 64, reclaim));
-    check_count();
+    check_availability();
     butil::clear_objects<IdleObject>();
     EXPECT_EQ(0, idle_objects_alive.load());
     // TearDown clears the now empty pool and checks the live count again.
 }
 
 TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_reclaim) {
-    fill(1024);
+    std::vector<IdleObject*> original;
+    ASSERT_NO_FATAL_FAILURE(fill(1024, &original));
     std::atomic<bool> stop(false);
     std::atomic<size_t> calls(0);
     auto reclaim = [&calls](IdleObject* obj) noexcept {
@@ -1036,11 +1128,12 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_reclaim) {
         obj->processed = true;
         EXPECT_TRUE(obj->in_use.exchange(false));
         ++calls;
+        return true;
     };
     std::thread reclaimer([&] {
         do {
             butil::reclaim_idle_objects<IdleObject>(0, 32, reclaim);
-            check_count();
+            check_availability();
             std::this_thread::yield();
         } while (!stop.load());
     });
@@ -1054,9 +1147,16 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_reclaim) {
                     EXPECT_FALSE(obj->in_use.exchange(true));
                     obj->processed = false;
                 }
-                for (IdleObject* obj : held) {
+                auto unusable = [](IdleObject* obj) noexcept { return obj->processed; };
+                for (size_t k = 0; k < ARRAY_SIZE(held); ++k) {
+                    IdleObject* obj = held[k];
+                    obj->processed = (j % 4 == 0 && k % 2 == 1);
                     EXPECT_TRUE(obj->in_use.exchange(false));
-                    butil::return_object(obj);
+                    if (obj->processed && k + 1 == ARRAY_SIZE(held)) {
+                        butil::retire_local_objects(obj, unusable);
+                    } else {
+                        EXPECT_EQ(0, butil::return_object(obj));
+                    }
                 }
             }
         });
@@ -1065,8 +1165,9 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_reclaim) {
     stop = true;
     reclaimer.join();
     EXPECT_GT(calls.load(), 0u);
+    // Worker teardown, detach/reclaim and borrowing must not strand a wrapper.
+    borrow_exactly({original.begin(), original.end()});
     EXPECT_EQ(1024, idle_objects_alive.load());
-    check_count();
 }
 
 TEST_F(ObjectPoolIdleTest, concurrent_process_and_reclaim_keep_cold_chunks_ordered) {
@@ -1084,19 +1185,20 @@ TEST_F(ObjectPoolIdleTest, concurrent_process_and_reclaim_keep_cold_chunks_order
         obj->processed = true;
         EXPECT_TRUE(obj->in_use.exchange(false));
         ++calls;
+        return true;
     };
     IdlePool* pool = IdlePool::singleton();
     std::thread processor([&] {
         do {
             butil::process_idle_objects<IdleObject>(0, 16, process);
-            check_count();
+            check_availability();
             std::this_thread::yield();
         } while (!stop.load());
     });
     std::thread reclaimer([&] {
         do {
             butil::reclaim_idle_objects<IdleObject>(0, 16, reclaim);
-            check_count();
+            check_availability();
             std::this_thread::yield();
         } while (!stop.load());
     });
@@ -1125,15 +1227,13 @@ TEST_F(ObjectPoolIdleTest, concurrent_process_and_reclaim_keep_cold_chunks_order
     EXPECT_EQ(1024, idle_objects_alive.load());
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
-        for (size_t i = 1; i < pool->_cold_chunks.size(); ++i) {
-            EXPECT_LE(pool->_cold_chunks[i - 1]->push_us,
-                      pool->_cold_chunks[i]->push_us);
-        }
-        for (size_t i = 1; i < pool->_free_chunks.size(); ++i) {
-            EXPECT_LE(pool->_free_chunks[i - 1]->push_us,
-                      pool->_free_chunks[i]->push_us);
+        for (auto* list : {&pool->_cold_chunks, &pool->_free_chunks}) {
+            auto ordered = chunks(*list);
+            for (size_t i = 1; i < ordered.size(); ++i) {
+                EXPECT_LE(ordered[i - 1]->push_us, ordered[i]->push_us);
+            }
         }
     }
-    check_count();
+    check_availability();
 }
 }  // namespace

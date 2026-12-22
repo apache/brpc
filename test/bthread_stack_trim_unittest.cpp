@@ -35,10 +35,6 @@
 #include "butil/threading/platform_thread.h"
 #include "bvar/variable.h"
 
-DECLARE_int32(bthread_stack_trim_idle_s);
-DECLARE_int32(bthread_stack_trim_batch_size);
-DECLARE_int32(bthread_stack_cache_max);
-DECLARE_int32(bthread_stack_unmap_idle_s);
 DECLARE_int32(stack_size_small);
 DECLARE_int32(stack_size_normal);
 DECLARE_int32(stack_size_large);
@@ -63,6 +59,11 @@ typedef bthread::StackFactory<bthread::NormalStackClass> NormalFactory;
 
 int64_t counter(const char* name) {
     return strtoll(bvar::Variable::describe_exposed(name).c_str(), nullptr, 10);
+}
+
+void set_trim_flag(const char* name, int64_t value) {
+    CHECK(!GFLAGS_NAMESPACE::SetCommandLineOption(
+        name, std::to_string(value).c_str()).empty()) << name;
 }
 
 void sleep_ms(int ms) {
@@ -101,7 +102,9 @@ size_t untrimmed_global_stacks() {
     auto* pool = butil::ObjectPool<Wrapper>::singleton();
     BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
     size_t n = 0;
-    for (auto* chunk : pool->_free_chunks) {
+    for (auto* node = pool->_free_chunks.head();
+         node != pool->_free_chunks.end(); node = node->next()) {
+        auto* chunk = node->value();
         for (size_t i = 0; i < chunk->nfree; ++i) {
             n += chunk->ptrs[i]->context != nullptr;
         }
@@ -221,9 +224,9 @@ struct MadviseOverride {
 class StackTrimTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        FLAGS_bthread_stack_trim_idle_s = 0;
-        FLAGS_bthread_stack_cache_max = 0;
-        FLAGS_bthread_stack_unmap_idle_s = 0;
+        set_trim_flag("bthread_stack_trim_idle_s", 0);
+        set_trim_flag("bthread_stack_cache_max", 0);
+        set_trim_flag("bthread_stack_unmap_idle_s", 0);
         flush_stacks();
         trim_all();
     }
@@ -506,7 +509,7 @@ TEST_F(StackTrimDeathTest, cache_max_evicts_oldest_idle_stacks) {
         CHECK_EQ(base + 80, counter("bthread_stack_count"));
         int64_t evicted_before = counter("bthread_stack_evicted_count");
 
-        FLAGS_bthread_stack_cache_max = base + 16;
+        set_trim_flag("bthread_stack_cache_max", base + 16);
         size_t n = bthread::internal::enforce_cache_max_for_test();
         CHECK_GE(n, 64u);
         CHECK_EQ(base + 16, counter("bthread_stack_count"));
@@ -520,7 +523,7 @@ TEST_F(StackTrimDeathTest, cache_max_evicts_oldest_idle_stacks) {
             CHECK(stacks[i]->storage.bottom != nullptr);
         }
         // Runtime disabling stops further cache-max eviction.
-        FLAGS_bthread_stack_cache_max = 0;
+        set_trim_flag("bthread_stack_cache_max", 0);
         CHECK_EQ(0u, bthread::internal::enforce_cache_max_for_test());
         flush_stacks();
         trim_all();
@@ -539,7 +542,7 @@ TEST_F(StackTrimDeathTest, cache_max_evicts_only_the_excess) {
         auto stacks = cache_stacks(80);
         CHECK_EQ(80u, stacks.size());
         int64_t evicted_before = counter("bthread_stack_evicted_count");
-        FLAGS_bthread_stack_cache_max = base + 79;
+        set_trim_flag("bthread_stack_cache_max", base + 79);
         CHECK_EQ(static_cast<size_t>(chunk),
                  bthread::internal::enforce_cache_max_for_test());
         CHECK_EQ(base + 80 - chunk, counter("bthread_stack_count"));
@@ -550,13 +553,13 @@ TEST_F(StackTrimDeathTest, cache_max_evicts_only_the_excess) {
         }
 
         // Large stacks are cached one per chunk: evict exactly one stack.
-        FLAGS_bthread_stack_cache_max = 0;
+        set_trim_flag("bthread_stack_cache_max", 0);
         clean_cached_stacks();
         base = counter("bthread_stack_count");
         auto large = cache_stacks(4, bthread::STACK_TYPE_LARGE);
         CHECK_EQ(4u, large.size());
         evicted_before = counter("bthread_stack_evicted_count");
-        FLAGS_bthread_stack_cache_max = base + 3;
+        set_trim_flag("bthread_stack_cache_max", base + 3);
         CHECK_EQ(1u, bthread::internal::enforce_cache_max_for_test());
         CHECK_EQ(base + 3, counter("bthread_stack_count"));
         CHECK_EQ(1, counter("bthread_stack_evicted_count") - evicted_before);
@@ -635,6 +638,228 @@ TEST_F(StackTrimDeathTest, failed_remap_does_not_shadow_mapped_stacks) {
 int fail_munmap(void*, size_t) {
     errno = ENOMEM;
     return -1;
+}
+
+// Used in isolated children. The watched address is set before the trimmer
+// starts. The timestamps are written once, before publishing the attempt count.
+struct MunmapProbe {
+    void* addr = nullptr;
+    std::atomic<bool> fail{true};
+    std::atomic<int> failures{0};
+    std::atomic<int> successes{0};
+    int64_t second_failure_us = 0;
+    int64_t third_failure_us = 0;
+} g_probe;
+
+void watch_mapping(bthread::ContextualStack* s) {
+    g_probe.addr = static_cast<char*>(s->storage.bottom) -
+                   s->storage.stacksize - s->storage.guardsize;
+}
+
+int probe_munmap(void* addr, size_t len) {
+    if (addr != g_probe.addr) {
+        return ::munmap(addr, len);
+    }
+    if (g_probe.fail.load()) {
+        const int failures = g_probe.failures.load();
+        if (failures == 1) {
+            g_probe.second_failure_us = butil::monotonic_time_us();
+        } else if (failures == 2) {
+            g_probe.third_failure_us = butil::monotonic_time_us();
+        }
+        ++g_probe.failures;
+        return fail_munmap(addr, len);
+    }
+    const int rc = ::munmap(addr, len);
+    if (rc == 0) { ++g_probe.successes; }
+    return rc;
+}
+
+TEST_F(StackTrimDeathTest, failed_unmap_chunk_is_retried) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto stacks = cache_stacks(FLAGS_tc_stack_normal);
+        CHECK_EQ(static_cast<size_t>(FLAGS_tc_stack_normal), stacks.size());
+        int64_t count = counter("bthread_stack_count");
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        auto old = bthread::g_stack_munmap;
+        bthread::g_stack_munmap = fail_munmap;
+        CHECK_EQ(stacks.size(),
+                 bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) {
+            CHECK(s->storage.bottom != nullptr);
+            CHECK(s->context == nullptr);
+        }
+        // Still eligible: the next batch retries instead of parking the chunk
+        // in dormant.
+        CHECK_EQ(stacks.size(),
+                 bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        bthread::g_stack_munmap = old;
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        CHECK_EQ(count - static_cast<int64_t>(stacks.size()),
+                 counter("bthread_stack_count"));
+        CHECK_EQ(evicted + static_cast<int64_t>(stacks.size()),
+                 counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) {
+            CHECK(s->storage.bottom == nullptr);
+            CHECK(s->context == nullptr);
+        }
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, cache_max_retries_failed_unmap) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        // LARGE stacks are cached one per chunk, so the budget is exact.
+        auto stacks = cache_stacks(8, bthread::STACK_TYPE_LARGE);
+        CHECK_EQ(8u, stacks.size());
+        int64_t base = counter("bthread_stack_count") - 8;
+        int64_t evicted = counter("bthread_stack_evicted_count");
+        auto old = bthread::g_stack_munmap;
+        bthread::g_stack_munmap = fail_munmap;
+        CHECK_EQ(6u, bthread::internal::evict_cache_max_batch_for_test(
+                         static_cast<int>(base + 2)));
+        CHECK_EQ(base + 8, counter("bthread_stack_count"));
+        CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
+        for (auto* s : stacks) { CHECK(s->storage.bottom != nullptr); }
+        bthread::g_stack_munmap = old;
+        // The failed chunks remain eligible, so enforcing the limit succeeds
+        // without waiting for the wrappers to be borrowed and returned.
+        set_trim_flag("bthread_stack_cache_max", base + 2);
+        CHECK_EQ(6u, bthread::internal::enforce_cache_max_for_test());
+        CHECK_EQ(base + 2, counter("bthread_stack_count"));
+        CHECK_EQ(evicted + 6, counter("bthread_stack_evicted_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, background_trimmer_retries_failed_unmap) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto* warm = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK(warm != nullptr);  // Keeps the target limit positive.
+        const int64_t base = counter("bthread_stack_count");
+        const int64_t evicted = counter("bthread_stack_evicted_count");
+        // One LARGE stack per chunk. Fail only the oldest mapping and use a
+        // budget of one so its first (entirely failed) batch cannot do useful
+        // work. The next round must still reach the other two chunks.
+        auto stacks = cache_stacks(3, bthread::STACK_TYPE_LARGE);
+        CHECK_EQ(3u, stacks.size());
+        watch_mapping(stacks.front());
+        bthread::g_stack_munmap = probe_munmap;
+        set_trim_flag("bthread_stack_trim_batch_size", 1);
+        bthread::internal::init_stack_trimming();
+        set_trim_flag("bthread_stack_cache_max", base);
+
+        int64_t deadline = butil::monotonic_time_us() + 15000000;
+        while (g_probe.failures.load() < 3 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(10);
+        }
+        CHECK_GE(g_probe.failures.load(), 3);
+        // With only the failing chunk left, retries use the idle (1s) wait,
+        // not the normal 10ms backlog throttle. Use timestamps from the hook
+        // so a late wakeup of this test thread does not affect the check.
+        CHECK_GE(g_probe.third_failure_us - g_probe.second_failure_us, 500000);
+        CHECK_EQ(evicted + 2, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base + 1, counter("bthread_stack_count"));
+        CHECK_EQ(0, g_probe.successes.load());
+        g_probe.fail = false;
+        deadline = butil::monotonic_time_us() + 15000000;
+        while (counter("bthread_stack_evicted_count") < evicted + 3 &&
+               butil::monotonic_time_us() < deadline) {
+            sleep_ms(10);
+        }
+        CHECK_EQ(1, g_probe.successes.load());  // The very same mapping.
+        CHECK_EQ(evicted + 3, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(base, counter("bthread_stack_count"));
+        NormalFactory::return_stack(warm);
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, mixed_unmap_reuses_still_mapped_stack_first) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto stacks = cache_stacks(FLAGS_tc_stack_normal);
+        CHECK_EQ(static_cast<size_t>(FLAGS_tc_stack_normal), stacks.size());
+        CHECK_GT(stacks.size(), 1u);
+        // The first wrapper is not the one a mixed LIFO chunk would hand out.
+        auto* mapped = stacks.front();
+        void* const bottom = mapped->storage.bottom;
+        watch_mapping(mapped);
+        auto old = bthread::g_stack_munmap;
+        bthread::g_stack_munmap = probe_munmap;
+        const int64_t count = counter("bthread_stack_count");
+        const int64_t evicted = counter("bthread_stack_evicted_count");
+        CHECK_EQ(stacks.size(),
+                 bthread::internal::reclaim_idle_stacks_for_test(0));
+        bthread::g_stack_munmap = old;
+        const int64_t released = static_cast<int64_t>(stacks.size()) - 1;
+        CHECK_EQ(1, g_probe.failures.load());
+        CHECK_EQ(evicted + released, counter("bthread_stack_evicted_count"));
+        CHECK_EQ(count - released, counter("bthread_stack_count"));
+        for (auto* s : stacks) {
+            CHECK_EQ(s == mapped, s->storage.bottom != nullptr);
+            CHECK(s->context == nullptr);
+        }
+        auto* s = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+        CHECK_EQ(mapped, s);
+        CHECK_EQ(bottom, s->storage.bottom);
+        CHECK(s->context != nullptr);
+        CHECK_EQ(count - released, counter("bthread_stack_count"));
+        NormalFactory::return_stack(s);
+        flush_stacks();
+        CHECK_EQ(1u, bthread::internal::reclaim_idle_stacks_for_test(0));
+        CHECK_EQ(evicted + released + 1, counter("bthread_stack_evicted_count"));
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StackTrimDeathTest, failed_remap_preserves_all_dormant_wrappers) {
+    ASSERT_EXIT({
+        clean_cached_stacks();
+        auto stacks = cache_stacks(FLAGS_tc_stack_normal);
+        CHECK_EQ(static_cast<size_t>(FLAGS_tc_stack_normal), stacks.size());
+        while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
+        for (auto* s : stacks) { CHECK(s->storage.bottom == nullptr); }
+        const size_t wrappers =
+            butil::describe_objects<NormalFactory::Wrapper>().item_num;
+        const int64_t count = counter("bthread_stack_count");
+        struct rlimit old_limit;
+        CHECK_EQ(0, getrlimit(RLIMIT_AS, &old_limit));
+        struct rlimit limit = old_limit;
+        limit.rlim_cur = (vm_size_kb() + 256) * 1024;
+        CHECK_EQ(0, setrlimit(RLIMIT_AS, &limit));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(NormalFactory::get_stack(bthread::TaskGroup::task_runner) ==
+                  nullptr);
+            CHECK(butil::local_pool_free_empty<NormalFactory::Wrapper>());
+        }
+        CHECK_EQ(count, counter("bthread_stack_count"));
+        CHECK_EQ(0, setrlimit(RLIMIT_AS, &old_limit));
+        // Borrow the whole chunk without returning anything: every original
+        // wrapper, not just another newly allocated wrapper, must reappear.
+        std::vector<bthread::ContextualStack*> recovered;
+        while (!stacks.empty()) {
+            auto* s = NormalFactory::get_stack(bthread::TaskGroup::task_runner);
+            CHECK(s != nullptr && s->storage.bottom != nullptr && s->context);
+            const auto it = std::find(stacks.begin(), stacks.end(), s);
+            CHECK(it != stacks.end());
+            stacks.erase(it);
+            recovered.push_back(s);
+        }
+        CHECK_EQ(wrappers,
+                 butil::describe_objects<NormalFactory::Wrapper>().item_num);
+        CHECK_EQ(count + static_cast<int64_t>(recovered.size()),
+                 counter("bthread_stack_count"));
+        for (auto* s : recovered) { NormalFactory::return_stack(s); }
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(StackTrimDeathTest, failed_unmap_keeps_mapping_and_count) {
@@ -772,7 +997,7 @@ void check_background(bool runtime_enable) {
         CHECK_EQ(before, counter("bthread_stack_count"));
         CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
         // No validator callback: the thread must already exist after init.
-        FLAGS_bthread_stack_trim_idle_s = 1;
+        set_trim_flag("bthread_stack_trim_idle_s", 1);
     }
     int64_t deadline = butil::monotonic_time_us() + 10000000;
     // The counter is published after a batch completes. Waiting for all 256
@@ -810,12 +1035,17 @@ TEST_F(StackTrimTest, reject_negative_idle_timeout) {
 }
 
 TEST_F(StackTrimTest, reject_nonpositive_batch_size) {
-    int before = FLAGS_bthread_stack_trim_batch_size;
+    std::string before;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(
+        "bthread_stack_trim_batch_size", &before));
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "bthread_stack_trim_batch_size", "0").empty());
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "bthread_stack_trim_batch_size", "-1").empty());
-    EXPECT_EQ(before, FLAGS_bthread_stack_trim_batch_size);
+    std::string after;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(
+        "bthread_stack_trim_batch_size", &after));
+    EXPECT_EQ(before, after);
 }
 
 size_t mapping_count() {
@@ -919,7 +1149,7 @@ TEST_F(StackTrimDeathTest, trimmer_does_not_reclaim_malloc_stacks) {
         int64_t before = counter("bthread_stack_count");
         int64_t evicted = counter("bthread_stack_evicted_count");
         // Background trimming must leave malloc-backed stacks untouched.
-        FLAGS_bthread_stack_trim_idle_s = 1;
+        set_trim_flag("bthread_stack_trim_idle_s", 1);
         CHECK_EQ(0, bthread_setconcurrency(8));
         bthread_t tid;
         CHECK_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_PTHREAD,
@@ -937,7 +1167,7 @@ TEST_F(StackTrimDeathTest, trimmer_does_not_reclaim_malloc_stacks) {
         }
         // Explicit reclamation still frees malloc storage and keeps the
         // wrapper reusable: the stack is reallocated on next use.
-        FLAGS_bthread_stack_trim_idle_s = 0;
+        set_trim_flag("bthread_stack_trim_idle_s", 0);
         while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
         CHECK_EQ(before - 80, counter("bthread_stack_count"));
         CHECK_EQ(evicted + 80, counter("bthread_stack_evicted_count"));
@@ -983,7 +1213,7 @@ TEST_F(StackTrimDeathTest, cache_max_skips_tls_and_active_stacks) {
         int64_t evicted = counter("bthread_stack_evicted_count");
         // The limit is below active + TLS stacks, so only the global pool is
         // reclaimed and the limit may be overshot by whole chunks.
-        FLAGS_bthread_stack_cache_max = 1;
+        set_trim_flag("bthread_stack_cache_max", 1);
         bthread::internal::enforce_cache_max_for_test();
         CHECK_EQ(0u, untrimmed_global_stacks<bthread::NormalStackClass>());
         // Only warm and active are still mapped here; the worker running the
@@ -1002,7 +1232,7 @@ TEST_F(StackTrimDeathTest, cache_max_skips_tls_and_active_stacks) {
         bthread::butex_wake_all(burst.gate);
         CHECK_EQ(0, bthread_join(active, nullptr));
         CHECK_EQ(0, burst.errors.load());
-        FLAGS_bthread_stack_cache_max = 0;
+        set_trim_flag("bthread_stack_cache_max", 0);
         flush_stacks();
         trim_all();
         _exit(0);
@@ -1016,13 +1246,13 @@ TEST_F(StackTrimTest, cache_max_without_pooled_stacks_is_noop) {
     ASSERT_NE(nullptr, warm);
     int64_t before = counter("bthread_stack_count");
     int64_t evicted = counter("bthread_stack_evicted_count");
-    FLAGS_bthread_stack_cache_max = 1;
+    set_trim_flag("bthread_stack_cache_max", 1);
     EXPECT_EQ(0u, bthread::internal::enforce_cache_max_for_test());
     EXPECT_EQ(before, counter("bthread_stack_count"));
     EXPECT_EQ(evicted, counter("bthread_stack_evicted_count"));
     EXPECT_NE(nullptr, warm->storage.bottom);
     NormalFactory::return_stack(warm);
-    FLAGS_bthread_stack_cache_max = 0;
+    set_trim_flag("bthread_stack_cache_max", 0);
     flush_stacks();
     trim_all();
 }
@@ -1074,7 +1304,7 @@ TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
     int64_t evicted_before = counter("bthread_stack_evicted_count");
     // Below active + TLS stacks: every stack reaching the global pool is in
     // excess, so eviction runs during the bursts and drains the pool after.
-    FLAGS_bthread_stack_cache_max = 1;
+    set_trim_flag("bthread_stack_cache_max", 1);
     std::atomic<bool> stop(false);
     std::thread evictor([&] {
         while (!stop.load()) {
@@ -1101,7 +1331,7 @@ TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
     stop = true;
     evictor.join();
     EXPECT_GT(counter("bthread_stack_evicted_count"), evicted_before);
-    FLAGS_bthread_stack_cache_max = 0;
+    set_trim_flag("bthread_stack_cache_max", 0);
     flush_stacks();
     trim_all();
 }
@@ -1189,8 +1419,8 @@ TEST_F(StackTrimDeathTest, background_trimmer_handles_cache_max_and_unmap) {
         }
         CHECK_EQ(base + 256, counter("bthread_stack_count"));
         // cache_max leaves 16 mapped stacks that unmap_idle_s then releases.
-        FLAGS_bthread_stack_cache_max = base + 16;
-        FLAGS_bthread_stack_unmap_idle_s = 1;
+        set_trim_flag("bthread_stack_cache_max", base + 16);
+        set_trim_flag("bthread_stack_unmap_idle_s", 1);
         int64_t deadline = butil::monotonic_time_us() + 15000000;
         while (counter("bthread_stack_evicted_count") < evicted + 256 &&
                butil::monotonic_time_us() < deadline) {
@@ -1226,7 +1456,7 @@ TEST_F(StackTrimDeathTest, background_trimmer_unmap_only) {
             producer.join();
         }
         CHECK_EQ(base + 256, counter("bthread_stack_count"));
-        FLAGS_bthread_stack_unmap_idle_s = 1;
+        set_trim_flag("bthread_stack_unmap_idle_s", 1);
         int64_t deadline = butil::monotonic_time_us() + 15000000;
         while (counter("bthread_stack_evicted_count") < evicted + 256 &&
                butil::monotonic_time_us() < deadline) {
@@ -1236,7 +1466,7 @@ TEST_F(StackTrimDeathTest, background_trimmer_unmap_only) {
         CHECK_EQ(base, counter("bthread_stack_count"));
         CHECK_EQ(0, counter("bthread_stack_trimmed_count"));
         // Disabling again stops further unmapping.
-        FLAGS_bthread_stack_unmap_idle_s = 0;
+        set_trim_flag("bthread_stack_unmap_idle_s", 0);
         {
             std::thread producer([] {
                 CHECK_EQ(64u, cache_stacks(64).size());
@@ -1250,7 +1480,7 @@ TEST_F(StackTrimDeathTest, background_trimmer_unmap_only) {
         CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
         // Re-enabling reclaims the new stacks; these are still released only
         // once and are remapped on demand by a real burst.
-        FLAGS_bthread_stack_unmap_idle_s = 1;
+        set_trim_flag("bthread_stack_unmap_idle_s", 1);
         int64_t deadline2 = butil::monotonic_time_us() + 10000000;
         while (counter("bthread_stack_evicted_count") < evicted + 320 &&
                butil::monotonic_time_us() < deadline2) {
@@ -1288,7 +1518,7 @@ TEST_F(StackTrimDeathTest, runtime_cache_max_evicts_existing_stacks) {
         sleep_ms(1200);
         CHECK_EQ(evicted, counter("bthread_stack_evicted_count"));
         CHECK_EQ(base + 256, counter("bthread_stack_count"));
-        FLAGS_bthread_stack_cache_max = base;
+        set_trim_flag("bthread_stack_cache_max", base);
         int64_t deadline = butil::monotonic_time_us() + 10000000;
         while (counter("bthread_stack_evicted_count") < evicted + 256 &&
                butil::monotonic_time_us() < deadline) {
@@ -1297,7 +1527,7 @@ TEST_F(StackTrimDeathTest, runtime_cache_max_evicts_existing_stacks) {
         CHECK_EQ(evicted + 256, counter("bthread_stack_evicted_count"));
         CHECK_EQ(base, counter("bthread_stack_count"));
         // Disabling again stops further eviction.
-        FLAGS_bthread_stack_cache_max = 0;
+        set_trim_flag("bthread_stack_cache_max", 0);
         {
             std::thread producer([] {
                 CHECK_EQ(64u, cache_stacks(64).size());
@@ -1328,9 +1558,9 @@ TEST_F(StackTrimDeathTest, background_trimmer_runs_during_bursts) {
         int64_t evicted = counter("bthread_stack_evicted_count");
         // The limit is below active + TLS stacks, so the background thread
         // must be evicting while bursts are borrowing and returning stacks.
-        FLAGS_bthread_stack_cache_max = 1;
-        FLAGS_bthread_stack_unmap_idle_s = 1;
-        FLAGS_bthread_stack_trim_idle_s = 1;
+        set_trim_flag("bthread_stack_cache_max", 1);
+        set_trim_flag("bthread_stack_unmap_idle_s", 1);
+        set_trim_flag("bthread_stack_trim_idle_s", 1);
         const int64_t tls_allowance = 9 * FLAGS_tc_stack_normal;
         for (int round = 0; round < 3; ++round) {
             CHECK(run_burst(1024));

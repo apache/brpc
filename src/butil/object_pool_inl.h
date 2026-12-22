@@ -25,7 +25,11 @@
 #include <iostream>                       // std::ostream
 #include <pthread.h>                      // pthread_mutex_t
 #include <algorithm>                      // std::max, std::min
-#include <vector>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+#include "butil/containers/linked_list.h"
 
 #include "butil/atomicops.h"              // butil::atomic
 #include "butil/macros.h"                 // BAIDU_CACHELINE_ALIGNMENT
@@ -75,7 +79,6 @@ struct ObjectPoolInfo {
 static const size_t OP_MAX_BLOCK_NGROUP = 65536;
 static const size_t OP_GROUP_NBLOCK_NBIT = 16;
 static const size_t OP_GROUP_NBLOCK = (1UL << OP_GROUP_NBLOCK_NBIT);
-static const size_t OP_INITIAL_FREE_LIST_SIZE = 1024;
 
 template <typename T>
 class ObjectPoolBlockItemNum {
@@ -127,11 +130,48 @@ public:
     // Free objects are batched in a FreeChunk before they're added to
     // global list(_free_chunks).
     typedef ObjectPoolFreeChunk<T, FREE_CHUNK_NITEM> FreeChunk;
-    struct GlobalFreeChunk {
+    struct GlobalFreeChunk : LinkNode<GlobalFreeChunk> {
         int64_t push_us;
+        bool from_cold;
         size_t nfree;
         T* ptrs[0];
+
+        void destroy() {
+            this->~GlobalFreeChunk();
+            free(this);
+        }
     };
+    typedef LinkedList<GlobalFreeChunk> ChunkList;
+
+private:
+    // Assemble privately, then publish all objects with one lock acquisition.
+    // Only reclaimable types instantiate these methods. The objects stay
+    // poisoned while idle, including the link embedded in each object.
+    struct DormantBatch {
+        T* first = nullptr;
+        T* last = nullptr;
+
+        void push(T* obj) {
+            OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
+            static_cast<ObjectPoolReclaimable<T>*>(obj)->_next = first;
+            OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+            if (!first) {
+                last = obj;
+            }
+            first = obj;
+        }
+
+        void publish(T*& head) {
+            if (last) {
+                OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(last);
+                static_cast<ObjectPoolReclaimable<T>*>(last)->_next = head;
+                OBJECT_POOL_ASAN_POISON_MEMORY_REGION(last);
+                head = first;
+            }
+        }
+    };
+
+public:
     typedef typename ObjectPoolBlockItemNum<T>::BlockItem BlockItem;
 
     // When a thread needs memory, it allocates a Block. To improve locality,
@@ -273,35 +313,20 @@ public:
             return -1;
         }
 
-        // Move ptr and locally cached free objects matching pred to the
-        // dormant list; the others stay cached in their original order.
         template <typename Pred>
-        inline int retire_object(T* ptr, Pred& pred) {
-            OBJECT_POOL_ASAN_POISON_MEMORY_REGION(ptr);
-            FreeChunk kept;
-            T* retired[FREE_CHUNK_NITEM + 1];
-            size_t nretired = 0;
-            kept.nfree = 0;
+        void extract_dormant(DormantBatch& batch, Pred& pred) {
+            size_t kept = 0;
             for (size_t i = 0; i < _cur_free.nfree; ++i) {
                 T* obj = _cur_free.ptrs[i];
                 OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
-                const bool retire = pred(obj);
-                OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
-                if (retire) {
-                    retired[nretired++] = obj;
+                if (pred(obj)) {
+                    batch.push(obj);
                 } else {
-                    kept.ptrs[kept.nfree++] = obj;
+                    OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+                    _cur_free.ptrs[kept++] = obj;
                 }
             }
-            retired[nretired++] = ptr;
-            if (!_pool->push_dormant_objects(retired, nretired)) {
-                // Leave the local cache unchanged; fall back to a plain return.
-                return return_object(ptr);
-            }
-            _cur_free.nfree = kept.nfree;
-            memcpy(_cur_free.ptrs, kept.ptrs, sizeof(*kept.ptrs) * kept.nfree);
-            BAIDU_OBJECT_POOL_FREE_ITEM_NUM_ADD1;
-            return 0;
+            _cur_free.nfree = kept;
         }
 
         inline bool free_empty() const {
@@ -343,12 +368,17 @@ public:
     }
 
     template <typename Pred>
-    inline int retire_local_objects(T* ptr, Pred& pred) {
-        LocalPool* lp = get_or_new_local_pool();
-        if (BAIDU_LIKELY(lp != nullptr)) {
-            return lp->retire_object(ptr, pred);
+    void retire_local_objects(T* ptr, Pred& pred) {
+        static_assert(noexcept(pred(ptr)), "retirement predicate must be noexcept");
+        DormantBatch batch;
+        if (LocalPool* lp = _local_pool()) {
+            lp->extract_dormant(batch, pred);
         }
-        return -1;
+        batch.push(ptr);
+        BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+        batch.publish(_dormant);
+        BAIDU_OBJECT_POOL_FREE_ITEM_NUM_ADD1;
+        publish_availability_locked();
     }
 
     void clear_objects() {
@@ -372,112 +402,84 @@ public:
         if (idle_us < 0 || max_items == 0) {
             return 0;
         }
-        std::vector<GlobalFreeChunk*> batch;
-        size_t nchunk = 0;
-        size_t nitem = 0;
-        int64_t deadline = monotonic_time_us() - idle_us;
-        {
-            BAIDU_SCOPED_LOCK(_free_chunks_mutex);
-            while (nchunk < _free_chunks.size() &&
-                   nitem < max_items && _free_chunks[nchunk]->push_us <= deadline) {
-                nitem += _free_chunks[nchunk]->nfree;
-                ++nchunk;
-            }
-            batch.assign(_free_chunks.begin(), _free_chunks.begin() + nchunk);
-            _free_chunks.erase(_free_chunks.begin(), _free_chunks.begin() + nchunk);
-            publish_nchunks_locked();
+        ChunkList batch;
+        const size_t nitem = take_idle_chunks(batch, idle_us, max_items, false);
+        if (batch.empty()) {
+            return 0;
         }
-        for (size_t i = 0; i < nchunk; ++i) {
-            for (size_t j = 0; j < batch[i]->nfree; ++j) {
-                T* obj = batch[i]->ptrs[j];
+        for (auto* node = batch.head(); node != batch.end(); node = node->next()) {
+            GlobalFreeChunk* chunk = node->value();
+            for (size_t i = 0; i < chunk->nfree; ++i) {
+                T* obj = chunk->ptrs[i];
                 OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
                 fn(obj);
                 OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
             }
         }
-        if (nchunk != 0) {
-            BAIDU_SCOPED_LOCK(_free_chunks_mutex);
-            // `batch` comes from the ordered prefix of `_free_chunks`, but
-            // callbacks run without the lock, so concurrent callers may finish
-            // out of order. Merge to keep `_cold_chunks` ordered by push_us.
-            _cold_chunks.insert(_cold_chunks.end(), batch.begin(), batch.end());
-            std::inplace_merge(
-                _cold_chunks.begin(), _cold_chunks.end() - batch.size(),
-                _cold_chunks.end(),
-                [](GlobalFreeChunk* a, GlobalFreeChunk* b) {
-                    return a->push_us < b->push_us;
-                });
-            publish_nchunks_locked();
+        BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+        // Concurrent batches can finish out of order. Merge from the newest
+        // end; the common case only visits the chunks being appended.
+        auto* pos = _cold_chunks.tail();
+        while (!batch.empty()) {
+            auto* node = batch.tail();
+            while (pos != _cold_chunks.end() &&
+                   pos->value()->push_us > node->value()->push_us) {
+                pos = pos->previous();
+            }
+            node->RemoveFromList();
+            node->InsertAfter(pos);
         }
+        publish_availability_locked();
         return nitem;
     }
 
-    // Reclaim idle objects and retire their chunks to dormant so they are not
-    // selected again until borrowed and returned to the global free list.
-    // Both regular and cold chunks are eligible, oldest first. fn must be
-    // noexcept and release resources held by the object while keeping the
-    // object reusable (e.g. unmap a stack storage without destroying Wrapper).
     template <typename Fn>
     size_t reclaim_idle_objects(int64_t idle_us, size_t max_items, Fn& fn) {
-        static_assert(noexcept(std::declval<Fn&>()(std::declval<T*>())),
+        static_assert(noexcept(fn(std::declval<T*>())),
                       "idle object callback must be noexcept");
         if (idle_us < 0 || max_items == 0) {
             return 0;
         }
-        std::vector<GlobalFreeChunk*> batch;
-        size_t nfree = 0;
-        size_t ncold = 0;
-        size_t nitem = 0;
-        int64_t deadline = monotonic_time_us() - idle_us;
-        {
-            BAIDU_SCOPED_LOCK(_free_chunks_mutex);
-            while (nitem < max_items) {
-                const bool has_free = nfree < _free_chunks.size();
-                const bool has_cold = ncold < _cold_chunks.size();
-                if (!has_free && !has_cold) {
-                    break;
-                }
-                const bool take_free =
-                    has_free && (!has_cold ||
-                                 _free_chunks[nfree]->push_us <=
-                                     _cold_chunks[ncold]->push_us);
-                GlobalFreeChunk* chunk = take_free ? _free_chunks[nfree]
-                                                   : _cold_chunks[ncold];
-                if (chunk->push_us > deadline) {
-                    break;
-                }
-                nitem += chunk->nfree;
-                batch.push_back(chunk);
-                if (take_free) {
-                    ++nfree;
-                } else {
-                    ++ncold;
-                }
-            }
-            if (nfree != 0) {
-                _free_chunks.erase(_free_chunks.begin(),
-                                   _free_chunks.begin() + nfree);
-            }
-            if (ncold != 0) {
-                _cold_chunks.erase(_cold_chunks.begin(),
-                                   _cold_chunks.begin() + ncold);
-            }
-            publish_nchunks_locked();
+        ChunkList batch;
+        const size_t nitem = take_idle_chunks(batch, idle_us, max_items, true);
+        if (batch.empty()) {
+            return 0;
         }
-        for (size_t i = 0; i < batch.size(); ++i) {
-            for (size_t j = 0; j < batch[i]->nfree; ++j) {
-                T* obj = batch[i]->ptrs[j];
+        DormantBatch dormant;
+        ChunkList retries;
+        while (!batch.empty()) {
+            GlobalFreeChunk* chunk = batch.head()->value();
+            chunk->RemoveFromList();
+            size_t kept = 0;
+            for (size_t i = 0; i < chunk->nfree; ++i) {
+                T* obj = chunk->ptrs[i];
                 OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
-                fn(obj);
-                OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+                if (fn(obj)) {
+                    dormant.push(obj);
+                } else {
+                    OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+                    chunk->ptrs[kept++] = obj;
+                }
+            }
+            if (kept) {
+                chunk->nfree = kept;
+                retries.Append(chunk);
+            } else {
+                chunk->destroy();
             }
         }
-        if (!batch.empty()) {
-            BAIDU_SCOPED_LOCK(_free_chunks_mutex);
-            _dormant_chunks.insert(_dormant_chunks.end(),
-                                   batch.begin(), batch.end());
-            publish_nchunks_locked();
+        BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+        dormant.publish(_dormant);
+        if (!retries.empty()) {
+            const int64_t now = monotonic_time_us();
+            while (!retries.empty()) {
+                GlobalFreeChunk* chunk = retries.head()->value();
+                chunk->RemoveFromList();
+                chunk->push_us = now;
+                (chunk->from_cold ? _cold_chunks : _free_chunks).Append(chunk);
+            }
         }
+        publish_availability_locked();
         return nitem;
     }
 
@@ -529,8 +531,7 @@ public:
     }
 
 private:
-    ObjectPool() : _nchunks(0) {
-        _free_chunks.reserve(OP_INITIAL_FREE_LIST_SIZE);
+    ObjectPool() : _dormant(nullptr), _has_global_free(false) {
         pthread_mutex_init(&_free_chunks_mutex, nullptr);
 #if defined(BUTIL_USE_ASAN) && \
     !defined(BAIDU_CLEAR_OBJECT_POOL_AFTER_ALL_THREADS_QUIT)
@@ -706,38 +707,78 @@ private:
     }
 
 private:
-    void publish_nchunks_locked() {
-        _nchunks.store(_free_chunks.size() + _cold_chunks.size() +
-                       _dormant_chunks.size(),
-                       butil::memory_order_relaxed);
+    void publish_availability_locked() {
+        _has_global_free.store(!_free_chunks.empty() || !_cold_chunks.empty() ||
+                               _dormant != nullptr, butil::memory_order_relaxed);
+    }
+
+    size_t take_idle_chunks(ChunkList& batch, int64_t idle_us, size_t max_items,
+                            bool include_cold) {
+        const int64_t deadline = monotonic_time_us() - idle_us;
+        size_t nitem = 0;
+        BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+        while (nitem < max_items) {
+            GlobalFreeChunk* chunk = _free_chunks.empty() ? nullptr :
+                                     _free_chunks.head()->value();
+            if (include_cold && !_cold_chunks.empty()) {
+                GlobalFreeChunk* cold = _cold_chunks.head()->value();
+                if (!chunk || cold->push_us < chunk->push_us) {
+                    chunk = cold;
+                }
+            }
+            if (!chunk || chunk->push_us > deadline) {
+                break;
+            }
+            chunk->from_cold = !_cold_chunks.empty() && chunk == _cold_chunks.head();
+            chunk->RemoveFromList();
+            batch.Append(chunk);
+            nitem += chunk->nfree;
+        }
+        if (nitem) {
+            publish_availability_locked();
+        }
+        return nitem;
+    }
+
+    bool pop_dormant_locked(FreeChunk&, std::false_type) { return false; }
+
+    bool pop_dormant_locked(FreeChunk& c, std::true_type) {
+        if (!_dormant) {
+            return false;
+        }
+        // Take only the requested object. Do not put dormant objects in TLS
+        // ahead of usable objects that another thread may return later.
+        T* obj = _dormant;
+        OBJECT_POOL_ASAN_UNPOISON_MEMORY_REGION(obj);
+        auto* link = static_cast<ObjectPoolReclaimable<T>*>(obj);
+        _dormant = link->_next;
+        link->_next = nullptr;
+        OBJECT_POOL_ASAN_POISON_MEMORY_REGION(obj);
+        c.ptrs[0] = obj;
+        c.nfree = 1;
+        publish_availability_locked();
+        return true;
     }
 
     bool pop_free_chunk(FreeChunk& c) {
-        // This relaxed load is only a hint that avoids contending on the
-        // mutex when all shared free lists are empty. The lists remain
-        // protected by `_free_chunks_mutex` below.
-        if (_nchunks.load(butil::memory_order_relaxed) == 0) {
+        // Relaxed hint only. All three lists are protected by the mutex.
+        if (!_has_global_free.load(butil::memory_order_relaxed)) {
             return false;
         }
-        pthread_mutex_lock(&_free_chunks_mutex);
-        std::vector<GlobalFreeChunk*>* list = &_free_chunks;
-        if (list->empty()) {
-            list = &_cold_chunks;
+        GlobalFreeChunk* chunk;
+        {
+            BAIDU_SCOPED_LOCK(_free_chunks_mutex);
+            ChunkList& list = _free_chunks.empty() ? _cold_chunks : _free_chunks;
+            if (list.empty()) {
+                return pop_dormant_locked(c, std::is_base_of<ObjectPoolReclaimable<T>, T>());
+            }
+            chunk = list.tail()->value();
+            chunk->RemoveFromList();
+            publish_availability_locked();
         }
-        if (list->empty()) {
-            list = &_dormant_chunks;
-        }
-        if (list->empty()) {
-            pthread_mutex_unlock(&_free_chunks_mutex);
-            return false;
-        }
-        GlobalFreeChunk* p = list->back();
-        list->pop_back();
-        publish_nchunks_locked();
-        pthread_mutex_unlock(&_free_chunks_mutex);
-        c.nfree = p->nfree;
-        memcpy(c.ptrs, p->ptrs, sizeof(*p->ptrs) * p->nfree);
-        free(p);
+        c.nfree = chunk->nfree;
+        memcpy(c.ptrs, chunk->ptrs, sizeof(*c.ptrs) * c.nfree);
+        chunk->destroy();
         return true;
     }
 
@@ -745,53 +786,18 @@ private:
         if (c.nfree == 0) {
             return true;
         }
-        GlobalFreeChunk* p = (GlobalFreeChunk*)malloc(
-            offsetof(GlobalFreeChunk, ptrs) + sizeof(*c.ptrs) * c.nfree);
-        if (!p) {
+        void* mem = malloc(sizeof(GlobalFreeChunk) + sizeof(*c.ptrs) * c.nfree);
+        if (!mem) {
             return false;
         }
-        p->nfree = c.nfree;
-        memcpy(p->ptrs, c.ptrs, sizeof(*c.ptrs) * c.nfree);
-        pthread_mutex_lock(&_free_chunks_mutex);
+        GlobalFreeChunk* chunk = new (mem) GlobalFreeChunk;
+        chunk->nfree = c.nfree;
+        memcpy(chunk->ptrs, c.ptrs, sizeof(*c.ptrs) * c.nfree);
+        BAIDU_SCOPED_LOCK(_free_chunks_mutex);
         // Timestamp under the lock so the list is ordered by idle age.
-        p->push_us = monotonic_time_us();
-        _free_chunks.push_back(p);
-        publish_nchunks_locked();
-        pthread_mutex_unlock(&_free_chunks_mutex);
-        return true;
-    }
-
-    // Global chunks are copied into a FreeChunk by pop_free_chunk(), so each
-    // must hold at most FREE_CHUNK_NITEM objects. Accepts up to one local
-    // cache plus one object. Pushes all or nothing.
-    bool push_dormant_objects(T* const* ptrs, size_t n) {
-        const size_t nchunk = (n + FREE_CHUNK_NITEM - 1) / FREE_CHUNK_NITEM;
-        GlobalFreeChunk* chunks[2];
-        if (n == 0 || nchunk > 2) {
-            return false;
-        }
-        for (size_t i = 0; i < nchunk; ++i) {
-            const size_t m = std::min(n - i * FREE_CHUNK_NITEM, FREE_CHUNK_NITEM);
-            chunks[i] = (GlobalFreeChunk*)malloc(
-                offsetof(GlobalFreeChunk, ptrs) + sizeof(*ptrs) * m);
-            if (!chunks[i]) {
-                for (size_t j = 0; j < i; ++j) {
-                    free(chunks[j]);
-                }
-                return false;
-            }
-            chunks[i]->nfree = m;
-            memcpy(chunks[i]->ptrs, ptrs + i * FREE_CHUNK_NITEM,
-                   sizeof(*ptrs) * m);
-        }
-        pthread_mutex_lock(&_free_chunks_mutex);
-        const int64_t now = monotonic_time_us();
-        for (size_t i = 0; i < nchunk; ++i) {
-            chunks[i]->push_us = now;
-            _dormant_chunks.push_back(chunks[i]);
-        }
-        publish_nchunks_locked();
-        pthread_mutex_unlock(&_free_chunks_mutex);
+        chunk->push_us = monotonic_time_us();
+        _free_chunks.Append(chunk);
+        publish_availability_locked();
         return true;
     }
     
@@ -804,13 +810,10 @@ private:
     static pthread_mutex_t _change_thread_mutex;
     static butil::static_atomic<BlockGroup*> _block_groups[OP_MAX_BLOCK_NGROUP];
 
-    std::vector<GlobalFreeChunk*> _free_chunks;
-    // Processed idle chunks, reused only when `_free_chunks` is empty.
-    std::vector<GlobalFreeChunk*> _cold_chunks;
-    // Chunks whose resources were reclaimed; reused only after regular and
-    // cold chunks are empty.
-    std::vector<GlobalFreeChunk*> _dormant_chunks;
-    butil::atomic<size_t> _nchunks;
+    ChunkList _free_chunks;
+    ChunkList _cold_chunks;
+    T* _dormant;
+    butil::atomic<bool> _has_global_free;
     pthread_mutex_t _free_chunks_mutex;
 
 #ifdef BUTIL_OBJECT_POOL_NEED_FREE_ITEM_NUM
