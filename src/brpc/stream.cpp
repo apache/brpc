@@ -581,7 +581,7 @@ void Stream::SetConnected(const StreamSettings* remote_settings) {
         bthread_mutex_unlock(&_connect_mutex);
         return;
     }
-    _connected.store(true, butil::memory_order_release);
+    _connected.store(true, butil::memory_order_seq_cst);
     if (Failed()) {
         _connected.store(false, butil::memory_order_relaxed);
         bthread_mutex_unlock(&_connect_mutex);
@@ -597,7 +597,7 @@ void Stream::SetConnected(const StreamSettings* remote_settings) {
     } else {
         // send first feedback for client-side stream if it already consumed data
         if (_remote_settings.need_feedback()) {
-            auto consumed_bytes = _atomic_local_consumed.load(butil::memory_order_acquire);
+            auto consumed_bytes = _atomic_local_consumed.load(butil::memory_order_seq_cst);
             if (consumed_bytes > 0)
                 SendFeedback(consumed_bytes);
         }
@@ -785,8 +785,8 @@ int Stream::Consume(void *meta, bthread::TaskIterator<butil::IOBuf*>& iter) {
         } else {
             // Under the scenario of batch creation of Streams, there is concurrency between SetConnected and Consume for the same stream,
             // and it is necessary to ensure the memory order.
-            s->_local_consumed = s->_atomic_local_consumed.fetch_add(total_length, butil::memory_order_release) + total_length;
-            if (s->_connected.load(butil::memory_order_acquire) && s->_remote_settings.need_feedback()) {
+            s->_local_consumed = s->_atomic_local_consumed.fetch_add(total_length, butil::memory_order_seq_cst) + total_length;
+            if (s->_connected.load(butil::memory_order_seq_cst) && s->_remote_settings.need_feedback()) {
                 s->SendFeedback(s->_local_consumed);
             }
         }
@@ -912,9 +912,8 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     CHECK(!_remote_settings.IsInitialized());
     CHECK(_host_socket != nullptr);
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
-    ParseResult pr = policy::ParseRpcMessage(response_buffer, nullptr, true, nullptr);
+    ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
-        CHECK(false);
         Close(EPROTO, "Fail to parse rpc response message");
         return;
     }

@@ -201,6 +201,16 @@ int HttpMessage::on_headers_complete(http_parser *parser) {
     // unlikely to check method of a response, we don't do anything.
     headers.set_method(static_cast<HttpMethod>(parser->method));
     bool is_http_request = parser->type == HTTP_REQUEST;
+    // bRPC does not tunnel CONNECT, so the parser completes the message at
+    // the end of its headers (see s_headers_done in http_parser.cpp) and any
+    // body bytes would be parsed as the next request on the connection.
+    // RFC 9110 section 9.3.6 gives CONNECT no content semantics, so reject
+    // requests that declare a body instead of forwarding those bytes.
+    if (is_http_request && parser->method == HTTP_CONNECT &&
+        (parser->uses_transfer_encoding || (parser->flags & F_CONTENTLENGTH))) {
+        LOG(ERROR) << "HTTP protocol error: CONNECT request with body";
+        return -1;
+    }
     if (is_http_request && headers.uri().SetHttpURL(http_message->_url) != 0) {
         LOG(ERROR) << "Fail to parse url=`" << http_message->_url << '\'';
         return -1;
@@ -676,7 +686,11 @@ void MakeRawHttpRequest(butil::IOBuf* request,
     // Never use "Content-Length" set by user.
     h->RemoveHeader("Content-Length");
     const std::string* transfer_encoding = h->GetHeader("Transfer-Encoding");
-    if (h->method() == HTTP_METHOD_GET) {
+    // CONNECT has no content semantics (RFC 9110 9.3.6) and GET bodies are
+    // not supported, so omit body framing and content for both.
+    const bool is_contentless = h->method() == HTTP_METHOD_GET ||
+                                h->method() == HTTP_METHOD_CONNECT;
+    if (is_contentless) {
         h->RemoveHeader("Transfer-Encoding");
     } else if (!transfer_encoding) {
         // https://datatracker.ietf.org/doc/html/rfc7230#section-3.3.2
@@ -750,7 +764,7 @@ void MakeRawHttpRequest(butil::IOBuf* request,
     }
     os << BRPC_CRLF;  // CRLF before content
     os.move_to(*request);
-    if (h->method() != HTTP_METHOD_GET && content) {
+    if (!is_contentless && content) {
         request->append(*content);
     }
 }

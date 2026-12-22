@@ -80,9 +80,8 @@ ChannelSSLOptions* ChannelOptions::mutable_ssl_options() {
     return _ssl_options.get();
 }
 
-static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
-    if (opt.socket_mode == SOCKET_MODE_TCP &&
-        opt.auth == nullptr &&
+ChannelSignature Channel::ComputeChannelSignature(const ChannelOptions& opt) {
+    if (opt.socket_mode == SOCKET_MODE_TCP && opt.auth == nullptr &&
         !opt.has_ssl_options() &&
         opt.client_host.empty() &&
         opt.device_name.empty() &&
@@ -91,7 +90,7 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
         // Returning zeroized result by default is more intuitive for users.
         return ChannelSignature();
     }
-    const int mode = static_cast<int>(opt.socket_mode);
+    uint32_t socket_mode = static_cast<uint32_t>(opt.socket_mode);
     uint32_t seed = 0;
     std::string buf;
     buf.reserve(1024);
@@ -99,8 +98,9 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
     do {
         buf.clear();
         butil::MurmurHash3_x64_128_Init(&mm_ctx, seed);
-        butil::MurmurHash3_x64_128_Update(&mm_ctx, &mode, sizeof(mode));
 
+        // Separate socket reuse by transport mode with a fixed-width prefix.
+        buf.append(reinterpret_cast<const char*>(&socket_mode), sizeof(socket_mode));
         if (!opt.connection_group.empty()) {
             buf.append("|conng=");
             buf.append(opt.connection_group);

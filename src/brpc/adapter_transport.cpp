@@ -256,10 +256,9 @@ void AdapterTransport::ProcessEvent(bthread_attr_t attr) {
 }
 
 void AdapterTransport::QueueMessage(InputMessageClosure& input_msg,
-                                    int* num_bthread_created,
-                                    bool last_msg) {
+                                    bool last_msg, int* num_bthread_created) {
     ActiveTransport()->QueueMessage(
-        input_msg, num_bthread_created, last_msg);
+        input_msg, last_msg, num_bthread_created);
 }
 
 void AdapterTransport::Debug(std::ostream& os) {

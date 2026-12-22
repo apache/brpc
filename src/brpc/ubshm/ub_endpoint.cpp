@@ -75,31 +75,62 @@ UBShmEndpoint::~UBShmEndpoint() {
 void UBShmEndpoint::Reset() {
     _receive_events_started.store(false, butil::memory_order_release);
     DeallocateResources();
-
-    delete _ub_ring;
-    _ub_ring = nullptr;
-    _poller_sid = INVALID_SOCKET_ID;
     _negotiated_data_format = UBR_DATA_FORMAT_NONE;
 }
 
 bool UBShmEndpoint::CommitUpgrade() {
-    if (!g_skip_ub_init && !_ub_ring->CommitHandshake()) {
+    if (!g_skip_ub_init && !_ub_ring.load()->CommitHandshake()) {
         errno = ECONNRESET;
         return false;
     }
     return true;
 }
 
-bool UBShmEndpoint::IsWritable() const {
+// _ring_ref and _ring_closed implement one protocol that keeps DeallocateResources()
+// from closing the ring while a poller or a sender is using it:
+//   user:   _ring_ref++ (seq_cst), then check _ring_closed (seq_cst)
+//   owner:  _ring_closed = true (seq_cst), then read _ring_ref (seq_cst)
+// Both sides access the two variables with sequential consistency, so either
+// the teardown sees the counter of a new user, or the user sees the closed
+// flag. Mixing in a weaker order would let a user return a ring that the
+// teardown already destroyed.
+bool UBShmEndpoint::AcquireRing(UBRing** ring) {
+    _ring_ref.fetch_add(1, butil::memory_order_seq_cst);
+    if (_ring_closed.load(butil::memory_order_seq_cst)) {
+        ReleaseRing();
+        return false;
+    }
+    *ring = _ub_ring.load(butil::memory_order_seq_cst);
+    if (BAIDU_UNLIKELY(*ring == nullptr)) {
+        ReleaseRing();
+        return false;
+    }
+    return true;
+}
+
+void UBShmEndpoint::ReleaseRing() {
+    // This is deliberately the only access: once the counter reads zero the
+    // endpoint may close the ring and destroy itself, so a wake-up epilogue
+    // here would touch freed memory.
+    _ring_ref.fetch_sub(1, butil::memory_order_seq_cst);
+}
+
+static inline bool IsRingWritable(UBRing* ring) {
+    return ring->IsUbrTrxWriteable(EPOLLET) == 0;
+}
+
+bool UBShmEndpoint::IsWritable() {
     if (BAIDU_UNLIKELY(g_skip_ub_init)) {
         // Just for UT
         return false;
     }
-    auto ret = _ub_ring->IsUbrTrxWriteable(EPOLLET);
-    if (ret == 0) {
-        return true;
+    UBRing* ring = nullptr;
+    if (!AcquireRing(&ring)) {
+        return false;
     }
-    return false;
+    const bool writable = IsRingWritable(ring);
+    ReleaseRing();
+    return writable;
 }
 
 ssize_t UBShmEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
@@ -123,16 +154,21 @@ ssize_t UBShmEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
         }
     }
 
+    UBRing* ring = nullptr;
+    if (BAIDU_UNLIKELY(!AcquireRing(&ring))) {
+        // The endpoint is being released.
+        errno = EPIPE;
+        return -1;
+    }
     ssize_t nw = 0;
     errno = 0;
-    nw = _ub_ring->UbrTrxWritev(vec, nvec);
+    nw = ring->UbrTrxWritev(vec, nvec);
+    ReleaseRing();
     if (UNLIKELY(nw == -1)) {
         if (errno == EMSGSIZE) {
-            LOG(ERROR) << "Non-blocking send msg failed, message is larger than "
-                          "ubring capacity.";
+            LOG(ERROR) << "Non-blocking send msg failed, message is larger than ubring capacity.";
         } else {
-            LOG(ERROR)
-                << "Non-blocking send msg in failed, connection has been closed.";
+            LOG(ERROR) << "Non-blocking send msg in failed, connection has been closed.";
             errno = EPIPE;
         }
     } else if (UNLIKELY(nw == UBRING_RETRY)) {
@@ -152,44 +188,48 @@ ssize_t UBShmEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
     return nw;
 }
 
-int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm,
-                                           const char* shm_name) {
+std::vector<UBShmEndpoint::Poller>& UBShmEndpoint::SocketPollers() {
+    return _poller_groups[_socket->_io_event.bthread_tag()].pollers;
+}
+
+int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm, const char* shm_name) {
     if (BAIDU_UNLIKELY(g_skip_ub_init)) {
         // For UT
         return 0;
     }
 
-    // The first RPC may connect from a different tag than Channel::Init.
     if (!InitPollingModeWithTag(_socket->_io_event.bthread_tag())) {
         return -1;
     }
-
-    CHECK(_ub_ring == nullptr);
+    CHECK(_ub_ring.load(butil::memory_order_relaxed) == nullptr);
     // TODO: Pooling management
-    _ub_ring = new UBRing(_socket_id, _socket->fd_version());
+    std::unique_ptr<UBRing> ring(new UBRing(_socket_id, _socket->fd_version()));
 
     SocketOptions options;
-    options.user = this;
     options.keytable_pool = _socket->_keytable_pool;
-    if (Socket::Create(options, &_poller_sid) < 0) {
-        const int saved_errno = errno;
+    SocketId poller_sid = INVALID_SOCKET_ID;
+    if (Socket::Create(options, &poller_sid) < 0) {
         PLOG(WARNING) << "Fail to create socket for UBRing poller";
-        delete _ub_ring;
-        _ub_ring = nullptr;
-        _poller_sid = INVALID_SOCKET_ID;
-        errno = saved_errno;
         return -1;
     }
-    int ret = _ub_ring->UbrAllocateLocalShm(local_trx_shm, shm_name);
+    auto& pollers = SocketPollers();
+    if (BAIDU_UNLIKELY(pollers.empty())) {
+        LOG(ERROR) << "No UBRing poller for bthread_tag="
+                   << _socket->_io_event.bthread_tag();
+        ReleasePollerSocket(poller_sid);
+        return -1;
+    }
+    int ret = ring->UbrAllocateLocalShm(local_trx_shm, shm_name);
     if (ret != 0) {
-        const int saved_errno = errno;
-        DeallocateResources();
-        delete _ub_ring;
-        _ub_ring = nullptr;
-        _poller_sid = INVALID_SOCKET_ID;
-        errno = saved_errno;
+        ReleasePollerSocket(poller_sid);
         return ret;
     }
+    BAIDU_SCOPED_LOCK(_poller_mutex);
+    _poller.store(&pollers[butil::fmix32(poller_sid) % pollers.size()],
+                  butil::memory_order_seq_cst);
+    _poller_sid.store(poller_sid, butil::memory_order_seq_cst);
+    _ring_closed.store(false, butil::memory_order_seq_cst);
+    _ub_ring.store(ring.release(), butil::memory_order_seq_cst);
     return 0;
 }
 
@@ -201,33 +241,39 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
         return 0;
     }
 
-    CHECK(_ub_ring == nullptr);
-    // TODO: Pooling management
-    _ub_ring = new UBRing(_socket_id, _socket->fd_version());
-
-    SocketOptions options;
-    options.user = this;
-    options.keytable_pool = _socket->_keytable_pool;
-    if (Socket::Create(options, &_poller_sid) < 0) {
-        const int saved_errno = errno;
-        PLOG(WARNING) << "Fail to create socket for UBRing poller";
-        delete _ub_ring;
-        _ub_ring = nullptr;
-        _poller_sid = INVALID_SOCKET_ID;
-        errno = saved_errno;
+    if (!InitPollingModeWithTag(_socket->_io_event.bthread_tag())) {
         return -1;
     }
-    int ret = _ub_ring->UbrAllocateServerShm(
+    CHECK(_ub_ring.load(butil::memory_order_relaxed) == nullptr);
+    // TODO: Pooling management
+    std::unique_ptr<UBRing> ring(new UBRing(_socket_id, _socket->fd_version()));
+
+    SocketOptions options;
+    options.keytable_pool = _socket->_keytable_pool;
+    SocketId poller_sid = INVALID_SOCKET_ID;
+    if (Socket::Create(options, &poller_sid) < 0) {
+        PLOG(WARNING) << "Fail to create socket for UBRing poller";
+        return -1;
+    }
+    auto& pollers = SocketPollers();
+    if (BAIDU_UNLIKELY(pollers.empty())) {
+        LOG(ERROR) << "No UBRing poller for bthread_tag="
+                   << _socket->_io_event.bthread_tag();
+        ReleasePollerSocket(poller_sid);
+        return -1;
+    }
+    int ret = ring->UbrAllocateServerShm(
         remote_trx_shm, local_trx_shm, format);
     if (ret != 0) {
-        const int saved_errno = errno;
-        DeallocateResources();
-        delete _ub_ring;
-        _ub_ring = nullptr;
-        _poller_sid = INVALID_SOCKET_ID;
-        errno = saved_errno;
+        ReleasePollerSocket(poller_sid);
         return ret;
     }
+    BAIDU_SCOPED_LOCK(_poller_mutex);
+    _poller.store(&pollers[butil::fmix32(poller_sid) % pollers.size()],
+                  butil::memory_order_seq_cst);
+    _poller_sid.store(poller_sid, butil::memory_order_seq_cst);
+    _ring_closed.store(false, butil::memory_order_seq_cst);
+    _ub_ring.store(ring.release(), butil::memory_order_seq_cst);
     return ret;
 }
 
@@ -247,41 +293,83 @@ void UBShmEndpoint::StartReceiveEvents() {
     }
 }
 
+void UBShmEndpoint::ReleasePollerSocket(SocketId poller_sid) {
+    // SetFailed() addresses the socket first: when that fails the socket is
+    // already failed or recycled and only has to be dereferenced.
+    Socket::SetFailed(poller_sid);
+}
+
 void UBShmEndpoint::DeallocateResources() {
-    if (!_ub_ring) {
-        return;
+    UBRing* ring = nullptr;
+    SocketId poller_sid = INVALID_SOCKET_ID;
+    {
+        // Holding _poller_mutex orders the REMOVE below after every ADD/MOD
+        // that a sender enqueued, and orders it before the registration is
+        // cleared, so a sender that captured this registration can no longer
+        // enqueue an op for it.
+        BAIDU_SCOPED_LOCK(_poller_mutex);
+        // Stop handing the ring out first (see the protocol above
+        // AcquireRing()), so that no new user can start.
+        _ring_closed.store(true, butil::memory_order_seq_cst);
+        ring = _ub_ring.exchange(nullptr, butil::memory_order_seq_cst);
+        if (ring == nullptr) {
+            return;
+        }
+        // Remove the socket id from the poller set so that the poller stops
+        // polling this endpoint as well.
+        EnqueuePollerOp(PollerSidOp::REMOVE, EPOLLET);
+        poller_sid = _poller_sid.exchange(INVALID_SOCKET_ID,
+                                          butil::memory_order_seq_cst);
+        _poller.store(nullptr, butil::memory_order_seq_cst);
     }
-    PollerRegisterEvent(PollerSidOp::REMOVE);
-    // Mapped queues can still belong to a handshake that never completed.
-    if (_negotiated_data_format == UBR_DATA_FORMAT_NONE) {
-        _ub_ring->UbrTrxAbort();
-    } else {
-        _ub_ring->UbrTrxClose();
-    }
-    if (INVALID_SOCKET_ID != _poller_sid) {
+    if (INVALID_SOCKET_ID != poller_sid) {
         SocketUniquePtr s;
-        if (Socket::Address(_poller_sid, &s) == 0) {
-            s->_user = nullptr;
+        if (Socket::Address(poller_sid, &s) == 0) {
             s->_fd = -1;
             s->SetFailed();
         }
     }
+    // A poller or a sender may be inside the ring right now: closing the trx
+    // invalidates the shared memory it reads, so wait for it to leave. Such a
+    // user never releases the endpoint by itself (the poller keeps the owning
+    // Socket referenced and the other users do not touch it), so the wait
+    // ends.
+    // The counter is polled instead of being waited on with a butex: the last
+    // ReleaseRing() must be a single atomic op, so that nothing touches this
+    // endpoint after the counter reached zero and the ring is closed. Sleep
+    // briefly at first to keep the teardown responsive, then back off so that
+    // a long wait (e.g. a handshake that is mapping the shared memory) does not
+    // wake up this thread all the time.
+    int sleep_us = 10;
+    while (_ring_ref.load(butil::memory_order_seq_cst) != 0) {
+        bthread_usleep(sleep_us);
+        if (sleep_us < 1000) {
+            sleep_us *= 2;
+        }
+    }
+    if (_negotiated_data_format == UBR_DATA_FORMAT_NONE) {
+        ring->UbrTrxAbort();
+    } else {
+        ring->UbrTrxClose();
+    }
+    delete ring;
 }
 
-void UBShmEndpoint::PollIn(UBShmEndpoint* ep, uint32_t ep_event) {
+void UBShmEndpoint::PollIn(UBShmEndpoint* ep, Socket* s, UBRing* ring,
+                           uint32_t ep_event) {
     if (!ep->_receive_events_started.load(butil::memory_order_acquire)) {
         return;
     }
-    SocketUniquePtr s;
-    if (Socket::Address(ep->_socket_id, &s) < 0) {
-        return;
-    }
-    UBShmTransport* ub_transport = UBShmTransport::Get(s.get());
-    CHECK(ep == ub_transport->_ub_ep);
-
     InputMessageClosure last_msg;
     while (true) {
-        int ret = ep->_ub_ring->IsUbrTrxReadable(ep_event);
+        // A busy peer may keep the ring readable for a long time and this loop
+        // drains it until it is empty. Leave as soon as the endpoint is being
+        // released, otherwise the teardown would wait for the peer to stop
+        // sending.
+        if (BAIDU_UNLIKELY(ep->_ring_closed.load(butil::memory_order_seq_cst))) {
+            return;
+        }
+        int ret = ring->IsUbrTrxReadable(ep_event);
         if (ret < 0) {
             return;
         }
@@ -289,18 +377,21 @@ void UBShmEndpoint::PollIn(UBShmEndpoint* ep, uint32_t ep_event) {
         InputMessengerProcessor& processor = s->fd_input_processor();
         bool read_eof = false;
         while (!read_eof) {
+            if (BAIDU_UNLIKELY(
+                    ep->_ring_closed.load(butil::memory_order_seq_cst))) {
+                return;
+            }
             const int64_t received_us = butil::cpuwide_time_us();
             const int64_t base_realtime = butil::gettimeofday_us() - received_us;
 
             const ssize_t nr = processor.read_buf().append_from_reader(
-                ep->_ub_ring, processor.OnceReadSize());
+                ring, processor.OnceReadSize());
             if (nr <= 0) {
                 if (0 == nr) {
                     // Set `read_eof' flag and proceed to feed EOF into `Protocol'
-                    // (implied by an empty processor.read_buf()), which may produce a new
-                    // `InputMessageBase' under some protocols such as HTTP
-                    LOG_IF(WARNING, FLAGS_log_connection_close)
-                        << *s << " was closed by remote side";
+                    // (implied by an empty processor.read_buf()), which may produce
+                    // a new `InputMessageBase' under some protocols such as HTTP
+                    LOG_IF(WARNING, FLAGS_log_connection_close) << *s << " was closed by remote side";
                     read_eof = true;
                 } else if (errno != EAGAIN) {
                     if (errno == EINTR) {
@@ -317,7 +408,7 @@ void UBShmEndpoint::PollIn(UBShmEndpoint* ep, uint32_t ep_event) {
             }
 
             if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                            base_realtime, last_msg) < 0) {
+                                            base_realtime, &last_msg) < 0) {
                 return;
             }
         }
@@ -328,14 +419,8 @@ void UBShmEndpoint::PollIn(UBShmEndpoint* ep, uint32_t ep_event) {
     }
 }
 
-void UBShmEndpoint::PollOut(UBShmEndpoint* ep, uint32_t ep_event) {
-    SocketUniquePtr s;
-    if (Socket::Address(ep->_socket_id, &s) < 0) {
-        return;
-    }
-    UBShmTransport* ub_transport = UBShmTransport::Get(s.get());
-    CHECK(ep == ub_transport->_ub_ep);
-    if (ep->IsWritable()) {
+void UBShmEndpoint::PollOut(Socket* s, UBRing* ring) {
+    if (IsRingWritable(ring)) {
         s->WakeAsEpollOut();
     }
 }
@@ -349,11 +434,24 @@ void UBShmEndpoint::Poll(const PollerSidOp& op) {
     if (ep == nullptr || ep->_poller_sid != op.sid) {
         return;
     }
+    UBRing* ring = nullptr;
+    if (!ep->AcquireRing(&ring)) {
+        return;
+    }
+    BRPC_SCOPE_EXIT { ep->ReleaseRing(); };
+    if (ep->_poller_sid != op.sid) {
+        return;
+    }
+#ifdef UNIT_TEST
+    if (auto hook = PollerHookForTest().load()) {
+        hook(ep);
+    }
+#endif
     if (op.event & EPOLLIN) {
-        PollIn(ep, op.event);
+        PollIn(ep, owner.get(), ring, op.event);
     }
     if (op.event & EPOLLOUT) {
-        PollOut(ep, op.event);
+        PollOut(owner.get(), ring);
     }
 }
 
@@ -550,14 +648,40 @@ void UBShmEndpoint::PollingModeRelease(bthread_tag_t tag) {
     group.Stop(lock, !called_from_poller);
 }
 
-void UBShmEndpoint::PollerRegisterEvent(PollerSidOp::OpType op, uint32_t events) {
-    if (_poller_sid == INVALID_SOCKET_ID) {
+
+#ifdef UNIT_TEST
+butil::atomic<PollerHook>& PollerHookForTest() {
+    static butil::atomic<PollerHook> hook{nullptr};
+    return hook;
+}
+#endif
+
+void UBShmEndpoint::PollerRegisterEvent(PollerSidOp::OpType op,
+                                        uint32_t events) {
+    BAIDU_SCOPED_LOCK(_poller_mutex);
+    // A sender may register EPOLLOUT after DeallocateResources() stopped
+    // handing out the ring. Such an op must not reach the poller: it would be
+    // applied after the REMOVE of the teardown and put the socket id back into
+    // the poller set. The lock makes this check and the enqueue atomic with
+    // respect to DeallocateResources().
+    if (op != PollerSidOp::REMOVE &&
+        _ring_closed.load(butil::memory_order_seq_cst)) {
         return;
     }
-    // Write and close may be initiated from a different bthread tag.
-    auto& pollers = _poller_groups[_socket->_io_event.bthread_tag()].pollers;
-    auto& poller = pollers[butil::fmix32(_poller_sid) % pollers.size()];
-    poller.op_queue.Enqueue(PollerSidOp{_poller_sid, _socket_id, events, op});
+    EnqueuePollerOp(op, events);
+}
+
+void UBShmEndpoint::EnqueuePollerOp(PollerSidOp::OpType op, uint32_t events) {
+    const SocketId sid = _poller_sid.load(butil::memory_order_seq_cst);
+    if (INVALID_SOCKET_ID == sid) {
+        return;
+    }
+    Poller* poller = _poller.load(butil::memory_order_seq_cst);
+    if (poller == nullptr) {
+        // The endpoint is released or not published yet.
+        return;
+    }
+    poller->op_queue.Enqueue(PollerSidOp{sid, _socket_id, events, op});
 }
 
 }  // namespace ubring

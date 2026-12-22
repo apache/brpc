@@ -75,7 +75,7 @@ public:
     bool OwnsConnection(const RdmaConnection* connection) const;
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
-                InputMessageClosure& last_msg);
+                InputMessageClosure* last_msg);
 
     void GetLocalConnectionInfo(ParsedHello* local) const;
     // Returns 0 on success, 1 when ECE query is unavailable, -1 on error.

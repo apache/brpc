@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/brpc/flatbuffers/**'
       - 'src/brpc/policy/flatbuffers_protocol.*'
+      - 'src/brpc/policy/crc32c_checksum.*'
       - 'src/brpc/channel.*'
       - 'src/brpc/controller.*'
       - 'src/brpc/server.*'
@@ -18,6 +19,7 @@ on:
       - 'test/BUILD.bazel'
       - 'tools/flatbuffers/**'
       - 'example/benchmark_fb/**'
+      - 'example/cmake/BrpcExample.cmake'
       - 'CMakeLists.txt'
       - 'src/**/CMakeLists.txt'
       - 'Makefile'
@@ -31,6 +33,7 @@ on:
     paths:
       - 'src/brpc/flatbuffers/**'
       - 'src/brpc/policy/flatbuffers_protocol.*'
+      - 'src/brpc/policy/crc32c_checksum.*'
       - 'src/brpc/channel.*'
       - 'src/brpc/controller.*'
       - 'src/brpc/server.*'
@@ -43,6 +46,7 @@ on:
       - 'test/BUILD.bazel'
       - 'tools/flatbuffers/**'
       - 'example/benchmark_fb/**'
+      - 'example/cmake/BrpcExample.cmake'
       - 'CMakeLists.txt'
       - 'src/**/CMakeLists.txt'
       - 'Makefile'
@@ -126,7 +130,7 @@ jobs:
 
       - name: Install focused macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake ninja pkg-config openssl@3 gflags leveldb protobuf@29 abseil gperftools
+        run: brew install cmake ninja pkg-config openssl@3 gflags leveldb protobuf@29 abseil gperftools crc32c
 
       - uses: ./.github/actions/setup-build-cache
         with:
@@ -145,6 +149,8 @@ jobs:
             args+=(--dependency-prefix "$(brew --prefix protobuf@29)")
             args+=(--dependency-prefix "$(brew --prefix)")
             args+=(--protoc "$(brew --prefix protobuf@29)/bin/protoc")
+            # Cover automatic libcrc32c linking in the static benchmark_fb example.
+            args+=(--with-google-crc32c)
           fi
           if [[ -n "${FB_GPERFTOOLS:-}" ]]; then
             args+=(--dependency-prefix "$FB_GPERFTOOLS")

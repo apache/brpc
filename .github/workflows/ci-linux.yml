@@ -245,6 +245,7 @@ jobs:
                    --local_test_jobs=3 \
                    --config=rdma \
                    --config=ubring \
+                   --define=BRPC_WITH_GOOGLE_CRC32C=true \
                    //test/...
 
   gcc-compile-with-bazel-all-options:
@@ -264,6 +265,7 @@ jobs:
                     --define BRPC_WITH_FLATBUFFERS=true \
                     --define BRPC_WITH_UBRING=true \
                     --define BRPC_WITH_BORINGSSL=true \
+                    --define BRPC_WITH_GOOGLE_CRC32C=true \
                     --define with_debug_bthread_sche_safety=true \
                     --define with_debug_lock=true \
                     --define with_asan=true \
@@ -281,6 +283,7 @@ jobs:
                     --define BRPC_WITH_FLATBUFFERS=true \
                     --define BRPC_WITH_UBRING=true \
                     --define BRPC_WITH_BORINGSSL=true \
+                    --define BRPC_WITH_GOOGLE_CRC32C=true \
                     --define with_debug_bthread_sche_safety=true \
                     --define with_debug_lock=true \
                     --define with_asan=true \
@@ -326,6 +329,7 @@ jobs:
                     --define BRPC_WITH_FLATBUFFERS=true \
                     --define BRPC_WITH_UBRING=true \
                     --define BRPC_WITH_BORINGSSL=true \
+                    --define BRPC_WITH_GOOGLE_CRC32C=true \
                     --define with_debug_bthread_sche_safety=true \
                     --define with_debug_lock=true \
                     --define with_asan=true \
@@ -344,6 +348,7 @@ jobs:
                     --define BRPC_WITH_FLATBUFFERS=true \
                     --define BRPC_WITH_UBRING=true \
                     --define BRPC_WITH_BORINGSSL=true \
+                    --define BRPC_WITH_GOOGLE_CRC32C=true \
                     --define with_debug_bthread_sche_safety=true \
                     --define with_debug_lock=true \
                     --define with_asan=true \

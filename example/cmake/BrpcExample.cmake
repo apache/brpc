@@ -27,6 +27,72 @@ function(brpc_example_append_existing_dirs out_var)
     set(${out_var} ${_dirs} PARENT_SCOPE)
 endfunction()
 
+function(brpc_example_archive_needs_crc32c brpc_library out_var)
+    set(${out_var} FALSE PARENT_SCOPE)
+    set(_nm "${CMAKE_NM}")
+    if(CMAKE_CXX_COMPILER_NM)
+        set(_nm "${CMAKE_CXX_COMPILER_NM}")
+    endif()
+    execute_process(COMMAND "${_nm}" -P -g ${ARGN} "${brpc_library}"
+        RESULT_VARIABLE _result OUTPUT_VARIABLE _symbols ERROR_VARIABLE _error)
+    if(NOT _result STREQUAL "0")
+        message(FATAL_ERROR "Cannot inspect ${brpc_library} for Google CRC32C: ${_result} ${_error}")
+    endif()
+
+    # Match the mangled ::crc32c::Extend symbol, not butil::crc32c::Extend.
+    # Mach-O adds an extra leading underscore. The same slice can provide
+    # the definition itself, in which case no external libcrc32c is needed.
+    string(REGEX MATCHALL "(^|\n)_?_ZN6crc32c6ExtendE[^ \t\r\n]*[ \t]+U([ \t][^\r\n]*)?"
+        _undefined "${_symbols}")
+    foreach(_reference IN LISTS _undefined)
+        string(REGEX REPLACE "^\n?([^ \t]+)[ \t]+U.*" "\\1" _symbol "${_reference}")
+        if(NOT _symbols MATCHES "(^|\n)${_symbol}[ \t]+[TW]([ \t\r\n]|$)")
+            set(${out_var} TRUE PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+endfunction()
+
+function(brpc_example_find_crc32c brpc_library out_var)
+    set(${out_var} "" PARENT_SCOPE)
+    get_filename_component(_brpc_library "${brpc_library}" REALPATH)
+    get_filename_component(_suffix "${_brpc_library}" LAST_EXT)
+    if(NOT _suffix STREQUAL CMAKE_STATIC_LIBRARY_SUFFIX)
+        return()  # Shared bRPC already links its own dependencies.
+    endif()
+
+    # Optional arguments are explicit dependencies already linked by the caller.
+    foreach(_library IN LISTS ARGN)
+        get_filename_component(_name "${_library}" NAME)
+        if(_library MATCHES "(^|::)crc32c$|^-lcrc32c$" OR
+           _name MATCHES "^(lib)?crc32c\\.(a|so(\\.[0-9]+)*|([0-9]+\\.)*dylib|tbd|lib)$")
+            return()
+        endif()
+    endforeach()
+
+    # Inspect the selected archive, not this project's options or an unrelated
+    # brpc.pc. Make-built archives may not ship any dependency metadata.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${brpc_library}")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        # By default nm can pick the host slice instead of the link architecture.
+        foreach(_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            brpc_example_archive_needs_crc32c("${_brpc_library}" _needs_crc32c -arch "${_arch}")
+            if(_needs_crc32c)
+                break()
+            endif()
+        endforeach()
+    else()
+        brpc_example_archive_needs_crc32c("${_brpc_library}" _needs_crc32c)
+    endif()
+    if(_needs_crc32c)
+        find_library(CRC32C_LIB NAMES crc32c)
+        if(NOT CRC32C_LIB)
+            message(FATAL_ERROR "${brpc_library} requires Google CRC32C (libcrc32c), but it was not found")
+        endif()
+        set(${out_var} "${CRC32C_LIB}" PARENT_SCOPE)
+    endif()
+endfunction()
+
 macro(brpc_example_find_common_deps out_libs)
     # Locate an installed bundle through the caller's CMAKE_PREFIX_PATH.
     find_package(Threads REQUIRED)
@@ -107,6 +173,8 @@ macro(brpc_example_find_common_deps out_libs)
         message(FATAL_ERROR "Fail to find leveldb")
     endif()
 
+    brpc_example_find_crc32c("${BRPC_LIB}" _brpc_crc32c_lib)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT OPENSSL_ROOT_DIR)
         set(OPENSSL_ROOT_DIR
             "/usr/local/opt/openssl"    # Homebrew installed OpenSSL
@@ -121,6 +189,7 @@ macro(brpc_example_find_common_deps out_libs)
         protobuf::libprotobuf
         ${_protobuf_absl_targets}
         ${LEVELDB_LIB}
+        ${_brpc_crc32c_lib}
         ${OPENSSL_CRYPTO_LIBRARY}
         ${OPENSSL_SSL_LIBRARY}
         ${THRIFT_LIB}

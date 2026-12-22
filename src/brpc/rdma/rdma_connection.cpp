@@ -73,7 +73,7 @@ int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool* use_ece) {
     attr.qp_state = IBV_QPS_INIT;
     attr.pkey_index = 0;  // TODO: support more pkey use in future
     attr.port_num = GetRdmaPortNum();
-    attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+    attr.qp_access_flags = 0;
     int err = IbvModifyQp(qp, &attr, (ibv_qp_attr_mask)(
                 IBV_QP_STATE |
                 IBV_QP_PKEY_INDEX |

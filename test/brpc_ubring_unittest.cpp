@@ -82,6 +82,7 @@
 #include "brpc/ubshm/timer/timer_mgr.h"
 #include "brpc/ubshm/ubr_msg.h"
 #include "brpc/ubshm/ubr_msg_v2.h"
+#include "brpc/ubshm_transport.h"
 
 DECLARE_int32(task_group_ntags);
 
@@ -1187,6 +1188,153 @@ protected:
 private:
     GFLAGS_NAMESPACE::FlagSaver _flag_saver;
 };
+
+// The teardown of a UBRing is asynchronous when a poller is still using it, so
+// a test that owns the only trx must wait for it before it allocates again or
+// finishes.
+bool WaitForTrxRelease() {
+    for (int i = 0; i < 5000; ++i) {
+        UbrTrx* trx = nullptr;
+        if (UBRingManager::AcquireUbrTrxFromMgr(&trx) == 0) {
+            UBRingManager::ReleaseUbrTrxFromMgr(trx);
+            return true;
+        }
+        bthread_usleep(1000);
+    }
+    return false;
+}
+
+// A trx slot that is free means the ring that owned it was closed. Unlike
+// WaitForTrxRelease() this does not wait, which lets a test check that a ring
+// was already closed when a call returned.
+bool TrxIsFree() {
+    UbrTrx* trx = nullptr;
+    if (UBRingManager::AcquireUbrTrxFromMgr(&trx) != 0) {
+        return false;
+    }
+    UBRingManager::ReleaseUbrTrxFromMgr(trx);
+    return true;
+}
+
+// Returns the endpoint of a Socket created in SOCKET_MODE_UBRING. The Socket
+// keeps the endpoint alive.
+UBShmEndpoint* EndpointOf(Socket* s) {
+    return UBShmTransport::Get(s)->GetUBShmEp();
+}
+
+// The name of a test becomes the IPC shared memory object, so it must be unique
+// in the system: two test processes must not use the same one.
+std::string UniqueShmName(const char* prefix) {
+    static std::atomic<uint32_t> sequence(0);
+    return std::string("UBRING_") + prefix + "_" + std::to_string(getpid()) +
+        "_" + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+}
+
+// A gate between the poller and the thread that releases an endpoint: while it
+// is active the poller stops after it borrowed the ring, so that the endpoint
+// can be released while the poller is using it.
+struct PollerGate {
+    butil::atomic<bool> active{false};
+    butil::atomic<bool> holding{false};
+    butil::atomic<bool> may_continue{false};
+};
+
+PollerGate g_poller_gate;
+
+// Bounded, so that a wrong teardown order fails the test instead of hanging it.
+const int kGateTimeoutMs = 500;
+
+void WaitInPoller(UBShmEndpoint*) {
+    if (!g_poller_gate.active.load(butil::memory_order_seq_cst)) {
+        return;
+    }
+    g_poller_gate.holding.store(true, butil::memory_order_seq_cst);
+    for (int i = 0;
+         i < kGateTimeoutMs &&
+         !g_poller_gate.may_continue.load(butil::memory_order_seq_cst); ++i) {
+        bthread_usleep(1000);
+    }
+}
+
+// Holds the ring of an endpoint until the endpoint is released, like a poller
+// or a sender does.
+struct RingUser {
+    UBShmEndpoint* ep{nullptr};
+    butil::atomic<bool> acquired{false};
+    butil::atomic<bool> closed{false};
+    butil::atomic<bool> released{false};
+    butil::atomic<int> writable{INT_MIN};
+    // Set when the transaction of the ring was released while this user still
+    // held the ring, i.e. the teardown did not wait for it.
+    butil::atomic<bool> trx_freed_while_held{false};
+};
+
+void HoldRing(RingUser* user) {
+    UBRing* ring = nullptr;
+    if (!user->ep->AcquireRing(&ring)) {
+        // Tell the test thread that this user will not hold the ring, so that
+        // it does not wait for it for ever.
+        user->acquired.store(true);
+        return;
+    }
+    user->acquired.store(true);
+    // Wait until the endpoint is being released, so that this user is really
+    // the one the release has to wait for, and then check that the ring is
+    // still usable: the endpoint must not have closed it.
+    for (int i = 0; i < kGateTimeoutMs; ++i) {
+        if (user->ep->_ring_closed.load(butil::memory_order_seq_cst)) {
+            user->closed.store(true);
+            break;
+        }
+        bthread_usleep(1000);
+    }
+    // The endpoint must not close the ring while this user holds it: give a
+    // teardown that does not wait the time to do so, then check that the trx is
+    // still in use.
+    bthread_usleep(20000);
+    user->trx_freed_while_held.store(TrxIsFree());
+    user->writable.store(ring->IsUbrTrxWriteable(EPOLLET));
+    user->ep->ReleaseRing();
+    user->released.store(true);
+}
+
+// Creates and releases ubring endpoints from another thread, so that the
+// poller polls an endpoint while it is released.
+void ChurnEndpoints(int* failures) {
+    for (int i = 0; i < 200 && *failures == 0; ++i) {
+        if (!WaitForTrxRelease()) {
+            ++*failures;
+            break;
+        }
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_UBRING;
+        SocketId id = INVALID_SOCKET_ID;
+        if (Socket::Create(options, &id) != 0) {
+            ++*failures;
+            break;
+        }
+        // Every path has to fail the socket: it holds the reference that
+        // `Socket::Create()' took, and the endpoint is only released with it.
+        SocketUniquePtr s;
+        if (Socket::Address(id, &s) != 0) {
+            ++*failures;
+            Socket::SetFailed(id);
+            continue;
+        }
+        UBShmEndpoint* ep = EndpointOf(s.get());
+        SHM local_trx_shm =
+            {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)s->fd()};
+        const std::string name = UniqueShmName("ut_churn");
+        if (ep->AllocateClientResources(&local_trx_shm, name.c_str()) != 0) {
+            ++*failures;
+        }
+        if (i % 2 == 0) {
+            // The health check path: reset the endpoint, the socket lives on.
+            ep->Reset();
+        }
+        s->SetFailed();
+    }
+}
 }  // namespace ubring
 }  // namespace brpc
 
@@ -1317,7 +1465,7 @@ TEST_F(UBShmEndpointTest, last_message_is_dispatched_outside_the_poller) {
     brpc::InputMessageClosure input;
     input.reset(&message);
     int queued = 0;
-    transport.QueueMessage(input, &queued, true);
+    transport.QueueMessage(input, true, &queued);
     auto* remaining = input.release();
     EXPECT_EQ(nullptr, remaining);
     if (remaining != nullptr) {
@@ -1800,7 +1948,7 @@ TEST_F(UBShmEndpointTest, reset_unmapped_client_does_not_wait_for_peer) {
     _ep->Reset();
     EXPECT_LT(butil::gettimeofday_us() - start, 1000000);
     EXPECT_EQ(allocated, UBRingManager::g_ubr_mgr.trx_num);
-    EXPECT_EQ(nullptr, _ep->_ub_ring);
+    EXPECT_EQ(nullptr, _ep->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, _ep->_poller_sid);
     butil::fd_guard missing(shm_open(shm_name.c_str(), O_RDONLY, 0));
     EXPECT_LT(missing, 0);
@@ -2155,7 +2303,7 @@ TEST_F(UBShmServerTest, tcp_server_fallback_completes_with_short_rpc_timeout) {
     EXPECT_EQ(brpc::handshake::FALLBACK_TCP,
               brpc::AdapterTransport::Get(socket.get())->handshake_phase());
     EXPECT_EQ(nullptr, brpc::UBShmTransport::Get(socket.get())
-                           ->GetUBShmEp()->_ub_ring);
+                           ->GetUBShmEp()->_ub_ring.load());
     socket->SetFailed();
 }
 
@@ -2232,7 +2380,7 @@ TEST_F(UBShmServerTest, failed_server_allocation_cleans_resources_and_serves_tcp
     }));
     auto* transport = brpc::UBShmTransport::Get(server_socket.get());
     EXPECT_FALSE(transport->UpgradeActive());
-    EXPECT_EQ(nullptr, transport->GetUBShmEp()->_ub_ring);
+    EXPECT_EQ(nullptr, transport->GetUBShmEp()->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, transport->GetUBShmEp()->_poller_sid);
     EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_NONE,
               transport->GetUBShmEp()->negotiated_data_format());
@@ -2255,7 +2403,7 @@ TEST_F(UBShmEndpointTest, malformed_hello_releases_allocated_ring_and_poller) {
     const std::string name = "cleanup_" + std::to_string(getpid());
     ASSERT_EQ(0, transport->PrepareUpgradeResources(&local, name.c_str()));
     auto* ep = transport->GetUBShmEp();
-    ASSERT_NE(nullptr, ep->_ub_ring);
+    ASSERT_NE(nullptr, ep->_ub_ring.load());
     const brpc::SocketId poller = ep->_poller_sid;
     ASSERT_NE(brpc::INVALID_SOCKET_ID, poller);
 
@@ -2275,7 +2423,7 @@ TEST_F(UBShmEndpointTest, malformed_hello_releases_allocated_ring_and_poller) {
     EXPECT_EQ(brpc::handshake::FAILED,
               brpc::AdapterTransport::Get(socket.get())->handshake_phase());
     EXPECT_FALSE(transport->UpgradeActive());
-    EXPECT_EQ(nullptr, ep->_ub_ring);
+    EXPECT_EQ(nullptr, ep->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, ep->_poller_sid);
     brpc::SocketUniquePtr old_poller;
     EXPECT_NE(0, brpc::Socket::Address(poller, &old_poller));
@@ -2333,7 +2481,7 @@ protected:
     void WhilePassiveCloseIsPaused(const std::function<void()>& action) {
         using namespace brpc::ubring;
         auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
-        UbrTrx* trx = ep->_ub_ring->_trx;
+        UbrTrx* trx = ep->_ub_ring.load()->_trx;
         DeleteTimerSafe(trx->close_timer);
         struct {
             bthread::CountdownEvent entered;
@@ -2400,7 +2548,7 @@ TEST_F(UBShmHandshakeTest, shared_memory_rpc_waits_for_final_tcp_ack) {
     ASSERT_FALSE(cntl.Failed());
     const std::string bytes = packet.to_string();
     iovec data{const_cast<char*>(bytes.data()), bytes.size()};
-    auto* client_ring = client_transport->GetUBShmEp()->_ub_ring;
+    auto* client_ring = client_transport->GetUBShmEp()->_ub_ring.load();
     ASSERT_EQ(static_cast<ssize_t>(bytes.size()), client_ring->UbrTrxWritev(&data, 1));
 
     auto* server_ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
@@ -2408,7 +2556,8 @@ TEST_F(UBShmHandshakeTest, shared_memory_rpc_waits_for_final_tcp_ack) {
     // Invoke a would-be early poll synchronously while ACK is deliberately
     // withheld. It must not feed PRPC bytes into the TCP handshake context.
     ASSERT_NE(nullptr, server_socket->parsing_context());
-    brpc::ubring::UBShmEndpoint::PollIn(server_ep, EPOLLIN);
+    brpc::ubring::UBShmEndpoint::PollIn(
+        server_ep, server_socket.get(), server_ep->_ub_ring.load(), EPOLLIN);
     EXPECT_EQ(brpc::handshake::ACK_WAIT, adapter->handshake_phase());
     EXPECT_FALSE(server_socket->Failed());
 
@@ -2480,7 +2629,7 @@ TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
     }));
 
     auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
-    ASSERT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(ep->_ub_ring->_trx));
+    ASSERT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(ep->_ub_ring.load()->_trx));
     EXPECT_TRUE(server_socket->Failed());
     server_socket.reset();
     ASSERT_TRUE(WaitForUBCondition([] {
@@ -2658,7 +2807,7 @@ TEST_F(UBShmHandshakeTest, negative_ack_after_server_allocation_serves_tcp_witho
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, true, 301));
     EXPECT_EQ(brpc::handshake::FALLBACK_TCP, adapter->handshake_phase());
     auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
-    EXPECT_EQ(nullptr, ep->_ub_ring);
+    EXPECT_EQ(nullptr, ep->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, ep->_poller_sid);
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 302));
     client_transport->DeactivateUpgrade();
@@ -3600,6 +3749,205 @@ TEST_F(UbsCleanupTest, finalize_waits_for_an_active_retry_callback) {
     EXPECT_EQ(1, state.finalizes.load());
     EXPECT_EQ(nullptr, g_shm_list);
 }
+
+
+// The ring is read by the poller and written by the sender while Reset() may
+// run in a health-check bthread, so the endpoint only hands it out until it is
+// released and closes it only after its last user returns it.
+TEST_F(UBShmEndpointOneTrxTest, ring_lifetime_is_bounded_by_its_users) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::ubring::FLAGS_ub_disconnect_timeout_s = 0;
+    brpc::ubring::UBRing* ring = nullptr;
+    EXPECT_FALSE(_ep->AcquireRing(&ring));
+    EXPECT_FALSE(_ep->IsWritable());
+    butil::IOBuf buf;
+    butil::IOBuf* blocks[] = {&buf};
+    errno = 0;
+    EXPECT_EQ(-1, _ep->CutFromIOBufList(blocks, 1));
+    EXPECT_EQ(EPIPE, errno);
+
+    const std::string name = brpc::ubring::UniqueShmName("ut_ring");
+    brpc::ubring::SHM local_trx_shm =
+        {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
+    ASSERT_EQ(0, _ep->AllocateClientResources(&local_trx_shm, name.c_str()));
+    ASSERT_TRUE(_ep->AcquireRing(&ring));
+    ASSERT_NE(nullptr, ring);
+    EXPECT_EQ(ring, _ep->_ub_ring.load(butil::memory_order_relaxed));
+    _ep->ReleaseRing();
+
+    // Reset() must wait for the user of the ring: it returns only after the
+    // user returned the ring, and the ring is closed by then.
+    // A thread of its own: this thread blocks in Reset() below, which waits
+    // for the user, so both must be able to run at the same time.
+    brpc::ubring::RingUser user;
+    user.ep = _ep;
+    std::thread holder(brpc::ubring::HoldRing, &user);
+    while (!user.acquired.load()) {
+        bthread_usleep(1000);
+    }
+    _ep->Reset();
+    EXPECT_FALSE(_ep->AcquireRing(&ring));
+    EXPECT_FALSE(_ep->IsWritable());
+    // Reset() itself closed the ring, i.e. it did not return before the user
+    // returned it. Check before join() so that a later close by the user cannot
+    // hide a Reset() that returned too early.
+    EXPECT_TRUE(brpc::ubring::TrxIsFree());
+    holder.join();
+    EXPECT_TRUE(user.closed.load());
+    EXPECT_FALSE(user.trx_freed_while_held.load());
+    EXPECT_TRUE(user.released.load());
+    EXPECT_NE(INT_MIN, user.writable.load());
+}
+
+// A sender may register EPOLLOUT after the endpoint stopped handing out the
+// ring. Such an op must not reach the poller: it can be applied after the
+// REMOVE of the teardown, which puts the socket id back into the poller set
+// and keeps it there.
+TEST_F(UBShmEndpointTest, late_registration_after_release_is_dropped) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::ubring::FLAGS_ub_disconnect_timeout_s = 0;
+    const std::string name = brpc::ubring::UniqueShmName("ut_late");
+    brpc::ubring::SHM local_trx_shm =
+        {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
+    ASSERT_EQ(0, _ep->AllocateClientResources(&local_trx_shm, name.c_str()));
+    auto* poller = _ep->_poller.load();
+    ASSERT_NE(nullptr, poller);
+    brpc::ubring::UBShmEndpoint::PollerSidOp op;
+    while (poller->op_queue.Dequeue(op)) {
+    }
+
+    _ep->_ring_closed.store(true);
+    _ep->PollerRegisterEpollOut(false);  // ADD
+    _ep->PollerRegisterEpollOut(true);   // MOD
+    EXPECT_FALSE(poller->op_queue.TryDequeue(op));
+
+    // The REMOVE of the teardown itself still goes through.
+    _ep->PollerRegisterEvent(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE);
+    ASSERT_TRUE(poller->op_queue.Dequeue(op));
+    EXPECT_EQ(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE, op.type);
+    _ep->Reset();
+}
+
+// PollIn() drains the ring until it is empty, which a busy peer can postpone
+// for a long time. It must stop as soon as the endpoint is released, because
+// the teardown waits for the poller to leave the ring.
+TEST_F(UBShmEndpointTest, polling_stops_when_the_endpoint_is_released) {
+    _ep->_ring_closed.store(true);
+    // Returns before the ring is touched: a ring that must not be used is
+    // passed to prove that the closed flag is checked first.
+    _ep->PollIn(_ep, _socket, nullptr, EPOLLET);
+    _ep->_ring_closed.store(false);
+}
+
+// The poller of an endpoint is chosen when the event is added. Later ops must
+// use the same poller even when they run in a bthread of another poller group,
+// otherwise the stale socket id stays in the original poller set.
+TEST_F(UBShmEndpointTest, poller_of_add_serves_later_operations) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::ubring::FLAGS_ub_disconnect_timeout_s = 0;
+    const std::string name = brpc::ubring::UniqueShmName("ut_op");
+    brpc::ubring::SHM local_trx_shm =
+        {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
+    ASSERT_EQ(0, _ep->AllocateClientResources(&local_trx_shm, name.c_str()));
+
+    auto& pollers =
+        brpc::ubring::UBShmEndpoint::_poller_groups[bthread_self_tag()].pollers;
+    ASSERT_FALSE(pollers.empty());
+    brpc::ubring::UBShmEndpoint::Poller* derived =
+        &pollers[butil::fmix32(_ep->_poller_sid.load()) % pollers.size()];
+    ASSERT_EQ(derived, _ep->_poller.load());
+    brpc::ubring::UBShmEndpoint::PollerSidOp op;
+    while (derived->op_queue.Dequeue(op)) {
+    }
+
+    // Pretend that the events were added to another poller: a REMOVE must
+    // still be delivered there.
+    brpc::ubring::UBShmEndpoint::Poller other;
+    _ep->_poller.store(&other);
+    _ep->PollerRegisterEvent(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE);
+    // No ASSERT below: Reset() at the end of the test drops the pointer to
+    // `other`, which must happen before `other` goes out of scope.
+    brpc::ubring::UBShmEndpoint::PollerSidOp queued{};
+    EXPECT_TRUE(other.op_queue.Dequeue(queued));
+    EXPECT_EQ(_ep->_poller_sid.load(), queued.sid);
+    EXPECT_EQ(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE, queued.type);
+    EXPECT_FALSE(derived->op_queue.TryDequeue(op));
+
+    _ep->Reset();
+    EXPECT_EQ(nullptr, _ep->_poller.load());
+    EXPECT_EQ(brpc::INVALID_SOCKET_ID, _ep->_poller_sid.load());
+}
+
+TEST_F(UBShmEndpointOneTrxTest, poller_survives_endpoint_teardown) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::ubring::FLAGS_ub_disconnect_timeout_s = 0;
+    // Start the poller from a plain thread so that it runs on a worker
+    // pthread. Started from this thread it would join this thread's task group
+    // and only run while the test sleeps.
+    std::thread poller([] {
+        EXPECT_EQ(0, brpc::ubring::UBShmEndpoint::PollingModeInitialize(
+                         bthread_self_tag(), nullptr, nullptr, nullptr));
+    });
+    poller.join();
+    brpc::ubring::PollerHookForTest().store(brpc::ubring::WaitInPoller);
+
+    // First release an endpoint while the poller holds its ring: the poller
+    // stops in the hook until this thread lets it continue, so Reset() really
+    // has to wait for the poller.
+    brpc::SocketOptions options;
+    options.socket_mode = brpc::SOCKET_MODE_UBRING;
+    brpc::SocketId id = brpc::INVALID_SOCKET_ID;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr s;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &s));
+    brpc::ubring::UBShmEndpoint* ep = brpc::ubring::EndpointOf(s.get());
+    brpc::ubring::SHM local_trx_shm =
+        {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)s->fd()};
+    const std::string name = brpc::ubring::UniqueShmName("ut_gate");
+    brpc::ubring::g_poller_gate.holding.store(false);
+    brpc::ubring::g_poller_gate.may_continue.store(false);
+    brpc::ubring::g_poller_gate.active.store(true);
+    ASSERT_EQ(0, ep->AllocateClientResources(&local_trx_shm, name.c_str()));
+    ep->StartReceiveEvents();
+    for (int i = 0; i < brpc::ubring::kGateTimeoutMs &&
+                    !brpc::ubring::g_poller_gate.holding.load(); ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_TRUE(brpc::ubring::g_poller_gate.holding.load())
+        << "the poller did not poll the endpoint";
+
+    std::atomic<bool> reset_started{false};
+    std::atomic<bool> reset_done{false};
+    std::thread teardown([&] {
+        reset_started.store(true);
+        ep->Reset();
+        reset_done.store(true);
+    });
+    while (!reset_started.load()) {
+        bthread_usleep(1000);
+    }
+    // Give Reset() the time to return if it does not wait, then check that the
+    // poller still holds the ring and that Reset() has not returned.
+    bthread_usleep(20000);
+    EXPECT_FALSE(reset_done.load());
+    EXPECT_TRUE(brpc::ubring::g_poller_gate.holding.load());
+    brpc::ubring::g_poller_gate.may_continue.store(true);
+    teardown.join();
+    EXPECT_TRUE(reset_done.load());
+    EXPECT_TRUE(brpc::ubring::TrxIsFree());
+
+    // Then churn endpoints without stopping the poller, so that the teardown of
+    // an endpoint races with the polling of it.
+    brpc::ubring::g_poller_gate.active.store(false);
+    s->SetFailed();
+    int failures = 0;
+    std::thread churn(brpc::ubring::ChurnEndpoints, &failures);
+    churn.join();
+    EXPECT_EQ(0, failures);
+    EXPECT_TRUE(brpc::ubring::WaitForTrxRelease());
+    brpc::ubring::PollerHookForTest().store(nullptr);
+}
+
 
 #else
 

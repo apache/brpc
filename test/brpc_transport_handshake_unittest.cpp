@@ -190,6 +190,7 @@ TEST(PollerStartupTest, ubshm_operations_use_the_socket_tag) {
 
     Endpoint endpoint(socket.get());
     endpoint._poller_sid = id;
+    endpoint._poller.store(&endpoint.SocketPollers()[0]);
     using Op = Endpoint::PollerSidOp;
     for (const auto type : {Op::ADD, Op::MOD, Op::REMOVE}) {
         endpoint.PollerRegisterEvent(type);
@@ -1025,7 +1026,7 @@ TEST(TransportHandshakeTest, tcp_keeps_last_message_for_inline_processing) {
     InputMessageClosure input;
     input.reset(&message);
     int queued = 0;
-    transport.QueueMessage(input, &queued, true);
+    transport.QueueMessage(input, true, &queued);
     EXPECT_EQ(&message, input.release());
     EXPECT_EQ(0, queued);
 }
@@ -1368,7 +1369,7 @@ TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
     {
         InputMessageClosure last_msg;
         source.append(&header, 2);
-        ASSERT_EQ(0, processor.ProcessNewMessage(2, false, 0, 0, last_msg));
+        ASSERT_EQ(0, processor.ProcessNewMessage(2, false, 0, 0, &last_msg));
         EXPECT_EQ(HELLO_WAIT, adapter->handshake_phase());
         EXPECT_EQ(2UL, source.size());
 
@@ -1376,7 +1377,7 @@ TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
                       sizeof(header) - 2);
         source.append("x", 1);
         ASSERT_EQ(0, processor.ProcessNewMessage(
-            sizeof(header) - 1, false, 0, 0, last_msg));
+            sizeof(header) - 1, false, 0, 0, &last_msg));
         EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
         EXPECT_EQ(0, adapter->handshake_session()->protocol_version());
         EXPECT_TRUE(source.empty());

@@ -102,6 +102,10 @@ void SingleIOBuf::deallocate(void* p) {
 }
 
 IOBuf::Block* SingleIOBuf::alloc_block_by_size(uint32_t data_size) {
+    if (BAIDU_UNLIKELY(data_size > UINT32_MAX - sizeof(IOBuf::Block))) {
+        errno = EOVERFLOW;
+        return nullptr;
+    }
     if (_cur_block != nullptr) {
         if (_cur_block->left_space() >= data_size) {
             return _cur_block;
@@ -234,15 +238,7 @@ bool SingleIOBuf::assign(const IOBuf& buf, uint32_t msg_size) {
             _cur_ref.block = nullptr;
         }
         char* out = b->data + b->size;
-        const size_t nref = buf.backing_block_num();
-        uint32_t last_len = msg_size;
-        for (size_t i = 0; i < nref && last_len > 0; ++i) {
-            const IOBuf::BlockRef& r = buf._ref_at(i);
-            uint32_t n = std::min(r.length, last_len);
-            iobuf::cp(out, r.block->data + r.offset, n);
-            last_len -= n;
-            out += n;
-        }
+        buf.copy_to(out, msg_size);
         _cur_ref.offset = b->size;
         _cur_ref.length = msg_size;
         _cur_ref.block = b;

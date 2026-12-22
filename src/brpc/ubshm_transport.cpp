@@ -82,7 +82,7 @@ int UBShmTransport::NegotiateUpgradeResources(ubring::SHM* local_trx_shm,
                                               const char* shm_name,
                                               uint64_t remote_shm_len,
                                               ubring::UbrDataFormat format) {
-    return _ub_ep->_ub_ring->UbrMapRemoteShm(
+    return _ub_ep->_ub_ring.load()->UbrMapRemoteShm(
         local_trx_shm, shm_name, remote_shm_len, format);
 }
 
@@ -111,7 +111,7 @@ void UBShmTransport::DeactivateUpgrade() {
 
 void UBShmTransport::FinishUpgrade() {
     if (_ub_ep != nullptr && _ub_ep->_ub_ring != nullptr) {
-        _ub_ep->_ub_ring->UbrUnlinkLocalShm();
+        _ub_ep->_ub_ring.load()->UbrUnlinkLocalShm();
     }
 }
 
@@ -167,7 +167,7 @@ void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
 }
 
 void UBShmTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+                                 bool /*last_msg*/, int* num_bthread_created) {
     InputMessageBase* to_run_msg = input_msg.release();
     if (!to_run_msg) {
         return;

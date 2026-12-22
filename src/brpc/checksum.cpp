@@ -91,10 +91,15 @@ bool VerifyDataChecksum(const ChecksumIn& in, ChecksumType checksum_type) {
         return true;
     }
     const ChecksumHandler* handler = FindChecksumHandler(checksum_type);
-    if (nullptr != handler) {
-        return handler->Verify(in);
+    if (nullptr == handler) {
+        // `checksum_type' is an int32 field copied straight off the wire, so
+        // a peer can name a type this build has no handler for. Reporting
+        // success here would mark the data as verified although nothing was
+        // checked, letting a sender turn the integrity check off by naming an
+        // unknown type. Fail closed, like an unknown compress type does.
+        return false;
     }
-    return true;
+    return handler->Verify(in);
 }
 
 }  // namespace brpc

@@ -156,7 +156,7 @@ void InputMessenger::OnNewMessagesUntil(
         }
 
         if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                        base_realtime, last_msg) < 0 ||
+                                        base_realtime, &last_msg) < 0 ||
             (stop_reading != nullptr && stop_reading(m))) {
             return;
         }

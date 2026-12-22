@@ -13,8 +13,17 @@ runs:
   using: composite
   steps:
     - name: Restore ccache
-      if: inputs.kind == 'ccache'
+      if: inputs.kind == 'ccache' && github.event_name == 'push' && github.ref == 'refs/heads/master'
       uses: actions/cache@v6
+      with:
+        path: ~/.cache/ccache
+        key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
+        restore-keys: |
+          ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--
+
+    - name: Restore ccache (read-only on pull requests)
+      if: inputs.kind == 'ccache' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+      uses: actions/cache/restore@v6
       with:
         path: ~/.cache/ccache
         key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
@@ -43,7 +52,7 @@ runs:
         echo "CCACHE_NOHASHDIR=true" >> "${GITHUB_ENV}"
 
     - name: Restore Bazel repository cache
-      if: inputs.kind == 'bazel'
+      if: inputs.kind == 'bazel' && github.event_name == 'push' && github.ref == 'refs/heads/master'
       uses: actions/cache@v6
       with:
         path: |
@@ -53,14 +62,34 @@ runs:
         restore-keys: |
           ${{ runner.os }}-bazel-repository-
 
+    - name: Restore Bazel repository cache (read-only on pull requests)
+      if: inputs.kind == 'bazel' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/bazel-repository
+          ~/.cache/bazelisk
+        key: ${{ runner.os }}-bazel-repository-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'WORKSPACE') }}
+        restore-keys: |
+          ${{ runner.os }}-bazel-repository-
+
     - name: Restore Bazel disk cache
-      if: inputs.kind == 'bazel'
+      if: inputs.kind == 'bazel' && github.event_name == 'push' && github.ref == 'refs/heads/master'
       uses: actions/cache@v6
       with:
         path: ~/.cache/bazel-disk
-        key: ${{ runner.os }}-bazel-disk-${{ github.job }}-${{ github.sha }}
+        key: ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-${{ github.sha }}
         restore-keys: |
-          ${{ runner.os }}-bazel-disk-${{ github.job }}-
+          ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-
+
+    - name: Restore Bazel disk cache (read-only on pull requests)
+      if: inputs.kind == 'bazel' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/bazel-disk
+        key: ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-${{ github.sha }}
+        restore-keys: |
+          ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-
 
     - name: Configure Bazel caches
       if: inputs.kind == 'bazel'

@@ -170,8 +170,8 @@ void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 
-void RdmaTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+void RdmaTransport::QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                                 int* num_bthread_created) {
     if (last_msg && !rdma::FLAGS_rdma_use_polling) {
         return;
     }

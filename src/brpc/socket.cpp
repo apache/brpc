@@ -749,7 +749,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _user = options.user;
     _conn = options.conn;
     _connect_deadline_us = -1;
-    _preferred_index = -1;
+    set_preferred_index(-1);
     _hc_count = 0;
     CHECK(_fd_input_processor.read_buf().empty());
     _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
@@ -884,7 +884,7 @@ void Socket::BeforeRecycled() {
     }
     _transport->Release();
     reset_parsing_context(nullptr);
-    _fd_input_processor.read_buf().clear();
+    _fd_input_processor.Reset();
 
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
@@ -1049,9 +1049,8 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     reset_parsing_context(nullptr);
     _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
                                butil::memory_order_relaxed);
-    // Must clear the read buffer otehrwise even if the connections is
-    // recovered, the kept old data is likely to make parsing fail.
-    _fd_input_processor.read_buf().clear();
+    // Discard partial messages and buffered bytes from the old connection.
+    _fd_input_processor.Reset();
     _ninprocess.store(1, butil::memory_order_relaxed);
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
