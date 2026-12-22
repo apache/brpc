@@ -24,7 +24,6 @@
 #include <gflags/gflags_declare.h>          // DECLARE_bool
 #include "butil/macros.h"                     // DISALLOW_COPY_AND_ASSIGN
 #include "butil/synchronization/lock.h"       // butil::Mutex
-#include "bthread/mutex.h"                   // bthread::Mutex
 #include "bthread/types.h"                   // bthread_t, bthread_attr_t
 #include "brpc/versioned_ref_with_id.h"
 
@@ -80,9 +79,10 @@ void StartGlobalEventDispatchers();
 // (or after normal I/O has already initialized the dispatchers). Does not start
 // dispatchers or wait for startup: returns -1 with EAGAIN until initialization
 // is complete. Returns -1 with EPERM if the dispatchers started with polling
-// disabled. Registration only installs callbacks; it does not change the
-// wait mode. Calls from worker startup hooks fail with EDEADLK, even before
-// initialization.
+// disabled. Registration does not change the wait mode. Calls from worker
+// startup hooks fail with EDEADLK, even before initialization. Schedule
+// registration and unregistration outside transport callbacks running inline
+// or via urgent dispatch, so the dispatcher can acknowledge the command.
 // Success requires callback initialization on every dispatcher of the tag.
 // A dispatcher can call poll_fn at the end of the same event-loop iteration
 // in which its own init_fn succeeds (or its callbacks are installed if init_fn
@@ -107,11 +107,11 @@ void StartGlobalEventDispatchers();
 // invoked, they must not block, throw, or synchronously register/unregister
 // callbacks (EDEADLK). poll_fn must be non-null.
 // Returns 0 on success, or -1 with errno for reported registration errors:
-// for example, EEXIST on duplicate registration and ESHUTDOWN if shutdown
-// prevents a dispatcher from acknowledging installation.
-// Exceptions from allocating the registration state or copying any callback
-// propagate to the caller, not through errno. In that case this attempt has
-// not installed any callbacks or changed the output token.
+// for example, EEXIST on duplicate registration, ENOMEM if preparing the
+// registration runs out of memory, and ESHUTDOWN if shutdown prevents a
+// dispatcher from acknowledging installation. The token changes only on success.
+// Copying or destroying callback targets must not reenter registration or
+// unregistration. These operations may run under the per-tag lock.
 int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
                                    const PollingCallbacks& callbacks,
                                    PollingRegistration* registration);
@@ -207,7 +207,9 @@ public:
     // Start this dispatcher in a bthread.
     // Use |*thread_attr| (if it's not nullptr) as the attribute to
     // create bthreads running user callbacks.
-    // Returns 0 on success, -1 otherwise.
+    // Returns 0 on success, -1 for reported startup errors. An exception after
+    // the scheduler has assigned a tid is fatal because submission may have
+    // already succeeded. Do not call from a bthread worker startup hook.
     virtual int Start(const bthread_attr_t* thread_attr);
 
     // True iff this dispatcher is running in a bthread
@@ -224,8 +226,9 @@ public:
 
     void set_priority_index(int idx) { _priority_index = idx; }
 
-    // Suspend calling thread until the dispatcher bthread stops. Joining
-    // from the dispatcher itself is rejected without clearing its identity.
+    // Suspend the caller until the dispatcher stops. A worker startup hook
+    // may call this only when no dispatcher task exists and no Start() is in
+    // progress. Do not call from the dispatcher itself.
     void Join();
 
     // When edge-triggered events happen on `fd', call
@@ -261,7 +264,8 @@ private:
 
     // Registration is serialized outside the hot path. Only the dispatcher
     // modifies its callbacks/context; commands synchronously acknowledge this.
-    int SetPollingCallbacks(EventDispatcherPollingState* state);
+    // Each command is prepared before any shard changes and submitted once.
+    int SetPollingCallbacks(EventDispatcherPollingCommand& command) noexcept;
     // Slow path: called only when Run() observes a pending command.
     void ProcessPollingCommand();
     void RunPollingCallback();
@@ -300,12 +304,13 @@ private:
     int _event_dispatcher_fd;
 
     // Set by Stop() to request shutdown. Polling does not rely on syscall fences.
-    std::atomic<bool> _stop;
+    std::atomic<bool> _stop{false};
 
-    // Publishes the hosting bthread's identifier to RunThis and Join before
-    // event delivery or waiting for shutdown.
-    bthread::Mutex _startup_mutex;
-    std::atomic<bthread_t> _tid;
+    // Publishes the runner's tid to RunThis and Join. Do not suspend a
+    // bthread while holding this pthread mutex. A bthread mutex could switch
+    // directly to the runner on unlock and strand the pthread_once initializer.
+    butil::Mutex _startup_mutex;
+    std::atomic<bthread_t> _tid{INVALID_BTHREAD};
 
     // The attribute of bthreads calling user callbacks.
     bthread_attr_t _thread_attr;

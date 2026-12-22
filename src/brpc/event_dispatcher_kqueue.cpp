@@ -24,8 +24,6 @@ namespace brpc {
 
 EventDispatcher::EventDispatcher()
     : _event_dispatcher_fd(-1)
-    , _stop(false)
-    , _tid(0)
     , _thread_attr(BTHREAD_ATTR_NORMAL) {
     _event_dispatcher_fd = kqueue();
     if (_event_dispatcher_fd < 0) {
