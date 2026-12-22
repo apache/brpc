@@ -143,6 +143,7 @@ int StreamWrite(StreamId stream_id, const butil::IOBuf& message,
 // Returns 0 on success, errno otherwise
 // Errno:
 //  - ETIMEDOUT: when |due_time| is not nullptr and time expired this
+//  - EAGAIN: the stream's writable wait list is full
 //  - EINVAL: the stream was close during waiting
 int StreamWait(StreamId stream_id, const timespec* due_time);
 
