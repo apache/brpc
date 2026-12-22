@@ -259,6 +259,21 @@ TEST(CPU, SyntheticCpuidFeatureVectors) {
         7, kLeaf1NoAvx, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx, 0x07ULL, true);
     EXPECT_EQ(darwin_no_avx & kExtFeatureAvx512f, 0);
     EXPECT_EQ(darwin_no_avx & kExtFeatureFastAvx512, 0);
+
+    // Partial AVX-512 XCR0 state (e.g. 0x27 with only opmask set) must be
+    // rejected even with os_avx512_on_demand, while unrelated valid XCR0 bits
+    // (e.g. PKRU bit 9 -> 0x207) remain accepted when XCR0[7:5] == 0.
+    const uint8_t darwin_partial_xcr0 = ComputeX86ExtendedFeatures(
+        7, kLeaf1AvxFmaPclmulOsxsave, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx,
+        0x27ULL, true);
+    EXPECT_EQ(darwin_partial_xcr0 & kExtFeatureAvx512f, 0);
+    EXPECT_EQ(darwin_partial_xcr0 & kExtFeatureFastAvx512, 0);
+
+    const uint8_t darwin_pkru_xcr0 = ComputeX86ExtendedFeatures(
+        7, kLeaf1AvxFmaPclmulOsxsave, kLeaf7SkylakeXEbx, kLeaf7IcelakeEcx,
+        0x207ULL, true);
+    EXPECT_NE(darwin_pkru_xcr0 & kExtFeatureAvx512f, 0);
+    EXPECT_NE(darwin_pkru_xcr0 & kExtFeatureFastAvx512, 0);
 }
 
 TEST(CPU, ExtendedCpuidLeafUnsignedComparison) {

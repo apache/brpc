@@ -41,11 +41,13 @@ uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids, uint32_t leaf1_ecx,
     // XCR0 bits 1 (XMM), 2 (YMM), 5 (opmask k0-k7), 6 (ZMM_Hi256), 7 (Hi16_ZMM)
     // = 0xe6. Require CPUID.1:ECX.AVX alongside OS ZMM state so masked VMs
     // never report AVX-512 without AVX. On Darwin, XNU enables AVX-512 state
-    // lazily on first use (XCR0 may still be 0x7), so os_avx512_on_demand
+    // lazily on first use (XCR0[7:5] == 0, e.g. 0x7), so os_avx512_on_demand
     // confirms kernel support via sysctl hw.optional.avx512f while still
-    // requiring CPUID.1:ECX.AVX, XSAVE/OSXSAVE, and XMM/YMM XCR0 state.
+    // requiring CPUID.1:ECX.AVX, XSAVE/OSXSAVE, XMM/YMM XCR0 state, and all
+    // three AVX-512 XCR0 bits clear (0xe0 mask) rather than a partial state.
     const bool has_avx512_os =
-        has_avx && (((xcr0 & 0xe6U) == 0xe6U) || os_avx512_on_demand);
+        has_avx && (((xcr0 & 0xe6U) == 0xe6U) ||
+                    (os_avx512_on_demand && (xcr0 & 0xe0U) == 0U));
 
     if ((leaf1_ecx & (1U << 1)) != 0) {
         ext |= kExtFeaturePclmulqdq;
@@ -294,7 +296,7 @@ void CPU::Initialize() {
         }
         bool os_avx512_on_demand = false;
 #if defined(OS_MACOSX)
-        if (has_avx_ && (xcr0 & 0xe6U) != 0xe6U) {
+        if (has_avx_ && (xcr0 & 0xe0U) == 0U) {
             os_avx512_on_demand = HasDarwinAvx512Support();
         }
 #endif
