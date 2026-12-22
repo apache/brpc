@@ -18,6 +18,8 @@
 cmake_minimum_required(VERSION 3.16...3.28)
 project(benchmark_fb LANGUAGES CXX)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/BrpcExample.cmake")
+
 set(BRPC_ROOT "" CACHE PATH "FlatBuffers-enabled brpc output or install prefix")
 set(BRPC_EXTRA_LIBRARIES "" CACHE STRING "Extra dependencies of this libbrpc, as a CMake list")
 option(LINK_SO "Link the shared brpc library instead of libbrpc.a" OFF)
@@ -48,6 +50,7 @@ find_library(_BRPC_LIBRARY NAMES ${_brpc_names}
 if(NOT _BRPC_LIBRARY)
     message(FATAL_ERROR "The requested brpc library was not found under BRPC_ROOT/lib or lib64")
 endif()
+brpc_example_find_crc32c("${_BRPC_LIBRARY}" _brpc_crc32c_lib ${BRPC_EXTRA_LIBRARIES})
 
 find_path(FLATBUFFERS_INCLUDE_DIR NAMES flatbuffers/flatbuffers.h)
 find_program(FLATC_EXECUTABLE NAMES flatc)
@@ -124,7 +127,7 @@ target_compile_features(benchmark_fb_dependencies INTERFACE cxx_std_${_cxx_stand
 target_link_libraries(benchmark_fb_dependencies INTERFACE
     "${_BRPC_LIBRARY}" protobuf::libprotobuf "${GFLAGS_LIBRARY}" "${LEVELDB_LIBRARY}"
     OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS}
-    ${BRPC_EXTRA_LIBRARIES})
+    ${_brpc_crc32c_lib} ${BRPC_EXTRA_LIBRARIES})
 file(STRINGS "${BRPC_INCLUDE_DIR}/butil/config.h" _glog_enabled
     REGEX "^#[ \t]*define[ \t]+BRPC_WITH_GLOG[ \t]+1([ \t]|$)")
 if(_glog_enabled)

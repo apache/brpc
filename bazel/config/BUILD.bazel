@@ -99,6 +99,12 @@ config_setting(
 )
 
 config_setting(
+    name = "brpc_with_google_crc32c",
+    define_values = {"BRPC_WITH_GOOGLE_CRC32C": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
     name = "darwin",
     constraint_values = ["@platforms//os:macos"],
     visibility = ["//:__subpkgs__"],

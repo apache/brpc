@@ -244,7 +244,7 @@ void ConnectionsService::PrintConnections(
                 }
             }
             ptr->GetStat(&stat);
-            PrintRealDateTime(os, ptr->_reset_fd_real_us);
+            PrintRealDateTime(os, ptr->_reset_fd_real_us.load(butil::memory_order_relaxed));
             int rttfd = ptr->fd();
             if (rttfd < 0 && first_sub != nullptr) {
                 rttfd = first_sub->fd();

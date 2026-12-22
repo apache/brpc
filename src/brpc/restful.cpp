@@ -62,6 +62,11 @@ std::string RestfulMethodPath::to_string() const {
         butil::StringPiece tmp = remove_last_char(prefix);
         s.append(tmp.data(), tmp.size());        
     }
+    // The root path "/" is the only one producing an empty string. Keep it
+    // explicit so that it can be used as a removable key.
+    if (s.empty()) {
+        s.push_back('/');
+    }
     return s;
 }
 

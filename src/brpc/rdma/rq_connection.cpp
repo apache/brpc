@@ -17,14 +17,16 @@
 
 #if BRPC_WITH_RDMA
 #include <mutex>
+#include <new>
 #include <unordered_set>
 #include <gflags/gflags.h>
 #include "butil/fd_utility.h"
 #include "butil/logging.h"                   // CHECK, LOG
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
 #include "bthread/bthread.h"
-#include "brpc/errno.pb.h"
+#include "bthread/butex.h"
 #include "bthread/mutex.h"
+#include "brpc/errno.pb.h"
 #include "brpc/input_messenger.h"
 #include "brpc/socket.h"
 #include "brpc/reloadable_flags.h"
@@ -65,7 +67,6 @@ DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_disable_bthread);
-DECLARE_bool(rdma_use_srq);
 
 extern const size_t RESERVED_WR_NUM = 3;
 // Inline size asked for at QP creation, and on Mellanox/NVIDIA NICs the
@@ -300,10 +301,8 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
     size_t total_len = 0;
     size_t current = 0;
-    uint32_t remote_rq_window_size =
-        _remote_rq_window_size.load(butil::memory_order_relaxed);
-    uint32_t sq_window_size =
-        _sq_window_size.load(butil::memory_order_relaxed);
+    uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
+    uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
     int max_sge = GetRdmaMaxSge();
     ibv_sge sglist[max_sge];
@@ -422,7 +421,8 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         // counters.
         remote_rq_window_size =
             _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
-        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
+        // This can also observe newly returned SQ credits for the next iteration.
+        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_acquire) - 1;
     }
 
     return total_len;
@@ -484,13 +484,15 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
                 _sq_sent = 0;
             }
         }
-        butil::subtle::MemoryBarrier();
-
-        _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_relaxed);
-        if (_remote_rq_window_size.load(butil::memory_order_relaxed) >=
-            _local_window_capacity / 8) {
-            // Do not wake up writing thread right after polling IBV_WC_SEND.
-            // Otherwise the writing thread may switch to background too quickly.
+        // Publish the _sbuf clears when returning SQ credits. Send() uses
+        // load(acquire) on entry and fetch_sub(acquire) for its next
+        // iteration. If either reads from this release or its release
+        // sequence, the clears happen before the writer reuses those slots,
+        // even when it needs no wakeup.
+        uint16_t old_sq = _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_release);
+        // Only a previously empty window can unblock the writer. The same
+        // CQ consumer handles both SQ completions and remote RQ credits.
+        if (old_sq == 0 && _remote_rq_window_size.load(butil::memory_order_relaxed) > 0) {
             _socket->WakeAsEpollOut();
         }
         return 0;
@@ -513,13 +515,8 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
         if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
             // Update window
             uint32_t acks = butil::NetToHost32(wc.imm_data);
-            uint32_t wnd_thresh = _local_window_capacity / 8;
-            uint32_t remote_rq_window_size =
-                _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
-            if (_sq_window_size.load(butil::memory_order_relaxed) > 0 &&
-                (remote_rq_window_size >= wnd_thresh || acks >= wnd_thresh)) {
-                // Do not wake up writing thread right after _remote_rq_window_size > 0.
-                // Otherwise the writing thread may switch to background too quickly.
+            uint16_t old_rq = _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
+            if (old_rq == 0 && _sq_window_size.load(butil::memory_order_relaxed) > 0) {
                 _socket->WakeAsEpollOut();
             }
         }
@@ -1052,7 +1049,7 @@ void RqConnection::PollCq(Socket* m) {
 
         // Just call PrcessNewMessage once for all of these CQEs.
         // Otherwise it may call too many bthread_flush to affect performance.
-        if (ep->Deliver(c, &c->_received, bytes, last_msg) < 0) {
+        if (ep->Deliver(c, &c->_received, bytes, &last_msg) < 0) {
             return;
         }
     }
@@ -1077,7 +1074,7 @@ void RqConnection::Debug(std::ostream& os, butil::StringPiece connector) const {
 
 int RqConnection::GlobalInitialize() {
     g_rdma_resource_mutex = new bthread::Mutex;
-    for (int i = 0; !FLAGS_rdma_use_srq && i < FLAGS_rdma_prepared_qp_cnt; ++i) {
+    for (int i = 0; i < FLAGS_rdma_prepared_qp_cnt; ++i) {
         RdmaResource* res = AllocateQpCq(FLAGS_rdma_prepared_qp_size,
                                          FLAGS_rdma_prepared_qp_size);
         if (!res) {
@@ -1106,13 +1103,34 @@ void RqConnection::GlobalRelease() {
     // release polling mode at exit or call RqConnection::PollingModeRelease
     // explicitly
     if (FLAGS_rdma_use_polling) {
-        for (int i = 0; i < FLAGS_task_group_ntags; ++i) {
+        for (size_t i = 0; i < _poller_groups.size(); ++i) {
             PollingModeRelease(i);
         }
     }
 }
 
+RqConnection::PollerGroup::PollerGroup()
+    : pollers(FLAGS_rdma_poller_num)
+    , state(UNINITIALIZED)
+    , error(0)
+    , running(false)
+    , startup_result(bthread::butex_create_checked<butil::atomic<int>>()) {
+    CHECK(startup_result);
+    startup_result->store(PENDING, butil::memory_order_relaxed);
+}
+
+RqConnection::PollerGroup::~PollerGroup() {
+    bthread::butex_destroy(startup_result);
+}
+
 std::vector<RqConnection::PollerGroup> RqConnection::_poller_groups;
+
+#if defined(UNIT_TEST)
+// Inject poller creation failures without requiring an RDMA device.
+decltype(&bthread_start_background) g_start_rdma_poller_for_test =
+    bthread_start_background;
+std::function<void()> g_before_rdma_poller_start_for_test;
+#endif
 
 int RqConnection::PollingModeInitialize(bthread_tag_t tag,
                                         std::function<void()> callback,
@@ -1121,21 +1139,47 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
     if (!FLAGS_rdma_use_polling) {
         return 0;
     }
+    if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
+        errno = EINVAL;
+        return -1;
+    }
     auto& group = _poller_groups[tag];
-    auto& pollers = group.pollers;
-    auto& running = group.running;
-    bool expected = false;
-    if (!running.compare_exchange_strong(expected, true)) {
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    if (group.state == PollerGroup::STARTED) {
         return 0;
+    }
+    if (group.state == PollerGroup::FAILED ||
+        group.state == PollerGroup::RELEASED) {
+        errno = group.error;
+        return -1;
+    }
+    auto& pollers = group.pollers;
+    if (pollers.empty()) {
+        group.state = PollerGroup::FAILED;
+        group.error = EINVAL;
+        errno = group.error;
+        return -1;
     }
     struct FnArgs {
         Poller* poller;
-        butil::atomic<bool>* running;
+        PollerGroup* group;
     };
     auto fn = [](void* p) -> void* {
         std::unique_ptr<FnArgs> args(static_cast<FnArgs*>(p));
         auto poller = args->poller;
-        auto running = args->running;
+        auto group = args->group;
+        // Do not enter user callbacks until every poller has been created.
+        // In particular, callbacks may wait for other pollers to initialize.
+        while (group->startup_result->load(butil::memory_order_acquire) ==
+               PollerGroup::PENDING) {
+            bthread::butex_wait(group->startup_result, PollerGroup::PENDING,
+                               nullptr);
+        }
+        if (group->startup_result->load(butil::memory_order_acquire) !=
+            PollerGroup::SUCCEEDED) {
+            return nullptr;
+        }
+        auto running = &group->running;
         std::unordered_set<SocketId> cq_sids;
         CqSidOp op;
 
@@ -1172,8 +1216,14 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
 
         return nullptr;
     };
-    for (int i = 0; i < FLAGS_rdma_poller_num; ++i) {
-        auto args = new FnArgs{&pollers[i], &running};
+    int creation_error = 0;
+    for (size_t i = 0; i < pollers.size(); ++i) {
+        std::unique_ptr<FnArgs> args(
+            new (std::nothrow) FnArgs{&pollers[i], &group});
+        if (!args) {
+            creation_error = ENOMEM;
+            break;
+        }
         auto attr = FLAGS_rdma_disable_bthread ? BTHREAD_ATTR_PTHREAD
                                                : BTHREAD_ATTR_NORMAL;
         attr.tag = tag;
@@ -1181,12 +1231,46 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
         pollers[i].callback = callback;
         pollers[i].init_fn = init_fn;
         pollers[i].release_fn = release_fn;
-        auto rc = bthread_start_background(&pollers[i].tid, &attr, fn, args);
-        if (rc != 0) {
-            LOG(ERROR) << "Fail to start rdma polling bthread";
-            return -1;
+#if defined(UNIT_TEST)
+        if (g_before_rdma_poller_start_for_test) {
+            g_before_rdma_poller_start_for_test();
         }
+        const int rc = g_start_rdma_poller_for_test(
+#else
+        const int rc = bthread_start_background(
+#endif
+            &pollers[i].tid, &attr, fn, args.get());
+        if (rc != 0) {
+            pollers[i].tid = INVALID_BTHREAD;
+            creation_error = rc;
+            break;
+        }
+        args.release();
     }
+    if (creation_error != 0) {
+        group.state = PollerGroup::FAILED;
+        group.error = creation_error;
+        group.startup_result->store(PollerGroup::ABORTED,
+                                    butil::memory_order_release);
+        bthread::butex_wake_all(group.startup_result);
+        for (auto& poller : pollers) {
+            if (poller.tid != INVALID_BTHREAD) {
+                bthread_join(poller.tid, nullptr);
+                poller.tid = INVALID_BTHREAD;
+            }
+        }
+        LOG(ERROR) << "Fail to start rdma polling bthread: "
+                   << berror(creation_error);
+        errno = creation_error;
+        return -1;
+    }
+    group.running.store(true, butil::memory_order_relaxed);
+    group.state = PollerGroup::STARTED;
+    group.startup_result->store(PollerGroup::SUCCEEDED,
+                                butil::memory_order_release);
+    // Wake every waiter without switching to a poller while holding the
+    // lifecycle mutex. A busy poller may never yield this worker back.
+    bthread::butex_wake_except(group.startup_result, INVALID_BTHREAD);
     return 0;
 }
 
@@ -1194,12 +1278,24 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
     if (!FLAGS_rdma_use_polling) {
         return;
     }
+    if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
+        return;
+    }
     auto& group = _poller_groups[tag];
-    auto& pollers = group.pollers;
-    auto& running = group.running;
-    running.store(false, butil::memory_order_relaxed);
-    for (int i = 0; i < FLAGS_rdma_poller_num; ++i) {
-        bthread_join(pollers[i].tid, nullptr);
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    // Preserve the original creation error, including after final shutdown.
+    if (group.state == PollerGroup::FAILED ||
+        group.state == PollerGroup::RELEASED) {
+        return;
+    }
+    group.state = PollerGroup::RELEASED;
+    group.error = ESHUTDOWN;
+    group.running.store(false, butil::memory_order_relaxed);
+    for (auto& poller : group.pollers) {
+        if (poller.tid != INVALID_BTHREAD) {
+            bthread_join(poller.tid, nullptr);
+            poller.tid = INVALID_BTHREAD;
+        }
     }
 }
 

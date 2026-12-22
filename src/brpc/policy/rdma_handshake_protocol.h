@@ -26,11 +26,10 @@
 // closes the connection, so the client (blocked reading the server hello) only
 // sees EOF and cannot fall back to TCP.
 //
-// To let the client fall back on the SAME connection, the server recognizes the
-// RDMA handshake as a "first-class" protocol (magic in the first 4 bytes,
-// PROTOCOL_RDMA_HANDSHAKE is ordered before PROTOCOL_HTTP), replies a hello with
-// an incompatible version so the client rejects it and downgrades to TCP, then
-// drains the client's subsequent ACK and lets normal RPC parsing continue.
+// To let the client fall back on the SAME connection, InputMessenger probes
+// the RDMA handshake before HTTP. The server recognizes the four-byte magic,
+// replies with an incompatible hello so the client downgrades to TCP, then
+// drains the client's ACK and lets normal RPC parsing continue.
 
 #include "butil/iobuf.h"
 #include "brpc/input_message_base.h"

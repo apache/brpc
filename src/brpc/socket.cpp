@@ -454,6 +454,7 @@ Socket::Socket(Forbidden f)
     , _fd(-1)
     , _tos(0)
     , _reset_fd_real_us(-1)
+    , _reset_fd_monotonic_us(-1)
     , _fd_version(0)
     , _on_edge_triggered_events(nullptr)
     , _need_on_edge_trigger(false)
@@ -577,7 +578,8 @@ int Socket::ResetFileDescriptor(int fd) {
     _fd_version.store(fd_version.fetch_add(1, butil::memory_order_relaxed),
                       butil::memory_order_relaxed);
     _fd.store(fd, butil::memory_order_release);
-    _reset_fd_real_us = butil::cpuwide_time_us();
+    _reset_fd_real_us.store(butil::gettimeofday_us(), butil::memory_order_relaxed);
+    _reset_fd_monotonic_us.store(butil::cpuwide_time_us(), butil::memory_order_relaxed);
     if (!ValidFileDescriptor(fd)) {
         return 0;
     }
@@ -748,7 +750,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _conn = options.conn;
     _app_connect = _transport->Connect();
     _connect_deadline_us = -1;
-    _preferred_index = -1;
+    set_preferred_index(-1);
     _hc_count = 0;
     CHECK(_fd_input_processor.read_buf().empty());
     _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
@@ -882,7 +884,7 @@ void Socket::BeforeRecycled() {
     }
     _transport->Release();
     reset_parsing_context(nullptr);
-    _fd_input_processor.read_buf().clear();
+    _fd_input_processor.Reset();
 
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
@@ -1047,9 +1049,8 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     reset_parsing_context(nullptr);
     _parsing_stream_type.store(InputMessengerProcessor::STREAM_NONE,
                                butil::memory_order_relaxed);
-    // Must clear the read buffer otehrwise even if the connections is
-    // recovered, the kept old data is likely to make parsing fail.
-    _fd_input_processor.read_buf().clear();
+    // Discard partial messages and buffered bytes from the old connection.
+    _fd_input_processor.Reset();
     _ninprocess.store(1, butil::memory_order_relaxed);
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     bthread_id_error(_auth_id, 0);
@@ -2412,13 +2413,15 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
            << "\n}";
     }
     const int fd = ptr->_fd.load(butil::memory_order_relaxed);
+    const int64_t reset_fd_to_now_us = butil::cpuwide_time_us() -
+        ptr->_reset_fd_monotonic_us.load(butil::memory_order_relaxed);
     os << "\nnref=" << NRefOfVRef(vref) - 1
         //                                ^
         // minus the ref of current callsite(calling PrintSocket)
        << "\nnevent=" << ptr->_nevent.load(butil::memory_order_relaxed)
        << "\nfd=" << fd
        << "\ntos=" << ptr->_tos
-       << "\nreset_fd_to_now=" << butil::cpuwide_time_us() - ptr->_reset_fd_real_us << "us"
+       << "\nreset_fd_to_now=" << reset_fd_to_now_us << "us"
        << "\nremote_side=" << ptr->_remote_side
        << "\nlocal_side=" << ptr->_local_side
        << "\non_et_events=" << (void*)ptr->_on_edge_triggered_events

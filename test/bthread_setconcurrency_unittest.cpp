@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <unistd.h>
 #include <climits>
 #include <thread>
 #include <gtest/gtest.h>
@@ -28,9 +29,13 @@
 #include "butil/logging.h"
 #include "bthread/bthread.h"
 #include "bthread/task_control.h"
+#include "bthread/task_group.h"
+
+DECLARE_int32(task_group_runqueue_capacity);
 
 namespace bthread {
-    extern TaskControl* g_task_control;
+DECLARE_int32(bthread_concurrency);
+extern TaskControl* g_task_control;
 }
 
 namespace {
@@ -453,6 +458,94 @@ void set_threadsafe_death_test_style() {
 #else
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
 #endif
+}
+
+struct StartupConfig {
+    int ntags;
+    int concurrency;
+    int minimum;
+    int capacity;
+};
+
+void check_invalid_startup_config(StartupConfig config) {
+    FLAGS_task_group_ntags = config.ntags;
+    FLAGS_task_group_runqueue_capacity = config.capacity;
+    // Set the flag directly to exercise startup beyond the setter's limit.
+    bthread::FLAGS_bthread_concurrency = config.concurrency;
+    ASSERT_TRUE(set_min_concurrency(config.minimum));
+
+    bthread_t tid;
+    ASSERT_EQ(ENOMEM, bthread_start_background(&tid, nullptr, dummy, nullptr));
+    if (config.ntags > 0) {
+        ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(
+                              BTHREAD_MIN_CONCURRENCY, BTHREAD_TAG_DEFAULT));
+    }
+    ASSERT_EQ(nullptr, bthread::g_task_control);
+
+    bthread::TaskControl control;
+    int initial = config.minimum > 0 ? config.minimum : config.concurrency;
+    ASSERT_EQ(-1, control.init(initial));
+    ASSERT_EQ(0, control.normal_concurrency());
+    ASSERT_EQ(0, control.reserved_concurrency());
+    for (int tag = 0; tag < config.ntags; ++tag) {
+        ASSERT_EQ(0, control.normal_concurrency(tag));
+        ASSERT_EQ(0, control.reserved_concurrency(tag));
+    }
+    ASSERT_TRUE(control._workers.empty());
+}
+
+TEST(BthreadConcurrencyDeathTest, rejects_invalid_startup_config) {
+    set_threadsafe_death_test_style();
+    StartupConfig configs[] = {
+        {-1, 4, 0, 2},
+        {0, 4, 0, 2},
+        {5, 4, 0, 2},
+        {5, 8, 4, 2},
+        {2, 2 * BTHREAD_MAX_CONCURRENCY + 1, 0, 2},
+        {2, INT_MAX, 0, 2},
+        {1, 4, 0, INT_MIN},
+        {1, 4, 0, -1},
+        {1, 4, 0, 0},
+        {1, 4, 0, 1},
+        {1, 4, 0, 3},
+        {1, 4, 0, INT_MAX},
+    };
+    for (auto config : configs) {
+        SCOPED_TRACE(::testing::Message() << "ntags=" << config.ntags
+                     << " concurrency=" << config.concurrency
+                     << " minimum=" << config.minimum
+                     << " capacity=" << config.capacity);
+        ASSERT_EXIT({
+            alarm(10);
+            check_invalid_startup_config(config);
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        }, ::testing::ExitedWithCode(0), "");
+    }
+}
+
+void check_startup_config_boundaries() {
+    FLAGS_task_group_ntags = 2;
+    FLAGS_task_group_runqueue_capacity = 2;
+    EXPECT_TRUE(bthread::TaskControl::validate_startup_config(
+        2 * BTHREAD_MAX_CONCURRENCY));
+    bthread::TaskControl control;
+    ASSERT_EQ(0, control.init(2));
+    for (int tag = 0; tag < 2; ++tag) {
+        ASSERT_EQ(1u, control.tag_ngroup(tag).load());
+        auto* group = control.choose_one_group(tag);
+        ASSERT_NE(nullptr, group);
+        EXPECT_EQ(2u, group->_rq.capacity());
+        EXPECT_EQ(1u, group->_remote_rq.capacity());
+    }
+}
+
+TEST(BthreadConcurrencyDeathTest, accepts_startup_config_boundaries) {
+    set_threadsafe_death_test_style();
+    ASSERT_EXIT({
+        alarm(10);
+        check_startup_config_boundaries();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 TEST(BthreadConcurrencyDeathTest, reserved_limit_is_independent) {

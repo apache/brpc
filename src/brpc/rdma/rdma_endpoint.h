@@ -115,7 +115,7 @@ public:
     bool OwnsConnection(const RdmaConnection* connection) const;
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
-                InputMessageClosure& last_msg);
+                InputMessageClosure* last_msg);
 
     // Callback when there is new epollin event on TCP fd.
     static void OnNewDataFromTcp(Socket* m);
@@ -123,12 +123,14 @@ public:
     // Real handshake for RDMA-mode sockets.
     static ParseResult ExecuteServerHandshake(butil::IOBuf* source, Socket* socket);
 
-    // Initialize polling mode
+    // Initialize polling mode for this tag. Creation failures are permanent.
+    // Success means all poller threads were created, not that init_fn finished.
     static int PollingModeInitialize(bthread_tag_t tag,
                                      std::function<void(void)> callback,
                                      std::function<void(void)> init_fn,
                                      std::function<void(void)> release_fn);
 
+    // Final shutdown, called outside poller callbacks. This tag cannot restart.
     static void PollingModeRelease(bthread_tag_t tag);
 
 private:
@@ -152,8 +154,20 @@ private:
     // Process handshake at the client
     static void* ProcessHandshakeAtClient(void* arg);
 
-    // Replace the TCP connection before retrying the client hello. The QP
-    // is still in RESET and no application data has been sent yet.
+    // Negotiate a queue profile before publishing the data path to the Socket.
+    // Returns ESTABLISHED, FALLBACK_TCP, or FAILED (with errno set).
+    State NegotiateAtClient();
+
+    // Publish a completed negotiation and start its data path. Returns the
+    // error code to pass to the pending connect callback.
+    int FinishClientHandshake(State outcome);
+
+    // Return C_HELLO_SEND with a prepared QP, FALLBACK_TCP on resource
+    // failure, or FAILED if the connection was cancelled or timed out.
+    State AllocateClientQueue(RdmaQueueMode mode);
+
+    // Replace the TCP connection before retrying the client hello. No
+    // application data has been sent on either connection.
     int ReconnectForHandshake();
 
     // Take ownership of fd and install it for the next hello. Roll back the

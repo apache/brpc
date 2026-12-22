@@ -18,6 +18,8 @@
 cmake_minimum_required(VERSION 3.16...3.28)
 project(ubring_performance C CXX)
 
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/BrpcExample.cmake)
+
 option(LINK_SO "Whether examples are linked dynamically" OFF)
 
 # Locate an installed bundle through the caller's CMAKE_PREFIX_PATH.
@@ -45,6 +47,7 @@ if((NOT BRPC_INCLUDE_PATH) OR (NOT BRPC_LIB))
     message(FATAL_ERROR "Fail to find brpc")
 endif()
 include_directories(${BRPC_INCLUDE_PATH})
+brpc_example_find_crc32c("${BRPC_LIB}" BRPC_CRC32C_LIB)
 
 find_path(GFLAGS_INCLUDE_PATH gflags/gflags.h)
 find_library(GFLAGS_LIBRARY NAMES gflags libgflags)
@@ -97,6 +100,7 @@ set(DYNAMIC_LIB
     ${GFLAGS_LIBRARY}
     protobuf::libprotobuf
     ${LEVELDB_LIB}
+    ${BRPC_CRC32C_LIB}
     ${OPENSSL_CRYPTO_LIBRARY}
     ${OPENSSL_SSL_LIBRARY}
     ${THRIFT_LIB}

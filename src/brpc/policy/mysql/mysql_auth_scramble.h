@@ -47,6 +47,13 @@ static const size_t kNativePasswordResponseLen = 20;
 // response.
 static const size_t kCachingSha2PasswordResponseLen = 32;
 
+// Upper bound for a PEM-encoded server public key accepted by the
+// caching_sha2_password RSA full-authentication path.  A MySQL server sends at
+// most an 8192-bit key (well below 2KB in PEM form); a larger blob cannot be a
+// usable key, and it arrives from an unauthenticated peer, so it must not
+// drive the temporary buffers built while normalizing it.
+static const size_t kMaxPublicKeyPemLen = 16 * 1024;
+
 // Computes the mysql_native_password scramble.
 //   scramble = SHA1(p) XOR SHA1( salt || SHA1( SHA1(p) ) )
 //
@@ -79,6 +86,14 @@ std::string CachingSha2PasswordRsaEncrypt(
         const butil::StringPiece& salt,
         const butil::StringPiece& password);
 
+// Returns true when |server_pubkey_pem| and |pinned_pubkey_pem| encode the
+// same public key.  Both sides are parsed and compared in their DER form,
+// so PEM formatting differences (line wrapping, PKCS#1 vs
+// SubjectPublicKeyInfo) do not cause false mismatches.  Returns false when
+// either blob is not a parseable public key.
+bool ServerPublicKeyMatches(const butil::StringPiece& server_pubkey_pem,
+                            const butil::StringPiece& pinned_pubkey_pem);
+
 // Computes the caching_sha2_password "secure transport" payload: the
 // raw password bytes followed by a single NUL terminator.  Safe to
 // send only when the underlying channel is already protected
@@ -100,6 +115,10 @@ std::string CachingSha2PasswordCleartext(const butil::StringPiece& password);
 //                   |salt| and |server_pubkey_pem| are ignored.
 //   is_ssl=false -> CachingSha2PasswordRsaEncrypt(
 //                       server_pubkey_pem, salt, password)
+//                   The caller MUST verify server_pubkey_pem against a
+//                   pinned key with ServerPublicKeyMatches() first (see
+//                   MysqlAuthenticator::set_server_public_key), otherwise
+//                   an in-band key from a man-in-the-middle would be used.
 //
 // |is_ssl| is intentionally NOT defaulted: every caller must state
 // whether the underlying channel is secure (SSL/unix-socket/shared-mem),

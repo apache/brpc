@@ -24,12 +24,18 @@
 #include <netdb.h>
 #include <gtest/gtest.h>
 #include "gperftools_helper.h"
+#include "bthread/countdown_event.h"
+#include "butil/atomicops.h"
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/fd_utility.h"
 #include "butil/fd_guard.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/unix_socket.h"
 #include "brpc/acceptor.h"
+#include "brpc/errno.pb.h"
+#include "brpc/global.h"
+#include "brpc/policy/http_rpc_protocol.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
@@ -73,6 +79,216 @@ TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
     ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
     ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
 }
+
+TEST_F(MessengerTest, authentication_failure_rejects_subsequent_messages) {
+    brpc::GlobalInitializeOrDie();
+    struct AuthState {
+        mutable int verify_calls = 0;
+    } state;
+    auto reject = [](const brpc::InputMessageBase* msg) {
+        ++static_cast<const AuthState*>(msg->arg())->verify_calls;
+        return false;
+    };
+    auto process = [](brpc::InputMessageBase* msg) {
+        msg->Destroy();
+        ADD_FAILURE() << "Dispatched a rejected message";
+    };
+    brpc::InputMessenger messenger(1);
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler(
+        {brpc::policy::ParseHuluMessage, process, reject, &state, "dummy_hulu"}));
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto& input = socket->fd_input_processor();
+    ASSERT_FALSE(socket->Failed());
+
+    // Keep the original reference to exercise the cached authentication
+    // error even after the first rejection prevents new socket lookups.
+    const char frame[12] = "HULU";
+    for (int i = 0; i < 2; ++i) {
+        brpc::InputMessageClosure last_msg;
+        input.read_buf().append(frame, sizeof(frame));
+        ASSERT_EQ(-1, input.ProcessNewMessage(sizeof(frame), false, 0, 0, &last_msg));
+        EXPECT_TRUE(input.read_buf().empty());
+        EXPECT_EQ(1, state.verify_calls);
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(brpc::ERPCAUTH, socket->non_zero_error_code());
+        brpc::SocketUniquePtr lookup;
+        EXPECT_EQ(-1, brpc::Socket::Address(id, &lookup));
+    }
+}
+
+TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
+    brpc::GlobalInitializeOrDie();
+    brpc::InputMessenger messenger;
+    for (brpc::ProtocolType type : {brpc::PROTOCOL_BAIDU_STD,
+                                    brpc::PROTOCOL_RDMA_HANDSHAKE}) {
+        const brpc::Protocol* protocol = brpc::FindProtocol(type);
+        ASSERT_NE(nullptr, protocol);
+        ASSERT_EQ(0, messenger.AddHandler({protocol->parse, protocol->process_request,
+                                           nullptr, nullptr, protocol->name}));
+    }
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    brpc::InputMessengerProcessor& input = socket->fd_input_processor();
+    brpc::InputMessageClosure last_msg;
+
+    // Both parsers need more bytes after "P". RDMA gets the first probe.
+    input.read_buf().append("P", 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, &last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
+
+    // With the complete magic, RDMA hands the same bytes to baidu_std.
+    input.read_buf().append("RPC", 3);
+    ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, &last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
+}
+
+TEST_F(MessengerTest, tracks_message_boundary_after_consuming_http_headers) {
+    brpc::GlobalInitializeOrDie();
+    brpc::SocketOptions options;
+    options.user = brpc::get_client_side_messenger();
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    socket->set_preferred_index(brpc::PROTOCOL_HTTP);
+    auto& input = socket->fd_input_processor();
+    brpc::InputMessageClosure last_msg;
+    ASSERT_TRUE(input.AtMessageBoundary());
+
+    // HTTP consumes the headers before the body arrives.
+    const char headers[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    input.read_buf().append(headers, sizeof(headers) - 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(sizeof(headers) - 1, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(0u, input.avg_msg_size());
+
+    input.read_buf().append("body", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    brpc::DestroyingPtr<brpc::InputMessageBase> message(last_msg.release());
+    EXPECT_NE(nullptr, message.get());
+    EXPECT_TRUE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1 + 4, input.avg_msg_size());
+}
+
+TEST_F(MessengerTest, tracks_progressive_http_message_boundary_and_size) {
+    brpc::GlobalInitializeOrDie();
+    struct HandlerState {
+        mutable bthread::CountdownEvent pending{0};
+        mutable butil::atomic<int> calls{0};
+    } state;
+    auto parse = [](butil::IOBuf* buf, brpc::Socket* socket, bool eof, const void* arg) {
+        // ParseHttpMessage expects a null server argument for responses.
+        auto result = brpc::policy::ParseHttpMessage(buf, socket, eof, nullptr);
+        if (result.message() != nullptr) {
+            static_cast<const HandlerState*>(arg)->pending.add_count();
+        }
+        return result;
+    };
+    auto process = [](brpc::InputMessageBase* msg) {
+        const auto* state = static_cast<const HandlerState*>(msg->arg());
+        ++state->calls;
+        msg->Destroy();
+        state->pending.signal();
+    };
+    brpc::InputMessenger messenger(1);
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler({parse, process, nullptr, &state, "http"}));
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->read_will_be_progressive(brpc::CONNECTION_TYPE_SHORT);
+    auto& input = socket->fd_input_processor();
+    // Drain queued callbacks before releasing the socket, even on assertion failure.
+    BRPC_SCOPE_EXIT {
+        EXPECT_EQ(0, state.pending.wait());
+        EXPECT_EQ(1, state.calls.load());
+    };
+    brpc::InputMessageClosure last_msg;
+    EXPECT_TRUE(input.AtMessageBoundary());
+    EXPECT_EQ(0u, input.avg_msg_size());
+
+    const char headers[] = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n";
+    input.read_buf().append(headers, sizeof(headers) - 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(sizeof(headers) - 1, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1, input.avg_msg_size());
+
+    input.read_buf().append("abcd", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.read_buf().empty());
+    EXPECT_FALSE(input.AtMessageBoundary());
+    EXPECT_EQ(sizeof(headers) - 1, input.avg_msg_size());
+
+    input.read_buf().append("efgh", 4);
+    ASSERT_EQ(0, input.ProcessNewMessage(4, false, 0, 0, &last_msg));
+    EXPECT_TRUE(input.AtMessageBoundary());
+    // The second sample includes both body fragments and excludes the header.
+    EXPECT_EQ((9 * (sizeof(headers) - 1) + 8) / 10, input.avg_msg_size());
+
+    socket->UpdateStatsEverySecond(butil::cpuwide_time_ms());
+    brpc::SocketStat stat;
+    socket->GetStat(&stat);
+    EXPECT_EQ(2u, stat.in_num_messages_s);
+    EXPECT_EQ(sizeof(headers) - 1 + 8, stat.in_size_s);
+}
+
+#if BRPC_WITH_FLATBUFFERS
+TEST_F(MessengerTest, shared_client_selects_fragmented_responses_by_magic) {
+    brpc::GlobalInitializeOrDie();
+    auto messenger = brpc::get_client_side_messenger();
+    brpc::SocketOptions options;
+    options.user = messenger;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    auto& input = socket->fd_input_processor();
+    size_t index = 0;
+    auto cut = [&] { return input.CutInputMessage(messenger, false, &index); };
+
+    // Another request can rewrite the hint before either piece arrives.
+    for (auto incoming : {brpc::PROTOCOL_FLATBUFFERS_RPC, brpc::PROTOCOL_BAIDU_STD}) {
+        auto hint = incoming == brpc::PROTOCOL_BAIDU_STD ? brpc::PROTOCOL_FLATBUFFERS_RPC
+                                                        : brpc::PROTOCOL_BAIDU_STD;
+        char header[12]{};
+        memcpy(header, incoming == brpc::PROTOCOL_BAIDU_STD ? "PRPC" : "FRPC", 4);
+        socket->set_preferred_index(hint);
+        input.read_buf().append(header, 1);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        socket->set_preferred_index(brpc::PROTOCOL_STREAMING_RPC);
+        input.read_buf().append(header + 1, sizeof(header) - 1);
+        auto result = cut();
+        brpc::DestroyingPtr<brpc::InputMessageBase> message(result.message());
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_NE(nullptr, message.get());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        EXPECT_TRUE(input.read_buf().empty());
+    }
+
+    socket->set_preferred_index(brpc::PROTOCOL_FLATBUFFERS_RPC);
+    input.read_buf().append("ST", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+    EXPECT_EQ(static_cast<size_t>(brpc::PROTOCOL_STREAMING_RPC), index);
+    input.read_buf().append("OP", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+    input.read_buf().clear();
+    input.read_buf().append("HULU", 4);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+}
+#endif
 
 #define USE_UNIX_DOMAIN_SOCKET 1
 

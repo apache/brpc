@@ -589,9 +589,9 @@ public:
     // Return 0 on success, error code on failure.
     int FightAuthentication(int* auth_error);
 
-    // Set the authentication result and signal all the waiters.
-    // This function can only be called after a successfule
-    // `FightAuthentication', otherwise it's regarded as an error
+    // Publish the authentication result and wake all waiters. A nonzero
+    // error_code also fails the socket before the waiters are woken.
+    // Only the winner of FightAuthentication() may call this method.
     void SetAuthentication(int error_code);
 
     // Returns true iff authentication over this socket has completed
@@ -613,8 +613,12 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) {
+        _preferred_index.store(index, butil::memory_order_relaxed);
+    }
+    int preferred_index() const {
+        return _preferred_index.load(butil::memory_order_relaxed);
+    }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -929,7 +933,8 @@ private:
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.
     int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int64_t> _reset_fd_real_us;      // Wall-clock us when _fd was reset.
+    butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
     butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
@@ -973,7 +978,7 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()

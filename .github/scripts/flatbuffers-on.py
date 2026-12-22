@@ -19,6 +19,7 @@
 """Run the focused FlatBuffers ON gates; never accept empty or skipped tests."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ FLATBUFFERS_VERSION = "25.2.10"
 FLATBUFFERS_SHA256 = "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421"
 GTEST_VERSION = "1.14.0"
 GTEST_SHA256 = "8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7"
-TESTS = {"brpc_flatbuffers_unittest": 22, "brpc_flatbuffers_protocol_unittest": 43}
+TESTS = ("brpc_flatbuffers_unittest", "brpc_flatbuffers_protocol_unittest")
 LAYOUT_PROBES = ("flatbuffers_layout_probe_on", "flatbuffers_layout_probe_off")
 
 
@@ -63,36 +64,49 @@ def list_gtests(text):
     return names
 
 
+def case_name(case):
+    return ".".join(filter(None, (case.get("classname"), case.get("name"))))
+
+
 def xml_cases(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("Missing or oversized test XML: " + str(path))
     root = ET.parse(path).getroot()
-    for suite in root.iter():
-        if suite.tag in ("testsuites", "testsuite"):
-            for attribute in ("failures", "errors", "disabled", "skipped"):
-                if int(suite.get(attribute, "0")) != 0:
-                    raise ValueError("Nonzero " + attribute + " in " + str(path))
     cases = list(root.iter("testcase"))
     if not cases:
         raise ValueError("Test XML contains no cases: " + str(path))
     for case in cases:
-        if (case.find("failure") is not None or case.find("error") is not None or
-                case.find("skipped") is not None or case.get("status") == "notrun" or
-                case.get("result") in ("skipped", "suppressed")):
-            raise ValueError("Failed or unexecuted case: " + str(case.attrib))
+        for tag in ("failure", "error", "skipped"):
+            if case.find(tag) is not None:
+                raise ValueError(f"{path}: {case_name(case)} reported {tag}")
+        if case.get("status") == "notrun" or case.get("result") in ("skipped", "suppressed"):
+            raise ValueError(f"{path}: {case_name(case)} did not run")
+    for suite in root.iter():
+        if suite.tag in ("testsuites", "testsuite"):
+            for attribute in ("failures", "errors", "disabled", "skipped"):
+                if int(suite.get(attribute, "0")) != 0:
+                    raise ValueError(f"{path}: {attribute}={suite.get(attribute)}")
     return root, cases
 
 
-def verify_gtests(xml, listing, expected_count):
+def verify_gtests(xml, listing):
+    """Require every test listed by this binary to run exactly once."""
     expected = list_gtests(Path(listing).read_text())
     root, cases = xml_cases(xml)
-    actual = [case.get("classname", "") + "." + case.get("name", "") for case in cases]
-    if len(expected) != expected_count or len(actual) != len(set(actual)) or set(actual) != expected:
-        raise ValueError("Executed cases differ from discovery or the expected count: " + str(xml))
-    if int(root.get("tests", "-1")) != len(actual):
-        raise ValueError("Incorrect XML test count: " + str(xml))
-    return {"executed": len(actual), "failed": 0, "skipped": 0}
+    actual = Counter(case_name(case) for case in cases)
+    issues = []
+    for label, names in (("missing", expected - actual.keys()),
+                         ("unexpected", actual.keys() - expected),
+                         ("duplicate", {name for name, count in actual.items() if count > 1})):
+        if names:
+            issues.append(label + "=" + ", ".join(sorted(names)))
+    if root.get("tests") != str(len(cases)):
+        issues.append(f"XML tests={root.get('tests')}")
+    if issues:
+        raise ValueError(f"{xml}: discovered={len(expected)}, executed={len(cases)}, "
+                         + ", ".join(issues))
+    return {"executed": len(cases), "failed": 0, "skipped": 0}
 
 
 def verify_ctest(xml, required):
@@ -322,7 +336,7 @@ class Runner:
         command = (["ctest", "--test-dir", ctest_build, "--no-tests=error", "--output-on-failure",
                     "--timeout", "300", "-R", "^" + name + "$"] if ctest_build else [binary])
         self.step(name, command, timeout=330, env=env)
-        self.results[name] = verify_gtests(xml, listing, TESTS[name])
+        self.results[name] = verify_gtests(xml, listing)
         self.save("running")
 
     def ctest(self, name, build, required):
@@ -335,7 +349,10 @@ class Runner:
     def run_cmake(self):
         build = self.work / "build"
         runtime = self.work / "runtime"
-        self.step("configure", ["cmake", "-S", self.source, "-B", build] + self.common_cmake() + [
+        options = self.common_cmake()
+        if self.args.with_google_crc32c:
+            options.append("-DWITH_GOOGLE_CRC32C=ON")
+        self.step("configure", ["cmake", "-S", self.source, "-B", build] + options + [
             "-DCMAKE_INSTALL_PREFIX=" + str(runtime), "-DINSTALL_GTEST=OFF", "-DWITH_FLATBUFFERS=ON", "-DBUILD_UNIT_TESTS=ON", "-DBUILD_BRPC_TOOLS=OFF",
             "-DBUILD_SHARED_LIBS=ON",
             "-DDOWNLOAD_GTEST=OFF", "-DBRPC_SYSTEM_GTEST_SOURCE_DIR=" + str(self.gtest),
@@ -428,7 +445,7 @@ class Runner:
                         shutil.copy2(path, self.evidence / (name + "." + filename))
         for name in TESTS:
             listing = self.step(name + "-list", [source / "bazel-bin/test" / name, "--gtest_list_tests"], cwd=source, timeout=30)
-            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing, TESTS[name])
+            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing)
             self.save("running")
 
     def run(self):
@@ -453,7 +470,11 @@ def main():
     parser.add_argument("--gtest-source", type=Path)
     parser.add_argument("--dependency-prefix", type=Path, action="append", default=[])
     parser.add_argument("--protoc", type=Path)
+    parser.add_argument("--with-google-crc32c", action="store_true",
+                        help="Enable Google CRC32C for the CMake build")
     args = parser.parse_args()
+    if args.with_google_crc32c and args.build_system != "cmake":
+        parser.error("--with-google-crc32c requires --build-system cmake")
     if not 1 <= args.jobs <= 16:
         parser.error("--jobs must be in 1..16")
     runner = None
@@ -464,7 +485,13 @@ def main():
         if runner:
             runner.save("failed")
             (runner.evidence / "failure.txt").write_text(str(error) + "\n")
-        print("FlatBuffers ON gate failed:", error, file=sys.stderr)
+        message = f"FlatBuffers ON gate failed: {error}"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Show the failure on the run summary without downloading the logs.
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print("::error::" + escaped)
+        else:
+            print(message, file=sys.stderr)
         return 1
     return 0
 

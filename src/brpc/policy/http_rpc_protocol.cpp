@@ -1257,177 +1257,202 @@ FindMethodPropertyByURI(const std::string& uri_path, const Server* server,
 
 ParseResult ParseHttpMessage(butil::IOBuf *source, Socket *socket,
                              bool read_eof, const void* arg) {
-    HttpContext* http_imsg = 
-        static_cast<HttpContext*>(socket->parsing_context());
-    if (http_imsg == nullptr) {
-        if (read_eof || source->empty()) {
-            // 1. read_eof: Read EOF after intact HTTP messages, a common case.
-            //    Notice that errors except NOT_ENOUGH_DATA can't be returned
-            //    otherwise the Socket will be SetFailed() and messages just
-            //    in ProcessHttpXXX() may be dropped.
-            // 2. source->empty(): also common, InputMessage tries parse
-            //    handlers until error is met. If a message was consumed,
-            //    source is likely to be empty.
+    while (true) {
+        HttpContext* http_imsg = 
+            static_cast<HttpContext*>(socket->parsing_context());
+        if (http_imsg == nullptr) {
+            if (read_eof || source->empty()) {
+                // 1. read_eof: Read EOF after intact HTTP messages, a common case.
+                //    Notice that errors except NOT_ENOUGH_DATA can't be returned
+                //    otherwise the Socket will be SetFailed() and messages just
+                //    in ProcessHttpXXX() may be dropped.
+                // 2. source->empty(): also common, InputMessage tries parse
+                //    handlers until error is met. If a message was consumed,
+                //    source is likely to be empty.
+                return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+            }
+            http_imsg = new HttpContext(socket->is_read_progressive(),
+                                        socket->http_request_method());
+            http_imsg->SetSocketId(socket->id());
+            // Parsing http is costly, parsing an incomplete http message from the
+            // beginning repeatedly should be avoided, otherwise the cost may reach
+            // O(n^2) in the worst case. Save incomplete http messages in sockets
+            // to prevent re-parsing. The message will be released when it is
+            // completed or destroyed along with the socket.
+            socket->reset_parsing_context(http_imsg);
+        }
+        ssize_t rc = 0;
+        if (read_eof) {
+            // Send EOF to HttpContext, check comments in http_message.h
+            rc = http_imsg->ParseFromArray(nullptr, 0);
+        } else {
+            // Empty `source' is sliently ignored and 0 is returned, check
+            // comments in http_message.h
+            rc = http_imsg->ParseFromIOBuf(*source);
+        }
+        if (rc < 0 && http_imsg->body_too_large()) {
+            if (socket->CreatedByConnect()) {
+                return MakeParseError(PARSE_ERROR_TOO_BIG_DATA);
+            }
+            const int release_rc = socket->ReleaseAdditionalReference();
+            if (release_rc == 0) {
+                butil::IOBuf resp;
+                HttpHeader header;
+                header.set_status_code(HTTP_STATUS_REQUEST_ENTITY_TOO_LARGE);
+                header.SetHeader("Connection", "close");
+                MakeRawHttpResponse(&resp, &header, nullptr);
+                Socket::WriteOptions wopt;
+                wopt.ignore_eovercrowded = true;
+                socket->Write(&resp, &wopt);
+            } else if (release_rc > 0) {
+                LOG(ERROR) << "Impossible: Recycled!";
+            }
             return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
         }
-        http_imsg = new HttpContext(socket->is_read_progressive(),
-                                    socket->http_request_method());
-        http_imsg->SetSocketId(socket->id());
-        // Parsing http is costly, parsing an incomplete http message from the
-        // beginning repeatedly should be avoided, otherwise the cost may reach
-        // O(n^2) in the worst case. Save incomplete http messages in sockets
-        // to prevent re-parsing. The message will be released when it is
-        // completed or destroyed along with the socket.
-        socket->reset_parsing_context(http_imsg);
-    }
-    ssize_t rc = 0;
-    if (read_eof) {
-        // Send EOF to HttpContext, check comments in http_message.h
-        rc = http_imsg->ParseFromArray(nullptr, 0);
-    } else {
-        // Empty `source' is sliently ignored and 0 is returned, check
-        // comments in http_message.h
-        rc = http_imsg->ParseFromIOBuf(*source);
-    }
-    if (rc < 0 && http_imsg->body_too_large()) {
-        if (socket->CreatedByConnect()) {
-            return MakeParseError(PARSE_ERROR_TOO_BIG_DATA);
-        }
-        const int release_rc = socket->ReleaseAdditionalReference();
-        if (release_rc == 0) {
-            butil::IOBuf resp;
-            HttpHeader header;
-            header.set_status_code(HTTP_STATUS_REQUEST_ENTITY_TOO_LARGE);
-            header.SetHeader("Connection", "close");
-            MakeRawHttpResponse(&resp, &header, nullptr);
-            Socket::WriteOptions wopt;
-            wopt.ignore_eovercrowded = true;
-            socket->Write(&resp, &wopt);
-        } else if (release_rc > 0) {
-            LOG(ERROR) << "Impossible: Recycled!";
-        }
-        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-    }
-    if (http_imsg->is_stage2()) {
-        // The header part is already parsed as an intact HTTP message
-        // to the ProcessHttpXXX. Here parses the body part.
-        if (rc >= 0) {
+        if (http_imsg->is_stage2()) {
+            // The header part is already parsed as an intact HTTP message
+            // to the ProcessHttpXXX. Here parses the body part.
+            if (rc >= 0) {
+                source->pop_front(rc);
+                if (http_imsg->Completed()) {
+                    // Already returned the message before, don't return again.
+                    CHECK_EQ(http_imsg, socket->release_parsing_context());
+                    // NOTE: calling http_imsg->Destroy() is wrong which can only
+                    // be called from ProcessHttpXXX
+                    http_imsg->RemoveOneRefForStage2();
+                    socket->OnProgressiveReadCompleted();
+                    return MakeMessage(nullptr);
+                } else {
+                    return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+                }
+            } else {
+                // Fail to parse the body. Since headers were parsed successfully,
+                // the message is assumed to be HTTP, stop trying other protocols.
+                const char* err = http_errno_description(
+                    HTTP_PARSER_ERRNO(&http_imsg->parser()));
+                return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG, err);
+            }
+        } else if (rc >= 0) {
+            // Normal or stage1 of progressive-read http message.
             source->pop_front(rc);
             if (http_imsg->Completed()) {
-                // Already returned the message before, don't return again.
                 CHECK_EQ(http_imsg, socket->release_parsing_context());
-                // NOTE: calling http_imsg->Destroy() is wrong which can only
-                // be called from ProcessHttpXXX
-                http_imsg->RemoveOneRefForStage2();
-                socket->OnProgressiveReadCompleted();
-                return MakeMessage(nullptr);
+                const int sc = http_imsg->header().status_code();
+                if (socket->CreatedByConnect() &&
+                    http_imsg->parser().type == HTTP_RESPONSE &&
+                    sc >= 100 && sc < 200) {
+                    if (sc == HTTP_STATUS_SWITCHING_PROTOCOLS) {
+                        // 101 is not an interim response: the peer switches
+                        // protocols after the blank line and never sends an
+                        // HTTP response again. bRPC does not support protocol
+                        // upgrades, so treat it as fatal and close the socket
+                        // instead of misinterpreting upgraded bytes as HTTP.
+                        http_imsg->Destroy();
+                        return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG,
+                                              "HTTP 101 Switching Protocols is not supported");
+                    }
+                    // https://www.rfc-editor.org/rfc/rfc9110#section-15.2
+                    // A 1xx interim response precedes the final response. Discard
+                    // it and keep parsing the final response instead of ending
+                    // the RPC here, otherwise the final response is left in the
+                    // connection and poisons the next request borrowing this
+                    // pooled socket.
+                    http_imsg->Destroy();
+                    continue;
+                }
+                const ParseResult result = MakeMessage(http_imsg);
+                http_imsg->CheckProgressiveRead(arg, socket);
+                if (socket->is_read_progressive()) {
+                    socket->OnProgressiveReadCompleted();
+                }
+                return result;
+            } else if (http_imsg->stage() >= HTTP_ON_HEADERS_COMPLETE) {
+                // https://datatracker.ietf.org/doc/html/rfc7231#section-5.1.1
+                // A server that receives a 100-continue expectation in an HTTP/1.0
+                // request MUST ignore that expectation.
+                //
+                // A server MAY omit sending a 100 (Continue) response if it has
+                // already received some or all of the message body for the
+                // corresponding request, or if the framing indicates that there is
+                // no message body.
+                //
+                // This branch is reached again for every read that leaves the
+                // body incomplete, so answer the expectation on the first one only.
+                if (http_imsg->parser().type == HTTP_REQUEST &&
+                    !http_imsg->header().before_http_1_1() &&
+                    !http_imsg->expect_handled()) {
+                    http_imsg->set_expect_handled();
+                    const std::string* expect = http_imsg->header().GetHeader(common->EXPECT);
+                    if (expect && *expect ==  common->CONTINUE_100) {
+                        // Send 100-continue response back.
+                        butil::IOBuf resp;
+                        HttpHeader header;
+                        header.set_status_code(HTTP_STATUS_CONTINUE);
+                        MakeRawHttpResponse(&resp, &header, nullptr);
+                        Socket::WriteOptions wopt;
+                        wopt.ignore_eovercrowded = true;
+                        socket->Write(&resp, &wopt);
+                    }
+                }
+
+                http_imsg->CheckProgressiveRead(arg, socket);
+                if (socket->is_read_progressive()) {
+                    // header part of a progressively-read http message is complete,
+                    // go on to ProcessHttpXXX w/o waiting for full body.
+                    http_imsg->AddOneRefForStage2(); // released when body is fully read
+                    return MakeMessage(http_imsg);
+                }
+                return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
             } else {
                 return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
             }
-        } else {
-            // Fail to parse the body. Since headers were parsed successfully,
-            // the message is assumed to be HTTP, stop trying other protocols.
-            const char* err = http_errno_description(
-                HTTP_PARSER_ERRNO(&http_imsg->parser()));
-            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG, err);
-        }
-    } else if (rc >= 0) {
-        // Normal or stage1 of progressive-read http message.
-        source->pop_front(rc);
-        if (http_imsg->Completed()) {
-            CHECK_EQ(http_imsg, socket->release_parsing_context());
-            const ParseResult result = MakeMessage(http_imsg);
-            http_imsg->CheckProgressiveRead(arg, socket);
-            if (socket->is_read_progressive()) {
-                socket->OnProgressiveReadCompleted();
-            }
-            return result;
-        } else if (http_imsg->stage() >= HTTP_ON_HEADERS_COMPLETE) {
-            // https://datatracker.ietf.org/doc/html/rfc7231#section-5.1.1
-            // A server that receives a 100-continue expectation in an HTTP/1.0
-            // request MUST ignore that expectation.
-            //
-            // A server MAY omit sending a 100 (Continue) response if it has
-            // already received some or all of the message body for the
-            // corresponding request, or if the framing indicates that there is
-            // no message body.
-            //
-            // This branch is reached again for every read that leaves the
-            // body incomplete, so answer the expectation on the first one only.
-            if (http_imsg->parser().type == HTTP_REQUEST &&
-                !http_imsg->header().before_http_1_1() &&
-                !http_imsg->expect_handled()) {
-                http_imsg->set_expect_handled();
-                const std::string* expect = http_imsg->header().GetHeader(common->EXPECT);
-                if (expect && *expect ==  common->CONTINUE_100) {
-                    // Send 100-continue response back.
-                    butil::IOBuf resp;
-                    HttpHeader header;
-                    header.set_status_code(HTTP_STATUS_CONTINUE);
-                    MakeRawHttpResponse(&resp, &header, nullptr);
-                    Socket::WriteOptions wopt;
-                    wopt.ignore_eovercrowded = true;
-                    socket->Write(&resp, &wopt);
+        } else if (!socket->CreatedByConnect()) {
+            // Note: If the parser fails at query-string/fragment/the-following
+            // -"HTTP/x.y", the message is very likely to be in http format (not
+            // other protocols registered after http). We send 400 back to client
+            // which is more informational than just closing the connection (may
+            // cause OP's alarms if the remote side is baidu's nginx). To do this,
+            // We make InputMessenger do nothing by cheating it with
+            // PARSE_ERROR_NOT_ENOUGH_DATA and remove the addtitional ref of the
+            // socket so that it will be recycled when the response is written.
+            // We can't use SetFailed which interrupts the writing.
+            // Tricky: Socket::ReleaseAdditionalReference() does not remove the
+            // internal fd from epoll thus we can still get EPOLLIN and read
+            // in more data. If the second read happens, parsing_context()
+            // should return the same InputMessage that we see now because we
+            // don't reset_parsing_context(nullptr) in this branch, and following
+            // ParseFromXXX should return -1 immediately because of the non-zero
+            // parser.http_errno, and ReleaseAdditionalReference() here should
+            // return -1 to prevent us from sending another 400.
+            if (is_failed_after_queries(&http_imsg->parser())) {
+                int rc = socket->ReleaseAdditionalReference();
+                if (rc < 0) {
+                    // Already released, leave the socket to be recycled
+                    // by itself.
+                    return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+                } else if (rc > 0) {
+                    LOG(ERROR) << "Impossible: Recycled!";
+                    return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
                 }
-            }
-
-            http_imsg->CheckProgressiveRead(arg, socket);
-            if (socket->is_read_progressive()) {
-                // header part of a progressively-read http message is complete,
-                // go on to ProcessHttpXXX w/o waiting for full body.
-                http_imsg->AddOneRefForStage2(); // released when body is fully read
-                return MakeMessage(http_imsg);
-            }
-            return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-        } else {
-            return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-        }
-    } else if (!socket->CreatedByConnect()) {
-        // Note: If the parser fails at query-string/fragment/the-following
-        // -"HTTP/x.y", the message is very likely to be in http format (not
-        // other protocols registered after http). We send 400 back to client
-        // which is more informational than just closing the connection (may
-        // cause OP's alarms if the remote side is baidu's nginx). To do this,
-        // We make InputMessenger do nothing by cheating it with
-        // PARSE_ERROR_NOT_ENOUGH_DATA and remove the addtitional ref of the
-        // socket so that it will be recycled when the response is written.
-        // We can't use SetFailed which interrupts the writing.
-        // Tricky: Socket::ReleaseAdditionalReference() does not remove the
-        // internal fd from epoll thus we can still get EPOLLIN and read
-        // in more data. If the second read happens, parsing_context()
-        // should return the same InputMessage that we see now because we
-        // don't reset_parsing_context(nullptr) in this branch, and following
-        // ParseFromXXX should return -1 immediately because of the non-zero
-        // parser.http_errno, and ReleaseAdditionalReference() here should
-        // return -1 to prevent us from sending another 400.
-        if (is_failed_after_queries(&http_imsg->parser())) {
-            int rc = socket->ReleaseAdditionalReference();
-            if (rc < 0) {
-                // Already released, leave the socket to be recycled
-                // by itself.
+                // Send 400 back.
+                butil::IOBuf resp;
+                HttpHeader header;
+                header.set_status_code(HTTP_STATUS_BAD_REQUEST);
+                MakeRawHttpResponse(&resp, &header, nullptr);
+                Socket::WriteOptions wopt;
+                wopt.ignore_eovercrowded = true;
+                socket->Write(&resp, &wopt);
                 return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-            } else if (rc > 0) {
-                LOG(ERROR) << "Impossible: Recycled!";
-                return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+            } else {
+                return MakeParseError(PARSE_ERROR_TRY_OTHERS);
             }
-            // Send 400 back.
-            butil::IOBuf resp;
-            HttpHeader header;
-            header.set_status_code(HTTP_STATUS_BAD_REQUEST);
-            MakeRawHttpResponse(&resp, &header, nullptr);
-            Socket::WriteOptions wopt;
-            wopt.ignore_eovercrowded = true;
-            socket->Write(&resp, &wopt);
-            return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
         } else {
+            if (is_failed_after_http_version(&http_imsg->parser())) {
+                return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG,
+                                      "invalid http response");
+            }
             return MakeParseError(PARSE_ERROR_TRY_OTHERS);
         }
-    } else {
-        if (is_failed_after_http_version(&http_imsg->parser())) {
-            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG,
-                                  "invalid http response");
-        }
-        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
 }
 

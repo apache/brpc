@@ -490,8 +490,8 @@ void UrmaEndpoint::ProcessReceivedBytes(SocketUniquePtr& socket,
     const int64_t now = butil::cpuwide_time_us();
     const int64_t base_realtime = butil::gettimeofday_us() - now;
     _input_processor.ProcessNewMessage(
-        pending, false, now, base_realtime,
-        last_msg ? *last_msg : local_last_msg);
+        static_cast<ssize_t>(pending), false, now, base_realtime,
+        last_msg ? last_msg : &local_last_msg);
 }
 
 bool UrmaEndpoint::OnReceivedBytes(SocketUniquePtr& socket,

@@ -150,7 +150,7 @@ void InputMessenger::OnNewMessages(Socket* m) {
         }
 
         if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                        base_realtime, last_msg) < 0) {
+                                        base_realtime, &last_msg) < 0) {
             return;
         }
     }
@@ -168,6 +168,8 @@ static const struct {
     ProtocolType type;
     ProtocolType after;
 } kProbeAfter[] = {
+    // The UNKNOWN slot has no handler, so the handshake is probed first.
+    { PROTOCOL_RDMA_HANDSHAKE, PROTOCOL_UNKNOWN },
     { PROTOCOL_FLATBUFFERS_RPC, PROTOCOL_BAIDU_STD },
 };
 

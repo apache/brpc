@@ -29,6 +29,11 @@ namespace brpc {
 class Socket;
 namespace rdma {
 
+class RdmaHello;
+
+// Both RDMA and TCP-only servers send the same v3 refusal.
+void FillDeclinedV3Hello(RdmaHello* hello);
+
 // State kept across multiple parse calls of the server handshake.
 struct ServerHandshakeContext : public Destroyable {
     static ServerHandshakeContext* Create();

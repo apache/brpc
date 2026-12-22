@@ -211,7 +211,7 @@ SrqReceivePool* SrqReceivePool::Create(ibv_pd* pd, size_t block_size, uint32_t b
     pool->_growth_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (pool->_growth_fd < 0) {
         int error = errno;
-        PLOG(ERROR) << "Fail to create SRQ receive pool eventfd, pool=" << pool.get();
+        PLOG_EVERY_SECOND(ERROR) << "Fail to create SRQ receive pool eventfd, pool=" << pool.get();
         errno = error;
         return nullptr;
     }
@@ -249,8 +249,9 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
         err = posix_memalign(&region->memory, 4096, region->bytes);
     }
     if (err != 0) {
-        LOG(ERROR) << "Fail to allocate SRQ receive region, pool=" << this
-                   << ", bytes=" << region->bytes << ", rc=" << err << ": " << berror(err);
+        LOG_EVERY_SECOND(ERROR) << "Fail to allocate SRQ receive region, pool=" << this
+                                << ", bytes=" << region->bytes << ", rc=" << err
+                                << ": " << berror(err);
         errno = err;
         return nullptr;
     }
@@ -274,8 +275,8 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
     }
     if (region->mr == nullptr) {
         int error = errno;
-        PLOG(ERROR) << "Fail to register SRQ receive region, pool=" << this
-                    << ", bytes=" << region->bytes << ", blocks=" << count;
+        PLOG_EVERY_SECOND(ERROR) << "Fail to register SRQ receive region, pool=" << this
+                                 << ", bytes=" << region->bytes << ", blocks=" << count;
         errno = error;
         return nullptr;
     }

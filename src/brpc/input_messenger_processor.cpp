@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
+#include <iterator>
+
 #include "butil/logging.h"
 #include "butil/binary_printer.h"
 #include "bthread/unstable.h"
@@ -58,18 +61,40 @@ InputMessengerProcessor::ParsingStreamGuard::~ParsingStreamGuard() {
     _socket->set_parsing_stream_type(STREAM_NONE);
 }
 
+static constexpr ProtocolType SHARED_RESPONSE_PROTOCOLS[] = {
+    PROTOCOL_BAIDU_STD,
+#if BRPC_WITH_FLATBUFFERS
+    PROTOCOL_FLATBUFFERS_RPC,
+#endif
+    // A baidu_std stream sends STRM frames on the same socket as its RPC.
+    PROTOCOL_STREAMING_RPC,
+};
+
+bool InputMessengerProcessor::IsSharedResponseProtocol(int index) {
+    return std::any_of(std::begin(SHARED_RESPONSE_PROTOCOLS),
+                        std::end(SHARED_RESPONSE_PROTOCOLS),
+                        [index](ProtocolType protocol) { return index == protocol; });
+}
+
 ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
-                                                     size_t* index, bool read_eof) {
+                                                     bool read_eof, size_t* index) {
     ParsingStreamGuard parsing_stream_guard(_socket, _stream_type);
     InputMessageHandler* handlers = messenger->_handlers;
     int preferred = _socket->preferred_index();
     int max_index = (int)messenger->_max_index.load(butil::memory_order_acquire);
     // Try preferred handler first. The preferred_index is set on last
     // selection or by client.
-    if (preferred >= 0 && preferred <= max_index
-            && handlers[preferred].parse != nullptr) {
-        int cur_index = preferred;
-        do {
+    if (preferred >= 0 && preferred <= max_index && handlers[preferred].parse != nullptr) {
+        size_t initial_size = _read_buf.size();
+        for (size_t attempt = 0; attempt <= arraysize(SHARED_RESPONSE_PROTOCOLS); ++attempt) {
+            int cur_index = preferred;
+            if (attempt != 0) {
+                cur_index = SHARED_RESPONSE_PROTOCOLS[attempt - 1];
+                if (cur_index == preferred || cur_index > max_index ||
+                    handlers[cur_index].parse == nullptr) {
+                    continue;
+                }
+            }
             ParseResult result =
                 handlers[cur_index].parse(&_read_buf, _socket, read_eof,
                                           handlers[cur_index].arg);
@@ -89,24 +114,7 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
                 return result;
             }
 
-            if (_socket->CreatedByConnect()) {
-                if((ProtocolType)cur_index == PROTOCOL_BAIDU_STD && cur_index == preferred) {
-                    // baidu_std may fall to streaming_rpc.
-                    cur_index = (int)PROTOCOL_STREAMING_RPC;
-                    continue;
-                } else if((ProtocolType)cur_index == PROTOCOL_STREAMING_RPC &&
-                          cur_index == preferred) {
-                    // streaming_rpc may fall to baidu_std.
-                    cur_index = (int)PROTOCOL_BAIDU_STD;
-                    continue;
-                } else {
-                    // The protocol is fixed at client-side, no need to try others.
-                    LOG(ERROR) << "Fail to parse response from " << _socket->remote_side()
-                        << " by " << handlers[preferred].name
-                        << " at client-side";
-                    return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
-                }
-            } else {
+            if (!_socket->CreatedByConnect()) {
                 // Try other protocols.
                 //
                 // A handler may lean on this: returning PARSE_ERROR_NOT_ENOUGH_DATA
@@ -117,7 +125,18 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
                 // happens to `preferred_index' here.
                 break;
             }
-        } while (true);
+            // A later request may have changed the client's hint. Let the other
+            // registered response parsers check their signatures at the same boundary.
+            if (!IsSharedResponseProtocol(preferred) || _parser_has_partial_message ||
+                _read_buf.size() != initial_size) {
+                break;
+            }
+        }
+        if (_socket->CreatedByConnect()) {
+            LOG(ERROR) << "Fail to parse response from " << _socket->remote_side()
+                       << " by " << handlers[preferred].name << " at client-side";
+            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        }
         // Clear context before trying next protocol which probably has
         // an incompatible context with the current one.
         if (_socket->parsing_context()) {
@@ -171,126 +190,144 @@ size_t InputMessengerProcessor::OnceReadSize() const {
 
 void InputMessengerProcessor::Reset() {
     _read_buf.clear();
-    _last_msg_size = 0;
-    _avg_msg_size = 0;
+    _parser_has_partial_message = false;
+    ResetMsgSizeStats();
+}
+
+InputMessengerProcessor::MessageBatch::MessageBatch(
+        Socket* s, uint64_t received, uint64_t realtime, InputMessageClosure* last)
+    : socket(s), messenger(static_cast<InputMessenger*>(s->user())),
+      received_us(received), base_realtime(realtime), last_msg(last) {}
+
+void InputMessengerProcessor::MessageBatch::RecordInput(size_t bytes) {
+    socket->AddInputBytes(bytes);
+    socket->_last_readtime_us.store(received_us, butil::memory_order_relaxed);
+}
+
+void InputMessengerProcessor::MessageBatch::DispatchLastMessage() {
+    // Polling transports (e.g. RDMA polling mode) must offload even the last
+    // message to a worker bthread so user callbacks never block the poller.
+    if (socket->_socket_mode == SOCKET_MODE_RDMA ||
+        socket->_socket_mode == SOCKET_MODE_UBRING ||
+        socket->_socket_mode == SOCKET_MODE_URMA) {
+        socket->_transport->QueueMessage(*last_msg, true, &num_bthread_created);
+    }
+}
+
+InputMessengerProcessor::MessageBatch::~MessageBatch() {
+    // Wake any queued bthreads even if an inline callback calls bthread_exit().
+    if (num_bthread_created != 0) {
+        bthread_flush();
+    }
 }
 
 int InputMessengerProcessor::ProcessNewMessage(ssize_t bytes, bool read_eof,
                                                uint64_t received_us,
                                                uint64_t base_realtime,
-                                               InputMessageClosure& last_msg) {
-    auto messenger = static_cast<InputMessenger*>(_socket->user());
-    const InputMessageHandler* handlers = messenger->_handlers;
-    _socket->AddInputBytes(bytes);
+                                               InputMessageClosure* last_msg) {
+    MessageBatch batch(_socket, received_us, base_realtime, last_msg);
+    batch.RecordInput(bytes);
+    int rc = ProcessBufferedMessages(read_eof, &batch);
+    batch.DispatchLastMessage();
+    return rc;
+}
 
-    // Avoid this socket to be closed due to idle_timeout_s
-    _socket->_last_readtime_us.store(received_us, butil::memory_order_relaxed);
-
-    size_t last_size = _read_buf.length();
-    int num_bthread_created = 0;
+int InputMessengerProcessor::ProcessBufferedMessages(bool read_eof, MessageBatch* batch) {
+    size_t last_size = _read_buf.size();
     while (true) {
         size_t index = 8888;
-        ParseResult pr = CutInputMessage(messenger, &index, read_eof);
+        ParseResult pr = CutInputMessage(batch->messenger, read_eof, &index);
+        size_t cur_size = _read_buf.size();
         if (!pr.is_ok()) {
             if (pr.error() == PARSE_ERROR_NOT_ENOUGH_DATA) {
-                // incomplete message, re-read.
-                // However, some buffer may have been consumed
-                // under protocols like HTTP. Record this size
-                _last_msg_size += (last_size - _read_buf.length());
-                break;
+                // An empty probe consumes nothing and preserves the parser state.
+                if (last_size != cur_size) {
+                    _parser_has_partial_message = true;
+                    _consumed_msg_bytes += last_size - cur_size;
+                }
+                return 0;
             } else if (pr.error() == PARSE_ERROR_TRY_OTHERS) {
                 LOG(WARNING) << "Close " << *_socket << " due to unknown message: "
                              << butil::ToPrintable(_read_buf);
                 _socket->SetFailed(EINVAL, "Close %s due to unknown message",
                                    _socket->description().c_str());
-                return -1;
             } else {
                 LOG(WARNING) << "Close " << *_socket << ": " << pr.error_str();
                 _socket->SetFailed(EINVAL, "Close %s: %s",
                                    _socket->description().c_str(), pr.error_str());
-                return -1;
             }
+            return -1;
         }
 
-        _socket->AddInputMessages(1);
-        // Calculate average size of messages
-        const size_t cur_size = _read_buf.length();
         if (cur_size == 0) {
-            // _read_buf is consumed, it's good timing to return blocks
-            // cached internally back to TLS, otherwise the memory is not
-            // reused until next message arrives which is quite uncertain
-            // in situations that most connections are idle.
             _read_buf.return_cached_blocks();
         }
-        _last_msg_size += (last_size - cur_size);
+        size_t size = _consumed_msg_bytes + (last_size - cur_size);
+        // Each PARSE_OK contributes one size sample, including a progressive
+        // HTTP header and the later null result when its body completes.
+        _consumed_msg_bytes = 0;
+        // Track the logical boundary separately. A progressive HTTP message
+        // remains partial until the parser releases its context.
+        _parser_has_partial_message = _socket->is_read_progressive() &&
+                                      pr.message() != nullptr &&
+                                      _socket->parsing_context() == pr.message();
         last_size = cur_size;
-        const size_t old_avg = _avg_msg_size;
-        if (old_avg != 0) {
-            _avg_msg_size = (old_avg * (MSG_SIZE_WINDOW - 1) + _last_msg_size) / MSG_SIZE_WINDOW;
-        } else {
-            _avg_msg_size = _last_msg_size;
-        }
-        _last_msg_size = 0;
-
-        if (pr.message() == nullptr) { // the Process() step can be skipped.
-            continue;
-        }
-        pr.message()->_received_us = received_us;
-        pr.message()->_base_real_us = base_realtime;
-
-        // This unique_ptr prevents msg to be lost before transfering
-        // ownership to last_msg
         DestroyingPtr<InputMessageBase> msg(pr.message());
-        _socket->_transport->QueueMessage(last_msg, &num_bthread_created, false);
-        if (handlers[index].process == nullptr) {
-            LOG(ERROR) << "process of index=" << index << " is NULL";
-            continue;
+        if (PrepareMessage(index, size, batch, &msg) != 0) {
+            return -1;
         }
-        _socket->ReAddress(&msg->_socket);
-        _socket->PostponeEOF();
-        msg->_process = handlers[index].process;
-        msg->_arg = handlers[index].arg;
-
-        if (handlers[index].verify != nullptr) {
-            int auth_error = 0;
-            if (0 == _socket->FightAuthentication(&auth_error)) {
-                // Get the right to authenticate
-                if (handlers[index].verify(msg.get())) {
-                    _socket->SetAuthentication(0);
-                } else {
-                    _socket->SetAuthentication(ERPCAUTH);
-                    LOG(WARNING) << "Fail to authenticate " << *_socket;
-                    _socket->SetFailed(ERPCAUTH, "Fail to authenticate %s",
-                                    _socket->description().c_str());
-                    return -1;
-                }
-            } else {
-                LOG_IF(FATAL, auth_error != 0) <<
-                    "Impossible! Socket should have been "
-                    "destroyed when authentication failed";
+        if (msg.get() != nullptr) {
+            batch->last_msg->reset(msg.release());
+            if (_socket->is_read_progressive()) {
+                _socket->_transport->QueueMessage(*batch->last_msg, false,
+                                                  &batch->num_bthread_created);
+                bthread_flush();
+                batch->num_bthread_created = 0;
             }
         }
-        if (!_socket->is_read_progressive()) {
-            // Transfer ownership to last_msg
-            last_msg.reset(msg.release());
-        } else {
-            last_msg.reset(msg.release());
-            _socket->_transport->QueueMessage(last_msg, &num_bthread_created, false);
-            bthread_flush();
-            num_bthread_created = 0;
+    }
+}
+
+int InputMessengerProcessor::PrepareMessage(
+        size_t index, size_t size, MessageBatch* batch, DestroyingPtr<InputMessageBase>* message) {
+    _socket->AddInputMessages(1);
+    size_t old_avg = _avg_msg_size;
+    if (old_avg != 0) {
+        _avg_msg_size = (old_avg * (MSG_SIZE_WINDOW - 1) + size) / MSG_SIZE_WINDOW;
+    } else {
+        _avg_msg_size = size;
+    }
+    InputMessageBase* msg = message->get();
+    if (msg == nullptr) {
+        return 0;
+    }
+    msg->_received_us = batch->received_us;
+    msg->_base_real_us = batch->base_realtime;
+    _socket->_transport->QueueMessage(*batch->last_msg, false, &batch->num_bthread_created);
+    const InputMessageHandler& handler = batch->messenger->_handlers[index];
+    if (handler.process == nullptr) {
+        LOG(ERROR) << "process of index=" << index << " is NULL";
+        message->reset();
+        return 0;
+    }
+    _socket->ReAddress(&msg->_socket);
+    _socket->PostponeEOF();
+    msg->_process = handler.process;
+    msg->_arg = handler.arg;
+    if (handler.verify != nullptr) {
+        int auth_error = 0;
+        if (_socket->FightAuthentication(&auth_error) == 0) {
+            if (handler.verify(msg)) {
+                _socket->SetAuthentication(0);
+            } else {
+                // SetAuthentication calls SetFailed before waking waiters.
+                _socket->SetAuthentication(ERPCAUTH);
+                LOG(WARNING) << "Fail to authenticate " << *_socket;
+                return -1;
+            }
+        } else if (auth_error != 0) {
+            return -1;
         }
-    }
-    // In RDMA polling mode, all messages must be executed in a new bthread and
-    // not in the bthread where the polling bthread is located, because the
-    // method for processing messages may call synchronization primitives,
-    // causing the polling bthread to be scheduled out.
-    if (_socket->_socket_mode == SOCKET_MODE_RDMA ||
-        _socket->_socket_mode == SOCKET_MODE_UBRING ||
-        _socket->_socket_mode == SOCKET_MODE_URMA) {
-        _socket->_transport->QueueMessage(last_msg, &num_bthread_created, true);
-    }
-    if (num_bthread_created) {
-        bthread_flush();
     }
     return 0;
 }

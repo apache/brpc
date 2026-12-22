@@ -21,9 +21,12 @@
 
 #include <limits.h>                        // `INT_MAX`
 #include <pthread.h>
+#include <unistd.h>
+#include <algorithm>
 #include <set>
 #include <regex>
 #include <sys/syscall.h>                   // SYS_gettid
+#include "butil/containers/stack_container.h"  // butil::StackVector
 #include "butil/scoped_lock.h"             // BAIDU_SCOPED_LOCK
 #include "butil/errno.h"                   // berror
 #include "butil/logging.h"
@@ -87,6 +90,10 @@ void run_tagged_worker_startfn(bthread_tag_t tag) {
     }
 }
 
+#if defined(UNIT_TEST)
+decltype(&pthread_create) g_worker_pthread_create = pthread_create;
+#endif
+
 struct WorkerThreadArgs {
     WorkerThreadArgs(TaskControl* c, bthread_tag_t t)
         : task_control(c), tag(t) {}
@@ -100,10 +107,10 @@ void* TaskControl::worker_thread(void* arg) {
     logging::ComlogInitializer comlog_initializer;
 #endif
 
-    auto dummy = static_cast<WorkerThreadArgs*>(arg);
-    auto c = dummy->task_control;
-    auto tag = dummy->tag;
-    delete dummy;
+    auto args = static_cast<WorkerThreadArgs*>(arg);
+    auto c = args->task_control;
+    auto tag = args->tag;
+    delete args;
     run_tagged_worker_startfn(tag);
 
     TaskGroup* g = c->create_group(tag);
@@ -147,7 +154,7 @@ void* TaskControl::worker_thread(void* arg) {
 
 TaskGroup* TaskControl::create_group(bthread_tag_t tag) {
     TaskGroup* g = new TaskGroup(this);
-    if (g->init(FLAGS_task_group_runqueue_capacity) != 0) {
+    if (g->init(_runqueue_capacity) != 0) {
         LOG(ERROR) << "Fail to init TaskGroup";
         delete g;
         return nullptr;
@@ -189,16 +196,52 @@ static int64_t get_cumulated_signal_count_from_this(void *arg) {
     return static_cast<TaskControl*>(arg)->get_cumulated_signal_count();
 }
 
+bool TaskControl::validate_startup_config(int initial_concurrency) {
+    int ntags = FLAGS_task_group_ntags;
+    if (ntags <= 0 || initial_concurrency < ntags) {
+        LOG(ERROR) << "Invalid task_group_ntags=" << ntags
+                   << " or initial concurrency=" << initial_concurrency;
+        return false;
+    }
+    // Round up without overflowing when initial_concurrency is INT_MAX.
+    int max_per_tag = 1 + (initial_concurrency - 1) / ntags;
+    if (max_per_tag > BTHREAD_MAX_CONCURRENCY) {
+        LOG(ERROR) << "Too many initial workers per tag=" << max_per_tag
+                   << ", limit=" << BTHREAD_MAX_CONCURRENCY;
+        return false;
+    }
+    // The remote queue gets half the capacity of the local queue.
+    int32_t capacity = FLAGS_task_group_runqueue_capacity;
+    uint32_t size = static_cast<uint32_t>(capacity);
+    if (capacity < 2 || (size & (size - 1)) != 0) {
+        LOG(ERROR) << "Invalid task_group_runqueue_capacity=" << capacity
+                   << ", expected a power of two >= 2";
+        return false;
+    }
+    if (FLAGS_bthread_parking_lot_of_each_tag < BTHREAD_MIN_PARKINGLOT ||
+        FLAGS_bthread_parking_lot_of_each_tag > BTHREAD_MAX_PARKINGLOT) {
+        LOG(ERROR) << "Invalid bthread_parking_lot_of_each_tag="
+                   << FLAGS_bthread_parking_lot_of_each_tag;
+        return false;
+    }
+    if (FLAGS_enable_bthread_priority_queue && FLAGS_event_dispatcher_num <= 0) {
+        LOG(ERROR) << "Invalid event_dispatcher_num=" << FLAGS_event_dispatcher_num;
+        return false;
+    }
+    return true;
+}
+
 TaskControl::TaskControl()
-    // NOTE: all fileds must be initialized before the vars.
-    : _tagged_ngroup(FLAGS_task_group_ntags)
-    , _tagged_groups(FLAGS_task_group_ntags)
+    // Direct callers may construct a control before init() rejects ntags.
+    : _tagged_ngroup(std::max(0, FLAGS_task_group_ntags))
+    , _tagged_groups(_tagged_ngroup.size())
     , _init(false)
     , _stop(false)
+    , _runqueue_capacity(0)
     , _normal_concurrency(0)
-    , _tagged_normal_concurrency(FLAGS_task_group_ntags)
+    , _tagged_normal_concurrency(_tagged_ngroup.size())
     , _reserved_concurrency(0)
-    , _tagged_reserved_concurrency(FLAGS_task_group_ntags)
+    , _tagged_reserved_concurrency(_tagged_ngroup.size())
     , _nworkers("bthread_worker_count")
     , _pending_time(nullptr)
       // Delay exposure of following two vars because they rely on TC which
@@ -212,20 +255,31 @@ TaskControl::TaskControl()
     , _status(print_rq_sizes_in_the_tc, this)
     , _nbthreads("bthread_count")
     , _enable_priority_queue(FLAGS_enable_bthread_priority_queue)
-    , _ed_priority_queue_num_of_each_tag(FLAGS_event_dispatcher_num)
-    , _ed_priority_queues(
-        FLAGS_task_group_ntags * FLAGS_event_dispatcher_num)
+    , _ed_priority_queue_num_of_each_tag(std::max(0, FLAGS_event_dispatcher_num))
     , _pl_num_of_each_tag(FLAGS_bthread_parking_lot_of_each_tag)
-    , _tagged_pl(FLAGS_task_group_ntags)
-    , _tag_cpus(FLAGS_task_group_ntags)
-    , _tag_next_worker_id(FLAGS_task_group_ntags)
-{}
+    , _tagged_pl(_tagged_ngroup.size())
+    , _tag_cpus(_tagged_ngroup.size())
+    , _tag_next_worker_id(_tagged_ngroup.size()) {
+    for (size_t i = 0; i < _tagged_ngroup.size(); ++i) {
+        _tagged_ngroup[i].store(0, butil::memory_order_relaxed);
+        _tagged_normal_concurrency[i].store(0, butil::memory_order_relaxed);
+        _tagged_reserved_concurrency[i].store(0, butil::memory_order_relaxed);
+    }
+}
 
 int TaskControl::init_ed_priority_queues() {
     if (!_enable_priority_queue) {
         return 0;
     }
-    for (int i = 0; i < FLAGS_task_group_ntags; ++i) {
+    size_t per_tag = _ed_priority_queue_num_of_each_tag;
+    if (per_tag == 0 || tag_count() > _ed_priority_queues.max_size() / per_tag) {
+        LOG(ERROR) << "Invalid priority queue dimensions";
+        return -1;
+    }
+    // WorkStealingQueue is not movable.
+    decltype(_ed_priority_queues) queues(tag_count() * per_tag);
+    _ed_priority_queues.swap(queues);
+    for (size_t i = 0; i < tag_count(); ++i) {
         for (int j = 0;
              j < _ed_priority_queue_num_of_each_tag; ++j) {
             if (ed_priority_queue(i, j).init(
@@ -239,29 +293,35 @@ int TaskControl::init_ed_priority_queues() {
     return 0;
 }
 
-int TaskControl::init(int normal_concurrency) {
-    if (_normal_concurrency != 0) {
+int TaskControl::init(int initial_concurrency) {
+    if (_init_started) {
         LOG(ERROR) << "Already initialized";
         return -1;
     }
-    if (normal_concurrency <= 0) {
-        LOG(ERROR) << "Invalid normal concurrency=" << normal_concurrency;
+    if (!validate_startup_config(initial_concurrency)) {
         return -1;
     }
-    _normal_concurrency = normal_concurrency;
-
-    if (!FLAGS_cpu_set.empty()) {
-        if (parse_cpuset(FLAGS_cpu_set) == -1) {
-            LOG(ERROR) << "invalid cpu_set=" << FLAGS_cpu_set;
-            return -1;
-        }
+    size_t parking_lots = FLAGS_bthread_parking_lot_of_each_tag;
+    if (tag_count() != static_cast<size_t>(FLAGS_task_group_ntags) ||
+        _pl_num_of_each_tag != parking_lots ||
+        _enable_priority_queue != FLAGS_enable_bthread_priority_queue ||
+        (_enable_priority_queue &&
+         _ed_priority_queue_num_of_each_tag != FLAGS_event_dispatcher_num)) {
+        LOG(ERROR) << "TaskControl configuration changed after construction";
+        return -1;
     }
 
-    // task group group by tags
-    for (int i = 0; i < FLAGS_task_group_ntags; ++i) {
-        _tagged_ngroup[i].store(0, std::memory_order_relaxed);
-        _tagged_normal_concurrency[i].store(0, std::memory_order_relaxed);
-        _tagged_reserved_concurrency[i].store(0, std::memory_order_relaxed);
+    if (!FLAGS_cpu_set.empty() && parse_cpuset(FLAGS_cpu_set) != 0) {
+        LOG(ERROR) << "Invalid cpu_set=" << FLAGS_cpu_set;
+        return -1;
+    }
+
+    // Once resource initialization starts, this instance cannot be re-initialized
+    // even if worker creation fails before any thread is started.
+    _runqueue_capacity = static_cast<size_t>(FLAGS_task_group_runqueue_capacity);
+    _init_started = true;
+    for (size_t i = 0; i < tag_count(); ++i) {
+        _tag_next_worker_id[i].store(0, butil::memory_order_relaxed);
         auto tag_str = std::to_string(i);
         _tagged_nworkers.emplace_back(
             std::make_unique<bvar::Adder<int64_t>>("bthread_worker_count", tag_str));
@@ -298,34 +358,21 @@ int TaskControl::init(int normal_concurrency) {
         return -1;
     }
 #endif // BRPC_BTHREAD_TRACER
-    
-    _workers.resize(normal_concurrency);
-    for (int i = 0; i < normal_concurrency; ++i) {
-        bthread_tag_t tag = i % FLAGS_task_group_ntags;
-        _tagged_normal_concurrency[tag].fetch_add(1, butil::memory_order_release);
-        auto arg = std::make_unique<WorkerThreadArgs>(this, tag);
-        int rc = pthread_create(&_workers[i], nullptr, worker_thread, arg.get());
-        if (rc) {
-            PLOG(ERROR) << "Fail to create _workers[" << i << "]";
-            return -1;
-        }
-        // The worker owns the object pointed to by `arg` and deletes it itself.
-        arg.release();
+
+    int started = start_workers(initial_concurrency, BTHREAD_TAG_INVALID, false);
+    if (started != initial_concurrency) {
+        return -1;
     }
     _worker_usage_second.expose("bthread_worker_usage");
     _switch_per_second.expose("bthread_switch_second");
     _signal_per_second.expose("bthread_signal_second");
     _status.expose("bthread_group_status");
 
-    // Wait for at least one group is added so that choose_one_group()
-    // never returns nullptr.
-    // TODO: Handle the case that worker quits before add_group
-    for (int i = 0; i < FLAGS_task_group_ntags;) {
-        if (_tagged_ngroup[i].load(std::memory_order_acquire) == 0) {
-            usleep(100);  // TODO: Elaborate
-            continue;
+    // Wait for at least one group per tag so choose_one_group() never returns nullptr.
+    for (size_t i = 0; i < tag_count(); ++i) {
+        while (_tagged_ngroup[i].load(butil::memory_order_acquire) == 0) {
+            usleep(100);
         }
-        ++i;
     }
 
     _init.store(true, butil::memory_order_release);
@@ -334,7 +381,7 @@ int TaskControl::init(int normal_concurrency) {
 }
 
 int TaskControl::add_workers(int num, bthread_tag_t tag, bool reserved) {
-    if (num <= 0) {
+    if (num <= 0 || !valid_tag(tag)) {
         return 0;
     }
     // The two budgets are independent. `_tagged_groups[tag]` has enough slots
@@ -355,44 +402,61 @@ int TaskControl::add_workers(int num, bthread_tag_t tag, bool reserved) {
             return 0;
         }
     }
-    int old_total_concurrency = concurrency();
-    if (num > INT_MAX - old_total_concurrency) {
+    if (num > INT_MAX - concurrency()) {
         LOG(ERROR) << "Total worker count would overflow";
         return 0;
     }
-    try {
-        _workers.resize(old_total_concurrency + num);
-    } catch (...) {
+    return start_workers(num, tag, reserved);
+}
+
+int TaskControl::start_workers(int num, bthread_tag_t tag, bool reserved) {
+    if (static_cast<size_t>(num) > _workers.max_size() - _workers.size()) {
+        LOG(ERROR) << "Too many worker handles";
         return 0;
     }
+    size_t needed = _workers.size() + num;
+    if (needed > _workers.capacity()) {
+        size_t doubled = _workers.capacity() <= _workers.max_size() / 2 ?
+            _workers.capacity() * 2 : _workers.max_size();
+        _workers.reserve(std::max(needed, doubled));
+    }
     auto& global_count = reserved ? _reserved_concurrency : _normal_concurrency;
-    auto& tag_count = reserved ? _tagged_reserved_concurrency[tag]
-                               : _tagged_normal_concurrency[tag];
+    auto& tagged_counts = reserved ? _tagged_reserved_concurrency
+                                   : _tagged_normal_concurrency;
     int added = 0;
     for (; added < num; ++added) {
-        auto arg = std::make_unique<WorkerThreadArgs>(this, tag);
-        int rc = pthread_create(&_workers[old_total_concurrency + added],
-                                nullptr, worker_thread, arg.get());
-        if (rc) {
-            PLOG(WARNING) << "Fail to create _workers["
-                          << old_total_concurrency + added << "]";
+        bthread_tag_t worker_tag = tag;
+        if (tag == BTHREAD_TAG_INVALID) {
+            worker_tag = added % tag_count();
+        }
+        auto arg = std::make_unique<WorkerThreadArgs>(this, worker_tag);
+        pthread_t tid;
+#if defined(UNIT_TEST)
+        int rc = g_worker_pthread_create(
+            &tid, nullptr, worker_thread, arg.get());
+#else
+        int rc = pthread_create(&tid, nullptr, worker_thread, arg.get());
+#endif
+        if (rc != 0) {
+            LOG(ERROR) << "Fail to create worker for tag=" << worker_tag
+                       << ", " << berror(rc);
             break;
         }
         arg.release();
-        // Only successful creations count. A reservation never changes the
-        // normal count, and failed creations need no counter rollback.
+        _workers.push_back(tid);
         global_count.fetch_add(1, butil::memory_order_release);
-        tag_count.fetch_add(1, butil::memory_order_release);
+        tagged_counts[worker_tag].fetch_add(1, butil::memory_order_release);
     }
-    // Cannot fail
-    _workers.resize(old_total_concurrency + added);
     return added;
 }
 
 TaskGroup* TaskControl::choose_one_group(bthread_tag_t tag) {
-    CHECK(tag >= BTHREAD_TAG_DEFAULT && tag < FLAGS_task_group_ntags) << tag;
+    if (BAIDU_UNLIKELY(!valid_tag(tag))) {
+        LOG(ERROR) << "Invalid tag=" << tag;
+        return nullptr;
+    }
     auto& groups = tag_group(tag);
-    const auto ngroup = tag_ngroup(tag).load(butil::memory_order_acquire);
+    auto ngroup = tag_ngroup(tag).load(butil::memory_order_acquire);
     if (ngroup != 0) {
         return groups[butil::fast_rand_less_than(ngroup)];
     }
@@ -429,6 +493,16 @@ static int parse_one_cpuset(const std::string& value, std::vector<unsigned>& cpu
         if (ret != 0 || first > last) {
             return -1;
         }
+#if defined(OS_LINUX)
+        if (last >= CPU_SETSIZE) {
+            return -1;
+        }
+#else
+        long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpu <= 0 || last >= static_cast<unsigned long>(ncpu)) {
+            return -1;
+        }
+#endif
         for (auto i = first; i <= last; ++i) {
             cpuset.insert(i);
         }
@@ -441,7 +515,7 @@ int TaskControl::parse_cpuset(const std::string& value) {
     if (value.empty()) {
         return -1;
     }
-    const int ntags = static_cast<int>(_tag_cpus.size());
+    std::vector<std::vector<unsigned>> parsed(tag_count());
     // Detect per-tag format by the presence of ':' or ';'.
     // Legacy format ("0-3,5,7") never contains these characters.
     bool per_tag_format = (value.find(';') != std::string::npos ||
@@ -471,9 +545,9 @@ int TaskControl::parse_cpuset(const std::string& value) {
                 LOG(ERROR) << "cpu_set invalid tag '" << tag_str << "'";
                 return -1;
             }
-            if ((int)tag_id >= ntags) {
+            if (tag_id >= parsed.size()) {
                 LOG(ERROR) << "cpu_set tag " << tag_id
-                           << " >= task_group_ntags " << ntags;
+                           << " >= task_group_ntags " << parsed.size();
                 return -1;
             }
 
@@ -483,7 +557,7 @@ int TaskControl::parse_cpuset(const std::string& value) {
                            << ": " << cpus_str;
                 return -1;
             }
-            _tag_cpus[tag_id] = std::move(cpus);
+            parsed[tag_id] = std::move(cpus);
         }
     } else {
         // Legacy format: one cpu-set shared by all tags.
@@ -492,10 +566,9 @@ int TaskControl::parse_cpuset(const std::string& value) {
             LOG(ERROR) << "cpu_set invalid cpuset: " << value;
             return -1;
         }
-        for (int i = 0; i < ntags; ++i) {
-            _tag_cpus[i] = cpus;
-        }
+        std::fill(parsed.begin(), parsed.end(), cpus);
     }
+    _tag_cpus.swap(parsed);
     return 0;
 }
 
@@ -552,8 +625,8 @@ void TaskControl::stop_and_join() {
             _tagged_ngroup.begin(), _tagged_ngroup.end(),
             [](butil::atomic<size_t>& index) { index.store(0, butil::memory_order_relaxed); });
     }
-    for (int i = 0; i < FLAGS_task_group_ntags; ++i) {
-        for (auto& pl : _tagged_pl[i]) {
+    for (auto& pl_group : _tagged_pl) {
+        for (auto& pl : pl_group) {
             pl.stop();
         }
     }
@@ -738,23 +811,15 @@ void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
 }
 
 void TaskControl::print_rq_sizes(std::ostream& os) {
-    size_t ngroup = 0;
-    std::for_each(_tagged_ngroup.begin(), _tagged_ngroup.end(), [&](butil::atomic<size_t>& index) {
-        ngroup += index.load(butil::memory_order_relaxed);
-    });
-    DEFINE_SMALL_ARRAY(int, nums, ngroup, 128);
+    butil::StackVector<size_t, 128> sizes;
     {
         BAIDU_SCOPED_LOCK(_modify_group_mutex);
-        // ngroup > _ngroup: nums[_ngroup ... ngroup-1] = 0
-        // ngroup < _ngroup: just ignore _groups[_ngroup ... ngroup-1]
-        int i = 0;
         for_each_task_group([&](TaskGroup* g) {
-            nums[i] = (g ? g->_rq.volatile_size() : 0);
-            ++i;
+            sizes->push_back(g ? g->_rq.volatile_size() : 0);
         });
     }
-    for (size_t i = 0; i < ngroup; ++i) {
-        os << nums[i] << ' ';
+    for (size_t size : sizes.container()) {
+        os << size << ' ';
     }
 }
 
@@ -783,7 +848,7 @@ int64_t TaskControl::get_cumulated_switch_count() {
     BAIDU_SCOPED_LOCK(_modify_group_mutex);
     for_each_task_group([&](TaskGroup* g) {
         if (g) {
-            c += g->_nswitch;
+            c += g->_nswitch.load(butil::memory_order_relaxed);
         }
     });
     return c;
@@ -794,7 +859,8 @@ int64_t TaskControl::get_cumulated_signal_count() {
     BAIDU_SCOPED_LOCK(_modify_group_mutex);
     for_each_task_group([&](TaskGroup* g) {
         if (g) {
-            c += g->_nsignaled + g->_remote_nsignaled;
+            c += g->_nsignaled.load(butil::memory_order_relaxed) +
+                 g->_remote_nsignaled.load(butil::memory_order_relaxed);
         }
     });
     return c;

@@ -20,6 +20,8 @@
 // Date: Tue Jul 10 17:40:58 CST 2012
 
 #include <sys/syscall.h>
+#include <algorithm>
+#include <new>
 #include <gflags/gflags.h>
 #include "butil/macros.h"                       // BAIDU_CASSERT
 #include "butil/logging.h"
@@ -106,11 +108,14 @@ inline TaskControl* get_or_new_task_control() {
     if (c != nullptr) {
         return c;
     }
-    c = new TaskControl;
-    int concurrency = FLAGS_bthread_min_concurrency > 0 ?
+    int initial_concurrency = FLAGS_bthread_min_concurrency > 0 ?
         FLAGS_bthread_min_concurrency :
         FLAGS_bthread_concurrency;
-    if (c->init(concurrency) != 0) {
+    if (!TaskControl::validate_startup_config(initial_concurrency)) {
+        return nullptr;
+    }
+    c = new TaskControl;
+    if (c->init(initial_concurrency) != 0) {
         LOG(ERROR) << "Fail to init g_task_control";
         delete c;
         return nullptr;
@@ -223,7 +228,7 @@ static int add_workers_for_each_tag(int num) {
     int added = 0;
     auto c = get_task_control();
     for (auto i = 0; i < num; ++i) {
-        added += c->add_workers(1, i % FLAGS_task_group_ntags, false);
+        added += c->add_workers(1, i % c->tag_count(), false);
     }
     return added;
 }
@@ -249,17 +254,26 @@ static bool validate_bthread_min_concurrency(const char*, int32_t val) {
     }
 }
 
+// Only consult the flag before a TaskControl has fixed the tag count.
+static bool valid_startup_tag(bthread_tag_t tag) {
+    return tag >= BTHREAD_TAG_DEFAULT && tag < FLAGS_task_group_ntags;
+}
+
 static bool validate_bthread_current_tag(const char*, int32_t val) {
     if (val == BTHREAD_TAG_INVALID) {
         return true;
-    } else if (val < BTHREAD_TAG_DEFAULT || val >= FLAGS_task_group_ntags) {
-        return false;
     }
     BAIDU_SCOPED_LOCK(g_task_control_mutex);
     auto c = get_task_control();
     if (c == nullptr) {
+        if (!valid_startup_tag(val)) {
+            return false;
+        }
         FLAGS_bthread_concurrency_by_tag = 8;
         return true;
+    }
+    if (!c->valid_tag(val)) {
+        return false;
     }
     FLAGS_bthread_concurrency_by_tag = c->normal_concurrency(val);
     return true;
@@ -269,13 +283,50 @@ static bool validate_bthread_concurrency_by_tag(const char*, int32_t val) {
     return bthread_setconcurrency_by_tag(val, FLAGS_bthread_current_tag) == 0;
 }
 
-BUTIL_THREAD_LOCAL(TaskGroup*, tls_task_group_nosignal, nullptr);
+TaskGroup* RemoteTaskBatch::find(bthread_tag_t tag) const {
+    for (TaskGroup* target : _targets.container()) {
+        if (target->tag() == tag) {
+            return target;
+        }
+    }
+    return nullptr;
+}
+
+void RemoteTaskBatch::add(TaskGroup* target) {
+    // A task creation hook may have queued work on a different group of
+    // the same tag. Keep both groups until the caller flushes the batch.
+    if (std::find(_targets->begin(), _targets->end(), target) != _targets->end()) {
+        return;
+    }
+    _targets->push_back(target);
+}
+
+// Application TLS destructors may still submit tasks during thread teardown.
+// Keep only a trivially destructible pointer in TLS.
+static BUTIL_THREAD_LOCAL(RemoteTaskBatch*, tls_remote_task_batch_ptr, nullptr);
+
+static void destroy_remote_task_batch(void* arg) {
+    tls_remote_task_batch_ptr() = nullptr;
+    delete static_cast<RemoteTaskBatch*>(arg);
+}
+
+RemoteTaskBatch& tls_remote_task_batch() {
+    auto batch = tls_remote_task_batch_ptr();
+    if (BAIDU_UNLIKELY(batch == nullptr)) {
+        batch = new RemoteTaskBatch;
+        if (butil::thread_atexit(destroy_remote_task_batch, batch) != 0) {
+            delete batch;
+            throw std::bad_alloc();
+        }
+        tls_remote_task_batch_ptr() = batch;
+    }
+    return *batch;
+}
 
 BUTIL_FORCE_INLINE int
-start_from_non_worker(bthread_t* __restrict tid,
-                      const bthread_attr_t* __restrict attr,
-                      void* (*fn)(void*),
-                      void* __restrict arg) {
+start_remote(bthread_t* __restrict tid,
+             const bthread_attr_t* __restrict attr,
+             void* (*fn)(void*), void* __restrict arg) {
     TaskControl* c = get_or_new_task_control();
     if (nullptr == c) {
         return ENOMEM;
@@ -284,25 +335,22 @@ start_from_non_worker(bthread_t* __restrict tid,
     if (attr != nullptr && attr->tag != BTHREAD_TAG_INVALID) {
         tag = attr->tag;
     }
+    if (BAIDU_UNLIKELY(!c->valid_tag(tag))) {
+        return EINVAL;
+    }
     if (attr != nullptr && (attr->flags & BTHREAD_NOSIGNAL)) {
-        // Remember the TaskGroup to insert NOSIGNAL tasks for 2 reasons:
-        // 1. NOSIGNAL is often for creating many bthreads in batch,
-        //    inserting into the same TaskGroup maximizes the batch.
-        // 2. bthread_flush() needs to know which TaskGroup to flush.
-        auto g = tls_task_group_nosignal();
-        if (nullptr == g) {
-            g = c->choose_one_group(tag);
-            tls_task_group_nosignal() = g;
-        } else {
-            // tls_task_group_nosignal is not tag-aware: mixing different
-            // tags with BTHREAD_NOSIGNAL on the same non-worker thread is
-            // not supported, otherwise bthreads would be silently inserted
-            // into a TaskGroup of the wrong tag.
-            CHECK_EQ(g->tag(), tag) << "Mixing different tags with "
-                "BTHREAD_NOSIGNAL on the same thread is not supported, "
-                "expected tag=" << g->tag() << " but got tag=" << tag;
+        // Reuse the target for this tag to batch notifications in one TaskGroup.
+        auto* batch = tls_remote_task_batch_ptr();
+        TaskGroup* target = batch ? batch->find(tag) : nullptr;
+        if (target == nullptr) {
+            target = c->choose_one_group(tag);
         }
-        return g->start_background<true>(tid, attr, fn, arg);
+        int rc = target->start_background<true>(tid, attr, fn, arg);
+        if (rc == 0) {
+            // Task creation may call a span hook that suspends the caller.
+            tls_remote_task_batch().add(target);
+        }
+        return rc;
     }
     return c->choose_one_group(tag)->start_background<true>(tid, attr, fn, arg);
 }
@@ -353,7 +401,7 @@ int bthread_start_urgent(bthread_t* __restrict tid,
             return bthread::TaskGroup::start_foreground(&g, tid, attr, fn, arg);
         }
     }
-    return bthread::start_from_non_worker(tid, attr, fn, arg);
+    return bthread::start_remote(tid, attr, fn, arg);
 }
 
 int bthread_start_background(bthread_t* __restrict tid,
@@ -367,19 +415,15 @@ int bthread_start_background(bthread_t* __restrict tid,
             return g->start_background<false>(tid, attr, fn, arg);
         }
     }
-    return bthread::start_from_non_worker(tid, attr, fn, arg);
+    return bthread::start_remote(tid, attr, fn, arg);
 }
 
 void bthread_flush() {
-    bthread::TaskGroup* g = bthread::tls_task_group();
-    if (g) {
-        return g->flush_nosignal_tasks();
+    if (auto local = bthread::tls_task_group()) {
+        local->flush_nosignal_tasks();
     }
-    g = bthread::tls_task_group_nosignal();
-    if (g) {
-        // NOSIGNAL tasks were created in this non-worker.
-        bthread::tls_task_group_nosignal() = nullptr;
-        return g->flush_nosignal_tasks_remote();
+    if (auto* batch = bthread::tls_remote_task_batch_ptr()) {
+        batch->flush();
     }
 }
 
@@ -493,21 +537,29 @@ int bthread_getconcurrency_by_tag(bthread_tag_t tag) {
     if (c == nullptr) {
         return EPERM;
     }
-    return c->normal_concurrency(tag);
+    return c->valid_tag(tag) ? c->normal_concurrency(tag) : EINVAL;
 }
 
 int bthread_setconcurrency_by_tag(int num, bthread_tag_t tag) {
     if (tag == BTHREAD_TAG_INVALID) {
         return 0;
-    } else if (tag < BTHREAD_TAG_DEFAULT || tag >= FLAGS_task_group_ntags) {
-        return EINVAL;
     }
     if (num < BTHREAD_MIN_CONCURRENCY || num > BTHREAD_MAX_CONCURRENCY) {
         LOG(ERROR) << "Invalid concurrency_by_tag=" << num;
         return EINVAL;
     }
+    if (bthread::get_task_control() == nullptr &&
+        !bthread::valid_startup_tag(tag)) {
+        return EINVAL;
+    }
     auto c = bthread::get_or_new_task_control();
+    if (c == nullptr) {
+        return ENOMEM;
+    }
     BAIDU_SCOPED_LOCK(bthread::g_task_control_mutex);
+    if (!c->valid_tag(tag)) {
+        return EINVAL;
+    }
     int normal_concurrency = c->normal_concurrency(tag);
     int add = num - normal_concurrency;
 
@@ -528,7 +580,8 @@ int bthread_add_reserved_concurrency_by_tag(int num, bthread_tag_t tag) {
         LOG(ERROR) << "Invalid reserved concurrency increment=" << num;
         return EINVAL;
     }
-    if (tag < BTHREAD_TAG_DEFAULT || tag >= FLAGS_task_group_ntags) {
+    if (bthread::get_task_control() == nullptr &&
+        !bthread::valid_startup_tag(tag)) {
         LOG(ERROR) << "Invalid tag=" << tag;
         return EINVAL;
     }
@@ -537,6 +590,9 @@ int bthread_add_reserved_concurrency_by_tag(int num, bthread_tag_t tag) {
         return ENOMEM;
     }
     BAIDU_SCOPED_LOCK(bthread::g_task_control_mutex);
+    if (!c->valid_tag(tag)) {
+        return EINVAL;
+    }
     if (num > BTHREAD_MAX_RESERVED_CONCURRENCY - c->reserved_concurrency(tag)) {
         LOG(ERROR) << "Fail to reserve " << num << " workers of tag=" << tag
                    << ", it already has " << c->reserved_concurrency(tag)

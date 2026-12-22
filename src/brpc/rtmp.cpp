@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <limits>
 #include <gflags/gflags.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h> // StringOutputStream
 #include "bthread/bthread.h"                      // bthread_id_xx
@@ -832,6 +833,15 @@ butil::Status AVCDecoderConfigurationRecord::ParseSPS(
     if (avc_nalu_read_uev(&bs, &pic_height_in_map_units_minus1) != 0) {
         return butil::Status(EINVAL, "Fail to read pic_height_in_map_units_minus1");
     }
+    // ue(v) decodes up to 2^31-2, so (x + 1) * 16 must be bounded to fit int.
+    const int32_t max_size_in_mbs = std::numeric_limits<int>::max() / 16;
+    if (pic_width_in_mbs_minus1 >= max_size_in_mbs ||
+        pic_height_in_map_units_minus1 >= max_size_in_mbs) {
+        return butil::Status(EINVAL, "Invalid pic_width_in_mbs_minus1=%d "
+                            "pic_height_in_map_units_minus1=%d",
+                            (int)pic_width_in_mbs_minus1,
+                            (int)pic_height_in_map_units_minus1);
+    }
     width = (int)(pic_width_in_mbs_minus1 + 1) * 16;
     height = (int)(pic_height_in_map_units_minus1 + 1) * 16;
     return butil::Status::OK();
@@ -1525,6 +1535,9 @@ void RtmpStreamBase::OnStop() {
 
 bool RtmpStreamBase::BeginProcessingMessage(const char* fun_name) {
     std::unique_lock<butil::Mutex> mu(_call_mutex);
+    if (is_server_stream() && _publish_state != PublishState::ACCEPTED) {
+        return false;
+    }
     if (_stopped) {
         mu.unlock();
         LOG(ERROR) << fun_name << " is called after OnStop()";
@@ -2576,7 +2589,6 @@ void RtmpService::OnPingResponse(const butil::EndPoint&, uint32_t) {
 RtmpServerStream::RtmpServerStream()
     : RtmpStreamBase(false)
     , _client_supports_stream_multiplexing(false)
-    , _is_publish(false)
     , _onfail_id(INVALID_BTHREAD_ID) {
     get_rtmp_bvars()->server_stream_count << 1;
 }
@@ -2657,15 +2669,9 @@ int RtmpServerStream::SendStopMessage(const butil::StringPiece& error_desc) {
         WriteAMFString(RTMP_AMF0_COMMAND_ON_STATUS, &ostream);
         WriteAMFUint32(0, &ostream);
         WriteAMFNull(&ostream);
-        if (_is_publish) {
-            // NetStream.Publish.Rejected does not work for ffmpeg, works for OBS.
-            // NetStream.Publish.BadName does not work for OBS.
-            // NetStream.Play.StreamNotFound is not accurate but works for both
-            // ffmpeg and OBS.
-            info.set_code(RTMP_STATUS_CODE_STREAM_NOT_FOUND);
-        } else {
-            info.set_code(RTMP_STATUS_CODE_STREAM_NOT_FOUND);
-        }
+        // Use StreamNotFound for publish errors too. Publish.Rejected does
+        // not work for ffmpeg and Publish.BadName does not work for OBS.
+        info.set_code(RTMP_STATUS_CODE_STREAM_NOT_FOUND);
         info.set_level(RTMP_INFO_LEVEL_ERROR);
         if (!error_desc.empty()) {
             info.set_description(error_desc.as_string());
