@@ -548,7 +548,13 @@ TEST_F(StreamingRpcTest, reject_malformed_rpc_response) {
         brpc::Controller cntl;
         brpc::StreamId request_stream;
         ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &options));
-        brpc::ScopedStream stream_guard(request_stream);
+        // The close is asynchronous: wait for the consumer queue to stop
+        // before `handler' is destroyed, including on early return from a
+        // failed assertion.
+        BRPC_SCOPE_EXIT {
+            brpc::StreamClose(request_stream);
+            EXPECT_TRUE(WaitForTrue(handler.closed, 2000));
+        };
 
         brpc::StreamUniquePtr stream;
         ASSERT_EQ(0, brpc::Stream::Address(request_stream, &stream));
@@ -562,6 +568,9 @@ TEST_F(StreamingRpcTest, reject_malformed_rpc_response) {
         brpc::SocketId socket_id;
         ASSERT_EQ(0, brpc::Socket::Create(socket_options, &socket_id));
         response_fd.release();
+        // Release the additional reference added by Socket::Create() so that
+        // the socket and its fd are recycled in every exit path.
+        BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(socket_id); };
         brpc::SocketUniquePtr host_socket;
         ASSERT_EQ(0, brpc::Socket::Address(socket_id, &host_socket));
 
@@ -617,7 +626,13 @@ TEST_F(StreamingRpcTest, ignore_data_frame_after_stream_closed) {
     brpc::Controller cntl;
     brpc::StreamId request_stream;
     ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &options));
-    brpc::ScopedStream stream_guard(request_stream);
+    // The close is asynchronous: wait for the consumer queue to stop before
+    // `handler' is destroyed, including on early return from a failed
+    // assertion.
+    BRPC_SCOPE_EXIT {
+        brpc::StreamClose(request_stream);
+        EXPECT_TRUE(WaitForTrue(handler.closed, 2000));
+    };
     test::EchoService_Stub stub(&channel);
     stub.Echo(&cntl, &request, &response, nullptr);
     ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
