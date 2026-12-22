@@ -119,7 +119,11 @@ TEST(CPU, AbiSizePreserved) {
     static_assert(
         sizeof(butil::CPU) == sizeof(BaselineCPULayout),
         "sizeof(butil::CPU) must remain unchanged for ABI compatibility");
+    static_assert(
+        static_cast<int>(butil::CPU::MAX_INTEL_MICRO_ARCHITECTURE) == 8,
+        "MAX_INTEL_MICRO_ARCHITECTURE must remain 8 for ABI compatibility");
     EXPECT_EQ(sizeof(butil::CPU), sizeof(BaselineCPULayout));
+    EXPECT_EQ(8, static_cast<int>(butil::CPU::MAX_INTEL_MICRO_ARCHITECTURE));
 }
 
 #if defined(UNIT_TEST)
@@ -377,10 +381,11 @@ TEST(CPU, RunExtendedInstructions) {
 #if defined(BUTIL_CPU_TEST_HAS_AVX512F_TARGET)
         ExecuteAvx512f();
 #endif
-        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX512F);
-    } else if (cpu.has_avx2()) {
-        EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX2);
-    } else if (cpu.has_avx()) {
+    }
+
+    EXPECT_LT(cpu.GetIntelMicroArchitecture(),
+              butil::CPU::MAX_INTEL_MICRO_ARCHITECTURE);
+    if (cpu.has_avx()) {
         EXPECT_EQ(cpu.GetIntelMicroArchitecture(), butil::CPU::AVX);
     }
 

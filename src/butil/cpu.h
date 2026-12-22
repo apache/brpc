@@ -50,8 +50,6 @@ class BUTIL_EXPORT CPU {
         SSE41,
         SSE42,
         AVX,
-        AVX2,
-        AVX512F,
         MAX_INTEL_MICRO_ARCHITECTURE
     };
 
