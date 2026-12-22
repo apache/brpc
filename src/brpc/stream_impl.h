@@ -54,6 +54,11 @@ public:
     void SetRemoteSettings(const StreamSettings& remote_settings) {
         _remote_settings.MergeFrom(remote_settings);
     }
+    // Bind the CallId of the RPC which carries this stream as its first
+    // request stream, so that a malformed RPC response can fail that RPC.
+    void SetRpcCallId(bthread_id_t call_id) {
+        _rpc_call_id.store(call_id.value, butil::memory_order_release);
+    }
     int SetHostSocket(Socket* host_socket);
     void SetConnected();
     void SetConnected(const StreamSettings *remote_settings);
@@ -95,6 +100,8 @@ friend class VersionedRefWithId<Stream>;
     void StartIdleTimer();
     void StopIdleTimer();
     void HandleRpcResponse(butil::IOBuf* response_buffer);
+    // Close the stream and fail the RPC waiting for its response.
+    void FailRpcResponse(int error_code, const char* reason);
     void WriteToHostSocket(butil::IOBuf* b);
     // Pack `data` into one or more STRM DATA frames (splitting large data into
     // segments) and write them into the host socket in a single Write.
@@ -159,6 +166,12 @@ friend class VersionedRefWithId<Stream>;
     StreamSettings _remote_settings;
 
     bool _parse_rpc_response;
+    // True when parsing the RPC response carried by the first DATA frame
+    // failed. Frames arriving afterwards must be discarded.
+    bool _rpc_response_failed;
+    // CallId of the RPC waiting for the response carried by the first DATA
+    // frame of this stream. 0 if this stream does not parse an RPC response.
+    butil::atomic<uint64_t> _rpc_call_id;
     // Server-accepted streams must be bound by their creating RPC, never by
     // the first frame that happens to carry their id.
     bool _server_accepted_stream;

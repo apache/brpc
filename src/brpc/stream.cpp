@@ -22,6 +22,7 @@
 #include "butil/time.h"
 #include "butil/object_pool.h"
 #include "butil/unique_ptr.h"
+#include "bthread/id.h"
 #include "bthread/unstable.h"
 #include "brpc/log.h"
 #include "brpc/socket.h"
@@ -60,6 +61,8 @@ Stream::Stream(Forbidden f)
     , _local_consumed(0)
     , _atomic_local_consumed(0)
     , _parse_rpc_response(false)
+    , _rpc_response_failed(false)
+    , _rpc_call_id(0)
     , _server_accepted_stream(false)
     , _pending_buf(nullptr)
     , _start_idle_timer_us(0)
@@ -101,6 +104,8 @@ int Stream::OnCreated(const StreamOptions& options,
     _local_consumed = 0;
     _atomic_local_consumed.store(0, butil::memory_order_relaxed);
     _parse_rpc_response = parse_rpc_response;
+    _rpc_response_failed = false;
+    _rpc_call_id.store(0, butil::memory_order_relaxed);
     _server_accepted_stream = (remote_settings != nullptr);
     _pending_buf = nullptr;
     _start_idle_timer_us = 0;
@@ -759,14 +764,18 @@ int Stream::Consume(void *meta, bthread::TaskIterator<butil::IOBuf*>& iter) {
         butil::IOBuf* t= *iter;
         if (t == TIMEOUT_TASK) {
             has_timeout_task = true;
+        } else if (s->_parse_rpc_response) {
+            s->_parse_rpc_response = false;
+            s->HandleRpcResponse(t);
+        } else if (s->_rpc_response_failed) {
+            // The RPC response failed to parse and the stream is closed.
+            delete t;
         } else {
-            if (s->_parse_rpc_response) {
-                s->_parse_rpc_response = false;
-                s->HandleRpcResponse(t);
-            } else {
-                mb.push(t);
-            }
+            mb.push(t);
         }
+    }
+    if (s->_rpc_response_failed) {
+        return 0;
     }
     if (s->_options.handler != nullptr) {
         if (has_timeout_task && mb.total_length() == 0) {
@@ -915,12 +924,12 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
-        Close(EPROTO, "Fail to parse rpc response message");
+        FailRpcResponse(EPROTO, "Fail to parse rpc response message");
         return;
     }
     InputMessageBase* msg = pr.message();
     if (msg == nullptr) {
-        Close(ENOMEM, "Message is NULL");
+        FailRpcResponse(ENOMEM, "Message is NULL");
         return;
     }
     _host_socket->PostponeEOF();
@@ -929,6 +938,18 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     msg->_base_real_us = butil::gettimeofday_us();
     msg->_arg = nullptr; // ProcessRpcResponse() don't need arg
     policy::ProcessRpcResponse(msg);
+}
+
+void Stream::FailRpcResponse(int error_code, const char* reason) {
+    _rpc_response_failed = true;
+    Close(error_code, "%s", reason);
+    const uint64_t call_id = _rpc_call_id.load(butil::memory_order_acquire);
+    if (call_id != 0) {
+        // Fail the RPC waiting for the response so that it ends immediately
+        // instead of hanging or waiting for timeout.
+        const bthread_id_t id = { call_id };
+        bthread_id_error2(id, error_code, reason);
+    }
 }
 
 int StreamWrite(StreamId stream_id, const butil::IOBuf& message,
