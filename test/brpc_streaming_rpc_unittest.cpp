@@ -792,6 +792,43 @@ void on_writable(brpc::StreamId, void* arg, int error_code) {
     LOG(INFO) << "error_code=" << error_code;
 }
 
+TEST_F(StreamingRpcTest, full_wait_list_completes_unregistered_waiters) {
+    brpc::StreamOptions options;
+    options.min_buf_size = options.max_buf_size = 1;
+    brpc::StreamId id;
+    ASSERT_EQ(0, brpc::Stream::Create(options, nullptr, &id));
+    brpc::ScopedStream guard(id);
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(id, &stream));
+    butil::IOBuf data;
+    data.append("x");
+    ASSERT_EQ(0, brpc::StreamWrite(id, data));
+    ASSERT_EQ(EAGAIN, brpc::StreamWrite(id, data));
+
+    // Reuse one live ID to saturate the list without creating 100k callbacks.
+    bthread_id_t filler;
+    ASSERT_EQ(0, bthread_id_create(&filler, nullptr, nullptr));
+    BRPC_SCOPE_EXIT { bthread_id_cancel(filler); };
+    int rc = 0;
+    for (int i = 0; i < 100000 && rc == 0; ++i) {
+        rc = bthread_id_list_add(&stream->_writable_wait_list, filler);
+    }
+    ASSERT_EQ(EAGAIN, rc);
+
+    // Exercise the no-timeout path with an inline callback. Avoid joining a
+    // lost ID on regression, and verify the failed registration destroyed it.
+    int result = -1;
+    bthread_id_t wait_id;
+    stream->Wait([](brpc::StreamId, void* arg, int ec) {
+        *static_cast<int*>(arg) = ec;
+    }, &result, nullptr, false, &wait_id);
+    EXPECT_EQ(EAGAIN, result);
+    EXPECT_EQ(EINVAL, bthread_id_error(wait_id, ECANCELED));
+
+    const timespec deadline = butil::seconds_from_now(1);
+    EXPECT_EQ(EAGAIN, brpc::StreamWait(id, &deadline));
+}
+
 TEST_F(StreamingRpcTest, block) {
     HandlerControl hc;
     hc.block = true;

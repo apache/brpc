@@ -22,9 +22,12 @@
 #ifndef BTHREAD_LIST_OF_ABAFREE_ID_H
 #define BTHREAD_LIST_OF_ABAFREE_ID_H
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <deque>
 #include <vector>
-#include <cstdint>
 #include "butil/macros.h"
 
 namespace bthread {
@@ -97,22 +100,36 @@ private:
 
     int gc();
     int add_to_temp_list(TempIdBlock* temp_list, Id id);
-    template <typename Fn>
-    int for_each(const Fn& fn);
     void free_list(IdBlock* block);
 
     IdBlock* _cur_block;
     uint32_t _cur_index;
     uint32_t _nblock;
     IdBlock _head_block;
+    IdBlock* _reuse_block;
+    uint32_t _reuse_budget;
     uint32_t _next_gc_size;
+    bool _in_gc_cooldown;
+    std::chrono::steady_clock::time_point _gc_cooldown_until;
 };
 
 // [impl.]
 
 template <typename Id, typename IdTraits> 
 ListOfABAFreeId<Id, IdTraits>::ListOfABAFreeId()
-        : _cur_block(&_head_block), _cur_index(0), _nblock(1), _next_gc_size(IdTraits::INIT_GC_SIZE) {
+        : _cur_block(&_head_block),
+          _cur_index(0),
+          _nblock(1),
+          _reuse_block(nullptr),
+          _reuse_budget(0),
+          _next_gc_size(IdTraits::INIT_GC_SIZE),
+          _in_gc_cooldown(false) {
+    static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2,
+                  "MAX_ENTRIES should be greater than 2 * IdTraits::BLOCK_SIZE");
+    const size_t max_gc_size = IdTraits::MAX_ENTRIES - IdTraits::BLOCK_SIZE * 2;
+    if (_next_gc_size > max_gc_size) {
+        _next_gc_size = static_cast<uint32_t>(max_gc_size);
+    }
     for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
         _head_block.ids[i] = IdTraits::ID_INIT;
     }
@@ -158,31 +175,72 @@ int ListOfABAFreeId<Id, IdTraits>::add(Id id) {
         }
         saved_pos[i] = pos;
     }
-    // If we don't expect a GC to occur in abalist, then an error is reported and EAGAIN is returned.
-    if (_nblock * IdTraits::BLOCK_SIZE > IdTraits::MAX_ENTRIES) {
-        return EAGAIN;
-    }
-    // If the number of blocks exceeds the minimum GC length, start the GC operation
-    if (_nblock * IdTraits::BLOCK_SIZE > _next_gc_size) {
+    // If the number of slots exceeds the GC threshold or MAX_ENTRIES, run GC.
+    // Checking MAX_ENTRIES before GC would permanently lock out GC once
+    // _nblock grows past MAX_ENTRIES / BLOCK_SIZE.
+    const size_t cur_entries = static_cast<size_t>(_nblock) * IdTraits::BLOCK_SIZE;
+    if (cur_entries > _next_gc_size || cur_entries > IdTraits::MAX_ENTRIES) {
+        // At high density a few short-lived IDs can be surrounded by long-lived
+        // ones. Revisit their block before scanning the entire list again.
+        if (_reuse_budget != 0) {
+            --_reuse_budget;
+            for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
+                Id& slot = _reuse_block->ids[i];
+                if (slot == IdTraits::ID_INIT || !IdTraits::exists(slot)) {
+                    slot = id;
+                    _cur_block = _reuse_block;
+                    _cur_index = i;
+                    forward_index();
+                    return 0;
+                }
+            }
+        }
+        static const int64_t kGcFullCooldownMs = 200;
+        if (_in_gc_cooldown) {
+            if (std::chrono::steady_clock::now() < _gc_cooldown_until) {
+                return EAGAIN;
+            }
+            _in_gc_cooldown = false;
+        }
         uint32_t before_gc_blocks = _nblock;
         int rc = gc();
-        // To avoid frequent GC operations, we only let the GC be effective enough to continue the GC. 
-        // otherwise we let the next GC occur length * 2.
-        // 
-        // Condition for a GC to be sufficiently efficient: the number of blocks 
-        // retained after the GC is 1/4 of the previous one.
-        if ((before_gc_blocks - _nblock) * IdTraits::BLOCK_SIZE < (_next_gc_size - (_next_gc_size >> 2))) {
-            _next_gc_size <<= 1;
-            // We want to make sure that GC must occur before MAX_ENTRIES.
-            static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2, "MAX_ENTRIES should be greater than 2 * IdTraits::BLOCK_SIZE");
-            if (_next_gc_size >= IdTraits::MAX_ENTRIES) {
-                _next_gc_size = IdTraits::MAX_ENTRIES - IdTraits::BLOCK_SIZE * 2;
+        if (rc != 0) {
+            if (rc == EAGAIN) {
+                _in_gc_cooldown = true;
+                _gc_cooldown_until = std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(kGcFullCooldownMs);
+            }
+            return rc;
+        }
+        // To avoid frequent GC operations, double _next_gc_size when GC
+        // reclaims less than 3/4 of _next_gc_size, and let it decay back
+        // toward INIT_GC_SIZE once GC becomes effective again.
+        static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2,
+                      "MAX_ENTRIES should be greater than 2 * IdTraits::BLOCK_SIZE");
+        const size_t max_gc_size = IdTraits::MAX_ENTRIES - IdTraits::BLOCK_SIZE * 2;
+        const uint32_t reclaimed_blocks =
+                before_gc_blocks > _nblock ? (before_gc_blocks - _nblock) : 0;
+        const size_t after_gc_entries = static_cast<size_t>(_nblock) * IdTraits::BLOCK_SIZE;
+        if (static_cast<size_t>(reclaimed_blocks) * IdTraits::BLOCK_SIZE <
+            (_next_gc_size - (_next_gc_size >> 2))) {
+            size_t next_gc = std::max(static_cast<size_t>(_next_gc_size) << 1, after_gc_entries);
+            if (next_gc > max_gc_size) {
+                next_gc = max_gc_size;
+            }
+            _next_gc_size = static_cast<uint32_t>(next_gc);
+        } else {
+            const size_t init_gc_size = IdTraits::INIT_GC_SIZE < max_gc_size
+                    ? IdTraits::INIT_GC_SIZE : max_gc_size;
+            if (_next_gc_size > init_gc_size) {
+                size_t shrunk = std::max<size_t>(
+                        init_gc_size,
+                        std::max<size_t>(_next_gc_size >> 1, after_gc_entries * 2));
+                if (shrunk < _next_gc_size) {
+                    _next_gc_size = static_cast<uint32_t>(shrunk);
+                }
             }
         }
 
-        if (rc != 0) {
-            return rc;
-        }
         _cur_block->ids[_cur_index] = id;
         forward_index();
         return 0;
@@ -231,6 +289,52 @@ int ListOfABAFreeId<Id, IdTraits>::add(Id id) {
 
 template <typename Id, typename IdTraits>
 int ListOfABAFreeId<Id, IdTraits>::gc() {
+    static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2,
+                  "MAX_ENTRIES should be greater than 2 * IdTraits::BLOCK_SIZE");
+    _reuse_block = nullptr;
+    _reuse_budget = 0;
+    size_t live_count = 0;
+    IdBlock* expired_block = nullptr;
+    uint32_t expired_index = 0;
+    for (IdBlock* p = &_head_block; p != nullptr; p = p->next) {
+        for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
+            if (p->ids[i] != IdTraits::ID_INIT) {
+                if (IdTraits::exists(p->ids[i])) {
+                    ++live_count;
+                } else {
+                    p->ids[i] = IdTraits::ID_INIT;
+                    if (expired_block == nullptr) {
+                        expired_block = p;
+                        expired_index = i;
+                    }
+                }
+            }
+        }
+    }
+    // Reserve _head_block plus the tail block in tmp_id_block so the compacted
+    // list stays within MAX_ENTRIES and always leaves an empty slot at _cur_index.
+    const size_t max_live = IdTraits::MAX_ENTRIES - IdTraits::BLOCK_SIZE * 2;
+    if (live_count > max_live) {
+        return EAGAIN;
+    }
+    // Only pad an empty slot after each live id when the 2x layout fits within
+    // MAX_ENTRIES; otherwise compact densely so gc() never inflates past MAX_ENTRIES.
+    const bool insert_empty_slot = (live_count <= max_live / 2);
+    // A dense rebuild needs floor(live_count / BLOCK_SIZE) data blocks
+    // plus the tail and head. If it cannot shrink this list at the threshold
+    // cap, keep the existing blocks and start at a slot we just cleared.
+    if (!insert_empty_slot && expired_block != nullptr &&
+        static_cast<size_t>(_nblock) * IdTraits::BLOCK_SIZE > max_live &&
+        live_count / IdTraits::BLOCK_SIZE + 2 >= _nblock) {
+        _cur_block = expired_block;
+        _cur_index = expired_index;
+        // Bound the extra probes to one list's worth of slots so that a
+        // later drop in concurrency can still trigger a shrinking GC.
+        _reuse_block = expired_block;
+        _reuse_budget = _nblock;
+        return 0;
+    }
+
     IdBlock* new_block = new IdBlock;
     // reset head block
     for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
@@ -243,19 +347,25 @@ int ListOfABAFreeId<Id, IdTraits>::gc() {
     tmp_id_block.nblock = 1;
     tmp_id_block.index = 0;
 
-    // Add each element of the old list to the new list
-    int rc = for_each([&](Id id) {
-        int rc;
-        rc = add_to_temp_list(&tmp_id_block, id);
-        if (rc != 0) {
-            return rc;
+    // Copy surviving entries (dead slots were already cleared to ID_INIT above)
+    // without re-calling IdTraits::exists().
+    int rc = 0;
+    for (IdBlock* p = &_head_block; p != nullptr && rc == 0; p = p->next) {
+        for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
+            if (p->ids[i] != IdTraits::ID_INIT) {
+                rc = add_to_temp_list(&tmp_id_block, p->ids[i]);
+                if (rc != 0) {
+                    break;
+                }
+                if (insert_empty_slot) {
+                    rc = add_to_temp_list(&tmp_id_block, IdTraits::ID_INIT);
+                    if (rc != 0) {
+                        break;
+                    }
+                }
+            }
         }
-        rc = add_to_temp_list(&tmp_id_block, IdTraits::ID_INIT);
-        if (rc != 0) {
-            return rc;
-        }
-        return 0;
-    });
+    }
 
     if (rc != 0) {
         free_list(new_block);
@@ -290,22 +400,6 @@ int ListOfABAFreeId<Id, IdTraits>::add_to_temp_list(TempIdBlock* block_list, Id 
             block_list->block->ids[i] = IdTraits::ID_INIT;
         }
         block_list->block->next = nullptr;
-    }
-    return 0;
-}
-
-template <typename Id, typename IdTraits>
-template <typename Fn>
-int ListOfABAFreeId<Id, IdTraits>::for_each(const Fn& fn) {
-    for (IdBlock* p = &_head_block; p != nullptr; p = p->next) {
-        for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
-            if (p->ids[i] != IdTraits::ID_INIT && IdTraits::exists(p->ids[i])) {
-                int rc = fn(p->ids[i]);
-                if (rc != 0) {
-                    return rc;
-                }
-            }
-        }
     }
     return 0;
 }

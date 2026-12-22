@@ -52,6 +52,7 @@ ifeq ($(SYSTEM),Darwin)
 endif
 
 TEST_BUTIL_SOURCES = \
+    abalist_unittest.cc \
     arena_unittest.cc \
     at_exit_unittest.cc \
     atomicops_unittest.cc \

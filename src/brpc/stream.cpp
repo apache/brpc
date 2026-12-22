@@ -460,24 +460,28 @@ void Stream::Wait(void (*on_writable)(StreamId, void*, int), void* arg,
     }
     CHECK_EQ(0, bthread_id_lock(wait_id, nullptr));
     if (due_time != nullptr) {
-        wm->has_timer = true;
         const int rc = bthread_timer_add(&wm->timer, *due_time,
                                          OnTimedOut, 
                                          reinterpret_cast<void*>(wait_id.value));
         if (rc != 0) {
             LOG(ERROR) << "Fail to add timer, " << berror(rc);
             CHECK_EQ(0, TriggerOnWritable(wait_id, wm, rc));
+            return;
         }
+        wm->has_timer = true;
     }
-    bthread_mutex_lock(&_congestion_control_mutex);
-    if (_cur_buf_size <= 0 
-            || _produced < _remote_consumed + _cur_buf_size) {
-        bthread_mutex_unlock(&_congestion_control_mutex);
+    std::unique_lock<bthread_mutex_t> lock(_congestion_control_mutex);
+    if (_cur_buf_size == 0 || _produced < _remote_consumed + _cur_buf_size) {
+        lock.unlock();
         CHECK_EQ(0, TriggerOnWritable(wait_id, wm, 0));
         return;
-    } else {
-        bthread_id_list_add(&_writable_wait_list, wait_id);
-        bthread_mutex_unlock(&_congestion_control_mutex);
+    }
+    const int add_rc = bthread_id_list_add(&_writable_wait_list, wait_id);
+    lock.unlock();
+    if (add_rc != 0) {
+        // Neither a writable transition nor close can notify an unlisted ID.
+        CHECK_EQ(0, TriggerOnWritable(wait_id, wm, add_rc));
+        return;
     }
     CHECK_EQ(0, bthread_id_unlock(wait_id));
 }
