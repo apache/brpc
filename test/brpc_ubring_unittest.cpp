@@ -3810,22 +3810,22 @@ TEST_F(UBShmEndpointTest, late_registration_after_release_is_dropped) {
     brpc::ubring::SHM local_trx_shm =
         {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
     ASSERT_EQ(0, _ep->AllocateClientResources(&local_trx_shm, name.c_str()));
-    auto* poller = _ep->_poller.load();
+    // The live poller is the sole consumer of its queue.
+    brpc::ubring::UBShmEndpoint::Poller test_poller;
+    auto* poller = _ep->_poller.exchange(&test_poller);
+    BRPC_SCOPE_EXIT { _ep->_poller.store(poller); };
     ASSERT_NE(nullptr, poller);
     brpc::ubring::UBShmEndpoint::PollerSidOp op;
-    while (poller->op_queue.Dequeue(op)) {
-    }
 
     _ep->_ring_closed.store(true);
     _ep->PollerRegisterEpollOut(false);  // ADD
     _ep->PollerRegisterEpollOut(true);   // MOD
-    EXPECT_FALSE(poller->op_queue.TryDequeue(op));
+    EXPECT_FALSE(test_poller.op_queue.TryDequeue(op));
 
     // The REMOVE of the teardown itself still goes through.
     _ep->PollerRegisterEvent(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE);
-    ASSERT_TRUE(poller->op_queue.Dequeue(op));
+    ASSERT_TRUE(test_poller.op_queue.Dequeue(op));
     EXPECT_EQ(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE, op.type);
-    _ep->Reset();
 }
 
 // PollIn() drains the ring until it is empty, which a busy peer can postpone
@@ -3856,10 +3856,6 @@ TEST_F(UBShmEndpointTest, poller_of_add_serves_later_operations) {
     brpc::ubring::UBShmEndpoint::Poller* derived =
         &pollers[butil::fmix32(_ep->_poller_sid.load()) % pollers.size()];
     ASSERT_EQ(derived, _ep->_poller.load());
-    brpc::ubring::UBShmEndpoint::PollerSidOp op;
-    while (derived->op_queue.Dequeue(op)) {
-    }
-
     // Pretend that the events were added to another poller: a REMOVE must
     // still be delivered there.
     brpc::ubring::UBShmEndpoint::Poller other;
@@ -3871,7 +3867,6 @@ TEST_F(UBShmEndpointTest, poller_of_add_serves_later_operations) {
     EXPECT_TRUE(other.op_queue.Dequeue(queued));
     EXPECT_EQ(_ep->_poller_sid.load(), queued.sid);
     EXPECT_EQ(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE, queued.type);
-    EXPECT_FALSE(derived->op_queue.TryDequeue(op));
 
     _ep->Reset();
     EXPECT_EQ(nullptr, _ep->_poller.load());

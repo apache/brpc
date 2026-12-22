@@ -92,7 +92,7 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
     for (Socket* socket : {client_socket.get(), server_socket.get()}) {
         auto* transport = RdmaTransportOf(socket);
         ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, socket);
-        ASSERT_EQ(RdmaTransport::RDMA_ON, transport->_rdma_state);
+        ASSERT_TRUE(transport->UpgradeActive());
         EXPECT_EQ(3, AdapterTransport::Get(socket)->handshake_session()->protocol_version());
         const auto& connection = transport->_rdma_ep->_connection;
         ASSERT_TRUE(connection);

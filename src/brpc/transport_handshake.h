@@ -63,6 +63,7 @@ enum Phase {
     ESTABLISHED = 0x100,
     FALLBACK_TCP = 0x200,
     FAILED = 0x300,
+    FAILED_AFTER_UPGRADE = 0x301,
 };
 
 enum StepResult {
@@ -182,16 +183,19 @@ public:
     }
 
     void MarkFailed() {
-        _phase.store(FAILED, butil::memory_order_release);
+        int phase = _phase.load(butil::memory_order_relaxed);
+        for (;;) {
+            const int next = phase == ESTABLISHED || phase == FAILED_AFTER_UPGRADE
+                ? FAILED_AFTER_UPGRADE : FAILED;
+            if (_phase.compare_exchange_weak(phase, next,
+                                             butil::memory_order_release,
+                                             butil::memory_order_relaxed)) {
+                return;
+            }
+        }
     }
 
-    // The callback MUST publish the transport's TCP-active state. The release
-    // store then makes that state and any pushed-back bytes visible to the
-    // event thread that observes FALLBACK_TCP with an acquire load. This is
-    // the common form of the ordering fixes from #3347 and #3406.
-    template <typename PublishTcpActive>
-    void PublishFallback(PublishTcpActive publish_tcp_active) {
-        publish_tcp_active();
+    void PublishFallback() {
         _phase.store(FALLBACK_TCP, butil::memory_order_release);
     }
 
@@ -204,27 +208,22 @@ public:
     StepResult RunServer(HandshakeIO& io,
                          const std::vector<HandshakeProtocol*>& protocols,
                          butil::IOBuf* input,
-                         HandshakeTransport* transport,
-                         bool fallback_on_not_mine);
+                         HandshakeTransport* transport);
 
 private:
     StepResult SendHello(HandshakeIO& io, HandshakeProtocol* protocol,
                          bool enabled);
-    StepResult ReceiveHello(HandshakeIO& io, HandshakeProtocol* protocol,
-                            butil::IOBuf* input,
-                            bool push_back_on_not_mine,
-                            bool* magic_matched = nullptr);
+    StepResult ReceiveHello(HandshakeProtocol* protocol, butil::IOBuf* input,
+                            bool* magic_matched);
     StepResult SendAck(HandshakeIO& io, HandshakeProtocol* protocol,
                        bool enabled);
-    StepResult ReceiveAck(HandshakeIO& io, HandshakeProtocol* protocol,
-                          butil::IOBuf* input, bool* enabled);
+    StepResult ReceiveAck(HandshakeProtocol* protocol, butil::IOBuf* input,
+                          bool* enabled);
     StepResult SendExtension(HandshakeIO& io, HandshakeProtocol* protocol,
                              bool enabled);
-    StepResult ReceiveExtension(HandshakeIO& io, HandshakeProtocol* protocol,
-                                butil::IOBuf* input);
+    StepResult ReceiveExtension(HandshakeProtocol* protocol, butil::IOBuf* input);
     StepResult SelectAndReceiveHello(
-        HandshakeIO& io, const std::vector<HandshakeProtocol*>& protocols,
-        butil::IOBuf* input, bool push_back_on_not_mine,
+        const std::vector<HandshakeProtocol*>& protocols, butil::IOBuf* input,
         HandshakeProtocol** selected);
 
     SocketHandshakeIO _socket_io;

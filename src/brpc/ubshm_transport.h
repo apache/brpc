@@ -64,24 +64,13 @@ public:
     void ActivateUpgrade(ubring::UbrDataFormat format);
     void DeactivateUpgrade();
     void FinishUpgrade();
-    bool UpgradeActive() const { return _ub_state == UB_ON; }
+    bool UpgradeActive() const;
     bool UpgradeReady() const { return _ub_ep != nullptr; }
 private:
-    void SetHighSpeedAvailable(bool available);
-
     static bool OptionsAvailableForUB(const ChannelOptions* opt);
     static bool OptionsAvailableOverUB(const ServerOptions* opt);
 private:
-    // The on/off state of UB
-    enum UBState {
-        UB_ON,
-        UB_OFF,
-        UB_UNKNOWN
-    };
-    // The UBShmEndpoint
     ubring::UBShmEndpoint* _ub_ep = nullptr;
-    // Should use UB or not
-    UBState _ub_state;
 };
 } // namespace brpc
 #endif // BRPC_WITH_UBRING

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 #include "brpc/handshake/rdma_handshake.h"
 #include "brpc/handshake/ubshm_handshake.h"
@@ -37,6 +38,17 @@ const auto& Registrations() {
     };
     return registrations;
 }
+
+class FallbackHandshakeContext : public Destroyable {
+public:
+    FallbackHandshakeContext(HandshakeAdapter* handler, Socket* socket)
+        : adapter(handler), session(socket) {}
+
+    void Destroy() override { delete this; }
+
+    HandshakeAdapter* const adapter;
+    HandshakeSession session;
+};
 
 bool MatchesMagic(const butil::IOBuf& input, const FrameSpec& spec) {
     const size_t len = std::min(input.size(), spec.magic_len);
@@ -74,6 +86,42 @@ HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
         }
     }
     return nullptr;
+}
+
+ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {
+    Destroyable* current = socket->parsing_context();
+    auto* context = dynamic_cast<FallbackHandshakeContext*>(current);
+    std::unique_ptr<FallbackHandshakeContext> pending;
+    if (context == nullptr) {
+        if (current != nullptr || source->empty()) {
+            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+        }
+        auto* adapter = HandshakeRegistration::MatchHello(*source);
+        if (adapter == nullptr) {
+            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+        }
+        pending.reset(new (std::nothrow) FallbackHandshakeContext(
+            adapter, socket));
+        if (!pending) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE);
+        }
+        context = pending.get();
+    }
+
+    const StepResult result = context->adapter->RunFallback(
+        source, &context->session);
+    if (result == STEP_NEED_MORE) {
+        if (pending &&
+            context->session.phase(butil::memory_order_acquire) == ACK_WAIT) {
+            socket->reset_parsing_context(pending.release());
+        }
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    }
+    if (current != nullptr) {
+        socket->reset_parsing_context(nullptr);
+    }
+    return MakeParseError(result == STEP_ERROR ? PARSE_ERROR_ABSOLUTELY_WRONG
+                                               : PARSE_ERROR_TRY_OTHERS);
 }
 
 // InputMessenger may call this entry repeatedly while bytes arrive. Keep all

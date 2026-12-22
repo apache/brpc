@@ -122,7 +122,6 @@ FrameResult FrameCodec::Encode(const FrameSpec& spec,
 }
 
 FrameResult FrameCodec::ReadFrame(HandshakeIO* io, const FrameSpec& spec,
-                                  bool push_back_on_not_mine,
                                   std::string* payload,
                                   std::string* received_magic) {
     if (io == nullptr || payload == nullptr ||
@@ -143,10 +142,6 @@ FrameResult FrameCodec::ReadFrame(HandshakeIO* io, const FrameSpec& spec,
     }
     if (spec.magic_len != 0 &&
         memcmp(header.data(), spec.magic, spec.magic_len) != 0) {
-        if (push_back_on_not_mine &&
-            io->PushBack(header.data(), spec.magic_len) < 0) {
-            return FRAME_IO_ERROR;
-        }
         return FRAME_NOT_MINE;
     }
 

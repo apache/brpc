@@ -592,7 +592,8 @@ TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
     };
     _ep->_connection = std::make_shared<WakeDuringCheck>(_socket.get());
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
 
     auto* butex = _socket->_epollout_butex;
     const int before = butex->load(butil::memory_order_relaxed);
@@ -604,7 +605,8 @@ TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
 
 TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
     ASSERT_FALSE(_ep->IsWritable());
     ASSERT_EQ(0, _socket->SetFailed());
 
@@ -616,7 +618,8 @@ TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
 
 TEST_F(RdmaWritableTest, successful_wakeup_observes_failed_socket) {
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
     ASSERT_FALSE(_ep->IsWritable());
 
     // Use a separate butex so SetFailed() cannot wake this writer. Once
@@ -1283,12 +1286,12 @@ TEST_F(RdmaTest, receive_failure_preserves_connection_for_debug_readers) {
         transport->Debug(os);
         EXPECT_NE(std::string::npos, os.str().find("rdma_private_rq=ON"));
     });
-    transport->ActivateUpgrade();
-    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_TCP_FD);
     auto* adapter = AdapterTransport::Get(socket.get());
+    adapter->handshake_session()->MarkEstablished();
+    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_TCP_FD);
     EXPECT_EQ(ERDMA, adapter->StartUpgradeReceive());
     socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_NONE);
-    EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
+    EXPECT_EQ(handshake::FAILED_AFTER_UPGRADE, adapter->handshake_phase());
     socket->SetFailed();
     reader.join();
     std::ostringstream os;

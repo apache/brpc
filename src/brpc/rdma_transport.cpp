@@ -41,7 +41,6 @@ void RdmaTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
     _on_edge_trigger = nullptr;
-    _rdma_state = RDMA_UNKNOWN;
     _rdma_ep = new rdma::RdmaEndpoint(socket);
 }
 
@@ -49,14 +48,12 @@ void RdmaTransport::Release() {
     if (_rdma_ep) {
         delete _rdma_ep;
         _rdma_ep = nullptr;
-        _rdma_state = RDMA_UNKNOWN;
     }
 }
 
 int RdmaTransport::Reset(int32_t expected_nref) {
     if (_rdma_ep) {
         _rdma_ep->Reset();
-        _rdma_state = RDMA_UNKNOWN;
     }
     return 0;
 }
@@ -65,8 +62,10 @@ std::shared_ptr<AppConnect> RdmaTransport::Connect() {
     return _default_connect;
 }
 
-void RdmaTransport::SetHighSpeedAvailable(bool available) {
-    _rdma_state = available ? RDMA_ON : RDMA_OFF;
+bool RdmaTransport::UpgradeActive() const {
+    const int phase = AdapterTransport::Get(_socket)->handshake_phase();
+    return phase == handshake::ESTABLISHED ||
+           phase == handshake::FAILED_AFTER_UPGRADE;
 }
 
 int RdmaTransport::PrepareUpgradeResources(rdma::RdmaQueueMode mode) {
@@ -109,12 +108,7 @@ bool RdmaTransport::CommitUpgrade() {
     return true;
 }
 
-void RdmaTransport::ActivateUpgrade() {
-    SetHighSpeedAvailable(true);
-}
-
 void RdmaTransport::DeactivateUpgrade() {
-    SetHighSpeedAvailable(false);
     if (_rdma_ep != nullptr) {
         _rdma_ep->Reset();
     }
@@ -206,7 +200,7 @@ void RdmaTransport::QueueMessage(InputMessageClosure& input_msg, bool last_msg,
 }
 
 void RdmaTransport::Debug(std::ostream &os) {
-    if (_rdma_state == RDMA_ON && _rdma_ep) {
+    if (UpgradeActive() && _rdma_ep) {
         _rdma_ep->DebugInfo(os);
     }
 }

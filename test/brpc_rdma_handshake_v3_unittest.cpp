@@ -173,7 +173,7 @@ static void ExchangeV3Hello(int fd, const SocketUniquePtr& s,
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
     ASSERT_NO_FATAL_FAILURE(ReadV3Hello(fd, reply));
     if (reply->declined()) {
-        ASSERT_EQ(RdmaTransport::RDMA_OFF, transport->_rdma_state);
+        ASSERT_FALSE(transport->UpgradeActive());
     }
     ASSERT_FALSE(s->Failed());
     uint32_t ack = 0;
@@ -531,7 +531,7 @@ TEST_F(RdmaTest, client_alloc_resource_fail_fallback_tcp) {
     SocketUniquePtr s;
     ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     // The socket must not be failed, otherwise it can no longer carry TCP.
     ASSERT_FALSE(s->Failed());
 
@@ -556,7 +556,7 @@ TEST_F(RdmaTest, server_alloc_resource_fail_fallback_tcp) {
     MakeV2ClientHello(data);
     ASSERT_TRUE(WriteAll(sockfd, data, sizeof(data)));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     ASSERT_FALSE(s->Failed());
 
     // Ack without RDMA so that the server finishes the handshake in TCP mode.

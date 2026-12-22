@@ -241,7 +241,7 @@ protected:
             const auto* transport = brpc::RdmaTransport::Get(socket);
             const auto* adapter = brpc::AdapterTransport::Get(socket.get());
             EXPECT_EQ(brpc::handshake::FALLBACK_TCP, adapter->handshake_phase());
-            EXPECT_EQ(brpc::RdmaTransport::RDMA_OFF, transport->_rdma_state);
+            EXPECT_FALSE(transport->UpgradeActive());
         }
     }
 

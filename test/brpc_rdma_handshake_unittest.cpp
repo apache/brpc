@@ -300,7 +300,7 @@ TEST_F(RdmaTest, client_hello_msg_invalid_version) {
     // version check, breaking the intent of this UT.
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     uint32_t flags = 0;
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
@@ -323,7 +323,7 @@ TEST_F(RdmaTest, client_hello_msg_invalid_version) {
     // write from `data + 4` instead of `data`.
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     sockfd2.reset(-1);
@@ -358,7 +358,7 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     sockfd1.reset(-1);
@@ -379,7 +379,7 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     sockfd2.reset(-1);
@@ -400,7 +400,7 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
     ASSERT_TRUE(WriteAll(sockfd3, data + 4, 36));
     ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     ASSERT_TRUE(WriteAll(sockfd3, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     sockfd3.reset(-1);
@@ -476,7 +476,7 @@ TEST_F(RdmaTest, client_close_after_ack_send) {
     uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_FALSE(RdmaTransportOf(s)->UpgradeActive());
     sockfd1.reset(-1);
     s.reset();
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -631,7 +631,7 @@ TEST_F(RdmaTest, complete_rpc_after_negative_ack_or_allocation_failure) {
         ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, true, 123));
         ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
         auto* transport = RdmaTransportOf(s);
-        EXPECT_EQ(RdmaTransport::RDMA_OFF, transport->_rdma_state);
+        EXPECT_FALSE(transport->UpgradeActive());
         EXPECT_EQ(nullptr, transport->_rdma_ep->_connection);
         ASSERT_FALSE(s->Failed());
         sockfd.reset(-1);
@@ -806,7 +806,7 @@ TEST_F(RdmaTest, server_accepts_data_pipelined_behind_fallback_ack) {
     // with those 4 bytes still buffered. Note that baidu_std gets them a moment
     // after the handshake gave up the stream, hence the wait.
     ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, transport->_rdma_state);
+    ASSERT_FALSE(transport->UpgradeActive());
     ASSERT_TRUE(GetSocketFromServer(0) != nullptr);
     ASSERT_TRUE(WaitForFdReadBuf(s.get(), 4));
 
@@ -857,7 +857,7 @@ TEST_F(RdmaTest, server_stops_parsing_tcp_fd_once_rdma_is_on) {
     const uint32_t flags = butil::HostToNet32(rdma::HELLO_ACK_RDMA_OK);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
     ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
-    ASSERT_EQ(RdmaTransport::RDMA_ON, transport->_rdma_state);
+    ASSERT_TRUE(transport->UpgradeActive());
     ASSERT_TRUE(GetSocketFromServer(0) != nullptr);
 
     ASSERT_TRUE(WriteAll(sockfd, "PRPC", 4));

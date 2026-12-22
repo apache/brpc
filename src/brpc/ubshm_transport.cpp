@@ -45,7 +45,6 @@ void UBShmTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
     _on_edge_trigger = nullptr;
-    _ub_state = UB_UNKNOWN;
     _ub_ep = new ubring::UBShmEndpoint(socket);
 }
 
@@ -53,14 +52,12 @@ void UBShmTransport::Release() {
     if (_ub_ep) {
         delete _ub_ep;
         _ub_ep = nullptr;
-        _ub_state = UB_UNKNOWN;
     }
 }
 
 int UBShmTransport::Reset(int32_t expected_nref) {
     if (_ub_ep) {
         _ub_ep->Reset();
-        _ub_state = UB_UNKNOWN;
     }
     return 0;
 }
@@ -69,8 +66,9 @@ std::shared_ptr<AppConnect> UBShmTransport::Connect() {
     return _default_connect;
 }
 
-void UBShmTransport::SetHighSpeedAvailable(bool available) {
-    _ub_state = available ? UB_ON : UB_OFF;
+bool UBShmTransport::UpgradeActive() const {
+    return AdapterTransport::Get(_socket)->handshake_phase() ==
+           handshake::ESTABLISHED;
 }
 
 int UBShmTransport::PrepareUpgradeResources(ubring::SHM* local_trx_shm,
@@ -99,11 +97,9 @@ bool UBShmTransport::CommitUpgrade() {
 
 void UBShmTransport::ActivateUpgrade(ubring::UbrDataFormat format) {
     _ub_ep->SetNegotiatedDataFormat(format);
-    SetHighSpeedAvailable(true);
 }
 
 void UBShmTransport::DeactivateUpgrade() {
-    SetHighSpeedAvailable(false);
     if (_ub_ep != nullptr) {
         _ub_ep->Reset();
     }
@@ -127,9 +123,6 @@ ssize_t UBShmTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
 
 int UBShmTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
                                 bool pollin, const timespec duetime) {
-    if (_ub_state != UB_ON) {
-        return 0;
-    }
     const int expected_val = epollout_butex->load(butil::memory_order_acquire);
     if (_socket->Failed()) {
         return 1;

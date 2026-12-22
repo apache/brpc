@@ -102,7 +102,7 @@ int AdapterTransport::StartClientUpgradeImpl(
 
 ParseResult AdapterTransport::ProcessUpgradeReadable(butil::IOBuf* source) {
     const int phase = handshake_phase();
-    if (phase == handshake::ESTABLISHED || phase == handshake::FALLBACK_TCP) {
+    if (phase >= handshake::ESTABLISHED) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
     ParseResult result(PARSE_ERROR_NOT_ENOUGH_DATA);
@@ -172,10 +172,7 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _default_connect = options.app_connect;
     _on_edge_trigger = options.on_edge_triggered_events;
     if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
-        if (!_upgrade) {
-            _on_edge_trigger = InputMessenger::OnNewMessages;
-        } else if (options.user != static_cast<SocketUser*>(
-                       get_client_side_messenger())) {
+        if (options.user != static_cast<SocketUser*>(get_client_side_messenger())) {
             _on_edge_trigger = OnNewMessagesAfterUpgrade;
         } else {
             _on_edge_trigger = OnNewDataFromTcp;
@@ -278,7 +275,8 @@ void AdapterTransport::Debug(std::ostream& os) {
     case handshake::EXTENSION_WAIT: state = "EXTENSION_WAIT"; break;
     case handshake::ESTABLISHED: state = "ESTABLISHED"; break;
     case handshake::FALLBACK_TCP: state = "FALLBACK_TCP"; break;
-    case handshake::FAILED: state = "FAILED"; break;
+    case handshake::FAILED:
+    case handshake::FAILED_AFTER_UPGRADE: state = "FAILED"; break;
     }
     os << "\nhandshake_state=" << state
        << "\nhandshake_version=" << _handshake.protocol_version();
@@ -293,11 +291,7 @@ void AdapterTransport::OnTcpMessage() {
 }
 
 void AdapterTransport::FallbackToTcp() {
-    _handshake.PublishFallback([this]() {
-        if (_high_speed_transport) {
-            _upgrade->disable(_high_speed_transport.get());
-        }
-    });
+    _handshake.PublishFallback();
 }
 
 int AdapterTransport::StartUpgradeReceive() {

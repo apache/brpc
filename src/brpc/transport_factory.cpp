@@ -42,8 +42,7 @@ int TransportFactory::ContextInitOrDie(
 
 std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
     if (mode == SOCKET_MODE_TCP) {
-        return std::make_unique<AdapterTransport>(
-            AdapterTransport::FactoryKey{}, nullptr);
+        return std::make_unique<TcpTransport>();
     }
 #if BRPC_WITH_URMA
     if (mode == SOCKET_MODE_URMA) {

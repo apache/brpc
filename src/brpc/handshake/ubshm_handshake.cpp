@@ -327,8 +327,7 @@ protected:
     HandshakeSession* GetSession(Socket* socket) const override;
 
 private:
-    StepResult RunFallbackServerHandshake(
-        butil::IOBuf* source, Socket* socket);
+    StepResult RunFallback(butil::IOBuf* source, HandshakeSession* session) override;
 #if BRPC_WITH_UBRING
     StepResult RunUBShmServerHandshake(
         butil::IOBuf* source, Socket* socket);
@@ -451,14 +450,13 @@ HandshakeSession* UBShmServerHandshakeAdapter::GetSession(
     return AdapterTransport::Get(socket)->handshake_session();
 }
 
-StepResult UBShmServerHandshakeAdapter::RunFallbackServerHandshake(
-    butil::IOBuf* source, Socket* socket) {
+StepResult UBShmServerHandshakeAdapter::RunFallback(
+    butil::IOBuf* source, HandshakeSession* session) {
     UBShmFallbackProtocol protocol;
     std::vector<HandshakeProtocol*> protocols(1, &protocol);
     FallbackHandshakeTransport transport;
-    auto* session = GetSession(socket);
     return session->RunServer(
-        session->socket_io(), protocols, source, &transport, false);
+        session->socket_io(), protocols, source, &transport);
 }
 
 #if BRPC_WITH_UBRING
@@ -546,7 +544,7 @@ StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
         transport, &wire, socket);
     auto* session = GetSession(socket);
     const StepResult result = session->RunServer(
-        session->socket_io(), protocols, source, &participant, false);
+        session->socket_io(), protocols, source, &participant);
     if (result == STEP_OK) {
         transport->FinishUpgrade();
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
@@ -569,7 +567,7 @@ StepResult UBShmServerHandshakeAdapter::RunServerStep(
         return RunUBShmServerHandshake(source, socket);
     }
 #endif
-    return RunFallbackServerHandshake(source, socket);
+    return RunFallback(source, GetSession(socket));
 }
 
 }  // namespace handshake

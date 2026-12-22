@@ -387,6 +387,7 @@ namespace handshake {
 class RdmaServerHandshakeAdapter : public HandshakeAdapter {
 public:
     RdmaServerHandshakeAdapter() = default;
+    StepResult RunFallback(butil::IOBuf* source, HandshakeSession* session) override;
 
 protected:
     StepResult RunServerStep(
@@ -529,7 +530,7 @@ public:
     }
 
     bool CommitResources() override { return _transport->CommitUpgrade(); }
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
+    void OnEstablished() override {}
 
     void OnFallback() override { _transport->DeactivateUpgrade(); }
 
@@ -603,7 +604,7 @@ HandshakeSession* RdmaServerHandshakeAdapter::GetSession(
     return AdapterTransport::Get(socket)->handshake_session();
 }
 
-static StepResult RunRdmaFallbackServerHandshake(
+StepResult RdmaServerHandshakeAdapter::RunFallback(
     butil::IOBuf* source, HandshakeSession* session) {
     RdmaFallbackProtocol v2(2);
     RdmaFallbackProtocol v3(3);
@@ -612,7 +613,7 @@ static StepResult RunRdmaFallbackServerHandshake(
     protocols.push_back(&v3);
     FallbackHandshakeTransport transport;
     return session->RunServer(
-        session->socket_io(), protocols, source, &transport, false);
+        session->socket_io(), protocols, source, &transport);
 }
 
 #if BRPC_WITH_RDMA
@@ -660,7 +661,7 @@ public:
     }
 
     bool CommitResources() override { return _transport->CommitUpgrade(); }
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
+    void OnEstablished() override {}
     void OnFallback() override { _transport->DeactivateUpgrade(); }
     void OnFailed() override { _transport->DeactivateUpgrade(); }
 
@@ -685,7 +686,7 @@ StepResult RdmaServerHandshakeAdapter::RunRdmaServerHandshake(
     RdmaServerHandshakeTransport participant(transport, socket);
     auto* session = GetSession(socket);
     return session->RunServer(
-        session->socket_io(), protocol_ptrs, source, &participant, false);
+        session->socket_io(), protocol_ptrs, source, &participant);
 }
 #endif
 
@@ -697,42 +698,7 @@ StepResult RdmaServerHandshakeAdapter::RunServerStep(
         return RunRdmaServerHandshake(source, socket);
     }
 #endif
-    return RunRdmaFallbackServerHandshake(source, GetSession(socket));
-}
-
-// Transports outside AdapterTransport only retain state while waiting for ACK.
-struct RdmaFallbackContext : Destroyable {
-    explicit RdmaFallbackContext(Socket* socket) : session(socket) {}
-    void Destroy() override { delete this; }
-    HandshakeSession session;
-};
-
-ParseResult ParseRdmaFallbackHandshake(butil::IOBuf* source, Socket* socket) {
-    auto* context = static_cast<RdmaFallbackContext*>(socket->parsing_context());
-    std::unique_ptr<RdmaFallbackContext> local;
-    if (context == nullptr) {
-        if (source->empty() || HandshakeRegistration::MatchHello(*source) !=
-                                   GetRdmaHandshakeRegistration().server) {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
-        local.reset(new (std::nothrow) RdmaFallbackContext(socket));
-        if (!local) {
-            return MakeParseError(PARSE_ERROR_NO_RESOURCE);
-        }
-        context = local.get();
-    }
-    const StepResult result =
-        RunRdmaFallbackServerHandshake(source, &context->session);
-    if (result == STEP_NEED_MORE) {
-        if (local && context->session.phase(butil::memory_order_acquire) ==
-                         ACK_WAIT) {
-            socket->reset_parsing_context(local.release());
-        }
-        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-    }
-    socket->reset_parsing_context(nullptr);
-    return MakeParseError(result == STEP_ERROR ? PARSE_ERROR_ABSOLUTELY_WRONG
-                                               : PARSE_ERROR_TRY_OTHERS);
+    return RunFallback(source, GetSession(socket));
 }
 
 }  // namespace handshake

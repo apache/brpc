@@ -154,19 +154,5 @@ int SocketHandshakeIO::WriteAll(const void* data, size_t len) {
     return 0;
 }
 
-int SocketHandshakeIO::PushBack(const void* data, size_t len) {
-    CHECK(_socket != nullptr);
-    if (len != 0) {
-        butil::IOBuf restored;
-        if (restored.append(data, len) != 0) {
-            return -1;
-        }
-        auto& input = _socket->fd_input_processor().read_buf();
-        restored.append(input);
-        input.swap(restored);
-    }
-    return 0;
-}
-
 }  // namespace handshake
 }  // namespace brpc

@@ -63,26 +63,14 @@ public:
     std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
     CreateServerHandshakeAdapters();
     bool CommitUpgrade();
-    void ActivateUpgrade();
     void DeactivateUpgrade();
-    bool UpgradeActive() const { return _rdma_state == RDMA_ON; }
+    bool UpgradeActive() const;
     bool UpgradeReady() const { return _rdma_ep != nullptr; }
 private:
-    void SetHighSpeedAvailable(bool available);
-
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);
     static bool OptionsAvailableOverRdma(const ServerOptions* opt);
 
-    // The on/off state of RDMA
-    enum RdmaState {
-        RDMA_ON,
-        RDMA_OFF,
-        RDMA_UNKNOWN
-    };
-    // The RdmaEndpoint
     rdma::RdmaEndpoint* _rdma_ep = nullptr;
-    // Should use RDMA or not
-    butil::atomic<RdmaState> _rdma_state{RDMA_UNKNOWN};
 };
 } // namespace brpc
 #endif // BRPC_WITH_RDMA

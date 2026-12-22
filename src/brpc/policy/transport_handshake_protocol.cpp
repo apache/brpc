@@ -19,7 +19,7 @@
 
 #include "butil/logging.h"
 #include "brpc/adapter_transport.h"
-#include "brpc/handshake/rdma_handshake.h"
+#include "brpc/handshake/handshake_adapter.h"
 #include "brpc/socket.h"
 
 namespace brpc {
@@ -27,10 +27,12 @@ namespace policy {
 
 ParseResult ParseTransportHandshake(butil::IOBuf* source, Socket* socket,
                                     bool /*read_eof*/, const void* /*arg*/) {
-    if (socket->socket_mode() == SOCKET_MODE_URMA) {
-        return handshake::ParseRdmaFallbackHandshake(source, socket);
+    const auto* registration =
+        handshake::HandshakeRegistration::Find(socket->socket_mode());
+    if (registration != nullptr && registration->upgrade != nullptr) {
+        return AdapterTransport::Get(socket)->ProcessUpgradeReadable(source);
     }
-    return AdapterTransport::Get(socket)->ProcessUpgradeReadable(source);
+    return handshake::ParseFallbackHandshake(source, socket);
 }
 
 void ProcessTransportHandshake(InputMessageBase* msg) {

@@ -44,6 +44,8 @@ public:
     virtual ~HandshakeAdapter() = default;
     virtual ParseResult ExecuteServerHandshake(
         butil::IOBuf* source, Socket* socket);
+    virtual StepResult RunFallback(butil::IOBuf* source,
+                                   HandshakeSession* session) = 0;
 
 protected:
     HandshakeAdapter() = default;
@@ -55,13 +57,14 @@ private:
     DISALLOW_COPY_AND_ASSIGN(HandshakeAdapter);
 };
 
+ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket);
+
 struct HandshakeRegistration {
     struct Upgrade {
         std::unique_ptr<Transport> (*create)();
         int (*init_context)(bool server, const void* options);
         bool (*ready)(Transport*);
         bool (*available)();
-        void (*disable)(Transport*);
         // The client handshake and receive startup return 0 or an error code.
         int (*run_client)(Transport*, Socket*, HandshakeSession&);
         int (*start_receive)(Transport*);
@@ -86,7 +89,6 @@ struct HandshakeRegistration {
             T::ContextInitOrDie,
             [](Transport* t) { return static_cast<T*>(t)->UpgradeReady(); },
             available,
-            [](Transport* t) { static_cast<T*>(t)->SetHighSpeedAvailable(false); },
             run_client,
             start_receive,
         };
