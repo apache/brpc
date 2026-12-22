@@ -914,6 +914,55 @@ TEST(HttpMessageTest, parse_stops_at_end_of_pipelined_response) {
     }
 }
 
+TEST(HttpMessageTest, reject_1xx_with_body_framing) {
+    // 1xx responses must not declare a body; otherwise http_parser consumes
+    // the following final response as the interim body or leaves it on the
+    // connection.
+    const char* rejected[] = {
+        "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "0\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "0\r\n\r\n",
+    };
+    for (size_t i = 0; i < arraysize(rejected); ++i) {
+        butil::IOBuf buf;
+        buf.append(rejected[i]);
+        brpc::HttpMessage http_message;
+        ASSERT_EQ(-1, http_message.ParseFromIOBuf(buf)) << rejected[i];
+    }
+    // A header whose name only starts with Transfer-Encoding is not a framing
+    // header and must not reject the interim response.
+    {
+        butil::IOBuf buf;
+        buf.append("HTTP/1.1 103 Early Hints\r\n"
+                   "Transfer-Encoding-X: a\r\n\r\n");
+        brpc::HttpMessage http_message(false, brpc::HTTP_METHOD_HEAD);
+        ASSERT_EQ((ssize_t)buf.size(), http_message.ParseFromIOBuf(buf))
+            << http_message._parser;
+        ASSERT_TRUE(http_message.Completed());
+        ASSERT_EQ(103, http_message.header().status_code());
+    }
+    // Normal responses with the same framing headers still parse.
+    const char* accepted[] = {
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n0\r\n\r\n",
+    };
+    for (size_t i = 0; i < arraysize(accepted); ++i) {
+        butil::IOBuf buf;
+        buf.append(accepted[i]);
+        brpc::HttpMessage http_message;
+        ASSERT_EQ((ssize_t)strlen(accepted[i]),
+                  http_message.ParseFromIOBuf(buf)) << accepted[i];
+        ASSERT_TRUE(http_message.Completed());
+        ASSERT_EQ(brpc::HTTP_STATUS_OK, http_message.header().status_code());
+        ASSERT_EQ("hello", http_message.body().to_string());
+    }
+}
+
 TEST(HttpMessageTest, htab_is_ows_in_header_values) {
     // Trailing OWS after the number, alone and mixed with SP.
     ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno("POST / HTTP/1.1\r\n"
