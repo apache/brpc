@@ -887,6 +887,18 @@ TEST(HttpMessageTest, reject_1xx_with_body_framing) {
         brpc::HttpMessage http_message;
         ASSERT_EQ(-1, http_message.ParseFromIOBuf(buf)) << rejected[i];
     }
+    // A header whose name only starts with Transfer-Encoding is not a framing
+    // header and must not reject the interim response.
+    {
+        butil::IOBuf buf;
+        buf.append("HTTP/1.1 103 Early Hints\r\n"
+                   "Transfer-Encoding-X: a\r\n\r\n");
+        brpc::HttpMessage http_message(false, brpc::HTTP_METHOD_HEAD);
+        ASSERT_EQ((ssize_t)buf.size(), http_message.ParseFromIOBuf(buf))
+            << http_message._parser;
+        ASSERT_TRUE(http_message.Completed());
+        ASSERT_EQ(103, http_message.header().status_code());
+    }
     // Normal responses with the same framing headers still parse.
     const char* accepted[] = {
         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",

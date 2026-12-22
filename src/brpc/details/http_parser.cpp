@@ -1522,7 +1522,6 @@ size_t http_parser_execute (http_parser *parser,
                 parser->header_state = h_general;
               } else if (parser->index == sizeof(TRANSFER_ENCODING)-2) {
                 parser->header_state = h_transfer_encoding;
-                parser->uses_transfer_encoding = 1;
               }
               break;
 
@@ -1572,6 +1571,7 @@ size_t http_parser_execute (http_parser *parser,
              * value also resets it.
              */
             parser->flags &= ~F_CHUNKED;
+            parser->uses_transfer_encoding = 1;
           }
           parser->state = s_header_value_discard_ws;
           CALLBACK_DATA(header_field);
