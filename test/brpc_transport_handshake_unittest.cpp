@@ -51,6 +51,7 @@
 #include "brpc/handshake/rdma_handshake_constants.h"
 #include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/input_messenger.h"
+#include "brpc/policy/rdma_handshake_protocol.h"
 #include "brpc/nshead.h"
 #include "brpc/policy/nshead_protocol.h"
 #include "brpc/policy/transport_handshake_protocol.h"
@@ -1322,6 +1323,21 @@ TEST(TransportHandshakeTest, ubshm_probe_checks_the_encoded_size) {
     source.append(&unrelated_size, sizeof(unrelated_size));
     EXPECT_EQ(nullptr, HandshakeRegistration::MatchHello(source));
     EXPECT_EQ(4UL, source.size());
+}
+
+TEST(TransportHandshakeTest, legacy_and_current_handlers_share_registration) {
+    GlobalInitializeOrDie();
+    const InputMessageHandler legacy = {
+        policy::ParseRdmaHandshake, policy::ProcessRdmaHandshake,
+        nullptr, nullptr, "rdma_handshake"};
+    const InputMessageHandler current = {
+        policy::ParseTransportHandshake, policy::ProcessTransportHandshake,
+        nullptr, nullptr, "rdma_handshake"};
+    for (bool old_first : {true, false}) {
+        InputMessenger messenger;
+        ASSERT_EQ(0, messenger.AddHandler(old_first ? legacy : current));
+        EXPECT_EQ(0, messenger.AddHandler(old_first ? current : legacy));
+    }
 }
 
 TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {

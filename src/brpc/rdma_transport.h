@@ -81,7 +81,7 @@ private:
     // The RdmaEndpoint
     rdma::RdmaEndpoint* _rdma_ep = nullptr;
     // Should use RDMA or not
-    RdmaState _rdma_state;
+    butil::atomic<RdmaState> _rdma_state{RDMA_UNKNOWN};
 };
 } // namespace brpc
 #endif // BRPC_WITH_RDMA

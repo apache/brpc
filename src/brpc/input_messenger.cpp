@@ -29,6 +29,7 @@
 #include "brpc/protocol.h"                 // ListProtocols
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/input_messenger.h"
+#include "brpc/policy/rdma_handshake_protocol.h"
 #include "brpc/transport_factory.h"
 
 namespace brpc {
@@ -219,7 +220,14 @@ InputMessenger::~InputMessenger() {
     _capacity = 0;
 }
 
-int InputMessenger::AddHandler(const InputMessageHandler& handler) {
+int InputMessenger::AddHandler(const InputMessageHandler& input) {
+    InputMessageHandler handler = input;
+    if (handler.parse == policy::ParseRdmaHandshake) {
+        handler.parse = policy::ParseTransportHandshake;
+    }
+    if (handler.process == policy::ProcessRdmaHandshake) {
+        handler.process = policy::ProcessTransportHandshake;
+    }
     if (handler.parse == nullptr || handler.process == nullptr 
             || handler.name == nullptr) {
         CHECK(false) << "Invalid argument";

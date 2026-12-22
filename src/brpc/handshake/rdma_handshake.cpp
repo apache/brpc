@@ -572,9 +572,9 @@ int StartRdmaReceive(Transport* high_speed) {
     if (transport->StartUpgradeEvents() >= 0) {
         return 0;
     }
-    const int error = errno != 0 ? errno : ERDMA;
-    transport->DeactivateUpgrade();
-    return error;
+    // Debug readers can already hold the published connection. Socket
+    // recycling detaches it after those readers release their references.
+    return errno != 0 ? errno : ERDMA;
 }
 
 }  // namespace
