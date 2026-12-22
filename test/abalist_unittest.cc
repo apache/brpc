@@ -217,26 +217,91 @@ bool GrowPastInitGcWithoutGc(ListOfABAFreeId<uint64_t, SmallTraits>& list,
 
 } // namespace
 
+TEST(AbaListTest, TestDenseGcPreservesLiveIds) {
+    g_prod_state.reset();
+    ListOfABAFreeId<uint64_t, ProdIdTraits> list;
+    const size_t max_entries = ProdIdTraits::MAX_ENTRIES;
+    const size_t padding_limit = (max_entries - 2 * ProdIdTraits::BLOCK_SIZE) / 2;
+    bool dense_gc = false;
+    for (uint64_t id = 1; id <= max_entries; ++id) {
+        g_prod_state.alive.insert(id);
+        const uint64_t before = g_prod_state.exists_calls;
+        ASSERT_EQ(0, list.add(id));
+        ASSERT_LE(ListCapacity(list), max_entries);
+        // All previous IDs are live. A full scan checks each one, whereas
+        // filling an empty slot or adding a block takes at most four probes.
+        if (id - 1 > padding_limit && g_prod_state.exists_calls - before >= id - 1) {
+            dense_gc = true;
+            EXPECT_EQ(g_prod_state.alive, CollectLive(list));
+            break;
+        }
+    }
+    EXPECT_TRUE(dense_gc);
+    g_prod_state.reset();
+}
+
+TEST(AbaListTest, TestDenseGcReusesExpiredSlots) {
+    g_prod_state.reset();
+    ListOfABAFreeId<uint64_t, ProdIdTraits> list;
+    // Dense compaction of 99854 live IDs leaves 64 slots, with capacity
+    // 99918 already above the maximum GC threshold of 99874.
+    const size_t retained = 99854;
+    for (uint64_t id = 1; id <= retained; ++id) {
+        g_prod_state.alive.insert(id);
+        ASSERT_EQ(0, list.add(id));
+    }
+    const size_t capacity = ListCapacity(list);
+    ASSERT_GT(capacity, ProdIdTraits::MAX_ENTRIES - 2 * ProdIdTraits::BLOCK_SIZE);
+    const uint64_t before = g_prod_state.exists_calls;
+    uint64_t next_id = retained + 1;
+    for (size_t i = 0; i < 1024; ++i) {
+        const uint64_t id = next_id++;
+        g_prod_state.alive.insert(id);
+        ASSERT_EQ(0, list.add(id));
+        g_prod_state.alive.erase(id);
+    }
+    // Allow one full GC plus bounded probing, not a full GC every 64 adds.
+    EXPECT_LT(g_prod_state.exists_calls - before, 2 * retained);
+    EXPECT_EQ(capacity, ListCapacity(list));
+    EXPECT_EQ(g_prod_state.alive, CollectLive(list));
+
+    // Reusing the same block must not prevent a shrinking GC after a drain.
+    g_prod_state.alive.clear();
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t id = next_id++;
+        g_prod_state.alive.insert(id);
+        ASSERT_EQ(0, list.add(id));
+    }
+    for (size_t i = 0; i < 2 * capacity && ListCapacity(list) == capacity; ++i) {
+        const uint64_t id = next_id++;
+        g_prod_state.alive.insert(id);
+        ASSERT_EQ(0, list.add(id));
+        g_prod_state.alive.erase(id);
+    }
+    EXPECT_LT(ListCapacity(list), capacity);
+    EXPECT_EQ(g_prod_state.alive, CollectLive(list));
+    g_prod_state.reset();
+}
+
 TEST(AbaListTest, TestNoPermanentGcLockout) {
     g_prod_state.reset();
     ListOfABAFreeId<uint64_t, ProdIdTraits> list;
     const size_t max_entries = ProdIdTraits::MAX_ENTRIES;
-
-    // Cross MAX_ENTRIES / 2 (~49,959) and _next_gc_size = 65,536 with live entries.
-    // Dense compaction must keep capacity <= MAX_ENTRIES instead of inflating past it
-    // and locking out future GCs permanently.
+    // Grow past the threshold cap before draining so the next collision
+    // must trigger GC even after the adaptive threshold has increased.
+    const size_t threshold_cap = max_entries - 2 * ProdIdTraits::BLOCK_SIZE;
     uint64_t next_id = 1;
-    for (int i = 0; i < 66000; ++i) {
+    while (ListCapacity(list) <= threshold_cap && next_id <= max_entries) {
         uint64_t id = next_id++;
         g_prod_state.alive.insert(id);
-        ASSERT_EQ(list.add(id), 0) << "failed at i=" << i << ", cap=" << ListCapacity(list);
+        ASSERT_EQ(list.add(id), 0) << "failed at id=" << id;
         ASSERT_LE(ListCapacity(list), max_entries);
     }
     const size_t cap_after_spike = ListCapacity(list);
-    EXPECT_LE(cap_after_spike, max_entries);
-    EXPECT_EQ(CollectLive(list).size(), 66000u);
+    ASSERT_GT(cap_after_spike, threshold_cap);
+    EXPECT_EQ(g_prod_state.alive, CollectLive(list));
 
-    // Drain all 66k entries and keep 10 live entries; subsequent adds must trigger GC
+    // Drain the spike and keep 10 live entries; subsequent adds must trigger GC
     // and shrink capacity without returning EAGAIN.
     g_prod_state.alive.clear();
     std::vector<uint64_t> survivors;
@@ -364,34 +429,39 @@ TEST(AbaListTest, TestSaturationCooldownAndRecovery) {
     g_small_state.reset();
 }
 
-TEST(AbaListTest, TestNextGcSizeNoUnderflowAndDecays) {
+TEST(AbaListTest, TestNextGcSizeNoUnderflow) {
     g_small_state.reset();
     ListOfABAFreeId<uint64_t, SmallTraits> list;
-    const size_t max_entries = SmallTraits::MAX_ENTRIES;
-    const size_t init_gc_size = SmallTraits::INIT_GC_SIZE;
-    const size_t block_size = SmallTraits::BLOCK_SIZE;
-
-    // Insert 400 live entries so the first GC expands _nblock (before_gc_blocks < _nblock).
-    // Without underflow protection, (before_gc_blocks - _nblock) wraps in uint32_t and
-    // prevents _next_gc_size from doubling, causing repeated GC storms.
-    uint64_t next_id = 1;
-    uint64_t full_gc_count = 0;
-    for (int i = 0; i < 400; ++i) {
-        uint64_t id = next_id++;
+    size_t expanded_capacity = 0;
+    for (uint64_t id = 1; id <= SmallTraits::MAX_ENTRIES; ++id) {
         g_small_state.alive.insert(id);
+        const size_t capacity = ListCapacity(list);
         const uint64_t before = g_small_state.exists_calls;
         ASSERT_EQ(list.add(id), 0);
-        if (g_small_state.exists_calls - before > 100) {
-            ++full_gc_count;
+        const uint64_t probes = g_small_state.exists_calls - before;
+        if (expanded_capacity == 0 && probes > 4) {
+            expanded_capacity = ListCapacity(list);
+            ASSERT_GT(expanded_capacity, capacity);
+        } else if (expanded_capacity != 0 && id == expanded_capacity + 1) {
+            // At the first collision after GC (currently add #694), unsigned
+            // underflow would leave the old threshold and force another scan.
+            EXPECT_EQ(4u, probes);
+            EXPECT_EQ(expanded_capacity + SmallTraits::BLOCK_SIZE, ListCapacity(list));
+            g_small_state.reset();
+            return;
         }
-        ASSERT_LE(ListCapacity(list), max_entries);
     }
-    EXPECT_GE(full_gc_count, 1u);
-    EXPECT_LE(full_gc_count, 3u);
+    FAIL() << "No collision after the first expanding GC";
+}
 
-    // Grow further to push _next_gc_size near max_gc_size, then drain and run
-    // low-concurrency waves to verify _next_gc_size decays back toward INIT_GC_SIZE.
-    for (int i = 0; i < 300; ++i) {
+TEST(AbaListTest, TestNextGcSizeDecays) {
+    g_small_state.reset();
+    ListOfABAFreeId<uint64_t, SmallTraits> list;
+    const size_t init_gc_size = SmallTraits::INIT_GC_SIZE;
+    const size_t block_size = SmallTraits::BLOCK_SIZE;
+    // Grow the threshold, then drain and run low-concurrency waves.
+    uint64_t next_id = 1;
+    for (int i = 0; i < 700; ++i) {
         uint64_t id = next_id++;
         g_small_state.alive.insert(id);
         ASSERT_EQ(list.add(id), 0);

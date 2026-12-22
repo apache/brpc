@@ -106,6 +106,8 @@ private:
     uint32_t _cur_index;
     uint32_t _nblock;
     IdBlock _head_block;
+    IdBlock* _reuse_block;
+    uint32_t _reuse_budget;
     uint32_t _next_gc_size;
     bool _in_gc_cooldown;
     std::chrono::steady_clock::time_point _gc_cooldown_until;
@@ -118,6 +120,8 @@ ListOfABAFreeId<Id, IdTraits>::ListOfABAFreeId()
         : _cur_block(&_head_block),
           _cur_index(0),
           _nblock(1),
+          _reuse_block(nullptr),
+          _reuse_budget(0),
           _next_gc_size(IdTraits::INIT_GC_SIZE),
           _in_gc_cooldown(false) {
     static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2,
@@ -176,6 +180,21 @@ int ListOfABAFreeId<Id, IdTraits>::add(Id id) {
     // _nblock grows past MAX_ENTRIES / BLOCK_SIZE.
     const size_t cur_entries = static_cast<size_t>(_nblock) * IdTraits::BLOCK_SIZE;
     if (cur_entries > _next_gc_size || cur_entries > IdTraits::MAX_ENTRIES) {
+        // At high density a few short-lived IDs can be surrounded by long-lived
+        // ones. Revisit their block before scanning the entire list again.
+        if (_reuse_budget != 0) {
+            --_reuse_budget;
+            for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
+                Id& slot = _reuse_block->ids[i];
+                if (slot == IdTraits::ID_INIT || !IdTraits::exists(slot)) {
+                    slot = id;
+                    _cur_block = _reuse_block;
+                    _cur_index = i;
+                    forward_index();
+                    return 0;
+                }
+            }
+        }
         static const int64_t kGcFullCooldownMs = 200;
         if (_in_gc_cooldown) {
             if (std::chrono::steady_clock::now() < _gc_cooldown_until) {
@@ -272,7 +291,11 @@ template <typename Id, typename IdTraits>
 int ListOfABAFreeId<Id, IdTraits>::gc() {
     static_assert(IdTraits::MAX_ENTRIES > IdTraits::BLOCK_SIZE * 2,
                   "MAX_ENTRIES should be greater than 2 * IdTraits::BLOCK_SIZE");
+    _reuse_block = nullptr;
+    _reuse_budget = 0;
     size_t live_count = 0;
+    IdBlock* expired_block = nullptr;
+    uint32_t expired_index = 0;
     for (IdBlock* p = &_head_block; p != nullptr; p = p->next) {
         for (size_t i = 0; i < IdTraits::BLOCK_SIZE; ++i) {
             if (p->ids[i] != IdTraits::ID_INIT) {
@@ -280,6 +303,10 @@ int ListOfABAFreeId<Id, IdTraits>::gc() {
                     ++live_count;
                 } else {
                     p->ids[i] = IdTraits::ID_INIT;
+                    if (expired_block == nullptr) {
+                        expired_block = p;
+                        expired_index = i;
+                    }
                 }
             }
         }
@@ -293,6 +320,20 @@ int ListOfABAFreeId<Id, IdTraits>::gc() {
     // Only pad an empty slot after each live id when the 2x layout fits within
     // MAX_ENTRIES; otherwise compact densely so gc() never inflates past MAX_ENTRIES.
     const bool insert_empty_slot = (live_count <= max_live / 2);
+    // A dense rebuild needs floor(live_count / BLOCK_SIZE) data blocks
+    // plus the tail and head. If it cannot shrink this list at the threshold
+    // cap, keep the existing blocks and start at a slot we just cleared.
+    if (!insert_empty_slot && expired_block != nullptr &&
+        static_cast<size_t>(_nblock) * IdTraits::BLOCK_SIZE > max_live &&
+        live_count / IdTraits::BLOCK_SIZE + 2 >= _nblock) {
+        _cur_block = expired_block;
+        _cur_index = expired_index;
+        // Bound the extra probes to one list's worth of slots so that a
+        // later drop in concurrency can still trigger a shrinking GC.
+        _reuse_block = expired_block;
+        _reuse_budget = _nblock;
+        return 0;
+    }
 
     IdBlock* new_block = new IdBlock;
     // reset head block
