@@ -1883,6 +1883,16 @@ size_t http_parser_execute (http_parser *parser,
           parser->state = s_header_value_discard_ws;
           break;
         } else {
+          /* RFC 9110 8.6: Content-Length = 1*DIGIT. An empty value must not
+           * be silently treated as absent, or the message framing becomes
+           * ambiguous (a request smuggling primitive). Reject it like any
+           * other invalid Content-Length before handing the empty value to
+           * the callback, matching upstream http-parser's processing order.
+           */
+          if (parser->header_state == h_content_length) {
+            SET_ERRNO(HPE_INVALID_CONTENT_LENGTH);
+            goto error;
+          }
           /* header value was empty */
           MARK(header_value);
           parser->state = s_header_field_start;
