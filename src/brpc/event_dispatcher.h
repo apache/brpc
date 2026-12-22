@@ -24,7 +24,6 @@
 #include <gflags/gflags_declare.h>          // DECLARE_bool
 #include "butil/macros.h"                     // DISALLOW_COPY_AND_ASSIGN
 #include "butil/synchronization/lock.h"       // butil::Mutex
-#include "bthread/mutex.h"                   // bthread::Mutex
 #include "bthread/types.h"                   // bthread_t, bthread_attr_t
 #include "brpc/versioned_ref_with_id.h"
 
@@ -302,9 +301,10 @@ private:
     // Set by Stop() to request shutdown. Polling does not rely on syscall fences.
     std::atomic<bool> _stop;
 
-    // Publishes the hosting bthread's identifier to RunThis and Join before
-    // event delivery or waiting for shutdown.
-    bthread::Mutex _startup_mutex;
+    // Publishes the runner's tid to RunThis and Join. Do not suspend a
+    // bthread while holding this pthread mutex. A bthread mutex could switch
+    // directly to the runner on unlock and strand the pthread_once initializer.
+    butil::Mutex _startup_mutex;
     std::atomic<bthread_t> _tid;
 
     // The attribute of bthreads calling user callbacks.

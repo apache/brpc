@@ -32,6 +32,7 @@
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #include "gperftools_helper.h"
@@ -57,7 +58,14 @@
 DECLARE_int32(task_group_ntags);
 DECLARE_int32(event_dispatcher_num);
 
+namespace brpc {
+DECLARE_bool(usercode_in_pthread);
+extern decltype(&bthread_start_background) g_start_event_dispatcher_for_test;
+}
+
 namespace bthread {
+DECLARE_int32(bthread_concurrency);
+DECLARE_int32(bthread_min_concurrency);
 extern TaskControl* g_task_control;
 }
 
@@ -160,6 +168,121 @@ bool wait_for_poll_count(const std::atomic<int>& count, int expected) {
         usleep(1000);
     }
     return count.load(std::memory_order_acquire) >= expected;
+}
+
+namespace {
+
+// Observe the runner reaching the startup handoff without depending on the
+// scheduler's waiter bookkeeping (a pthread mutex blocks the worker itself).
+struct DispatcherStartupProbe {
+    int Start(bthread_t* tid, const bthread_attr_t* attr,
+              void* (*fn)(void*), void* arg) {
+        run = fn;
+        run_arg = arg;
+        return bthread_start_background(tid, attr, Run, this);
+    }
+
+    static void* Run(void* arg) {
+        auto* probe = static_cast<DispatcherStartupProbe*>(arg);
+        auto fn = probe->run;
+        void* fn_arg = probe->run_arg;
+        probe->entered.store(1, std::memory_order_release);
+        return fn(fn_arg);
+    }
+
+    void* (*run)(void*);
+    void* run_arg;
+    std::atomic<int> entered{0};
+};
+
+struct LazyDispatcherStartup {
+    DispatcherStartupProbe dispatcher;
+    int waiter_count;
+    bthread_t waiters[BTHREAD_MIN_CONCURRENCY];
+    std::atomic<int> waiters_entered{0};
+};
+LazyDispatcherStartup* lazy_dispatcher_startup = nullptr;
+
+void* init_lazy_dispatcher(void*) {
+    const auto* meta = bthread::TaskGroup::address_meta(bthread_self());
+    const int64_t switches = meta->stat.nswitch;
+    EXPECT_TRUE(brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT).Running());
+    // The old unlock could yield even when another worker rescued startup.
+    CHECK_EQ(switches, meta->stat.nswitch);
+    return nullptr;
+}
+
+void* wait_for_lazy_dispatcher(void* arg) {
+    auto* startup = static_cast<LazyDispatcherStartup*>(arg);
+    startup->waiters_entered.fetch_add(1, std::memory_order_release);
+    EXPECT_TRUE(brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT).Running());
+    return nullptr;
+}
+
+int start_dispatcher_with_lazy_init_waiters(bthread_t* tid,
+                                           const bthread_attr_t* attr,
+                                           void* (*fn)(void*), void* arg) {
+    auto* startup = lazy_dispatcher_startup;
+    const int rc = startup->dispatcher.Start(tid, attr, fn, arg);
+    if (rc != 0) {
+        return rc;
+    }
+    // Keep Start inside pthread_once until the dispatcher is about to wait
+    // for the startup lock, then have the other workers contend on pthread_once.
+    CHECK(wait_for_poll_count(startup->dispatcher.entered, 1));
+    CHECK_EQ(BTHREAD_MIN_CONCURRENCY + 1,
+             bthread::g_task_control->concurrency(BTHREAD_TAG_DEFAULT));
+    for (int i = 0; i < startup->waiter_count; ++i) {
+        const auto* waiter_attr = i % 2 == 0 ? &BTHREAD_ATTR_NORMAL
+                                             : &BTHREAD_ATTR_PTHREAD;
+        CHECK_EQ(0, bthread_start_background(&startup->waiters[i], waiter_attr,
+                                             wait_for_lazy_dispatcher, startup));
+    }
+    CHECK(wait_for_poll_count(startup->waiters_entered, startup->waiter_count));
+    return 0;
+}
+
+void check_concurrent_lazy_dispatcher_startup(bool pthread_dispatcher,
+                                              bool polling) {
+    alarm(20);
+    FLAGS_task_group_ntags = 1;
+    FLAGS_event_dispatcher_num = 1;
+    brpc::FLAGS_usercode_in_pthread = pthread_dispatcher;
+    brpc::FLAGS_event_dispatcher_use_polling = polling;
+    bthread::FLAGS_bthread_min_concurrency = 0;
+    bthread::FLAGS_bthread_concurrency = BTHREAD_MIN_CONCURRENCY;
+    // Startup reserves one worker for the dispatcher. Its startup wait blocks
+    // that worker for either stack type; the initializer takes another one.
+    LazyDispatcherStartup startup;
+    startup.waiter_count = BTHREAD_MIN_CONCURRENCY - 1;
+    lazy_dispatcher_startup = &startup;
+    brpc::g_start_event_dispatcher_for_test = start_dispatcher_with_lazy_init_waiters;
+    bthread_t initializer;
+    ASSERT_EQ(0, bthread_start_background(&initializer, &BTHREAD_ATTR_NORMAL,
+                                         init_lazy_dispatcher, nullptr));
+    ASSERT_EQ(0, bthread_join(initializer, nullptr));
+    for (int i = 0; i < startup.waiter_count; ++i) {
+        ASSERT_EQ(0, bthread_join(startup.waiters[i], nullptr));
+    }
+    auto& dispatcher = brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT);
+    dispatcher.Stop();
+    dispatcher.Join();
+}
+
+}  // namespace
+
+TEST(EventDispatcherDeathTest, concurrent_lazy_startup_with_limited_workers) {
+    set_threadsafe_death_test_style();
+    for (bool pthread_dispatcher : {false, true}) {
+        for (bool polling : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "pthread_dispatcher="
+                         << pthread_dispatcher << ", polling=" << polling);
+            ASSERT_EXIT({
+                check_concurrent_lazy_dispatcher_startup(pthread_dispatcher, polling);
+                _exit(::testing::Test::HasFailure() ? 1 : 0);
+            }, ::testing::ExitedWithCode(0), "");
+        }
+    }
 }
 
 TEST(EventDispatcherDeathTest, polling_registration_does_not_start_dispatchers) {
@@ -979,20 +1102,14 @@ TEST_F(EventDispatcherTest, first_ready_fd_waits_for_dispatcher_tid) {
     ASSERT_EQ(0, dispatcher.AddConsumer(id, read_fd));
     ASSERT_EQ(1, write(write_fd, "x", 1));
 
-    // Hold the startup handoff open so the runner reaches it with an already
-    // ready fd but before Start would publish the tid. This is not a stress test.
-    std::unique_lock<bthread::Mutex> startup(dispatcher._startup_mutex);
+    // Let the runner reach the startup handoff with an already ready fd,
+    // while withholding the tid normally published by Start().
+    DispatcherStartupProbe probe;
+    std::unique_lock<butil::Mutex> startup(dispatcher._startup_mutex);
     bthread_t tid;
-    ASSERT_EQ(0, bthread_start_background(
-        &tid, &BTHREAD_ATTR_NORMAL, brpc::EventDispatcher::RunThis, &dispatcher));
-    const auto* meta = bthread::TaskGroup::address_meta(tid);
-    const int64_t deadline = butil::gettimeofday_us() + 5000000;
-    while (!meta->current_waiter.load(std::memory_order_acquire) &&
-           !args.seen.load(std::memory_order_acquire) &&
-           butil::gettimeofday_us() < deadline) {
-        usleep(1000);
-    }
-    EXPECT_NE(nullptr, meta->current_waiter.load(std::memory_order_acquire));
+    ASSERT_EQ(0, probe.Start(&tid, &BTHREAD_ATTR_NORMAL,
+                             brpc::EventDispatcher::RunThis, &dispatcher));
+    EXPECT_TRUE(wait_for_poll_count(probe.entered, 1));
     EXPECT_EQ(0, args.seen.load(std::memory_order_acquire));
     dispatcher._tid.store(tid, std::memory_order_release);
     startup.unlock();

@@ -27,6 +27,7 @@
 #include "bvar/latency_recorder.h"                    // bvar::LatencyRecorder
 #include "bthread/bthread.h"                          // bthread_start_background
 #include "bthread/countdown_event.h"
+#include "bthread/mutex.h"                              // bthread::Mutex
 #include "bthread/task_control.h"
 #include "bthread/task_group.h"                        // TaskGroup::address_meta
 #include "brpc/event_dispatcher.h"
@@ -46,6 +47,11 @@ DEFINE_bool(usercode_in_pthread, false,
             "Call user's callback in pthreads, use bthreads otherwise");
 DEFINE_bool(usercode_in_coroutine, false,
             "User's callback are run in coroutine, no bthread or pthread blocking call");
+
+#if defined(UNIT_TEST)
+decltype(&bthread_start_background) g_start_event_dispatcher_for_test =
+    bthread_start_background;
+#endif
 
 static EventDispatcher* g_edisp = nullptr;
 static bvar::LatencyRecorder* g_edisp_read_lantency = nullptr;
@@ -88,7 +94,7 @@ static void InitializeDispatcherMetrics() {
 }
 
 int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
-    std::lock_guard<bthread::Mutex> lock(_startup_mutex);
+    std::lock_guard<butil::Mutex> lock(_startup_mutex);
     const bthread_t running_tid = _tid.load(std::memory_order_relaxed);
     if (running_tid != INVALID_BTHREAD) {
         LOG(FATAL) << "Already started this dispatcher(" << this
@@ -110,9 +116,17 @@ int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
     // bthreads spawned to process its events. Keep the caller's stack type.
     bthread_attr_t dispatcher_attr =
         _thread_attr | BTHREAD_NEVER_QUIT | BTHREAD_GLOBAL_PRIORITY;
+    // A span creation hook may suspend the caller. Do not invoke it while
+    // holding the pthread mutex; leave the event callbacks' flags unchanged.
+    dispatcher_attr.flags &= ~BTHREAD_INHERIT_SPAN;
     bthread_attr_set_name(&dispatcher_attr, "EventDispatcher::RunThis");
     bthread_t tid;
-    const int rc = bthread_start_background(&tid, &dispatcher_attr, RunThis, this);
+#if defined(UNIT_TEST)
+    const int rc = g_start_event_dispatcher_for_test(
+#else
+    const int rc = bthread_start_background(
+#endif
+        &tid, &dispatcher_attr, RunThis, this);
     if (rc != 0) {
         LOG(FATAL) << "Fail to create event dispatcher bthread: " << berror(rc);
         return -1;
@@ -126,8 +140,8 @@ void* EventDispatcher::RunThis(void* arg) {
     {
         // The new bthread can run before bthread_start_background returns.
         // Do not deliver events (which may trigger Join) until Start publishes
-        // the tid. A bthread mutex lets a stackful dispatcher wait off-worker.
-        std::lock_guard<bthread::Mutex> lock(dispatcher->_startup_mutex);
+        // the tid.
+        std::lock_guard<butil::Mutex> lock(dispatcher->_startup_mutex);
     }
 #if defined(OS_LINUX)
     if (dispatcher->_priority_index >= 0) {
@@ -149,7 +163,7 @@ bool EventDispatcher::Running() const {
 void EventDispatcher::Join() {
     bthread_t tid;
     {
-        std::lock_guard<bthread::Mutex> lock(_startup_mutex);
+        std::lock_guard<butil::Mutex> lock(_startup_mutex);
         tid = _tid.load(std::memory_order_acquire);
     }
     if (tid == INVALID_BTHREAD) {
