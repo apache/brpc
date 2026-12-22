@@ -223,8 +223,9 @@ void* UserExtendBlockPool(void* region_base, size_t region_size,
 
 template <bool remote_read>
 static bool RegisterPoolRegion(void* buf, size_t size, butil::IOBuf::MemoryRegistration* keys) {
-    // Register the memory as callback in block_pool
-    // The thread-safety should be guaranteed by the caller
+    // Pool extensions are serialized. Reserve the slot before registration so
+    // push_back cannot throw and unwind through the region's failure deleter.
+    g_mrs->reserve(g_mrs->size() + 1);
     int access = IBV_ACCESS_LOCAL_WRITE;
     if (remote_read) {
         access |= IBV_ACCESS_REMOTE_READ;
@@ -831,15 +832,14 @@ void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory)
     ibv_mr* mr = nullptr;
     int err = ClaimRegisteredMemory(base, &mr);
     if (err != 0) {
-        if (err == ENODEV && free_memory) {
-            free_memory(base);
-        } else if (err == EBUSY && free_memory) {
+        if (err == EBUSY && free_memory) {
             // A prior deregistration is still pending or failed; keep any owner
             // captured by free_memory alive while the MR stays pinned.
             auto* pinned = new std::function<void(void*)>(std::move(free_memory));
             ANNOTATE_LEAKING_OBJECT_PTR(pinned);
         }
-        // ENOENT: base is unknown or already reclaimed; skip free_memory to avoid double free.
+        // GlobalRelease retains the registry while any MR is outstanding.
+        // ENODEV and ENOENT both mean the base is unknown or already reclaimed.
         return;
     }
     auto task = new AsyncReclaimTask{base, mr, std::move(free_memory)};

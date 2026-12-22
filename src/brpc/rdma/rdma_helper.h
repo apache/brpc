@@ -70,11 +70,13 @@ butil::IOBuf::MemoryRegistration RegisterMemoryForRdma(void* buf, size_t len, in
 // (retaining the MR entry on verbs failure so the owner may retry).
 int TryDeregisterMemoryForRdma(void* buf);
 
-// Deregister base once and invoke free_memory on success. While RDMA is
-// active, offload to a background bthread or, if scheduling fails, a pthread.
-// After shutdown, cleanup runs synchronously. Do not hold locks needed by
-// free_memory. If both scheduling attempts or deregistration fail, the range
-// and its owner stay pinned to prevent reuse while registered.
+// Invoke free_memory only after successfully deregistering base. Skip the
+// callback for unknown or already reclaimed addresses, including when the
+// registration map is unavailable. While RDMA is active, offload to a
+// background bthread or, if scheduling fails, a pthread. After shutdown,
+// outstanding registrations are released synchronously. Do not hold locks
+// needed by free_memory. If both scheduling attempts or deregistration fail,
+// the range and its owner stay pinned to prevent reuse while registered.
 void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory);
 
 // Deregister a malloc-backed oversized appender block and free it off the CQ

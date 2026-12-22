@@ -32,6 +32,8 @@ extern SocketVarsCollector* g_vars;
 namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_bool(rdma_poller_yield);
+DECLARE_bool(rdma_memory_pool_user_specified_memory);
+void DestroyBlockPool();
 extern decltype(&bthread_start_background) g_start_rdma_poller_for_test;
 extern std::function<void()> g_before_rdma_poller_start_for_test;
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
@@ -653,7 +655,17 @@ TEST_F(RdmaRegistrationTest, release_offloads_deregistration_from_caller) {
     ASSERT_EQ(0, bthread_join(caller, nullptr));
     ASSERT_EQ(0, release.done.timed_wait(butil::seconds_from_now(5)));
     EXPECT_NE(caller, buffer.deregister_tid);
+
+    // A duplicate release must skip the callback both before and after
+    // shutdown removes the empty registration map.
+    auto duplicate_free = [](void*) { ADD_FAILURE() << "Buffer released twice"; };
     EXPECT_EQ(ENOENT, rdma::TryDeregisterMemoryForRdma(&buffer));
+    rdma::ReleaseRegisteredMemory(&buffer, duplicate_free);
+    rdma::SetUserMrsForTest(nullptr);
+    BUTIL_SCOPE_EXIT { rdma::SetUserMrsForTest(&registrations); };
+    EXPECT_EQ(ENODEV, rdma::TryDeregisterMemoryForRdma(&buffer));
+    rdma::ReleaseRegisteredMemory(&buffer, duplicate_free);
+    EXPECT_EQ(1, buffer.deregistrations);
 }
 
 TEST(RdmaAppenderTest, pooled_and_oversized_blocks_are_local_only) {
@@ -758,6 +770,44 @@ protected:
     bool _saved_skip_rdma_init = false;
     bool _saved_recv_zerocopy = false;
 };
+
+TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock registration requires the software RDMA environment";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_memory_pool_user_specified_memory = true;
+    auto register_region = [](void*, size_t, butil::IOBuf::MemoryRegistration* keys) {
+        *keys = {0, 0};
+        return true;
+    };
+    ASSERT_TRUE(rdma::InitBlockPool(register_region, butil::IOBuf::RdmaAccess::LOCAL_ONLY));
+    BUTIL_SCOPE_EXIT { rdma::DestroyBlockPool(); };
+    constexpr size_t kRegionBytes = 1024 * 1024;
+    void* base = nullptr;
+    ASSERT_EQ(0, posix_memalign(&base, 4096, kRegionBytes));
+    ASSERT_EQ(base, rdma::UserExtendBlockPool(base, 1, 0));
+
+    std::vector<ibv_sge> posted;
+    _qp.qp_context = &posted;
+    _context.ops.post_recv = [](ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr**) {
+        static_cast<std::vector<ibv_sge>*>(qp->qp_context)->push_back(*wr->sg_list);
+        return 0;
+    };
+    char* tail = static_cast<char*>(base) + kRegionBytes - 8;
+    ASSERT_EQ(0, _connection->DoPostRecv(tail, 8));
+    ASSERT_EQ(1u, posted.size());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(tail), posted[0].addr);
+    EXPECT_EQ(8u, posted[0].length);
+    EXPECT_EQ(0u, posted[0].lkey);
+
+    EXPECT_EQ(-1, _connection->DoPostRecv(tail, 9));
+    EXPECT_EQ(ERDMAMEM, errno);
+    char outside;
+    EXPECT_EQ(-1, _connection->DoPostRecv(&outside, 1));
+    EXPECT_EQ(ERDMAMEM, errno);
+    EXPECT_EQ(1u, posted.size());
+}
 
 TEST_F(RdmaWritableTest, signals_final_user_data_send_after_draining_inputs) {
     if (FLAGS_rdma_test_enable) {

@@ -550,10 +550,13 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
 int RqConnection::DoPostRecv(void* block, size_t block_size) {
     ibv_recv_wr wr;
     memset(&wr, 0, sizeof(wr));
-    ibv_sge sge;
+    ibv_sge sge{};
     sge.addr = (uint64_t)block;
     sge.length = block_size;
-    sge.lkey = GetRegionId(block);
+    if (block != nullptr && !GetPoolLKey(block, block_size, &sge.lkey)) {
+        errno = ERDMAMEM;
+        return -1;
+    }
     wr.num_sge = 1;
     wr.sg_list = &sge;
 
