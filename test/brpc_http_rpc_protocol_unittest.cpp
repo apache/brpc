@@ -1113,6 +1113,8 @@ TEST_F(HttpTest, pooled_progressive_read_rejects_switching_protocols) {
     cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
     channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
     EXPECT_TRUE(cntl.Failed());
+    EXPECT_NE(brpc::EHTTP, cntl.ErrorCode());
+    EXPECT_NE(brpc::ERPCTIMEDOUT, cntl.ErrorCode());
     server_thread.join();
     ASSERT_EQ(1, server_result.load());
 }
