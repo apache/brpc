@@ -30,15 +30,9 @@ namespace butil {
 
 namespace internal {
 
-#if defined(ARCH_CPU_X86_FAMILY) || defined(UNIT_TEST)
-
-#if !defined(UNIT_TEST)
-static
-#endif
-    uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids, uint32_t leaf1_ecx,
-                                       uint32_t leaf7_ebx, uint32_t leaf7_ecx,
-                                       uint64_t xcr0,
-                                       bool os_avx512_on_demand) {
+uint8_t ComputeX86ExtendedFeatures(uint32_t num_ids, uint32_t leaf1_ecx,
+                                   uint32_t leaf7_ebx, uint32_t leaf7_ecx,
+                                   uint64_t xcr0, bool os_avx512_on_demand) {
     uint8_t ext = 0;
     const bool has_osxsave =
         (leaf1_ecx & 0x04000000U) != 0 && (leaf1_ecx & 0x08000000U) != 0;
@@ -87,15 +81,10 @@ static
     return ext;
 }
 
-#if !defined(UNIT_TEST)
-static
-#endif
-    bool HasExtendedCpuLeaf(uint32_t max_extended_leaf, uint32_t target_leaf) {
-    return max_extended_leaf >= 0x80000000U &&
+bool HasExtendedCpuLeaf(uint32_t max_extended_leaf, uint32_t target_leaf) {
+    return target_leaf >= 0x80000000U && max_extended_leaf >= 0x80000000U &&
            max_extended_leaf <= 0x8000ffffU && max_extended_leaf >= target_leaf;
 }
-
-#endif  // defined(ARCH_CPU_X86_FAMILY) || defined(UNIT_TEST)
 
 }  // namespace internal
 

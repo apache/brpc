@@ -129,7 +129,6 @@ TEST(CPU, AbiSizePreserved) {
     EXPECT_EQ(8, static_cast<int>(butil::CPU::MAX_INTEL_MICRO_ARCHITECTURE));
 }
 
-#if defined(UNIT_TEST)
 TEST(CPU, SyntheticCpuidFeatureVectors) {
     using namespace butil::internal;
     const uint32_t kLeaf1AvxFmaPclmulOsxsave = (1U << 1) |   // PCLMULQDQ
@@ -268,10 +267,10 @@ TEST(CPU, ExtendedCpuidLeafUnsignedComparison) {
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0x80000004U, 0x80000007U));
     EXPECT_TRUE(butil::internal::HasExtendedCpuLeaf(0x80000007U, 0x80000007U));
     EXPECT_TRUE(butil::internal::HasExtendedCpuLeaf(0x80000008U, 0x80000007U));
+    EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0x80000008U, 0x7U));
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0xc0000000U, 0x80000004U));
     EXPECT_FALSE(butil::internal::HasExtendedCpuLeaf(0xffffffffU, 0x80000004U));
 }
-#endif  // defined(UNIT_TEST)
 
 // Tests whether we can run extended instructions represented by the CPU
 // information. This test actually executes some extended instructions (such as

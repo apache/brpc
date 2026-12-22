@@ -25,13 +25,11 @@ enum X86ExtFeatureBits : uint8_t {
     kExtFeatureFastAvx512 = static_cast<uint8_t>(1U << 6),
 };
 
-#if defined(UNIT_TEST)
 BUTIL_EXPORT uint8_t ComputeX86ExtendedFeatures(
     uint32_t num_ids, uint32_t leaf1_ecx, uint32_t leaf7_ebx,
     uint32_t leaf7_ecx, uint64_t xcr0, bool os_avx512_on_demand = false);
 BUTIL_EXPORT bool HasExtendedCpuLeaf(uint32_t max_extended_leaf,
                                      uint32_t target_leaf);
-#endif
 
 }  // namespace internal
 
