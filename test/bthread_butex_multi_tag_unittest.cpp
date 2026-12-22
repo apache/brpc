@@ -17,6 +17,7 @@
 
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
+#include "butil/scoped_lock.h"
 #include "bthread/bthread.h"
 #include "bthread/condition_variable.h"
 #include "bthread/countdown_event.h"
@@ -145,7 +146,9 @@ int64_t pending_nosignal_on_tag(bthread::TaskControl* control) {
         control->tag_ngroup(2).load(butil::memory_order_acquire);
     int64_t pending = 0;
     for (size_t i = 0; i < ngroup; ++i) {
-        pending += control->tag_group(2)[i]->_remote_num_nosignal;
+        bthread::TaskGroup* group = control->tag_group(2)[i];
+        BAIDU_SCOPED_LOCK(group->_remote_rq._mutex);
+        pending += group->_remote_num_nosignal;
     }
     return pending;
 }
