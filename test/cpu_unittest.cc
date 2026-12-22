@@ -39,11 +39,18 @@ struct BaselineCPULayout {
 };
 
 #if defined(OS_POSIX) && defined(__x86_64__)
-__attribute__((target("pclmul"))) void ExecutePclmulqdq() {
+#if (defined(__clang__) &&                                          \
+     ((defined(__apple_build_version__) && __clang_major__ >= 8) || \
+      (!defined(__apple_build_version__) &&                         \
+       (__clang_major__ > 3 ||                                      \
+        (__clang_major__ == 3 && __clang_minor__ >= 8))))) ||       \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 5)
+#define BUTIL_CPU_TEST_HAS_TARGET_ATTR 1
+__attribute__((noinline, target("pclmul"))) void ExecutePclmulqdq() {
     __asm__ __volatile__("pclmulqdq $0, %%xmm0, %%xmm0\n" : : : "xmm0");
 }
 
-__attribute__((target("bmi"))) uint32_t ExecuteBmi1() {
+__attribute__((noinline, target("bmi"))) uint32_t ExecuteBmi1() {
     uint32_t a = 0x12345678U;
     uint32_t b = 0x0F0F0F0FU;
     uint32_t out = 0;
@@ -54,7 +61,7 @@ __attribute__((target("bmi"))) uint32_t ExecuteBmi1() {
     return out;
 }
 
-__attribute__((target("bmi2"))) uint32_t ExecuteBmi2() {
+__attribute__((noinline, target("bmi2"))) uint32_t ExecuteBmi2() {
     uint32_t a = 0x12345678U;
     uint32_t b = 8U;
     uint32_t out = 0;
@@ -65,7 +72,7 @@ __attribute__((target("bmi2"))) uint32_t ExecuteBmi2() {
     return out;
 }
 
-__attribute__((target("fma"))) void ExecuteFma3() {
+__attribute__((noinline, target("fma"))) void ExecuteFma3() {
     __asm__ __volatile__(
         "vpxor %%xmm0, %%xmm0, %%xmm0\n"
         "vfmadd132ps %%xmm0, %%xmm0, %%xmm0\n"
@@ -74,7 +81,7 @@ __attribute__((target("fma"))) void ExecuteFma3() {
         : "xmm0");
 }
 
-__attribute__((target("avx2"))) void ExecuteAvx2() {
+__attribute__((noinline, target("avx2"))) void ExecuteAvx2() {
     __asm__ __volatile__(
         "vpaddd %%ymm0, %%ymm0, %%ymm0\n"
         "vzeroupper\n"
@@ -82,6 +89,7 @@ __attribute__((target("avx2"))) void ExecuteAvx2() {
         :
         : "ymm0");
 }
+#endif
 
 #if (defined(__clang__) &&                                          \
      ((defined(__apple_build_version__) && __clang_major__ >= 9) || \
@@ -93,7 +101,7 @@ __attribute__((target("avx2"))) void ExecuteAvx2() {
 // Encode `vpord %zmm0, %zmm0, %zmm0` (AVX512F) as raw EVEX bytes so GCC paired
 // with an older GNU binutils assembler (< 2.24) still assembles this test
 // cleanly across CMake, Make, and Bazel.
-__attribute__((target("avx512f"))) void ExecuteAvx512f() {
+__attribute__((noinline, target("avx512f"))) void ExecuteAvx512f() {
     __asm__ __volatile__(
         ".byte 0x62, 0xf1, 0x7d, 0x48, 0xeb, 0xc0\n"
         "vzeroupper\n"
@@ -105,7 +113,7 @@ __attribute__((target("avx512f"))) void ExecuteAvx512f() {
 // Encode `vpshldvd %zmm0, %zmm0, %zmm0` (AVX512_VBMI2) as raw EVEX bytes so
 // GCC paired with an older GNU binutils assembler (< 2.30) still assembles
 // this test cleanly across CMake, Make, and Bazel.
-__attribute__((target("avx512f"))) void ExecuteFastAvx512() {
+__attribute__((noinline, target("avx512f"))) void ExecuteFastAvx512() {
     __asm__ __volatile__(
         ".byte 0x62, 0xf2, 0x7d, 0x48, 0x71, 0xc0\n"
         "vzeroupper\n"
@@ -357,25 +365,35 @@ TEST(CPU, RunExtendedInstructions) {
     }
 
     if (cpu.has_pclmulqdq()) {
+#if defined(BUTIL_CPU_TEST_HAS_TARGET_ATTR)
         ExecutePclmulqdq();
+#endif
     }
 
     if (cpu.has_bmi1()) {
+#if defined(BUTIL_CPU_TEST_HAS_TARGET_ATTR)
         EXPECT_EQ(~0x12345678U & 0x0F0F0F0FU, ExecuteBmi1());
+#endif
     }
 
     if (cpu.has_bmi2()) {
+#if defined(BUTIL_CPU_TEST_HAS_TARGET_ATTR)
         EXPECT_EQ(0x78U, ExecuteBmi2());
+#endif
     }
 
     if (cpu.has_fma3()) {
         EXPECT_TRUE(cpu.has_avx());
+#if defined(BUTIL_CPU_TEST_HAS_TARGET_ATTR)
         ExecuteFma3();
+#endif
     }
 
     if (cpu.has_avx2()) {
         EXPECT_TRUE(cpu.has_avx());
+#if defined(BUTIL_CPU_TEST_HAS_TARGET_ATTR)
         ExecuteAvx2();
+#endif
     }
 
     if (cpu.has_avx512f()) {
