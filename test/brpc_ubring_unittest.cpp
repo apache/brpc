@@ -1384,21 +1384,22 @@ TEST_F(UBShmEndpointTest, ipc_unlink_keeps_mapping_and_releases_name_ownership) 
     static std::atomic<uint32_t> name_sequence(0);
     const std::string name = "/brpc_u_" + std::to_string(getpid()) + "_" +
         std::to_string(name_sequence.fetch_add(1, std::memory_order_relaxed));
-    brpc::ubring::SHM shm = {nullptr, 4096, 0, {0}, (uint32_t)_socket->fd()};
+    brpc::ubring::SHM shm = {nullptr, SHM_ALLOC_UNIT_SIZE, 0, {0},
+                            (uint32_t)_socket->fd()};
     ASSERT_LT(name.size(), sizeof(shm.name));
     memcpy(shm.name, name.c_str(), name.size() + 1);
-    ASSERT_EQ(0, brpc::ubring::IpcShmLocalMalloc(&shm));
+    ASSERT_EQ(0, brpc::ubring::ShmLocalMalloc(&shm));
     uint8_t* const addr = shm.addr;
 
     brpc::ubring::SHM replacement = shm;
     replacement.addr = nullptr;
-    ASSERT_EQ(0, brpc::ubring::IpcShmFree(&shm));
+    ASSERT_EQ(0, brpc::ubring::ShmFree(&shm));
     BRPC_SCOPE_EXIT { brpc::ubring::IpcShmMunmap(&shm); };
     ASSERT_EQ(0, brpc::ubring::IpcShmLocalMalloc(&replacement));
     BRPC_SCOPE_EXIT { brpc::ubring::IpcShmLocalFree(&replacement); };
     EXPECT_EQ(SHM_ERR_NOT_FOUND, brpc::ubring::IpcShmFree(&shm));
     EXPECT_EQ(addr, shm.addr);
-    EXPECT_EQ(0, brpc::ubring::IpcShmMunmap(&shm));
+    EXPECT_EQ(0, brpc::ubring::ShmMunmap(&shm));
     EXPECT_EQ(0u, shm.len);
     butil::fd_guard fd(shm_open(name.c_str(), O_RDONLY, 0));
     EXPECT_GE(fd, 0);
@@ -2823,7 +2824,7 @@ protected:
         saved_lookup = ubsmem_shmem_lookup;
         ubsmem_shmem_lookup = UbsLookupActualSize;
         saved_delay = FLAGS_ub_flying_io_timeout_s;
-        list = static_cast<ShmList*>(calloc(1, sizeof(ShmList)));
+        list = new ShmList;
         ASSERT_NE(nullptr, list);
         ASSERT_EQ(0, pthread_mutex_init(&list->shm_lock, nullptr));
         g_shm_list = list;
@@ -3047,6 +3048,52 @@ TEST_F(UbsCleanupTest, retry_resumes_at_deallocate_and_accepts_already_deleted_n
     EXPECT_EQ(3, state.deallocates.load());
 }
 
+TEST_F(UbsCleanupTest, split_release_handles_both_orders) {
+    using namespace brpc::ubring;
+    state.shm_exists = false;
+    state.unmap_error.store(0);
+    for (bool unmap_first : {true, false}) {
+        SHM shm = Mapping();
+        ASSERT_EQ(UBRING_OK, ShmLocalMalloc(&shm));
+        ASSERT_EQ(UBRING_OK, unmap_first ? ShmMunmap(&shm) : ShmFree(&shm));
+        ASSERT_EQ(UBRING_OK, unmap_first ? ShmFree(&shm) : ShmMunmap(&shm));
+        EXPECT_EQ(nullptr, shm.addr);
+        EXPECT_FALSE(state.shm_exists);
+    }
+    EXPECT_EQ(2, state.unmaps.load());
+    EXPECT_EQ(2, state.deallocates.load());
+}
+
+TEST_F(UbsCleanupTest, retry_drains_distinct_names_once) {
+    using namespace brpc::ubring;
+    for (int i = 0; i < 128; ++i) {
+        SHM shm = Mapping();
+        snprintf(shm.name, sizeof(shm.name), "retry_%d", i);
+        ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&shm));
+    }
+    EXPECT_EQ(128u, list->tasks.size());
+    state.unmap_error.store(0);
+    UbsShmCallback(list);
+    EXPECT_TRUE(list->tasks.empty());
+    EXPECT_EQ(256, state.unmaps.load());
+}
+
+TEST_F(UbsCleanupTest, deferred_cleanup_drains_and_reuses_queue) {
+    using namespace brpc::ubring;
+    const auto before = TransactionCount();
+    for (int round = 0; round < 2; ++round) {
+        for (int delay : {20000, 30000, 0, 25000}) {
+            UbrTrx* trx = nullptr;
+            ASSERT_EQ(UBRING_OK, UBRingManager::AcquireUbrTrxFromMgr(&trx));
+            UBRingManager::ScheduleCleanup(trx, delay);
+        }
+        for (int i = 0; i < 200 && TransactionCount() != before; ++i) {
+            usleep(10000);
+        }
+        ASSERT_EQ(before, TransactionCount());
+    }
+}
+
 TEST_F(UbsCleanupTest, retry_unmaps_a_reused_address_before_deallocation) {
     using namespace brpc::ubring;
     state.unmap_error.store(0);
@@ -3219,8 +3266,8 @@ TEST_F(UbsCleanupTest, failed_mapping_keeps_its_name_reserved_until_deallocated)
     SHM shm = Mapping();
     EXPECT_EQ(SHM_ERR, UbsShmLocalMalloc(&shm));
     ASSERT_EQ(1u, list->size);
-    EXPECT_FALSE(list->head->unmap);
-    EXPECT_TRUE(list->head->deallocate);
+    EXPECT_FALSE(list->tasks.begin()->second.front()->unmap);
+    EXPECT_TRUE(list->tasks.begin()->second.front()->deallocate);
     state.deallocate_error.store(0);
     EXPECT_EQ(SHM_ERR_EXIST, UbsShmLocalMalloc(&shm));
     UbsShmCallback(list);
@@ -3241,7 +3288,7 @@ TEST_F(UbsCleanupTest, failed_server_allocation_hands_off_the_remote_mapping) {
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([&] { return TransactionCount() == 0; }));
     ASSERT_EQ(1u, list->size);
-    EXPECT_FALSE(list->head->deallocate);
+    EXPECT_FALSE(list->tasks.begin()->second.front()->deallocate);
     state.unmap_error.store(0);
     UbsShmCallback(list);
     EXPECT_EQ(0u, list->size);
@@ -3375,7 +3422,7 @@ TEST_F(UbsCleanupTest, failed_unlink_retains_name_cleanup_for_retry) {
     EXPECT_EQ(UBR_SHM_NAME_OWNED, ATOMIC_LOAD(ring._trx->local_name_state));
     EXPECT_EQ(UBRING_OK, UBRing::UbrTrxFreeShm(ring._trx));
     ASSERT_EQ(1u, list->size);
-    EXPECT_TRUE(list->head->deallocate);
+    EXPECT_TRUE(list->tasks.begin()->second.front()->deallocate);
     state.deallocate_error.store(0);
     UbsShmCallback(list);
     EXPECT_EQ(0u, list->size);

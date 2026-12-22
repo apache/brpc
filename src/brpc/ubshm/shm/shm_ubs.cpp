@@ -25,7 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
+#include <new>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/memory/scope_guard.h"
@@ -242,15 +242,17 @@ static RETURN_CODE ReleaseUbsShmLocked(ShmList* list, SHM* shm,
                                        ShmListNode* task) {
     if (list != nullptr) {
         LOCK_GUARD(list->shm_lock);
-        for (ShmListNode* node = list->head; node != nullptr; node = node->next) {
-            if (node->shm.addr == task->shm.addr &&
-                node->shm.len == task->shm.len &&
-                strcmp(node->shm.name, task->shm.name) == 0) {
-                node->unmap |= task->unmap;
-                node->deallocate |= task->deallocate;
-                free(task);
-                shm->addr = nullptr;
-                return UBRING_OK;
+        auto it = list->tasks.find(task->shm.name);
+        if (it != list->tasks.end()) {
+            for (auto* node : it->second) {
+                if (node->shm.addr == task->shm.addr &&
+                    node->shm.len == task->shm.len) {
+                    node->unmap |= task->unmap;
+                    node->deallocate |= task->deallocate;
+                    free(task);
+                    shm->addr = nullptr;
+                    return UBRING_OK;
+                }
             }
         }
     }
@@ -258,14 +260,7 @@ static RETURN_CODE ReleaseUbsShmLocked(ShmList* list, SHM* shm,
         free(task);
     } else if (list != nullptr) {
         LOCK_GUARD(list->shm_lock);
-        task->next = nullptr;
-        task->prev = list->tail;
-        if (list->tail != nullptr) {
-            list->tail->next = task;
-        } else {
-            list->head = task;
-        }
-        list->tail = task;
+        list->tasks[task->shm.name].push_back(task);
         ++list->size;
     } else {
         if (!task->unmap) {
@@ -300,10 +295,8 @@ RETURN_CODE UbsShmLocalMalloc(SHM* shm) {
     UbsNameLock name_lock(shm->name);
     {
         LOCK_GUARD(list->shm_lock);
-        for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
-            if (strcmp(task->shm.name, shm->name) == 0) {
-                return SHM_ERR_EXIST;
-            }
+        if (list->tasks.count(shm->name)) {
+            return SHM_ERR_EXIST;
         }
     }
     // Reserve rollback storage before creating a named SDK resource.
@@ -345,11 +338,12 @@ RETURN_CODE UbsShmMunmap(SHM* shm) {
 
 RETURN_CODE UbsShmFree(SHM *shm)
 {
-    if (shm->addr == nullptr) {
-        LOG(ERROR) << "Ubs input shm param is invalid, addr is NULL.";
+    if (!shm->name[0]) {
+        return SHM_ERR_NOT_FOUND;
+    }
+    if (!shm->addr && !shm->memid) {
         return SHM_ERR_INPUT_INVALID;
     }
-
     UbsNameLock lock(shm->name);
     int ret = ubsmem_shmem_deallocate(shm->name);
     if (ret != UBSM_OK) {
@@ -358,13 +352,14 @@ RETURN_CODE UbsShmFree(SHM *shm)
             return SHM_ERR_RESOURCE_ATTACHED;
         } else if (ret == UBSM_ERR_NOT_FOUND) {
             LOG(INFO) << "Ubs free shm=" << shm->name << " failed, resource not found=" << ret;
+            shm->name[0] = 0;
             return SHM_ERR_NOT_FOUND;
         }
         LOG(ERROR) << "Ubs free shm="<< shm->name << " failed, ret=" << ret;
         return SHM_ERR;
     }
-    shm->addr = nullptr;
     LOG(INFO) << "Ubs free shm=" << shm->name << " length=" << shm->len << " success.";
+    shm->name[0] = 0;
     return UBRING_OK;
 }
 
@@ -573,41 +568,39 @@ void* UbsShmCallback(void* args) {
     if (list == nullptr) {
         return nullptr;
     }
-    std::unordered_set<std::string> names;
+    std::vector<std::string> names;
     {
         LOCK_GUARD(list->shm_lock);
-        for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
-            names.emplace(task->shm.name);
+        for (const auto& entry : list->tasks) {
+            names.push_back(entry.first);
         }
     }
-    for (const std::string& name : names) {
+    for (const auto& name : names) {
         UbsNameLock name_lock(name.c_str());
         std::vector<ShmListNode*> tasks;
         {
             LOCK_GUARD(list->shm_lock);
-            for (ShmListNode* task = list->head; task != nullptr; task = task->next) {
-                if (name == task->shm.name) {
-                    tasks.push_back(task);
-                }
-            }
-        }
-        for (ShmListNode* task : tasks) {
-            if (!TryUbsCleanup(task)) {
+            auto it = list->tasks.find(name);
+            if (it == list->tasks.end()) {
                 continue;
             }
-            LOCK_GUARD(list->shm_lock);
-            if (task->prev != nullptr) {
-                task->prev->next = task->next;
-            } else {
-                list->head = task->next;
-            }
-            if (task->next != nullptr) {
-                task->next->prev = task->prev;
-            } else {
-                list->tail = task->prev;
-            }
-            --list->size;
-            free(task);
+            tasks.swap(it->second);
+        }
+        const size_t count = tasks.size();
+        tasks.erase(std::remove_if(tasks.begin(), tasks.end(),
+            [](ShmListNode* task) {
+                if (!TryUbsCleanup(task)) {
+                    return false;
+                }
+                free(task);
+                return true;
+            }), tasks.end());
+        LOCK_GUARD(list->shm_lock);
+        list->size -= count - tasks.size();
+        if (tasks.empty()) {
+            list->tasks.erase(name);
+        } else {
+            list->tasks[name].swap(tasks);
         }
     }
     return nullptr;
@@ -625,24 +618,22 @@ RETURN_CODE StartShmRetry(ShmList* list) {
 }
 
 RETURN_CODE InitShmCleanup(ShmList** shm_list) {
-    *shm_list = (ShmList *)malloc(sizeof(ShmList));
+    *shm_list = new (std::nothrow) ShmList;
     if (*shm_list == nullptr) {
         LOG(ERROR) << "Malloc shm list failed.";
         return UBRING_ERR;
     }
-    (*shm_list)->head = nullptr;
-    (*shm_list)->tail = nullptr;
-    (*shm_list)->size = 0;
-
     if (pthread_mutex_init(&(*shm_list)->shm_lock, nullptr) != 0) {
         LOG(ERROR) << "Init shm list mutex failed.";
-        FREE_PTR(*shm_list);
+        delete *shm_list;
+        *shm_list = nullptr;
         return UBRING_ERR;
     }
 
     if (StartShmRetry(*shm_list) == UBRING_ERR) {
         pthread_mutex_destroy(&(*shm_list)->shm_lock);
-        FREE_PTR(*shm_list);
+        delete *shm_list;
+        *shm_list = nullptr;
         return UBRING_ERR;
     }
     return UBRING_OK;
@@ -654,16 +645,13 @@ RETURN_CODE DestroyShmCleanup(ShmList* shm_list) {
         LOG(WARNING) << "Shm list is null.";
         return UBRING_ERR;
     }
-    ShmListNode* current = shm_list->head;
-    ShmListNode* next;
-
-    while (current != nullptr) {
-        next = current->next;
-        free(current);
-        current = next;
+    for (auto& entry : shm_list->tasks) {
+        for (auto* task : entry.second) {
+            free(task);
+        }
     }
     pthread_mutex_destroy(&shm_list->shm_lock);
-    FREE_PTR(shm_list);
+    delete shm_list;
     return UBRING_OK;
 }
 

@@ -42,6 +42,7 @@ pthread_mutex_t g_cleanup_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cleanup_ready = PTHREAD_COND_INITIALIZER;
 pthread_t g_cleanup_thread;
 UbrTrx* g_cleanup_head = nullptr;
+UbrTrx* g_cleanup_tail = nullptr;
 bool g_cleanup_stop = false;
 
 void* RunDeferredCleanup(void*) {
@@ -61,6 +62,9 @@ void* RunDeferredCleanup(void*) {
             continue;
         }
         g_cleanup_head = trx->cleanup_next;
+        if (!g_cleanup_head) {
+            g_cleanup_tail = nullptr;
+        }
         trx->cleanup_next = nullptr;
         lock.unlock();
         UBRing::UbrAsynClearCallback(trx);
@@ -75,6 +79,16 @@ void UBRingManager::ScheduleCleanup(UbrTrx* trx, int64_t delay_us) {
     // part of the transaction slot so queuing needs neither memory nor an fd.
     LOCK_GUARD(g_cleanup_mutex);
     trx->cleanup_deadline_us = butil::monotonic_time_us() + delay_us;
+    if (g_cleanup_tail &&
+        g_cleanup_tail->cleanup_deadline_us <= trx->cleanup_deadline_us) {
+        trx->cleanup_next = nullptr;
+        g_cleanup_tail->cleanup_next = trx;
+        g_cleanup_tail = trx;
+        return;
+    }
+    if (!g_cleanup_head) {
+        g_cleanup_tail = trx;
+    }
     UbrTrx** position = &g_cleanup_head;
     while (*position != nullptr &&
            (*position)->cleanup_deadline_us <= trx->cleanup_deadline_us) {
