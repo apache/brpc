@@ -561,6 +561,45 @@ TEST(TransportHandshakeTest, rejected_handshake_start_releases_socket_reference)
     socket->SetFailed();
 }
 
+TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
+    SocketOptions options;
+    options.socket_mode = kUpgradeSocketMode;
+    options.user = get_or_new_client_side_messenger();
+    options.on_edge_triggered_events = [](Socket* socket) {
+        const auto phase = AdapterTransport::Get(socket)->handshake_phase();
+        EXPECT_EQ(FALLBACK_TCP, phase);
+        char byte = 0;
+        EXPECT_EQ(1, recv(socket->fd(), &byte, 1, MSG_DONTWAIT));
+        EXPECT_EQ('b', byte);
+        int progress = Socket::PROGRESS_INIT;
+        while (socket->MoreReadEvents(&progress)) {}
+    };
+    HandshakeSocketPair pair;
+    ASSERT_NO_FATAL_FAILURE(pair.Init(options));
+    auto* adapter = AdapterTransport::Get(pair.socket.get());
+    auto* session = adapter->handshake_session();
+    ASSERT_EQ(AdapterTransport::OnNewDataFromTcp,
+              *adapter->GetOnEdgeTrigger().target<void (*)(Socket*)>());
+    session->set_phase(HELLO_WAIT);
+    ASSERT_EQ(1, write(pair.peer_fd, "a", 1));
+    char byte = 0;
+    ASSERT_EQ(0, session->socket_io().ReadExact(&byte, 1));
+    EXPECT_EQ('a', byte);
+    session->PublishFallback();
+    ASSERT_EQ(1, write(pair.peer_fd, "b", 1));
+    const auto deadline = butil::monotonic_time_us() + 1000000;
+    ssize_t pending;
+    do {
+        pending = recv(pair.socket->fd(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (pending != 1) {
+            break;
+        }
+        bthread_usleep(1000);
+    } while (butil::monotonic_time_us() < deadline);
+    EXPECT_EQ(-1, pending);
+    EXPECT_EQ(EAGAIN, errno);
+}
+
 TEST(TransportHandshakeTest, client_fallback_uses_configured_tcp_reader) {
     const auto* registration = HandshakeRegistration::Find(kUpgradeSocketMode);
     ASSERT_FALSE(registration->upgrade->available());
@@ -1694,6 +1733,7 @@ TEST(TransportHandshakeTest, unavailable_upgrade_keeps_tcp_read_callback_after_r
             ASSERT_NE(nullptr, adapter->_on_edge_trigger.target<void (*)(Socket*)>());
             EXPECT_EQ(expected, *adapter->_on_edge_trigger.target<void (*)(Socket*)>());
             ASSERT_EQ(0, adapter->Reset(2));
+            EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
             ASSERT_NE(nullptr, adapter->_on_edge_trigger.target<void (*)(Socket*)>());
             EXPECT_EQ(expected, *adapter->_on_edge_trigger.target<void (*)(Socket*)>());
         }

@@ -94,6 +94,8 @@ private:
                                       StartBackground start_background);
 
     const handshake::HandshakeRegistration::Upgrade* const _upgrade;
+    bool _client_socket = false;
+    bool _tcp_only = false;
     handshake::HandshakeSession _handshake;
     TcpTransport _tcp_transport;
     std::unique_ptr<Transport> _high_speed_transport;

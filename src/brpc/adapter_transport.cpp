@@ -170,6 +170,8 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
 void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
+    _client_socket = options.fd < 0 ||
+        (options.user != nullptr && options.user == get_client_side_messenger());
     _on_edge_trigger = options.on_edge_triggered_events;
     if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
         if (options.user != static_cast<SocketUser*>(get_client_side_messenger())) {
@@ -200,6 +202,9 @@ int AdapterTransport::Reset(int32_t expected_nref) {
     }
     _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
+    if (_tcp_only) {
+        FallbackToTcp();
+    }
     return 0;
 }
 
@@ -209,11 +214,15 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
     if (_default_connect && !internal) {
         _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         if (_upgrade) {
+            _tcp_only = true;
             FallbackToTcp();
         }
         return _default_connect;
     }
     if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
+        if (_client_socket && _on_edge_trigger) {
+            _on_edge_trigger = OnNewDataFromTcp;
+        }
         return internal ? _default_connect : std::make_shared<AdapterConnect>();
     }
     if (_socket->user() != nullptr &&
