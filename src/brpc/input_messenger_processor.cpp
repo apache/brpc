@@ -184,6 +184,7 @@ size_t InputMessengerProcessor::OnceReadSize() const {
 void InputMessengerProcessor::Reset() {
     _read_buf.clear();
     _parser_has_partial_message = false;
+    _handshake_finished = false;
     ResetMsgSizeStats();
 }
 
@@ -280,6 +281,7 @@ int InputMessengerProcessor::ProcessBufferedMessages(bool read_eof, MessageBatch
 int InputMessengerProcessor::PrepareMessage(
         size_t index, size_t size, MessageBatch* batch, DestroyingPtr<InputMessageBase>* message) {
     if (_stream_type == STREAM_TCP_FD) {
+        FinishHandshake();
         _socket->_transport->OnTcpMessage();
     }
     _socket->AddInputMessages(1);

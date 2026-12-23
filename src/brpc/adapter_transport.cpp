@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <errno.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "brpc/input_messenger.h"
@@ -145,9 +146,8 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
         adapter->FallbackToTcp();
     }
     if (error == 0 && !socket->Failed()) {
-        // Handshake reads stop at frame boundaries. Recheck the TCP fd for
-        // events already delivered before publishing the terminal phase.
-        // Use the same reader ownership as Socket::OnInputEvent.
+        // A TCP edge may have arrived while the handshake owned the read.
+        // Recheck with the same reader ownership as Socket::OnInputEvent.
         if (socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
             adapter->ProcessTcpEvent();
         }
@@ -339,8 +339,29 @@ void AdapterTransport::ProcessTcpEvent() {
             phase < handshake::ESTABLISHED) {
             _handshake.NotifyReadable();
         } else if (phase == handshake::FALLBACK_TCP) {
-            InputMessenger::OnNewMessages(_socket);
-            return;
+            const auto read = _tcp_transport.GetOnEdgeTrigger();
+            if (read) {
+                read(_socket);
+                return;
+            }
+            // Preserve the pending payload when no reader is configured.
+            // A bare EOF can still complete the socket failure promptly.
+            char byte;
+            const ssize_t nread = recv(_socket->fd(), &byte, 1,
+                                       MSG_PEEK | MSG_DONTWAIT);
+            if (nread == 0) {
+                _socket->SetEOF();
+                return;
+            }
+            if (nread < 0 && errno == EINTR) {
+                continue;
+            }
+            if (nread < 0 && errno != EAGAIN) {
+                const int error = errno;
+                _socket->SetFailed(error, "Fail to read from %s: %s",
+                                   _socket->description().c_str(), berror(error));
+                return;
+            }
         } else if (phase == handshake::ESTABLISHED) {
             CheckUnexpectedTcpData();
             return;

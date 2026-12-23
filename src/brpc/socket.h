@@ -73,10 +73,11 @@ class UrmaHandshakeServerV3;
 namespace ubring {
     class UBShmEndpoint;
 }
+class Socket;
 namespace handshake {
 class SocketHandshakeIO;
+ParseResult ParseFallbackHandshake(butil::IOBuf*, Socket*);
 }
-class Socket;
 class AuthContext;
 class EventDispatcher;
 class Stream;
@@ -362,6 +363,7 @@ friend void DereferenceSocket(Socket*);
 friend class Transport;
 friend class AdapterTransport;
 friend class handshake::SocketHandshakeIO;
+friend ParseResult handshake::ParseFallbackHandshake(butil::IOBuf*, Socket*);
 friend class TcpTransport;
 friend class RdmaTransport;
 friend class UrmaTransport;

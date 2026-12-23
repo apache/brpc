@@ -89,6 +89,10 @@ HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
 }
 
 ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {
+    auto& processor = socket->fd_input_processor();
+    if (!processor.CanProbeHandshake()) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
     Destroyable* current = socket->parsing_context();
     auto* context = dynamic_cast<FallbackHandshakeContext*>(current);
     std::unique_ptr<FallbackHandshakeContext> pending;
@@ -119,6 +123,9 @@ ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {
     }
     if (current != nullptr) {
         socket->reset_parsing_context(nullptr);
+    }
+    if (result == STEP_FALLBACK) {
+        processor.FinishHandshake();
     }
     return MakeParseError(result == STEP_ERROR ? PARSE_ERROR_ABSOLUTELY_WRONG
                                                : PARSE_ERROR_TRY_OTHERS);

@@ -357,12 +357,6 @@ private:
     std::map<SocketId, int> _stopped;
 };
 
-static int RejectHandshakeStart(bthread_t*, const bthread_attr_t*,
-                                void* (*)(void*), void*) {
-    errno = EINTR;
-    return EAGAIN;
-}
-
 static FrameSpec FixedSpec(const char* magic, size_t magic_len,
                            size_t total_len) {
     return FrameSpec(magic, magic_len, total_len, total_len,
@@ -533,8 +527,23 @@ public:
     }
 };
 
+#if BRPC_WITH_RDMA || BRPC_WITH_UBRING
+static constexpr SocketMode kUpgradeSocketMode =
+#if BRPC_WITH_RDMA
+    SOCKET_MODE_RDMA;
+#else
+    SOCKET_MODE_UBRING;
+#endif
+
+static int RejectHandshakeStart(bthread_t*, const bthread_attr_t*,
+                                void* (*)(void*), void*) {
+    errno = EINTR;
+    return EAGAIN;
+}
+
 TEST(TransportHandshakeTest, rejected_handshake_start_releases_socket_reference) {
     SocketOptions options;
+    options.socket_mode = kUpgradeSocketMode;
     SocketId id;
     ASSERT_EQ(0, Socket::Create(options, &id));
     SocketUniquePtr socket;
@@ -551,6 +560,55 @@ TEST(TransportHandshakeTest, rejected_handshake_start_releases_socket_reference)
     EXPECT_EQ(0, completions);
     socket->SetFailed();
 }
+
+TEST(TransportHandshakeTest, client_fallback_uses_configured_tcp_reader) {
+    const auto* registration = HandshakeRegistration::Find(kUpgradeSocketMode);
+    ASSERT_FALSE(registration->upgrade->available());
+    for (bool custom : {false, true}) {
+        SCOPED_TRACE(custom);
+        SocketOptions options;
+        options.socket_mode = kUpgradeSocketMode;
+        HandshakeSocketPair pair;
+        ASSERT_NO_FATAL_FAILURE(pair.Init(options));
+        auto* socket = pair.socket.get();
+        auto* adapter = AdapterTransport::Get(socket);
+        if (custom) {
+            // Supply a TCP callback without registering the fd with epoll.
+            // The handshake completion must dispatch the pending data itself.
+            options.on_edge_triggered_events = [](Socket* s) {
+                char byte = 0;
+                EXPECT_EQ(1, recv(s->fd(), &byte, 1, MSG_DONTWAIT));
+                EXPECT_EQ('x', byte);
+                int progress = Socket::PROGRESS_INIT;
+                while (s->MoreReadEvents(&progress)) {}
+            };
+            adapter->_tcp_transport.Init(socket, options);
+        }
+        ASSERT_EQ(1, write(pair.peer_fd, "x", 1));
+        int completion = -1;
+        ASSERT_EQ(0, AdapterTransport::StartClientUpgradeImpl(
+            socket, [](int error, void* data) {
+                *static_cast<int*>(data) = error;
+            }, &completion,
+            [](bthread_t*, const bthread_attr_t*, void* (*run)(void*), void* task) {
+                run(task);
+                return 0;
+            }));
+        EXPECT_EQ(0, completion);
+        EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
+        EXPECT_EQ(0, socket->_nevent.load());
+        char byte = 0;
+        const ssize_t nread = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
+        if (custom) {
+            EXPECT_EQ(-1, nread);
+            EXPECT_EQ(EAGAIN, errno);
+        } else {
+            EXPECT_EQ(1, nread);
+            EXPECT_EQ('x', byte);
+        }
+    }
+}
+#endif
 
 TEST(TransportHandshakeTest, registered_protocol_keeps_legacy_name) {
     GlobalInitializeOrDie();
@@ -1307,6 +1365,11 @@ TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
     }
     EXPECT_EQ(1, delivered);
     EXPECT_EQ(nullptr, pair.socket->parsing_context());
+    const std::string hello = MakeUBShmHello();
+    source.append(hello);
+    EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, policy::ParseTransportHandshake(
+        &source, pair.socket.get(), false, nullptr).error());
+    EXPECT_EQ(hello, source.to_string());
 }
 
 static void ExpectIncrementalUBShmFallback(SocketMode mode) {
@@ -1362,6 +1425,11 @@ static void ExpectIncrementalUBShmFallback(SocketMode mode) {
     ASSERT_EQ(PARSE_ERROR_TRY_OTHERS, result.error());
     ASSERT_TRUE(source.empty());
     ASSERT_EQ(nullptr, socket->parsing_context());
+
+    source.append(hello);
+    EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, policy::ParseTransportHandshake(
+        &source, socket.get(), false, nullptr).error());
+    EXPECT_EQ(hello, source.to_string());
     socket->SetFailed();
 }
 
