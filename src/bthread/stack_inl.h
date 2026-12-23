@@ -184,7 +184,9 @@ template <typename StackClass> struct StackFactory {
                 // the next request and hide mapped stacks returned to the
                 // global pool by other threads. Retire it and other unmapped
                 // stacks cached by this thread instead.
-                auto unmapped = &Wrapper::is_unmapped;
+                auto unmapped = [](Wrapper* w) noexcept {
+                    return Wrapper::is_unmapped(w);
+                };
                 butil::retire_local_objects(cs, unmapped);
                 return nullptr;
             }
