@@ -64,6 +64,7 @@ struct Pb2JsonOptions {
     // fields with default values will be omitted in JSON output. For example, an
     // int32 field set to 0 will be omitted. Set this flag to true will override
     // the default behavior and print primitive fields regardless of their values.
+    // Unset members of a oneof are always omitted.
     bool always_print_primitive_fields;
 
     // Convert the single repeated field to a json array when this option is turned on.
