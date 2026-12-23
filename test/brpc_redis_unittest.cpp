@@ -1675,9 +1675,10 @@ TEST_F(RedisTest, server_sanity) {
 }
 
 // The name of an unknown command is quoted back inside an error reply, which
-// is terminated by CRLF and carries no length prefix. A CR or LF in the name
-// used to end that reply early and leave the rest of it on the wire as one
-// more reply, so every reply behind it was handed to the wrong command.
+// is terminated by CRLF and carries no length prefix. A CRLF in the name used
+// to end that reply early and leave the rest of it on the wire as one more
+// reply, so every reply behind it was handed to the wrong command. A lone CR
+// or LF is forbidden in the payload by RESP without ending the reply here.
 TEST_F(RedisTest, server_unknown_command_does_not_split_replies) {
     std::string password = GeneratePassword();
     std::unique_ptr<brpc::policy::RedisAuthenticator> redis_auth_holder(

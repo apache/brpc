@@ -522,10 +522,13 @@ void RedisReply::SetArray(int size) {
 }
 
 // A simple string and an error are serialized as "+<payload>\r\n" and
-// "-<payload>\r\n", without a length prefix, so a CR or LF inside the payload
-// ends the reply where it sits and the bytes behind it are read as a further
-// reply. Map them to spaces, as redis does in addReplyErrorFormat(). Bulk
-// strings carry a length and stay binary-safe.
+// "-<payload>\r\n", without a length prefix, so the payload is constrained
+// twice over. RESP forbids a CR or an LF anywhere in these two types, and a
+// CRLF in the payload additionally breaks the framing: a reader ends the reply
+// at the first CRLF, as ConsumePartialIOBuf does with cut_until(&str, "\r\n"),
+// so the bytes behind it are read as a further reply. Map both characters to
+// spaces, as redis does in addReplyErrorFormat(). Bulk strings carry a length
+// and stay binary-safe.
 static void ReplaceCRLFWithSpace(char* d, size_t size) {
     for (size_t i = 0; i < size; ++i) {
         if (d[i] == '\r' || d[i] == '\n') {
