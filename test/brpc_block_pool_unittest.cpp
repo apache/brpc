@@ -48,13 +48,19 @@ extern size_t GetRegionNum();
 
 using namespace brpc::rdma;
 
-static uint32_t DummyCallback(void*, size_t) {
-    return 1;
+static bool DummyCallback(void*, size_t, RdmaAccess, MemoryRegistration* keys) {
+    *keys = {1, 0};
+    return true;
 }
 
 static bool g_fail_register = false;
-static uint32_t ConditionalCallback(void*, size_t) {
-    return g_fail_register ? 0 : 1;
+static bool ConditionalCallback(void*, size_t, RdmaAccess, MemoryRegistration* keys) {
+    if (g_fail_register) {
+        errno = EINVAL;
+        return false;
+    }
+    *keys = {1, 0};
+    return true;
 }
 
 TEST_F(BlockPoolTest, single_thread) {
@@ -62,7 +68,7 @@ TEST_F(BlockPoolTest, single_thread) {
     FLAGS_rdma_memory_pool_increase_size_mb = 1024;
     FLAGS_rdma_memory_pool_max_regions = 16;
     FLAGS_rdma_memory_pool_buckets = 4;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
 
     size_t num = 1024;
     void* buf[num];
@@ -71,6 +77,12 @@ TEST_F(BlockPoolTest, single_thread) {
         EXPECT_TRUE(buf[i] != nullptr);
         EXPECT_EQ(0, GetBlockType(buf[i]));
     }
+    EXPECT_EQ(1u, GetRegionId(buf[0]));
+    uint32_t lkey = 0;
+    uint32_t rkey = 0;
+    EXPECT_TRUE(GetPoolLKey(buf[0], GetBlockSize(0), &lkey));
+    EXPECT_EQ(1u, lkey);
+    EXPECT_FALSE(GetPoolRKey(buf[0], GetBlockSize(0), &rkey));
     for (size_t i = 0; i < num; ++i) {
         DeallocBlock(buf[i]);
         buf[i] = nullptr;
@@ -97,6 +109,63 @@ TEST_F(BlockPoolTest, single_thread) {
     DestroyBlockPool();
 }
 
+TEST_F(BlockPoolTest, registration_preserves_callback_error) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 32;
+    FLAGS_rdma_memory_pool_increase_size_mb = 32;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    auto check = [](RegisterCallback callback, int expected) {
+        errno = EAGAIN;
+        const bool ok = InitBlockPool(callback, RdmaAccess::LOCAL_ONLY);
+        const int error = errno;
+        EXPECT_FALSE(ok);
+        EXPECT_EQ(expected, error);
+        EXPECT_EQ(0u, GetRegionNum());
+        DestroyBlockPool();
+    };
+    check([](void*, size_t, RdmaAccess, MemoryRegistration*) { return false; }, EIO);
+    check([](void*, size_t, RdmaAccess, MemoryRegistration*) {
+        errno = ENOMEM;
+        return false;
+    }, ENOMEM);
+}
+
+TEST_F(BlockPoolTest, keys_cover_only_the_registered_range) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 32;
+    FLAGS_rdma_memory_pool_increase_size_mb = 32;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    static char* base;
+    static size_t length;
+    auto register_region = [](void* addr, size_t size, RdmaAccess, MemoryRegistration* keys) {
+        base = static_cast<char*>(addr);
+        length = size;
+        *keys = {0, 0};
+        return true;
+    };
+    for (RdmaAccess access : {RdmaAccess::LOCAL_ONLY, RdmaAccess::REMOTE_READ}) {
+        ASSERT_TRUE(InitBlockPool(register_region, access));
+        BRPC_SCOPE_EXIT { DestroyBlockPool(); };
+        uint32_t lkey = 1;
+        uint32_t rkey = 1;
+        EXPECT_TRUE(GetPoolLKey(base, length, &lkey));
+        EXPECT_EQ(0u, lkey);
+        EXPECT_EQ(access == RdmaAccess::REMOTE_READ, GetPoolRKey(base, length, &rkey));
+        if (access == RdmaAccess::REMOTE_READ) {
+            EXPECT_EQ(0u, rkey);
+        }
+        EXPECT_TRUE(GetPoolLKey(base + length - 1, 1, &lkey));
+        EXPECT_EQ(access == RdmaAccess::REMOTE_READ, GetPoolRKey(base + length - 1, 1, &rkey));
+        EXPECT_FALSE(GetPoolLKey(base + length - 1, 2, &lkey));
+        EXPECT_FALSE(GetPoolRKey(base + length - 1, 2, &rkey));
+        EXPECT_FALSE(GetPoolLKey(base, 0, &lkey));
+        EXPECT_FALSE(GetPoolRKey(base, 0, &rkey));
+        EXPECT_FALSE(GetPoolLKey(base, SIZE_MAX, &lkey));
+        EXPECT_FALSE(GetPoolRKey(base, SIZE_MAX, &rkey));
+        EXPECT_FALSE(GetPoolLKey(base + length, 1, &lkey));
+    }
+}
+
 static void* AllocAndDealloc(void* arg) {
     uintptr_t i = (uintptr_t)arg;
     int len = GetBlockSize(i % 3);
@@ -116,7 +185,7 @@ TEST_F(BlockPoolTest, multiple_thread) {
     FLAGS_rdma_memory_pool_increase_size_mb = 1024;
     FLAGS_rdma_memory_pool_max_regions = 16;
     FLAGS_rdma_memory_pool_buckets = 4;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
 
     uintptr_t thread_num = 32;
     bthread_t tid[thread_num];
@@ -138,7 +207,7 @@ TEST_F(BlockPoolTest, extend) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 16;
     FLAGS_rdma_memory_pool_buckets = 1;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
 
     EXPECT_EQ(1, GetRegionNum());
     size_t num = 15 * 64 * 1024 * 1024 / GetBlockSize(2);
@@ -161,7 +230,7 @@ TEST_F(BlockPoolTest, memory_not_enough) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 2;
     FLAGS_rdma_memory_pool_buckets = 1;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
 
     EXPECT_EQ(1, GetRegionNum());
     size_t num = 64 * 1024 * 1024 / GetBlockSize(2);
@@ -187,7 +256,7 @@ TEST_F(BlockPoolTest, invalid_use) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 2;
     FLAGS_rdma_memory_pool_buckets = 1;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
 
     void* buf = AllocBlock(0);
     EXPECT_EQ(nullptr, buf);
@@ -209,7 +278,7 @@ TEST_F(BlockPoolTest, dump_info) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 2;
     FLAGS_rdma_memory_pool_buckets = 4;
-    EXPECT_TRUE(InitBlockPool(DummyCallback));
+    EXPECT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
     DumpMemoryPoolInfo(std::cout);
     void* buf = AllocBlock(8192);
     DumpMemoryPoolInfo(std::cout);
@@ -236,7 +305,7 @@ TEST_F(BlockPoolTest, extend_by_user_default_deleter) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 1;
     FLAGS_rdma_memory_pool_buckets = 4;
-    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback, RdmaAccess::LOCAL_ONLY));
     inited = true;
 
     // Legacy 3-argument API defaults to free() for backward compatibility.
@@ -318,7 +387,7 @@ TEST_F(BlockPoolTest, extend_by_user_custom_deleter) {
     FLAGS_rdma_memory_pool_increase_size_mb = 64;
     FLAGS_rdma_memory_pool_max_regions = 1;
     FLAGS_rdma_memory_pool_buckets = 4;
-    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback, RdmaAccess::LOCAL_ONLY));
     inited = true;
     EXPECT_EQ(0u, GetRegionNum());
 
@@ -446,7 +515,7 @@ TEST_F(BlockPoolTest, extend_by_user_custom_deleter) {
     EXPECT_EQ(9, deleter_calls);
 
     // Empty deleter allows callers to retain external lifetime management.
-    ASSERT_TRUE(InitBlockPool(ConditionalCallback));
+    ASSERT_TRUE(InitBlockPool(ConditionalCallback, RdmaAccess::LOCAL_ONLY));
     inited = true;
     ExtendBlockPoolOptions noop_opt;
     noop_opt.deleter = nullptr;
@@ -483,7 +552,7 @@ TEST_F(BlockPoolTest, extend_by_user_size_overflow) {
     FLAGS_rdma_memory_pool_max_regions = 4;
     FLAGS_rdma_memory_pool_buckets = 4;
     FLAGS_rdma_memory_pool_user_specified_memory = true;
-    ASSERT_TRUE(InitBlockPool(DummyCallback));
+    ASSERT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
     inited = true;
 
     // Both calls must fail before the memory is used, so fake pointers suffice.

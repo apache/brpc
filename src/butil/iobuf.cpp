@@ -1169,6 +1169,11 @@ int IOBuf::append_user_data_with_meta(void* data,
                                       size_t size,
                                       std::function<void(void*)> deleter,
                                       uint64_t meta) {
+    return IOBufPrivateAccessor::append_user_data(this, data, size, std::move(deleter), meta, 0);
+}
+
+int IOBufPrivateAccessor::append_user_data(IOBuf* buf, void* data, size_t size,
+                                           UserDataDeleter deleter, uint64_t meta, uint16_t kind) {
     if (size > 0xFFFFFFFFULL - 100) {
         LOG(FATAL) << "data_size=" << size << " is too large";
         return -1;
@@ -1186,8 +1191,9 @@ int IOBuf::append_user_data_with_meta(void* data,
     }
     IOBuf::Block* b = new (mem) IOBuf::Block((char*)data, size, std::move(deleter));
     b->u.data_meta = meta;
+    b->flags |= (kind << IOBUF_BLOCK_META_SHIFT) & IOBUF_BLOCK_META_MASK;
     const IOBuf::BlockRef r = { 0, b->cap, b };
-    _move_back_ref(r);
+    buf->_move_back_ref(r);
     return 0;
 }
 
@@ -1195,11 +1201,12 @@ uint64_t IOBuf::get_first_data_meta() {
     if (_ref_num() == 0) {
         return 0;
     }
-    IOBuf::BlockRef const& r = _ref_at(0);
-    if (!(r.block->flags & IOBUF_BLOCK_FLAGS_USER_DATA)) {
-        return 0;
+    const Block* b = _ref_at(0).block;
+    if ((b->flags & (IOBUF_BLOCK_FLAGS_USER_DATA | IOBUF_BLOCK_META_MASK)) ==
+        IOBUF_BLOCK_FLAGS_USER_DATA) {
+        return b->u.data_meta;
     }
-    return r.block->u.data_meta;
+    return 0;
 }
 
 int IOBuf::resize(size_t n, char c) {

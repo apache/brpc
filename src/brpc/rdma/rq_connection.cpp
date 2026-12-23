@@ -301,6 +301,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
     size_t total_len = 0;
     size_t current = 0;
+    bool unsignaled_has_user_data = false;
     uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
     uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
@@ -323,23 +324,23 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         wr.sg_list = sglist;
         wr.opcode = IBV_WR_SEND_WITH_IMM;
 
-        butil::IOBuf* data = from[current];
         size_t sge_index = 0;
         bool in_pool = true;
-        while (sge_index < (uint32_t)max_sge &&
-                this_len < _remote_recv_block_size) {
+        while (current < ndata) {
+            butil::IOBuf* data = from[current];
+            // Skip drained and trailing empty inputs before checking WR limits
+            // so current == ndata even when the last byte or SGE fills the WR.
             if (data->empty()) {
-                // The current IOBuf is empty, find next one
                 ++current;
-                if (current == ndata) {
-                    break;
-                }
-                data = from[current];
                 continue;
             }
+            if (sge_index == static_cast<size_t>(max_sge) ||
+                this_len == _remote_recv_block_size) {
+                break;
+            }
 
-            ssize_t len = CutRdmaSges(data, sglist, &sge_index, to, max_sge,
-                                      _remote_recv_block_size - this_len, &in_pool);
+            ssize_t len = CutRdmaSges(data, max_sge, _remote_recv_block_size - this_len,
+                                      sglist, &sge_index, to, &in_pool, &unsignaled_has_user_data);
             if (len < 0) {
                 return -1;
             }
@@ -389,12 +390,17 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
         // Avoid too much send completion event to reduce the CPU overhead
         ++_sq_unsignaled;
-        if (_sq_unsignaled >= _local_window_capacity / 4) {
+        // Retire user blocks even if no more SENDs follow this batch.
+        const bool end_of_batch =
+            current == ndata || remote_rq_window_size == 1 || sq_window_size == 1;
+        if (_sq_unsignaled >= _local_window_capacity / 4 ||
+            (unsignaled_has_user_data && end_of_batch)) {
             // Refer to:
             // http::www.rdmamojo.com/2014/06/30/working-unsignaled-completions/
             wr.send_flags |= IBV_SEND_SIGNALED;
             wr.wr_id = _sq_unsignaled;
             _sq_unsignaled = 0;
+            unsignaled_has_user_data = false;
         }
 
         ibv_send_wr* bad = nullptr;
@@ -542,10 +548,13 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
 int RqConnection::DoPostRecv(void* block, size_t block_size) {
     ibv_recv_wr wr;
     memset(&wr, 0, sizeof(wr));
-    ibv_sge sge;
+    ibv_sge sge{};
     sge.addr = (uint64_t)block;
     sge.length = block_size;
-    sge.lkey = GetRegionId(block);
+    if (block != nullptr && !GetPoolLKey(block, block_size, &sge.lkey)) {
+        errno = ERDMAMEM;
+        return -1;
+    }
     wr.num_sge = 1;
     wr.sg_list = &sge;
 
