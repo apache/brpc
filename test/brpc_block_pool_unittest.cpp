@@ -20,7 +20,6 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #if BRPC_WITH_RDMA
-#include <infiniband/verbs.h>
 #include <sys/mman.h>
 #include "bthread/bthread.h"
 #include "butil/memory/scope_guard.h"
@@ -40,8 +39,6 @@ DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_memory_pool_buckets);
 DECLARE_bool(rdma_memory_pool_user_specified_memory);
-extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
-extern bool RegisterPoolRegionForTest(void*, size_t, butil::IOBuf::MemoryRegistration*);
 extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
@@ -50,17 +47,14 @@ extern size_t GetRegionNum();
 }
 
 using namespace brpc::rdma;
-using RdmaAccess = butil::IOBuf::RdmaAccess;
 
-static bool DummyCallback(void*, size_t,
-                          butil::IOBuf::MemoryRegistration* keys) {
+static bool DummyCallback(void*, size_t, RdmaAccess, MemoryRegistration* keys) {
     *keys = {1, 0};
     return true;
 }
 
 static bool g_fail_register = false;
-static bool ConditionalCallback(void*, size_t,
-                                butil::IOBuf::MemoryRegistration* keys) {
+static bool ConditionalCallback(void*, size_t, RdmaAccess, MemoryRegistration* keys) {
     if (g_fail_register) {
         errno = EINVAL;
         return false;
@@ -115,59 +109,25 @@ TEST_F(BlockPoolTest, single_thread) {
     DestroyBlockPool();
 }
 
-TEST_F(BlockPoolTest, registration_preserves_fallback_error) {
+TEST_F(BlockPoolTest, registration_preserves_callback_error) {
     FLAGS_rdma_memory_pool_initial_size_mb = 32;
     FLAGS_rdma_memory_pool_increase_size_mb = 32;
     FLAGS_rdma_memory_pool_max_regions = 1;
     FLAGS_rdma_memory_pool_buckets = 1;
-    const auto old_register = IbvRegMr;
-    BRPC_SCOPE_EXIT { IbvRegMr = old_register; };
-
-    constexpr int kSilentFailure = -1;
-    static int first_error;
-    static int fallback_error;
-    static int attempts;
-    IbvRegMr = [](ibv_pd*, void*, size_t, int access) -> ibv_mr* {
-        const int entry_errno = errno;
-        const bool first = attempts++ == 0;
-        EXPECT_EQ(0, entry_errno);
-        EXPECT_EQ(IBV_ACCESS_LOCAL_WRITE | (first ? IBV_ACCESS_RELAXED_ORDERING : 0), access);
-        const int error = first ? first_error : fallback_error;
-        if (error == 0) {
-            static ibv_mr mr{};
-            return &mr;
-        }
-        if (error != kSilentFailure) {
-            errno = error;
-        }
-        return nullptr;
-    };
-    auto check = [](int first, int fallback, int expected) {
-        first_error = first;
-        fallback_error = fallback;
-        attempts = 0;
+    auto check = [](RegisterCallback callback, int expected) {
         errno = EAGAIN;
-        const bool ok = InitBlockPool(RegisterPoolRegionForTest, RdmaAccess::LOCAL_ONLY);
+        const bool ok = InitBlockPool(callback, RdmaAccess::LOCAL_ONLY);
         const int error = errno;
-        BRPC_SCOPE_EXIT { DestroyBlockPool(); };
-        EXPECT_EQ(2, attempts);
-        ASSERT_EQ(expected == 0, ok);
-        if (!ok) {
-            EXPECT_EQ(expected, error);
-            EXPECT_EQ(0u, GetRegionNum());
-            return;
-        }
-        void* block = AllocBlock(GetRdmaBlockSize());
-        ASSERT_NE(nullptr, block);
-        uint32_t lkey = 1;
-        EXPECT_TRUE(GetPoolLKey(block, GetRdmaBlockSize(), &lkey));
-        EXPECT_EQ(0u, lkey);
-        EXPECT_EQ(0, DeallocBlock(block));
+        EXPECT_FALSE(ok);
+        EXPECT_EQ(expected, error);
+        EXPECT_EQ(0u, GetRegionNum());
+        DestroyBlockPool();
     };
-    check(kSilentFailure, kSilentFailure, EIO);
-    check(EOPNOTSUPP, kSilentFailure, EIO);
-    check(kSilentFailure, ENOMEM, ENOMEM);
-    check(EOPNOTSUPP, 0, 0);
+    check([](void*, size_t, RdmaAccess, MemoryRegistration*) { return false; }, EIO);
+    check([](void*, size_t, RdmaAccess, MemoryRegistration*) {
+        errno = ENOMEM;
+        return false;
+    }, ENOMEM);
 }
 
 TEST_F(BlockPoolTest, keys_cover_only_the_registered_range) {
@@ -177,8 +137,7 @@ TEST_F(BlockPoolTest, keys_cover_only_the_registered_range) {
     FLAGS_rdma_memory_pool_buckets = 1;
     static char* base;
     static size_t length;
-    auto register_region = [](void* addr, size_t size,
-                              butil::IOBuf::MemoryRegistration* keys) {
+    auto register_region = [](void* addr, size_t size, RdmaAccess, MemoryRegistration* keys) {
         base = static_cast<char*>(addr);
         length = size;
         *keys = {0, 0};

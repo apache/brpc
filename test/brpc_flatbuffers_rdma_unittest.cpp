@@ -323,11 +323,6 @@ protected:
     brpc::Channel channel;
 };
 
-bool HasLocalKey(const butil::IOBuf::Block* block) {
-    return (block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY) != 0 ||
-           brpc::rdma::GetLKey(block->data) != 0;
-}
-
 TEST_F(FlatBuffersRdmaTest, ZeroLocalKeyIsExplicitlyRegistered) {
     // Force a single dedicated allocation without sending its mock MR to hardware.
     brpc::flatbuffers::SlabAllocator allocator;
@@ -336,10 +331,8 @@ TEST_F(FlatBuffersRdmaTest, ZeroLocalKeyIsExplicitlyRegistered) {
     uint8_t* data = allocator.allocate(size);
     g_use_zero_lkey = false;
     const auto* block = allocator._iobuf.get_cur_ref().block;
-    ASSERT_TRUE(block->is_user_data());
-    ASSERT_NE(0, block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
-    EXPECT_EQ(0u, block->user_ext()->lkey);
-    EXPECT_EQ(0, block->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
+    ASSERT_EQ(brpc::rdma::RDMA_LOCAL_ONLY, brpc::rdma::BlockMetaKind(*block));
+    EXPECT_EQ(0u, brpc::rdma::BlockKeys(*block).lkey);
     allocator.deallocate(data, size);
 }
 
@@ -351,13 +344,13 @@ TEST_F(FlatBuffersRdmaTest, PoolExhaustionFallsBackToRegisteredStorage) {
     }
     ASSERT_TRUE(request.Verify<Payload>());
     const auto* block = request._iobuf.get_cur_ref().block;
-    ASSERT_TRUE(block->is_user_data());
+    ASSERT_EQ(brpc::rdma::RDMA_LOCAL_ONLY, brpc::rdma::BlockMetaKind(*block));
     void* data = block->data;
     const uint32_t lkey = brpc::rdma::GetLKey(data);
-    ASSERT_TRUE(HasLocalKey(block));
+    EXPECT_EQ(lkey, brpc::rdma::BlockKeys(*block).lkey);
     butil::IOBuf wire;
     ASSERT_TRUE(request.append_msg_to_iobuf(wire));
-    EXPECT_EQ(lkey, wire.get_first_data_meta());
+    EXPECT_EQ(0u, wire.get_first_data_meta());
 
     Message alias;
     alias.CopyFrom(request);
@@ -384,7 +377,8 @@ protected:
 TEST_F(FlatBuffersRdmaDeathTest, MessageOutlivesRdmaCleanup) {
     ASSERT_EXIT({
         g_late_message = MakePayload(3 * 1024 * 1024);
-        ASSERT_TRUE(HasLocalKey(g_late_message._iobuf.get_cur_ref().block));
+        const auto* block = g_late_message._iobuf.get_cur_ref().block;
+        ASSERT_EQ(brpc::rdma::RDMA_LOCAL_ONLY, brpc::rdma::BlockMetaKind(*block));
         std::exit(0);  // Run RDMA cleanup, then the Message destructor.
     }, ::testing::ExitedWithCode(0), "");
 }
@@ -396,7 +390,7 @@ TEST_F(FlatBuffersRdmaDeathTest, ReleasesRegisteredMessageAfterRdmaDisable) {
         const auto* block = message._iobuf.get_cur_ref().block;
         void* data = block->data;
         const uint32_t lkey = brpc::rdma::GetLKey(data);
-        ASSERT_TRUE(HasLocalKey(block));
+        ASSERT_EQ(brpc::rdma::RDMA_LOCAL_ONLY, brpc::rdma::BlockMetaKind(*block));
         logging::FLAGS_crash_on_fatal_log = false;
         brpc::rdma::GlobalDisableRdma();
         ASSERT_FALSE(brpc::rdma::IsRdmaAvailable());
@@ -422,8 +416,8 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureStillSupportsTcp) {
         }
         ASSERT_TRUE(request.Verify<Payload>());
         const auto* block = request._iobuf.get_cur_ref().block;
-        ASSERT_TRUE(block->is_user_data());
-        EXPECT_FALSE(HasLocalKey(block));
+        ASSERT_NE(0, block->flags & butil::IOBUF_BLOCK_FLAGS_USER_DATA);
+        EXPECT_EQ(0u, brpc::rdma::BlockMetaKind(*block));
         EXPECT_EQ(0u, brpc::rdma::GetLKey(block->data));
         butil::IOBuf wire;
         ASSERT_TRUE(request.append_msg_to_iobuf(wire));
@@ -441,9 +435,10 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureStillSupportsTcp) {
                 fragmented, request.size(), 0));
         }
         ASSERT_EQ(original, Bytes(parsed));
-        ASSERT_TRUE(parsed._iobuf.get_cur_ref().block->is_user_data());
-        EXPECT_EQ(0u, brpc::rdma::GetLKey(
-            parsed._iobuf.get_cur_ref().block->data));
+        const auto* parsed_block = parsed._iobuf.get_cur_ref().block;
+        ASSERT_NE(0, parsed_block->flags & butil::IOBUF_BLOCK_FLAGS_USER_DATA);
+        EXPECT_EQ(0u, brpc::rdma::BlockMetaKind(*parsed_block));
+        EXPECT_EQ(0u, brpc::rdma::GetLKey(parsed_block->data));
         request.Clear();
         wire.clear();
 

@@ -47,24 +47,39 @@ void ReleasePollingModeWithTag(bthread_tag_t tag);
 // is 0 and errno is EBUSY, rollback failed and the range is still registered.
 // Keep the buffer alive and retry TryDeregisterMemoryForRdma(buf) until it
 // succeeds before freeing or reusing the buffer. This overload reports EAGAIN
-// for EBUSY from the registration provider. Prefer RegisterLocalMemoryForRdma
+// for EBUSY from the registration provider. Use the overload below
 // to accept zero keys. A second registration at the same address
 // requires deregistration first. Supply the lkey to append_user_data_with_meta
 // when wrapping a subrange; for blocks wrapping the registration base, SEND
 // can look up the current MR.
 uint32_t RegisterMemoryForRdma(void* buf, size_t len);
 
-// Register the entire range for local writes only. Sets *lkey and returns 0 on
-// success (even if *lkey is 0), or returns a positive errno on failure.
-// Attach to IOBuf via append_user_data_with_rdma_keys(..., RdmaAccess::LOCAL_ONLY)
-// so a zero lkey is preserved.
-int RegisterLocalMemoryForRdma(void* buf, size_t len, uint32_t* lkey);
+// Register the range for local writes and optionally remote READ. Returns 0
+// on success (either key may be zero), or a positive errno on failure.
+int RegisterMemoryForRdma(void* buf, size_t len, RdmaAccess access, MemoryRegistration* keys);
 
-// Register the entire range for local writes and remote READ. Return both keys
-// and set *error to 0 on success. Either key may be zero. On failure set *error
-// to a positive errno value and return {}. Supply a nonnull error pointer and
-// keep the range registered while in use.
-butil::IOBuf::MemoryRegistration RegisterMemoryForRdma(void* buf, size_t len, int* error);
+// Append a registered range without copying. Keep the range registered until
+// the last reference is dropped. An empty deleter leaves lifetime management
+// to the caller. To transfer ownership, call ReleaseRegisteredMemory from
+// the deleter. Zero size invokes the deleter immediately. Failure returns -1
+// without taking ownership.
+int AppendRegisteredMemory(butil::IOBuf* buf, void* data, size_t size,
+                           butil::UserDataDeleter deleter,
+                           MemoryRegistration keys, RdmaAccess access);
+
+// Internal IOBuf metadata kinds. The kind carries access even for zero keys.
+constexpr uint16_t RDMA_LOCAL_ONLY = 1;
+constexpr uint16_t RDMA_REMOTE_READ = 2;
+
+inline uint16_t BlockMetaKind(const butil::IOBuf::Block& block) {
+    return (block.flags & butil::IOBUF_BLOCK_META_MASK) >> butil::IOBUF_BLOCK_META_SHIFT;
+}
+
+// Only valid for a registered user block with one of the above kinds.
+inline MemoryRegistration BlockKeys(const butil::IOBuf::Block& block) {
+    return {static_cast<uint32_t>(block.u.data_meta),
+            static_cast<uint32_t>(block.u.data_meta >> 32)};
+}
 
 // Deregister buf once and return 0 on success or a positive errno on failure
 // (retaining the MR entry on verbs failure so the owner may retry).
@@ -78,10 +93,6 @@ int TryDeregisterMemoryForRdma(void* buf);
 // needed by free_memory. If both scheduling attempts or deregistration fail,
 // the range and its owner stay pinned to prevent reuse while registered.
 void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory);
-
-// Deregister a malloc-backed oversized appender block and free it off the CQ
-// thread (its last SEND reference may drop during CQ polling).
-void ReclaimRegisteredAppenderBlock(void* base);
 
 // Best-effort synchronous deregistration.
 void DeregisterMemoryForRdma(void* buf);
@@ -103,6 +114,9 @@ ibv_context* GetRdmaContext();
 
 // Get global RDMA protection domain
 ibv_pd* GetRdmaPd();
+
+// Look up an active user registration at its exact base, including a zero lkey.
+bool GetUserLKey(const void* buf, uint32_t* lkey);
 
 // Return the lkey registered at exact base address buf, or 0 if not currently
 // active (cannot distinguish unregistered memory from a valid zero lkey).

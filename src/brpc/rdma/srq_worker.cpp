@@ -2300,11 +2300,11 @@ int SrqConnection::PrepareSendBatchLocked(SendInput& input, SendBatch& batch,
         size_t nsg = 0;
         size_t length = 0;
         bool in_pool = true;
-        uint16_t block_flags = 0;
+        bool has_user_data = false;
         while (input.index < input.count && nsg < _max_sge && length < _remote_block_size) {
             ssize_t n = CutRdmaSges(
                 input.from[input.index], _max_sge, _remote_block_size - length,
-                batch.sges[prepared], &nsg, &record->payload, &in_pool, &block_flags);
+                batch.sges[prepared], &nsg, &record->payload, &in_pool, &has_user_data);
             if (n < 0) {
                 int error = errno;
                 LOG(ERROR) << "Fail to prepare SRQ send SGEs, worker=" << _worker.get()
@@ -2340,7 +2340,7 @@ int SrqConnection::PrepareSendBatchLocked(SendInput& input, SendBatch& batch,
         batch.records[prepared] = record;
         batch.lengths[prepared] = length;
         record->control = false;
-        record->has_user_data = (block_flags & butil::IOBUF_BLOCK_FLAGS_USER_DATA) != 0;
+        record->has_user_data = has_user_data;
         ++_sq_head;
         input.remaining_bytes -= length;
         planned.DataPosted(batch.flags[prepared]);

@@ -357,9 +357,7 @@ TEST_F(IOBufTest, reserve) {
 // ASan will detect heap-buffer-overflow error casued by FakeBlock.
 struct FakeBlock {
     int nshared;
-    uint16_t flags;
-    uint16_t abi_check;
-    FakeBlock() : nshared(1), flags(0), abi_check(butil::IOBUF_BLOCK_ABI_VERSION) {}
+    FakeBlock() : nshared(1) {}
 };
 
 TEST_F(IOBufTest, iobuf_as_queue) {
@@ -1489,44 +1487,6 @@ TEST_F(IOBufTest, appender) {
     ASSERT_EQ(str, buf3);
 }
 
-TEST_F(IOBufTest, reset_restores_sized_appender_allocator) {
-    butil::iobuf::create_appender_block = [](size_t) -> butil::IOBuf::Block* {
-        return nullptr;
-    };
-    butil::iobuf::reset_blockmem_allocate_and_deallocate();
-    butil::IOBufAppender appender({4, {}});
-    ASSERT_EQ(0, appender.append("hello", 5));
-    EXPECT_EQ("hello", appender.buf());
-}
-
-TEST_F(IOBufTest, appender_custom_options_and_move) {
-    char storage[4]{};
-    int requests = 0;
-    int releases = 0;
-    butil::IOBufAppender out({sizeof(storage), [&](size_t size, butil::IOBuf* block) -> void* {
-        if (++requests > 1) {
-            return nullptr;  // Fall back to default block allocation on miss.
-        }
-        EXPECT_EQ(0, block->append_user_data_with_rdma_keys(
-            storage, size, [&](void*) { ++releases; }, {11, 22}));
-        return storage;
-    }});
-    ASSERT_EQ(0, out.append("ab", 2));
-    butil::IOBufAppender moved(std::move(out));
-    ASSERT_EQ(0, moved.append("cdefg", 5));
-    EXPECT_EQ(2, requests);
-    ASSERT_EQ(0, out.append("discard", 7));
-    out = std::move(moved);
-    EXPECT_TRUE(moved.buf().empty());
-    ASSERT_EQ(0, out.push_back('h'));
-    butil::IOBuf dst;
-    out.move_to(dst);
-    EXPECT_EQ("abcdefgh", dst.to_string());
-    EXPECT_EQ(0, releases);
-    dst.clear();
-    EXPECT_EQ(1, releases);
-}
-
 TEST_F(IOBufTest, appender_perf) {
     const size_t N1 = 100000;
     butil::Timer tm1;
@@ -1783,6 +1743,30 @@ TEST_F(IOBufTest, append_user_data_with_meta) {
     }
 }
 
+TEST_F(IOBufTest, tagged_user_data_meta) {
+    char data[] = "abc";
+    const uint64_t meta = UINT64_C(0x123456789abcdef0);
+    for (uint16_t kind = 0; kind < 8; ++kind) {
+        int releases = 0;
+        butil::IOBuf buf;
+        ASSERT_EQ(0, butil::IOBufPrivateAccessor::append_user_data(
+            &buf, data, 3, [&](void*) { ++releases; }, meta, kind));
+        butil::IOBuf slice;
+        ASSERT_EQ(2u, buf.append_to(&slice, 2, 1));
+        buf.clear();
+        EXPECT_EQ(0, releases);
+
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(slice, 0);
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(kind, (ref->block->flags & butil::IOBUF_BLOCK_META_MASK) >>
+                         butil::IOBUF_BLOCK_META_SHIFT);
+        EXPECT_EQ(meta, ref->block->u.data_meta);
+        EXPECT_EQ(kind == 0 ? meta : 0, slice.get_first_data_meta());
+        slice.clear();
+        EXPECT_EQ(1, releases);
+    }
+}
+
 TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
     int calls = 0;
     auto data = std::make_shared<std::string>("user data");
@@ -1810,53 +1794,6 @@ TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
     shared.clear();
     EXPECT_EQ(1, calls);
     EXPECT_TRUE(weak_data.expired());
-}
-
-TEST_F(IOBufTest, registered_block_keys_and_rkey_query) {
-    char data[] = "abcdef";
-    int releases = 0;
-    butil::IOBuf buf;
-    ASSERT_EQ(0, buf.append_user_data_with_rdma_keys(
-        data, 6, [&](void*) { ++releases; }, {17, 27}));
-    butil::IOBuf slice;
-    ASSERT_EQ(3u, buf.append_to(&slice, 3, 2));
-    buf.clear();
-    EXPECT_EQ(0, releases);
-
-    butil::StringPiece piece;
-    uint32_t rkey = 0;
-    ASSERT_TRUE(slice.backing_block_with_rkey(0, &piece, &rkey));
-    EXPECT_EQ("cde", piece);
-    EXPECT_EQ(27u, rkey);
-    const butil::IOBuf::MemoryRegistration* ext = slice._front_ref().block->ext();
-    ASSERT_NE(nullptr, ext);
-    EXPECT_EQ(17u, ext->lkey);
-    slice.clear();
-    EXPECT_EQ(1, releases);
-
-    butil::IOBuf local_only;
-    ASSERT_EQ(0, local_only.append_user_data_with_rdma_keys(
-        data, 6, [](void*) {}, {17, 27}, butil::IOBuf::RdmaAccess::LOCAL_ONLY));
-    EXPECT_FALSE(local_only.backing_block_with_rkey(0, &piece, &rkey));
-}
-
-TEST_F(IOBufTest, zero_keys_preserve_rdma_access) {
-    char data[] = "ab";
-    butil::IOBuf buf;
-    ASSERT_EQ(0, buf.append_user_data_with_rdma_keys(
-        data, 1, [](void*) {}, {0, 0}, butil::IOBuf::RdmaAccess::LOCAL_ONLY));
-    ASSERT_EQ(0, buf.append_user_data_with_rdma_keys(
-        data + 1, 1, [](void*) {}, {0, 0}));
-
-    butil::StringPiece bytes;
-    uint32_t rkey = 1;
-    bool local_only = false;
-    EXPECT_FALSE(buf.backing_block_with_rkey(0, &bytes, &rkey, &local_only));
-    EXPECT_TRUE(local_only);
-    ASSERT_TRUE(buf.backing_block_with_rkey(1, &bytes, &rkey, &local_only));
-    EXPECT_FALSE(local_only);
-    EXPECT_EQ("b", bytes);
-    EXPECT_EQ(0u, rkey);
 }
 
 TEST_F(IOBufTest, share_tls_block) {

@@ -48,7 +48,7 @@ DEFINE_string(rdma_recv_block_type, "default", "Default size type for recv WR: "
               "default(8KB - 32B)/large(64KB - 32B)/huge(2MB - 32B)");
 
 static RegisterCallback g_register_cb = nullptr;
-static butil::IOBuf::RdmaAccess g_pool_access = butil::IOBuf::RdmaAccess::LOCAL_ONLY;
+static RdmaAccess g_pool_access = RdmaAccess::LOCAL_ONLY;
 
 // Number of bytes in 1MB
 static const size_t BYTES_IN_MB = 1048576;
@@ -69,7 +69,7 @@ struct Region {
     uintptr_t start{};
     size_t size{};
     uint32_t block_type{BLOCK_DEFAULT};
-    butil::IOBuf::MemoryRegistration keys{};
+    MemoryRegistration keys{};
 };
 
 static const int32_t RDMA_MEMORY_POOL_MIN_REGIONS = 1;
@@ -126,8 +126,9 @@ static Region* GetRegion(const void* buf) {
 }
 
 uint32_t GetRegionId(const void* buf) {
-    Region* region = GetRegion(buf);
-    return region != nullptr ? region->keys.lkey : SrqReceivePool::RegionId(buf);
+    uint32_t lkey = 0;
+    GetPoolLKey(buf, 1, &lkey);
+    return lkey;
 }
 
 bool GetPoolLKey(const void* buf, size_t size, uint32_t* lkey) {
@@ -147,7 +148,7 @@ bool GetPoolRKey(const void* buf, size_t size, uint32_t* rkey) {
     // Acquire g_region_num inside GetRegion() before reading g_pool_access,
     // which InitBlockPool() writes prior to releasing the first region.
     const Region* region = GetRegion(buf);
-    if (region == nullptr || g_pool_access != butil::IOBuf::RdmaAccess::REMOTE_READ ||
+    if (region == nullptr || g_pool_access != RdmaAccess::REMOTE_READ ||
         size == 0 ||
         size > region->size - (reinterpret_cast<uintptr_t>(buf) - region->start)) {
         return false;
@@ -186,9 +187,9 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size,
         }
     }
 
-    butil::IOBuf::MemoryRegistration keys{};
+    MemoryRegistration keys{};
     errno = 0;
-    if (!g_register_cb(region_base, region_size, &keys)) {
+    if (!g_register_cb(region_base, region_size, g_pool_access, &keys)) {
         if (errno == 0) {
             errno = EIO;
         }
@@ -334,8 +335,7 @@ void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_typ
     return ret;
 }
 
-bool InitBlockPool(RegisterCallback register_keys,
-                   butil::IOBuf::RdmaAccess access) {
+bool InitBlockPool(RegisterCallback register_keys, RdmaAccess access) {
     if (register_keys == nullptr) {
         errno = EINVAL;
         return false;

@@ -24,7 +24,6 @@
 #include "butil/logging.h"
 #if BRPC_WITH_RDMA
 #include "butil/iobuf_inl.h"
-#include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_helper.h"
 #endif  // BRPC_WITH_RDMA
@@ -54,8 +53,10 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
     }
     // Registration failure must not prevent TCP use in an RDMA-enabled
     // process. An RDMA send of this unregistered buffer will fail with ERDMAMEM.
-    uint32_t lkey = 0;
-    const bool registered = (rdma::RegisterLocalMemoryForRdma(data, size, &lkey) == 0);
+    // FlatBuffers bodies travel inline, so local access suffices.
+    rdma::MemoryRegistration keys;
+    const bool registered = rdma::RegisterMemoryForRdma(
+        data, size, rdma::RdmaAccess::LOCAL_ONLY, &keys) == 0;
     auto free_storage = [registered](void* data) {
         if (registered) {
             rdma::ReleaseRegisteredMemory(data, free);
@@ -64,23 +65,12 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
         }
     };
     butil::IOBuf buffer;
-    BUTIL_SCOPE_EXIT {
-        if (buffer.empty()) {
-            free_storage(data);
-        } else {
-            // After append, the IOBuf deleter owns the allocation. If
-            // assign fails, dropping this last reference frees it.
-            buffer.clear();
-        }
-    };
-    // FlatBuffers bodies travel inline (never as remote READ sources), so local
-    // access suffices. Use append_user_data_with_rdma_keys() when lkey == 0
-    // because append_user_data_with_meta() treats 0 as unregistered.
-    int append_rc = registered && lkey == 0
-        ? buffer.append_user_data_with_rdma_keys(
-              data, size, free_storage, {0, 0}, butil::IOBuf::RdmaAccess::LOCAL_ONLY)
-        : buffer.append_user_data_with_meta(data, size, free_storage, lkey);
+    const int append_rc = registered
+        ? rdma::AppendRegisteredMemory(&buffer, data, size, free_storage, keys,
+                                       rdma::RdmaAccess::LOCAL_ONLY)
+        : buffer.append_user_data(data, size, free_storage);
     if (append_rc != 0) {
+        free_storage(data);
         return nullptr;
     }
     // Retain the user-data block, including its lkey and deleter, through

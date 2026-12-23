@@ -766,7 +766,6 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     cntl[0].Reset();
 
     char* mr[2 * RPC_NUM];
-    uint32_t lkey[2 * RPC_NUM];
     auto released = std::make_shared<butil::atomic<int>>(0);
     for (size_t i = 0; i < RPC_NUM; ++i) {
         for (size_t part = 0; part < 2; ++part) {
@@ -774,15 +773,27 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
             mr[index] = static_cast<char*>(malloc(4096));
             ASSERT_NE(nullptr, mr[index]);
             memset(mr[index], i % 100, 4096);
-            lkey[index] = rdma::RegisterMemoryForRdma(mr[index], 4096);
-            ASSERT_NE(0u, lkey[index]);
             char* base = mr[index];
-            ASSERT_EQ(0, cntl[i].request_attachment().append_user_data_with_meta(
-                base + i, 4096 - i, [base, released](void*) {
-                    rdma::DeregisterMemoryForRdma(base);
-                    free(base);
+            auto release = [base, released](void*) {
+                rdma::ReleaseRegisteredMemory(base, [released](void* p) {
+                    free(p);
                     released->fetch_add(1, butil::memory_order_release);
-                }, lkey[index]));
+                });
+            };
+            // Send one legacy and one tagged subrange in each RPC.
+            auto& attachment = cntl[i].request_attachment();
+            if (part == 0) {
+                const uint32_t lkey = rdma::RegisterMemoryForRdma(base, 4096);
+                ASSERT_NE(0u, lkey);
+                ASSERT_EQ(0, attachment.append_user_data_with_meta(
+                    base + i, 4096 - i, release, lkey));
+            } else {
+                rdma::MemoryRegistration keys;
+                const auto access = rdma::RdmaAccess::LOCAL_ONLY;
+                ASSERT_EQ(0, rdma::RegisterMemoryForRdma(base, 4096, access, &keys));
+                ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+                    &attachment, base + i, 4096 - i, release, keys, access));
+            }
         }
         req[i].set_message(__FUNCTION__);
         google::protobuf::Closure* done = DoNothing();

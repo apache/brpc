@@ -28,6 +28,7 @@
 #include "butil/iobuf.h"
 #include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_connection.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/rdma_async_event.h"
 
@@ -232,6 +233,20 @@ TEST_F(SrqReceivePoolTest, pool_lookup_accepts_zero_lkey_within_srq_region) {
     EXPECT_FALSE(brpc::rdma::GetPoolLKey(address, size + 1, &lkey));
     EXPECT_FALSE(brpc::rdma::GetPoolLKey(address, 0, &lkey));
     EXPECT_FALSE(brpc::rdma::GetPoolRKey(address, size, &rkey));
+
+    // Forwarding received data keeps it on the ordinary pool path, even with lkey 0.
+    auto data = buffer.release()->TakeReceived(size);
+    butil::IOBuf keepalive;
+    ibv_sge sge{};
+    sge.lkey = 1;
+    size_t index = 0;
+    bool in_pool = true;
+    bool has_user_data = false;
+    ASSERT_EQ(static_cast<ssize_t>(size), brpc::rdma::CutRdmaSges(
+        &data, 1, size, &sge, &index, &keepalive, &in_pool, &has_user_data));
+    EXPECT_EQ(0u, sge.lkey);
+    EXPECT_TRUE(in_pool);
+    EXPECT_FALSE(has_user_data);
 }
 
 TEST_F(SrqReceivePoolTest, prefix_transfer_preserves_address_and_boundary_sizes) {

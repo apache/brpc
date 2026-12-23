@@ -25,7 +25,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include "butil/iobuf.h"
 
 namespace brpc {
 namespace rdma {
@@ -72,12 +71,19 @@ namespace rdma {
 // must call initialization of the block_pool. Otherwise the behavior is
 // undefined.
 
+struct MemoryRegistration {
+    uint32_t lkey{0};
+    uint32_t rkey{0};
+};
+
+enum class RdmaAccess { LOCAL_ONLY, REMOTE_READ };
+
 // Register a region and supply its RDMA keys. Return true on success.
 // Zero is a valid value for either key.
-using RegisterCallback = bool (*)(void*, size_t, butil::IOBuf::MemoryRegistration*);
+using RegisterCallback = bool (*)(void*, size_t, RdmaAccess, MemoryRegistration*);
 
 // Initialize the block pool. The access mode controls rkey availability.
-bool InitBlockPool(RegisterCallback register_keys, butil::IOBuf::RdmaAccess access);
+bool InitBlockPool(RegisterCallback register_keys, RdmaAccess access);
 
 typedef std::function<void(void*)> RegionDeleter;
 

@@ -301,7 +301,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
     size_t total_len = 0;
     size_t current = 0;
-    uint16_t unsignaled_block_flags = 0;
+    bool unsignaled_has_user_data = false;
     uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
     uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
@@ -340,7 +340,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
             }
 
             ssize_t len = CutRdmaSges(data, max_sge, _remote_recv_block_size - this_len,
-                                      sglist, &sge_index, to, &in_pool, &unsignaled_block_flags);
+                                      sglist, &sge_index, to, &in_pool, &unsignaled_has_user_data);
             if (len < 0) {
                 return -1;
             }
@@ -390,19 +390,17 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
         // Avoid too much send completion event to reduce the CPU overhead
         ++_sq_unsignaled;
-        // Retire user and reserved blocks even if no more SENDs follow this batch.
-        const bool needs_completion =
-            (unsignaled_block_flags & (butil::IOBUF_BLOCK_FLAGS_USER_DATA |
-                                       butil::IOBUF_BLOCK_FLAGS_RDMA_RESERVED)) != 0;
+        // Retire user blocks even if no more SENDs follow this batch.
         const bool end_of_batch =
             current == ndata || remote_rq_window_size == 1 || sq_window_size == 1;
-        if (_sq_unsignaled >= _local_window_capacity / 4 || (needs_completion && end_of_batch)) {
+        if (_sq_unsignaled >= _local_window_capacity / 4 ||
+            (unsignaled_has_user_data && end_of_batch)) {
             // Refer to:
             // http::www.rdmamojo.com/2014/06/30/working-unsignaled-completions/
             wr.send_flags |= IBV_SEND_SIGNALED;
             wr.wr_id = _sq_unsignaled;
             _sq_unsignaled = 0;
-            unsignaled_block_flags = 0;
+            unsignaled_has_user_data = false;
         }
 
         ibv_send_wr* bad = nullptr;
