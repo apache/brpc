@@ -891,6 +891,26 @@ TEST_F(RedisTest, inline_does_not_eat_h2_preface) {
     }
 }
 
+TEST(RedisReplyTest, format_string_preserves_embedded_null) {
+    for (size_t prefix_length : {size_t(1), size_t(30), size_t(61), size_t(62)}) {
+        SCOPED_TRACE(prefix_length);
+        butil::Arena arena;
+        brpc::RedisReply reply(&arena);
+        const std::string prefix(prefix_length, 'a');
+        const std::string expected = prefix + std::string("\0z", 2);
+        reply.FormatString("%s%cz", prefix.c_str(), 0);
+        EXPECT_EQ(expected.size(), reply.size());
+        EXPECT_EQ(expected, reply.data().as_string());
+
+        butil::IOBuf buf;
+        butil::IOBufAppender appender;
+        ASSERT_TRUE(reply.SerializeTo(&appender));
+        appender.move_to(buf);
+        EXPECT_EQ("$" + std::to_string(expected.size()) + "\r\n" + expected + "\r\n",
+                  buf.to_string());
+    }
+}
+
 TEST_F(RedisTest, redis_reply_codec) {
     butil::Arena arena;
     // status
