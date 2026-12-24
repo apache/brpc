@@ -77,4 +77,6 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 
 使用c_maglev时应尽量一次性增删多台server，因为每次变化都会额外移动一些请求。server故障但未从命名服务中移除时，两者都只移动该server上的请求。
 
+权重可以动态调整，但每次应只改变一部分server的权重。权重变化时，命名服务会先移除旧权重的server再加入新权重的server，如果同时改变所有server的权重，期间的请求可能以ENODATA失败。c_maglev需要重建查找表，这段时间更长，因此需要经常调整权重时应使用c_hrw。
+
 如果不需要相同的请求落到相同的server，请使用[wrr](client.md#wrr)等算法。两者都不限制单台server的负载，少数key占据大量流量时，对应的server可能过载，此时可以考虑[c_murmurhash_bl](client.md#c_murmurhash_bl)，但它不支持权重。

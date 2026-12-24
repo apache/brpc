@@ -43,4 +43,6 @@ c_hrw is recommended in general: traffic strictly follows the weights, the fewes
 
 Add or remove servers in one batch if possible when using c_maglev, because each change moves some extra requests. When a server fails but is not removed from the naming service, both only move the requests to that server.
 
+Weights can be adjusted dynamically, but only change weights of some of the servers at a time. When weights change, the naming service removes servers with old weights before adding them with new ones. If weights of all servers are changed at the same time, requests in between may fail with ENODATA. The gap is longer in c_maglev, which has to rebuild the table, so use c_hrw if weights are adjusted frequently.
+
 If the same requests do not have to go to the same server, use other algorithms such as [wrr](client.md#wrr). Neither of the two bounds the load of a server. When a few keys take most of the traffic, the servers of these keys may be overloaded. Consider [c_murmurhash_bl](client.md#c_murmurhash_bl) in this case, which does not support weights.
