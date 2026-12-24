@@ -50,7 +50,6 @@ namespace ubshm_wire {
 static const char* const MAGIC = "UB";
 static const size_t MAGIC_LEN = 2;
 static const size_t HELLO_LEN = 64;
-static const size_t ACK_LEN = 4;
 #if BRPC_WITH_UBRING
 static const uint16_t IMPL_VERSION = 1;
 #endif  // BRPC_WITH_UBRING
@@ -76,12 +75,6 @@ static bool MatchHelloFields(const butil::IOBuf& input) {
     }
     input.copy_to(&net_len, sizeof(net_len), MAGIC_LEN);
     return butil::NetToHost16(net_len) == HELLO_LEN;
-}
-
-static const FrameSpec& AckFrameSpec() {
-    static const FrameSpec spec(
-        nullptr, 0, ACK_LEN, ACK_LEN, FrameSpec::FIXED);
-    return spec;
 }
 
 }  // namespace ubshm_wire
@@ -194,7 +187,9 @@ const handshake::FrameSpec& UBShmHandshakeAdapter::HelloFrameSpec() const {
 }
 
 const handshake::FrameSpec& UBShmHandshakeAdapter::AckFrameSpec() const {
-    return handshake::ubshm_wire::AckFrameSpec();
+    static const handshake::FrameSpec spec(
+        nullptr, 0, sizeof(uint32_t), sizeof(uint32_t), handshake::FrameSpec::FIXED);
+    return spec;
 }
 
 const handshake::FrameSpec&
@@ -323,16 +318,11 @@ public:
 
 protected:
     StepResult RunServerStep(
-        butil::IOBuf* source, Socket* socket) override;
-    HandshakeSession* GetSession(Socket* socket) const override;
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello) override;
 
 private:
     const std::string& DeclinedHello(const FrameSpec& spec) const override;
-#if BRPC_WITH_UBRING
-    StepResult RunUBShmServerHandshake(
-        butil::IOBuf* source, Socket* socket);
-#endif
-
     DISALLOW_COPY_AND_ASSIGN(UBShmServerHandshakeAdapter);
 };
 
@@ -432,11 +422,6 @@ const HandshakeRegistration& GetUBShmHandshakeRegistration() {
     return registration;
 }
 
-HandshakeSession* UBShmServerHandshakeAdapter::GetSession(
-    Socket* socket) const {
-    return AdapterTransport::Get(socket)->handshake_session();
-}
-
 #if BRPC_WITH_UBRING
 class UBShmServerHandshakeTransport : public HandshakeTransport {
 public:
@@ -505,9 +490,15 @@ private:
     ubring::UBShmHandshakeAdapter* _protocol;
     Socket* _socket;
 };
+#endif
 
-StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
-    butil::IOBuf* source, Socket* socket) {
+StepResult UBShmServerHandshakeAdapter::RunServerStep(
+    butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+    const FrameSpec* hello) {
+#if BRPC_WITH_UBRING
+    if (!AdapterTransport::Get(socket)->upgrade_capable(SOCKET_MODE_UBRING)) {
+        return Decline(source, socket, hello, &session);
+    }
     UBShmTransport* transport = UBShmTransport::Get(socket);
     CHECK(transport->GetUBShmEp() != nullptr);
 
@@ -518,9 +509,8 @@ StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
     wire.ConfigureServerReply(local_shm_len);
     UBShmServerHandshakeTransport participant(
         transport, &wire, socket);
-    auto* session = GetSession(socket);
-    const StepResult result = session->RunServer(
-        session->socket_io(), {&wire}, source, &participant);
+    const StepResult result = session.RunServer(
+        session.socket_io(), {&wire}, source, &participant);
     if (result == STEP_OK) {
         transport->GetUBShmEp()->UnlinkLocalShm();
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
@@ -532,18 +522,9 @@ StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
             << socket->description();
     }
     return result;
-}
+#else
+    return Decline(source, socket, hello, &session);
 #endif
-
-StepResult UBShmServerHandshakeAdapter::RunServerStep(
-    butil::IOBuf* source, Socket* socket) {
-#if BRPC_WITH_UBRING
-    if (AdapterTransport::Get(socket)->upgrade_capable(
-            SOCKET_MODE_UBRING)) {
-        return RunUBShmServerHandshake(source, socket);
-    }
-#endif
-    return Decline(source, socket, GetSession(socket));
 }
 
 }  // namespace handshake

@@ -361,15 +361,10 @@ public:
 
 protected:
     StepResult RunServerStep(
-        butil::IOBuf* source, Socket* socket) override;
-    HandshakeSession* GetSession(Socket* socket) const override;
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello) override;
 
 private:
-#if BRPC_WITH_RDMA
-    StepResult RunRdmaServerHandshake(
-        butil::IOBuf* source, Socket* socket);
-#endif
-
     DISALLOW_COPY_AND_ASSIGN(RdmaServerHandshakeAdapter);
 };
 
@@ -458,6 +453,21 @@ private:
     bool _shared_rq = false;
 };
 
+static bool ShouldRetryV2(int phase, const HandshakeSession::HelloRead& hello,
+                          int error) {
+    if (phase == HELLO_SEND) {
+        return error == EPIPE || error == ECONNRESET;
+    }
+    if (phase != HELLO_WAIT) {
+        return false;
+    }
+    if (hello.frame == FRAME_NOT_MINE) {
+        return hello.magic == rdma::HELLO_MAGIC;
+    }
+    return hello.frame == FRAME_IO_ERROR && hello.magic.empty() &&
+           (error == EEOF || error == ECONNRESET);
+}
+
 int RunRdmaClientHandshake(Transport* high_speed, Socket*,
                            HandshakeSession& session) {
     auto* transport = static_cast<RdmaTransport*>(high_speed);
@@ -468,13 +478,7 @@ int RunRdmaClientHandshake(Transport* high_speed, Socket*,
     auto result = session.RunClientAttempt(session.socket_io(), &v3,
                                             &participant, &hello);
     const int phase = session.phase(butil::memory_order_acquire);
-    const bool retry_v2 = result == STEP_ERROR &&
-        ((phase == HELLO_SEND && (errno == EPIPE || errno == ECONNRESET)) ||
-         (phase == HELLO_WAIT &&
-          ((hello.frame == FRAME_IO_ERROR && hello.magic.empty() &&
-            (errno == EEOF || errno == ECONNRESET)) ||
-           (hello.frame == FRAME_NOT_MINE && hello.magic == rdma::HELLO_MAGIC))));
-    if (retry_v2) {
+    if (result == STEP_ERROR && ShouldRetryV2(phase, hello, errno)) {
         if (ep->ReconnectForHandshake() == 0) {
             rdma::RdmaHandshakeProtocol v2(ep, 2, true);
             participant.UsePrivateQueue();
@@ -524,11 +528,6 @@ const HandshakeRegistration& GetRdmaHandshakeRegistration() {
         nullptr,
     };
     return registration;
-}
-
-HandshakeSession* RdmaServerHandshakeAdapter::GetSession(
-    Socket* socket) const {
-    return AdapterTransport::Get(socket)->handshake_session();
 }
 
 #if BRPC_WITH_RDMA
@@ -584,30 +583,26 @@ private:
     Socket* _socket;
     rdma::RdmaHandshakeProtocol* _protocol;
 };
+#endif
 
-StepResult RdmaServerHandshakeAdapter::RunRdmaServerHandshake(
-    butil::IOBuf* source, Socket* socket) {
+StepResult RdmaServerHandshakeAdapter::RunServerStep(
+    butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+    const FrameSpec* hello) {
+#if BRPC_WITH_RDMA
+    if (!AdapterTransport::Get(socket)->upgrade_capable(SOCKET_MODE_RDMA)) {
+        return Decline(source, socket, hello, &session);
+    }
     RdmaTransport* transport = RdmaTransport::Get(socket);
     CHECK(transport->GetRdmaEp() != nullptr);
 
     rdma::RdmaHandshakeProtocol v2(transport->GetRdmaEp(), 2, false);
     rdma::RdmaHandshakeProtocol v3(transport->GetRdmaEp(), 3, false);
     RdmaServerHandshakeTransport participant(transport, socket);
-    auto* session = GetSession(socket);
-    return session->RunServer(
-        session->socket_io(), {&v2, &v3}, source, &participant);
-}
+    return session.RunServer(
+        session.socket_io(), {&v2, &v3}, source, &participant);
+#else
+    return Decline(source, socket, hello, &session);
 #endif
-
-StepResult RdmaServerHandshakeAdapter::RunServerStep(
-    butil::IOBuf* source, Socket* socket) {
-#if BRPC_WITH_RDMA
-    if (AdapterTransport::Get(socket)->upgrade_capable(
-            SOCKET_MODE_RDMA)) {
-        return RunRdmaServerHandshake(source, socket);
-    }
-#endif
-    return Decline(source, socket, GetSession(socket));
 }
 
 }  // namespace handshake

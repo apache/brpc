@@ -319,20 +319,18 @@ public:
 class TestServerHandshakeAdapter : public HandshakeAdapter {
 public:
     MemoryHandshakeIO io;
-    mutable HandshakeSession session;
+    HandshakeSession session;
     TestHandshakeProtocol protocol;
     TestHandshakeTransport transport;
 
 protected:
-    StepResult RunServerStep(butil::IOBuf* source, Socket*) override {
+    StepResult RunServerStep(butil::IOBuf* source, Socket*,
+                             HandshakeSession& session, const FrameSpec*) override {
         return session.RunServer(io, {&protocol}, source, &transport);
     }
     const std::string& DeclinedHello(const FrameSpec&) const override {
         static const std::string empty;
         return empty;
-    }
-    HandshakeSession* GetSession(Socket*) const override {
-        return &session;
     }
 };
 
@@ -350,7 +348,7 @@ public:
             static_cast<TestUpgradeMessenger*>(socket->user());
         ++messenger->parse_calls;
         ParseResult result = messenger->adapter.ExecuteServerHandshake(
-            source, socket);
+            source, socket, messenger->adapter.session, nullptr);
         if (messenger->adapter.session.phase(butil::memory_order_acquire) ==
             ESTABLISHED) {
             // Make bytes readable after the ACK was consumed, but before the
@@ -455,23 +453,23 @@ TEST(TransportHandshakeTest, adapter_retains_context_for_fragmented_extension) {
     butil::IOBuf source;
     source.append("HSOK", 4);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-              adapter.ExecuteServerHandshake(&source, socket.get()).error());
+              adapter.ExecuteServerHandshake(
+                  &source, socket.get(), adapter.session, nullptr).error());
     ASSERT_NE(nullptr, socket->parsing_context());
     ServerHandshakeContext* context = static_cast<ServerHandshakeContext*>(
         socket->parsing_context());
     ASSERT_EQ(&adapter, context->adapter());
     source.append("E", 1);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-              context->adapter()->ExecuteServerHandshake(&source, socket.get())
-                  .error());
+              context->adapter()->ExecuteServerHandshake(
+                  &source, socket.get(), adapter.session, nullptr).error());
     source.append("11", 2);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-              context->adapter()->ExecuteServerHandshake(&source, socket.get())
-                  .error());
+              context->adapter()->ExecuteServerHandshake(
+                  &source, socket.get(), adapter.session, nullptr).error());
     EXPECT_EQ(ESTABLISHED, adapter.session.phase(butil::memory_order_acquire));
     EXPECT_TRUE(source.empty());
     EXPECT_EQ(nullptr, socket->parsing_context());
-    socket->SetFailed();
 }
 
 TEST(TransportHandshakeTest, adapter_rejects_tcp_data_coalesced_with_upgrade_ack) {
@@ -482,7 +480,8 @@ TEST(TransportHandshakeTest, adapter_rejects_tcp_data_coalesced_with_upgrade_ack
     butil::IOBuf source;
     source.append("HSOK1RPC", 8);
     EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG,
-              adapter.ExecuteServerHandshake(&source, socket.get()).error());
+              adapter.ExecuteServerHandshake(
+                  &source, socket.get(), adapter.session, nullptr).error());
     EXPECT_EQ(FAILED, adapter.session.phase(butil::memory_order_acquire));
     EXPECT_FALSE(adapter.transport.high_speed_active);
     EXPECT_EQ(3UL, source.size());
@@ -978,10 +977,14 @@ TEST(TransportHandshakeTest, dispatches_magic_across_iobuf_blocks) {
         butil::IOBuf source;
         const auto keep = [](void*) {};
         ASSERT_EQ(0, source.append_user_data(bytes, 1, keep));
-        EXPECT_EQ(registration->server, HandshakeRegistration::MatchHello(source));
+        EXPECT_EQ(registration->server,
+                  HandshakeRegistration::MatchHello(source).adapter);
         ASSERT_EQ(0, source.append_user_data(bytes + 1, size - 1, keep));
         ASSERT_EQ(2UL, source.backing_block_num());
-        EXPECT_EQ(registration->server, HandshakeRegistration::MatchHello(source));
+        const auto match = HandshakeRegistration::MatchHello(source);
+        EXPECT_EQ(registration->server, match.adapter);
+        ASSERT_NE(nullptr, match.frame);
+        EXPECT_EQ(0, memcmp(match.frame->magic, c.magic, size));
         EXPECT_EQ(size, source.size());
     }
 }
@@ -990,11 +993,11 @@ TEST(TransportHandshakeTest, ubshm_probe_checks_the_encoded_size) {
     butil::IOBuf source;
     source.append("UB", 2);
     EXPECT_EQ(HandshakeRegistration::Find(SOCKET_MODE_UBRING)->server,
-              HandshakeRegistration::MatchHello(source));
+              HandshakeRegistration::MatchHello(source).adapter);
     // With NSHEAD id 0x4255 and version 0, the header starts with "UB\0\0".
     const uint16_t unrelated_size = 0;
     source.append(&unrelated_size, sizeof(unrelated_size));
-    EXPECT_EQ(nullptr, HandshakeRegistration::MatchHello(source));
+    EXPECT_EQ(nullptr, HandshakeRegistration::MatchHello(source).adapter);
     EXPECT_EQ(4UL, source.size());
 }
 
@@ -1119,7 +1122,6 @@ static void ExpectIncrementalUBShmFallback(SocketMode mode) {
     EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, policy::ParseTransportHandshake(
         &source, socket.get(), false, nullptr).error());
     EXPECT_EQ(hello, source.to_string());
-    socket->SetFailed();
 }
 
 TEST(TransportHandshakeTest, plain_tcp_server_incrementally_rejects_ubshm_upgrade) {
@@ -1132,59 +1134,31 @@ TEST(TransportHandshakeTest, urma_server_incrementally_rejects_ubshm_upgrade) {
 }
 #endif
 
-TEST(TransportHandshakeTest, plain_tcp_server_rejects_enabled_ubshm_ack) {
-    HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init());
-    butil::IOBuf source;
-    source.append(MakeUBShmHello());
-    const uint32_t ack = butil::HostToNet32(1);
-    source.append(&ack, sizeof(ack));
-
-    EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG, policy::ParseTransportHandshake(
-        &source, pair.socket.get(), false, nullptr).error());
-    EXPECT_EQ(nullptr, pair.socket->parsing_context());
-}
-
-TEST(TransportHandshakeTest,
-     plain_tcp_server_preserves_data_coalesced_behind_ubshm_ack) {
-    HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init());
-    auto& socket = pair.socket;
-
-    butil::IOBuf source;
-    source.append(MakeUBShmHello());
-    const uint32_t ack = 0;
-    source.append(&ack, sizeof(ack));
-    const char application_data[] = "application-data";
-    source.append(application_data, sizeof(application_data) - 1);
-
-    const ParseResult result = policy::ParseTransportHandshake(
-        &source, socket.get(), false, nullptr);
-    ASSERT_FALSE(result.is_ok());
-    ASSERT_EQ(PARSE_ERROR_TRY_OTHERS, result.error());
-    ASSERT_EQ(sizeof(application_data) - 1, source.size());
-
-    char remaining[sizeof(application_data) - 1] = {};
-    ASSERT_EQ(sizeof(remaining),
-              source.copy_to(remaining, sizeof(remaining)));
-    EXPECT_EQ(0, memcmp(application_data, remaining, sizeof(remaining)));
-    ASSERT_EQ(nullptr, socket->parsing_context());
-    socket->SetFailed();
+TEST(TransportHandshakeTest, coalesced_ubshm_decline_consumes_only_the_ack) {
+    for (uint32_t enabled : {0u, 1u}) {
+        HandshakeSocketPair pair;
+        ASSERT_NO_FATAL_FAILURE(pair.Init());
+        butil::IOBuf source;
+        source.append(MakeUBShmHello());
+        const uint32_t ack = butil::HostToNet32(enabled);
+        source.append(&ack, sizeof(ack));
+        source.append("PRPC", 4);
+        const auto result = policy::ParseTransportHandshake(
+            &source, pair.socket.get(), false, nullptr);
+        EXPECT_EQ(enabled ? PARSE_ERROR_ABSOLUTELY_WRONG : PARSE_ERROR_TRY_OTHERS,
+                  result.error());
+        EXPECT_EQ("PRPC", source.to_string());
+        EXPECT_EQ(nullptr, pair.socket->parsing_context());
+    }
 }
 
 static void ExpectRdmaTcpFallback(SocketMode mode) {
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard peer_fd(fds[1]);
-
+    HandshakeSocketPair pair;
     SocketOptions options;
-    options.fd = fds[0];
     options.socket_mode = mode;
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-
+    ASSERT_NO_FATAL_FAILURE(pair.Init(options));
+    auto& socket = pair.socket;
+    auto& peer_fd = pair.peer_fd;
     butil::IOBuf source;
     source.append("PRPC", 4);
     ParseResult result = policy::ParseTransportHandshake(
@@ -1220,7 +1194,6 @@ static void ExpectRdmaTcpFallback(SocketMode mode) {
     EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, result.error());
     EXPECT_EQ("PRPC", source.to_string());
     EXPECT_EQ(nullptr, socket->parsing_context());
-    socket->SetFailed();
 }
 
 TEST(TransportHandshakeTest, plain_tcp_server_preserves_rdma_fallback) {
@@ -1339,40 +1312,52 @@ TEST(TransportHandshakeTest, inherited_adapter_connect_is_not_wrapped_twice) {
 #endif
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, tcp_only_clients_keep_reader_after_reset) {
-    auto custom_read = [](Socket*) {};
+TEST(TransportHandshakeTest, outgoing_reader_matches_connection_policy) {
+    TestUpgradeMessenger user;
+    auto custom_read = +[](Socket*) {};
+    enum Policy { UPGRADE, TLS, APP_CONNECT };
+    struct Case {
+        Policy policy;
+        SocketUser* user;
+        void (*read)(Socket*);
+    };
+    const Case cases[] = {
+        {UPGRADE, nullptr, nullptr}, {UPGRADE, &user, nullptr},
+        {TLS, nullptr, custom_read}, {TLS, &user, nullptr},
+        {APP_CONNECT, &user, custom_read}, {APP_CONNECT, nullptr, nullptr},
+    };
     for (SocketMode mode : kUpgradeModes) {
-        struct Case { bool tls; bool custom; };
-        for (auto config : {Case{false, false}, Case{false, true},
-                            Case{true, false}, Case{true, true}}) {
-            SCOPED_TRACE(::testing::Message() << mode << config.tls << config.custom);
+        for (const auto& c : cases) {
+            SCOPED_TRACE(::testing::Message() << mode << "/" << c.policy);
             SocketOptions options;
             options.socket_mode = mode;
             options.need_on_edge_trigger = true;
-            if (config.tls) {
+            options.on_edge_triggered_events = c.read;
+            options.user = c.user;
+            if (c.policy == TLS) {
                 options.initial_ssl_ctx = std::make_shared<SocketSSLContext>();
-            } else {
+            } else if (c.policy == APP_CONNECT) {
                 options.app_connect = std::make_shared<TestAppConnect>();
-            }
-            if (config.custom) {
-                options.on_edge_triggered_events = +custom_read;
-            } else {
-                options.user = get_or_new_client_side_messenger();
             }
             SocketId id;
             ASSERT_EQ(0, Socket::Create(options, &id));
             SocketUniquePtr socket;
             ASSERT_EQ(0, Socket::Address(id, &socket));
             BRPC_SCOPE_EXIT { socket->SetFailed(); };
-            EXPECT_EQ(options.app_connect.get(), socket->_app_connect.get());
             auto* adapter = AdapterTransport::Get(socket.get());
+            const bool upgrade = c.policy == UPGRADE;
+            auto expected = c.read ? c.read : InputMessenger::OnNewMessages;
+            if (upgrade) {
+                expected = AdapterTransport::OnNewDataFromTcp;
+            } else {
+                EXPECT_EQ(options.app_connect, socket->_app_connect);
+            }
             const auto check_reader = [&] {
-                EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
+                EXPECT_EQ(upgrade ? UNINITIALIZED : FALLBACK_TCP,
+                          adapter->handshake_phase());
                 const auto reader = adapter->GetOnEdgeTrigger();
                 const auto* fn = reader.target<void (*)(Socket*)>();
                 ASSERT_NE(nullptr, fn);
-                const auto expected = config.custom ? +custom_read
-                                                    : InputMessenger::OnNewMessages;
                 EXPECT_EQ(expected, *fn);
             };
             check_reader();

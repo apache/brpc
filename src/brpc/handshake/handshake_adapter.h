@@ -37,23 +37,23 @@ class Transport;
 
 namespace handshake {
 
-// Common InputMessenger parser lifecycle. Protocol adapters provide the server
-// step and connection session.
+// Common InputMessenger parser lifecycle for server handshakes.
 class HandshakeAdapter {
 public:
     virtual ~HandshakeAdapter() = default;
-    virtual ParseResult ExecuteServerHandshake(
-        butil::IOBuf* source, Socket* socket);
+    ParseResult ExecuteServerHandshake(
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello);
     StepResult Decline(butil::IOBuf* source, Socket* socket,
-                       HandshakeSession* session = nullptr);
+                       const FrameSpec* hello, HandshakeSession* session = nullptr);
 
 protected:
     HandshakeAdapter() = default;
     virtual const std::string& DeclinedHello(const FrameSpec& spec) const = 0;
     virtual bool AcceptPositiveAck() const { return false; }
     virtual StepResult RunServerStep(
-        butil::IOBuf* source, Socket* socket) = 0;
-    virtual HandshakeSession* GetSession(Socket* socket) const = 0;
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello) = 0;
 
 private:
     DISALLOW_COPY_AND_ASSIGN(HandshakeAdapter);
@@ -79,7 +79,11 @@ struct HandshakeRegistration {
     bool (*match_hello_fields)(const butil::IOBuf&);
 
     static const HandshakeRegistration* Find(SocketMode mode);
-    static HandshakeAdapter* MatchHello(const butil::IOBuf& input);
+    struct HelloMatch {
+        HandshakeAdapter* adapter;
+        const FrameSpec* frame;
+    };
+    static HelloMatch MatchHello(const butil::IOBuf& input);
 
     template <typename T>
     static Upgrade ForTransport(

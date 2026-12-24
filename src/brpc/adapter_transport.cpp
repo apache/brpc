@@ -100,22 +100,23 @@ ParseResult AdapterTransport::ProcessUpgradeReadable(butil::IOBuf* source) {
     if (phase >= handshake::ESTABLISHED) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
-    ParseResult result(PARSE_ERROR_NOT_ENOUGH_DATA);
-    if (_socket->parsing_context() != nullptr) {
+    handshake::HandshakeRegistration::HelloMatch hello{};
+    if (_socket->parsing_context()) {
         if (phase != handshake::ACK_WAIT && phase != handshake::EXTENSION_WAIT) {
             return MakeParseError(PARSE_ERROR_TRY_OTHERS);
         }
-        handshake::ServerHandshakeContext* context =
-            static_cast<handshake::ServerHandshakeContext*>(
-                _socket->parsing_context());
-        CHECK(context->adapter() != nullptr);
-        result = context->adapter()->ExecuteServerHandshake(source, _socket);
-    } else if (!source->empty()) {
-        auto* handler = handshake::HandshakeRegistration::MatchHello(*source);
-        result = handler ? handler->ExecuteServerHandshake(source, _socket)
-                         : MakeParseError(PARSE_ERROR_TRY_OTHERS);
+        hello.adapter = static_cast<handshake::ServerHandshakeContext*>(
+            _socket->parsing_context())->adapter();
+    } else if (source->empty()) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    } else {
+        hello = handshake::HandshakeRegistration::MatchHello(*source);
     }
-    return result;
+    if (!hello.adapter) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    return hello.adapter->ExecuteServerHandshake(
+        source, _socket, _handshake, hello.frame);
 }
 
 void* AdapterTransport::ProcessClientHandshake(void* arg) {
@@ -182,14 +183,10 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
         (options.user && options.user == get_client_side_messenger());
     _tcp_only = client && options.initial_ssl_ctx;
     _on_edge_trigger = options.on_edge_triggered_events;
-    if (client && _on_edge_trigger) {
+    if (client && (_on_edge_trigger || options.need_on_edge_trigger)) {
         _on_edge_trigger = OnNewDataFromTcp;
-    } else if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
-        if (options.user != static_cast<SocketUser*>(get_client_side_messenger())) {
-            _on_edge_trigger = OnNewMessagesAfterUpgrade;
-        } else {
-            _on_edge_trigger = OnNewDataFromTcp;
-        }
+    } else if (!_on_edge_trigger && options.need_on_edge_trigger) {
+        _on_edge_trigger = OnNewMessagesAfterUpgrade;
     }
     _handshake.Reset(socket);
     _tcp_transport.Init(socket, options);
