@@ -94,6 +94,11 @@ private:
     }
 };
 
+class TabbedEchoService : public MyEchoService, public brpc::Tabbed {
+public:
+    void GetTabInfo(brpc::TabInfoList*) const override {}
+};
+
 class MyContext : public ::brpc::MongoContext {
 };
 
@@ -106,11 +111,14 @@ public:
 
 class MyMongoAdaptor : public brpc::MongoServiceAdaptor {
 public:
-    virtual void SerializeError(int /*response_to*/, butil::IOBuf* out_buf) const {
+    mutable int last_response_to = 0;
+
+    virtual void SerializeError(int response_to, butil::IOBuf* out_buf) const {
+        last_response_to = response_to;
         brpc::mongo_head_t header = {
             (int32_t)(sizeof(brpc::mongo_head_t) + sizeof(int32_t) * 3 +
                 sizeof(int64_t) + EXP_REQUEST.length()),
-            0, 0, 0};
+            0, response_to, 0};
         AppendHeader(header, out_buf);
         AppendLE32(0, out_buf);  // response_flags
         AppendLE64(0, out_buf);  // cursor_id
@@ -152,6 +160,7 @@ protected:
             _socket->ReAddress(&msg->_socket);
         }
         msg->_arg = &_server;
+        msg->_received_us = butil::cpuwide_time_us();
         _socket->PostponeEOF();
         if (set_eof) {
             _socket->SetEOF();
@@ -176,12 +185,31 @@ protected:
         EXPECT_EQ(0, bytes_in_pipe);
     }
 
+    void ProcessTabbedQuery(int request_id) {
+        _server._status = brpc::Server::READY;
+        ASSERT_EQ(0, _server.RemoveService(&_svc));
+        ASSERT_EQ(0, _server.AddService(
+            &_tabbed_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+        _server._status = brpc::Server::RUNNING;
+
+        brpc::mongo_head_t header = { 0, request_id, 0, brpc::MONGO_OPCODE_QUERY };
+        header.message_length = sizeof(header) + EXP_REQUEST.length();
+        butil::IOBuf total_buf;
+        AppendHeader(header, &total_buf);
+        total_buf.append(EXP_REQUEST);
+        brpc::ParseResult req_pr = brpc::policy::ParseMongoMessage(
+            &total_buf, _socket.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_OK, req_pr.error());
+        ProcessMessage(brpc::policy::ProcessMongoRequest, req_pr.message(), false);
+    }
+
     int _pipe_fds[2];
     brpc::SocketUniquePtr _socket;
     brpc::Server _server;
     MyMongoAdaptor _adaptor;
 
     MyEchoService _svc;
+    TabbedEchoService _tabbed_svc;
 };
 
 TEST_F(MongoTest, process_request_logoff) {
@@ -223,6 +251,7 @@ TEST_F(MongoTest, process_request_from_internal_port) {
     _server._options.internal_port = _socket->local_side().port;
 
     brpc::mongo_head_t header = { 0, 0, 0, 0 };
+    header.request_id = 1234;
     header.op_code = brpc::MONGO_OPCODE_REPLY;
     header.message_length = sizeof(header) + EXP_REQUEST.length();
     butil::IOBuf total_buf;
@@ -235,6 +264,31 @@ TEST_F(MongoTest, process_request_from_internal_port) {
     // MyEchoService was never reached, the request was counted as an error of
     // the server rather than as a call of the method.
     ASSERT_EQ(1ll, _server._nerror_bvar.get_value());
+    EXPECT_EQ(header.request_id, _adaptor.last_response_to);
+}
+
+TEST_F(MongoTest, reject_tabbed_service_on_public_port) {
+    // The pipe's user matches the server's public acceptor (both are null).
+    _socket->_local_side = butil::EndPoint(butil::IP_ANY, 8888);
+    _server._options.internal_port = 8889;
+
+    const int request_id = 5678;
+    ProcessTabbedQuery(request_id);
+    EXPECT_EQ(-1, _tabbed_svc.last_op_code);
+    EXPECT_EQ(1ll, _server._nerror_bvar.get_value());
+    EXPECT_EQ(request_id, _adaptor.last_response_to);
+}
+
+TEST_F(MongoTest, allow_tabbed_service_on_internal_port) {
+    // The internal listener has a different socket user from the public one.
+    static brpc::SocketUser internal_user;
+    _socket->set_user(&internal_user);
+    _socket->_local_side = butil::EndPoint(butil::IP_ANY, 8889);
+    _server._options.internal_port = _socket->local_side().port;
+
+    ProcessTabbedQuery(5678);
+    EXPECT_EQ((int)brpc::MONGO_OPCODE_QUERY, _tabbed_svc.last_op_code);
+    EXPECT_EQ(0ll, _server._nerror_bvar.get_value());
 }
 
 TEST_F(MongoTest, verify_request) {
