@@ -64,4 +64,17 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 | c_maglev（table_size=655373） | - | - | 0.40% | 5.48% |
 | c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
 
-server数量多、QPS高时建议使用c_maglev，并尽量一次性增删多台server，因为每次变化都会额外移动一些请求。server数量较少，或经常变化server和权重时建议使用c_hrw。server故障但未从命名服务中移除时，两者都只移动该server上的请求。
+## 如何选择
+
+一般情况下推荐c_hrw：流量严格按权重分布，server变化时移动的请求最少，也没有需要调节的参数。它的代价是选择开销，每台server约2.4ns，可以用`QPS * server数量 * 2.4ns`估算一个client需要的CPU：
+
+| 单个client的QPS | server数量 | c_hrw选择server占用的CPU | 推荐 |
+|---|---|---|---|
+| 500 | 600 | 约0.1%个核 | c_hrw |
+| 2万 | 600 | 约3%个核 | c_hrw |
+| 30万 | 600 | 约43%个核 | c_maglev |
+| 10万 | 5000 | 约1.2个核 | c_maglev，并调大table_size |
+
+使用c_maglev时应尽量一次性增删多台server，因为每次变化都会额外移动一些请求。server故障但未从命名服务中移除时，两者都只移动该server上的请求。
+
+如果不需要相同的请求落到相同的server，请使用[wrr](client.md#wrr)等算法。两者都不限制单台server的负载，少数key占据大量流量时，对应的server可能过载，此时可以考虑[c_murmurhash_bl](client.md#c_murmurhash_bl)，但它不支持权重。

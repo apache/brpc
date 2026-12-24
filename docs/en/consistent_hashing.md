@@ -30,4 +30,17 @@ The following table shows results of a single test with 600 servers of the same 
 | c_maglev (table_size=655373) | - | - | 0.40% | 5.48% |
 | c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
 
-Prefer c_maglev for many servers and high QPS, and add or remove servers in one batch if possible, because each change moves some extra requests. Prefer c_hrw for fewer servers, or when servers and weights change frequently. When a server fails but is not removed from the naming service, both only move the requests to that server.
+## How to choose
+
+c_hrw is recommended in general: traffic strictly follows the weights, the fewest requests are moved when servers change, and there is nothing to tune. The price is the cost of selection, which is about 2.4ns per server. The CPU needed by a client can be estimated by `QPS * number of servers * 2.4ns`:
+
+| QPS of a client | Servers | CPU used by selection in c_hrw | Recommended |
+|---|---|---|---|
+| 500 | 600 | about 0.1% of a core | c_hrw |
+| 20,000 | 600 | about 3% of a core | c_hrw |
+| 300,000 | 600 | about 43% of a core | c_maglev |
+| 100,000 | 5000 | about 1.2 cores | c_maglev with a larger table_size |
+
+Add or remove servers in one batch if possible when using c_maglev, because each change moves some extra requests. When a server fails but is not removed from the naming service, both only move the requests to that server.
+
+If the same requests do not have to go to the same server, use other algorithms such as [wrr](client.md#wrr). Neither of the two bounds the load of a server. When a few keys take most of the traffic, the servers of these keys may be overloaded. Consider [c_murmurhash_bl](client.md#c_murmurhash_bl) in this case, which does not support weights.
