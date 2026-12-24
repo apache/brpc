@@ -1776,4 +1776,32 @@ TEST_F(RedisClusterChannelIpv6Test, cluster_slots_empty_ipv6_host_uses_bracketed
     ASSERT_EQ("OK", resp.reply(0).data());
 }
 
+TEST_F(RedisClusterChannelIpv6Test, cluster_nodes_ipv6_host_uses_bracketed_endpoint) {
+    _meta->fail_slots = true;
+    std::string ep0 = _meta->endpoint[0];
+    ep0.erase(std::remove(ep0.begin(), ep0.end(), '['), ep0.end());
+    ep0.erase(std::remove(ep0.begin(), ep0.end(), ']'), ep0.end());
+    std::string ep1 = _meta->endpoint[1];
+    ep1.erase(std::remove(ep1.begin(), ep1.end(), '['), ep1.end());
+    ep1.erase(std::remove(ep1.begin(), ep1.end(), ']'), ep1.end());
+    std::ostringstream nodes;
+    nodes << "node0 " << ep0 << "@17000 master - 0 0 1 connected 0-"
+          << kSplitSlot << "\n";
+    nodes << "node1 " << ep1 << "@17001 master - 0 0 1 connected "
+          << (kSplitSlot + 1) << "-16383\n";
+    _meta->custom_nodes_payload = nodes.str();
+
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const std::string key = FindKeyForNode(0);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("set %s ipv6-nodes-value", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ("OK", resp.reply(0).data());
+}
+
 }  // namespace
