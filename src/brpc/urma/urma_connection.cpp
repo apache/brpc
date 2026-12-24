@@ -94,12 +94,6 @@ void UrmaConnection::DetachCqCarrier(SocketId* sid, bool close_fd) {
     }
 }
 
-bool UrmaConnection::MatchesSocketEpollOutButex(
-        const Socket* socket, const butil::atomic<int>* butex) {
-    return socket != nullptr && butex != nullptr &&
-           butex == socket->_epollout_butex;
-}
-
 void UrmaConnection::WakeSocketEpollOut(Socket* socket) {
     if (socket) {
         socket->WakeAsEpollOut();
@@ -180,7 +174,7 @@ bool ShutdownUrmaConnectionProvider() {
         }
         g_provider->reset();
     }
-    return DrainOrphanDedicatedUrmaResources();
+    return true;
 }
 
 }  // namespace urma

@@ -117,7 +117,7 @@ UrmaTransport follows the same two-layer design as `RdmaTransport` and
 UrmaTransport : public Transport          (urma_transport.{h,cpp})
   +-- std::shared_ptr<TcpTransport>       (fallback path)
   +-- urma::UrmaEndpoint*                 (URMA handshake & stream integration)
-  +-- UrmaState { URMA_ON, URMA_OFF, URMA_UNKNOWN }
+  +-- UrmaState { URMA_ON, URMA_OFF, URMA_FAILED, URMA_UNKNOWN }
 
 urma::UrmaEndpoint                        (urma/urma_endpoint.{h,cpp})
   +-- handshake state machine (C/S symmetric, driven over the TCP fd) & TCP fallback
@@ -128,7 +128,7 @@ urma::UrmaConnection / Provider           (urma/urma_connection.{h,cpp})
   +-- urma::UrmaDedicatedConnection       (urma/urma_dedicated_connection.{h,cpp})
         +-- UrmaDedicatedResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
         +-- send path: urma_post_jetty_send_wr(URMA_OPC_SEND)
-        +-- recv path: urma_poll_jfc -> HandleCompletion -> on_bytes / on_input_ready
+        +-- recv path: urma_poll_jfc -> HandleCompletion -> on_deliver
         +-- two-window credit flow control (_remote_rq_window_size / _sq_window_size)
             & per-tag pollers
 ```

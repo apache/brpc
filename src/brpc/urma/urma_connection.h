@@ -41,11 +41,6 @@ class UrmaConnectionProvider;
 using UrmaConnectionHandle = std::shared_ptr<UrmaConnection>;
 
 enum class UrmaResourceMode : uint8_t { DEDICATED = 0, POOLED = 1 };
-enum class UrmaReceiveTargetKind : uint8_t { JETTY = 0, JFR = 1 };
-enum class UrmaReceiveCountKind : uint8_t {
-    CONNECTION_CREDIT = 0,
-    SHARED_JFR_DEPTH = 1
-};
 enum class UrmaConnectionRole : uint8_t { CLIENT = 0, SERVER = 1 };
 
 struct UrmaConnectionOptions {
@@ -66,9 +61,6 @@ struct UrmaSegmentDescription {
 // Host-order description, never serialized by copying this struct.
 struct UrmaConnectionDescription {
     UrmaResourceMode mode = UrmaResourceMode::DEDICATED;
-    UrmaReceiveTargetKind receive_target_kind = UrmaReceiveTargetKind::JETTY;
-    UrmaReceiveCountKind receive_count_kind =
-        UrmaReceiveCountKind::CONNECTION_CREDIT;
     uint32_t receive_target_id = 0;
     std::array<uint8_t, 16> eid{};
     uint32_t uasid = 0;
@@ -76,22 +68,19 @@ struct UrmaConnectionDescription {
     uint32_t recv_buffer_size = 0;
     uint32_t recv_buffer_count = 0;
     UrmaSegmentDescription segment;
-    // Routing identity reserved for pooled backends; unused in dedicated mode.
-    bool has_socket_id = false;
-    SocketId socket_id = INVALID_SOCKET_ID;
 };
 
 // Backends deliver continuous ordered bytes using an already pinned Socket.
 struct UrmaConnectionCallbacks {
-    bool (*on_bytes)(SocketUniquePtr& socket,
-                     const UrmaConnection* source,
-                     butil::IOBuf data) = nullptr;
-    // Parse accumulated bytes. When last_msg is nullptr (dedicated backend),
-    // Endpoint preserves the original internal InputMessageClosure scope.
-    // When non-null (future pooled backend), the trailing message is returned
-    // to the caller for deferred dispatch.
-    void (*on_input_ready)(SocketUniquePtr& socket,
-                           InputMessageClosure* last_msg) = nullptr;
+    // Deliver ordered bytes and parse them into InputMessenger. When last_msg
+    // is nullptr (dedicated backend), the endpoint keeps an internal
+    // InputMessageClosure scoped outside its dispatch lock; when non-null
+    // (future pooled backend), the trailing message is returned for deferred
+    // dispatch.
+    bool (*on_deliver)(SocketUniquePtr& socket,
+                       const UrmaConnection* source,
+                       butil::IOBuf data,
+                       InputMessageClosure* last_msg) = nullptr;
     void (*on_error)(SocketId socket_id,
                      const UrmaConnectionHandle& source,
                      int error) = nullptr;
@@ -102,6 +91,9 @@ public:
     virtual ~UrmaConnection() = default;
     virtual int GetLocalDescription(UrmaConnectionDescription* out) const = 0;
     virtual int ImportPeer(const UrmaConnectionDescription& peer) = 0;
+    // Enable CQ carrier / poller callbacks after the endpoint owns this
+    // connection and handshake parsing has completed. Idempotent.
+    virtual int EnableReceive() = 0;
     // Consume exactly the accepted continuous prefix from the caller's IOBufs.
     // Retain accepted data until completion; leave the unaccepted suffix in
     // its original IOBufs, including when a later WR fails. Return a positive
@@ -109,7 +101,7 @@ public:
     // The caller serializes data sends and pins the owning Socket or connection.
     virtual ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata) = 0;
     virtual bool IsWritable() const = 0;
-    // After importing the peer, wait on the owning Socket's epollout butex only.
+    // Wait on the owning Socket's epollout butex after importing the peer.
     // The caller reads expected before checking IsWritable; no pointer is retained.
     virtual int WaitWritable(butil::atomic<int>* butex, int expected,
                              const timespec* deadline) = 0;
@@ -135,11 +127,14 @@ protected:
                                std::function<SocketUser*()> adopt_user,
                                SocketId* out_sid);
     static void DetachCqCarrier(SocketId* sid, bool close_fd);
-    static bool MatchesSocketEpollOutButex(const Socket* socket,
-                                           const butil::atomic<int>* butex);
     static void WakeSocketEpollOut(Socket* socket);
 };
 
+// Connection resource provider. In production, the process-global provider is
+// initialized once at startup and lives for the lifetime of the process. Any
+// standalone provider created in tests must stop traffic, release all
+// connections, and exit pollers (outside poller threads) before Shutdown() or
+// destruction.
 class UrmaConnectionProvider {
 public:
     virtual ~UrmaConnectionProvider() = default;

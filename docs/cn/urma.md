@@ -111,7 +111,7 @@ UrmaTransport 沿用与 `RdmaTransport` / `UBShmTransport` 一致的两层设计
 UrmaTransport : public Transport          (urma_transport.{h,cpp})
   +-- std::shared_ptr<TcpTransport>       (回退路径)
   +-- urma::UrmaEndpoint*                 (URMA 握手与协议集成)
-  +-- UrmaState { URMA_ON, URMA_OFF, URMA_UNKNOWN }
+  +-- UrmaState { URMA_ON, URMA_OFF, URMA_UNKNOWN, URMA_FAILED }
 
 urma::UrmaEndpoint                        (urma/urma_endpoint.{h,cpp})
   +-- 握手状态机（C/S 对称，在 TCP fd 上驱动）与 TCP fallback
@@ -122,7 +122,7 @@ urma::UrmaConnection / Provider           (urma/urma_connection.{h,cpp})
   +-- urma::UrmaDedicatedConnection       (urma/urma_dedicated_connection.{h,cpp})
         +-- UrmaDedicatedResources { jfc, jfce, jfr, jetty, remote_jetty, remote_seg }
         +-- 发送路径：urma_post_jetty_send_wr(URMA_OPC_SEND)
-        +-- 接收路径：urma_poll_jfc -> HandleCompletion -> on_bytes / on_input_ready
+        +-- 接收路径：urma_poll_jfc -> HandleCompletion -> on_deliver
         +-- 双窗口信用流控（_remote_rq_window_size / _sq_window_size）与 per-tag poller
 ```
 

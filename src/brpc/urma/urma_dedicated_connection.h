@@ -22,11 +22,6 @@
 namespace brpc {
 namespace urma {
 int CreateDedicatedUrmaConnectionProvider(std::unique_ptr<UrmaConnectionProvider>* out);
-bool DrainOrphanDedicatedUrmaResources();
-bool HasPendingOrphanDedicatedUrmaResources();
-bool HasFailedOrphanDedicatedUrmaResources();
-void InjectDedicatedReclaimScheduleFailureForTest(int timer_add_failures,
-                                                  int bthread_start_failures);
 }  // namespace urma
 }  // namespace brpc
 #endif

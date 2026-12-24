@@ -252,8 +252,6 @@ struct BufferPool {
     butil::Mutex mutexes[kShardCount];
     std::vector<void*> free_lists[kShardCount];
     std::vector<char> in_use;  // 0/1 per buffer
-    butil::atomic<size_t> outstanding{0};
-    butil::atomic<bool> accepting{true};
 
     size_t buffer_count() const {
         return in_use.size();
@@ -275,8 +273,7 @@ size_t PreferredShard() {
 }
 
 void* PoolAllocate(size_t size) {
-    if (BAIDU_UNLIKELY(g_skip_urma_init ||
-                       !g_pool->accepting.load(butil::memory_order_acquire))) {
+    if (BAIDU_UNLIKELY(g_skip_urma_init)) {
         return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
     }
     // Only serve the configured buffer size; callers always ask for that.
@@ -288,10 +285,6 @@ void* PoolAllocate(size_t size) {
     for (size_t i = 0; i < kShardCount; ++i) {
         auto shard = (start + i) % kShardCount;
         BAIDU_SCOPED_LOCK(g_pool->mutexes[shard]);
-        if (BAIDU_UNLIKELY(
-                !g_pool->accepting.load(butil::memory_order_relaxed))) {
-            break;
-        }
         auto& fl = g_pool->free_lists[shard];
         if (fl.empty()) {
             continue;
@@ -303,13 +296,10 @@ void* PoolAllocate(size_t size) {
         if (idx < g_pool->in_use.size()) {
             g_pool->in_use[idx] = 1;
         }
-        g_pool->outstanding.fetch_add(1, butil::memory_order_relaxed);
         return buf;
     }
-    if (g_pool->accepting.load(butil::memory_order_relaxed)) {
-        LOG_EVERY_SECOND(WARNING)
-            << "URMA buffer pool exhausted; falling back to malloc";
-    }
+    LOG_EVERY_SECOND(WARNING)
+        << "URMA buffer pool exhausted; falling back to malloc";
     return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
 }
 
@@ -341,9 +331,6 @@ void PoolDeallocate(void* buf) {
         g_pool->in_use[idx] = 0;
     }
     g_pool->free_lists[shard].push_back(buf);
-    if (g_pool->outstanding.load(butil::memory_order_relaxed) > 0) {
-        g_pool->outstanding.fetch_sub(1, butil::memory_order_relaxed);
-    }
 }
 
 // Register the pool: mmap one large region and urma_register_seg it.
@@ -423,24 +410,6 @@ static void GlobalRelease() {
     if (!UrmaEndpoint::GlobalRelease()) {
         LOG(WARNING) << "Retain URMA services until resource shutdown completes";
         return;
-    }
-    if (g_pool) {
-        // Gate new pool allocations and synchronize with every shard before
-        // checking outstanding blocks or unregistering/unmapping the pool.
-        butil::iobuf::remove_tls_block_chain();
-        g_pool->accepting.store(false, butil::memory_order_release);
-        for (size_t s = 0; s < kShardCount; ++s) {
-            g_pool->mutexes[s].lock();
-        }
-        const bool has_outstanding =
-            g_pool->outstanding.load(butil::memory_order_acquire) != 0;
-        for (size_t s = kShardCount; s > 0; --s) {
-            g_pool->mutexes[s - 1].unlock();
-        }
-        if (has_outstanding) {
-            LOG(WARNING) << "Retain URMA memory while registered blocks are live";
-            return;
-        }
     }
     if (g_pool_seg && urma_unregister_seg(g_pool_seg) != URMA_SUCCESS) {
         LOG(WARNING) << "Retain URMA memory while registered blocks are live";

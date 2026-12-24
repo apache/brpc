@@ -75,21 +75,15 @@ void UrmaEndpoint::Reset() {
     DeallocateResources();
     // Destroy any retired resources outside all endpoint locks.
     UrmaConnectionHandle retired_connection;
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
     {
         BAIDU_SCOPED_LOCK(_dispatch_mutex);
         {
             BAIDU_SCOPED_LOCK(_connection_mutex);
-            _published_connection.store(nullptr, std::memory_order_release);
             retired_connection.swap(_connection);
-            cleared_errors.swap(_early_connection_errors);
-            _allocating_connection = false;
             _failed_error.store(0, butil::memory_order_release);
-            _connection_closed.store(false, butil::memory_order_release);
             _state.store(UNINIT, butil::memory_order_release);
         }
         _handshake_version = 0;
-        _pending_received_bytes.store(0, butil::memory_order_relaxed);
         _input_processor.Reset();
         _read_butex->store(0, butil::memory_order_relaxed);
     }
@@ -287,7 +281,7 @@ int UrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) {
 }
 
 // ============================================================================
-// Allocate / deallocate per-connection resources.
+// Allocate / activate / deallocate per-connection resources.
 // ============================================================================
 
 int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
@@ -301,40 +295,10 @@ int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
         errno = ENODEV;
         return -1;
     }
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> early_errors;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
-        if (_connection_closed.load(butil::memory_order_relaxed)) {
-            errno = ECANCELED;
-            return -1;
-        }
-        if (_connection || _allocating_connection) {
-            errno = EALREADY;
-            return -1;
-        }
-        _allocating_connection = true;
-        early_errors.swap(_early_connection_errors);
-    }
-    early_errors.clear();
-    UrmaConnectionHandle connection;
-    const int create_rc = provider->CreateConnection(options, &connection);
-    const int create_errno = errno;
-    return PublishAllocatedConnection(&connection, create_rc, create_errno);
-}
-
-int UrmaEndpoint::PublishAllocatedConnection(UrmaConnectionHandle* connection,
-                                             int create_rc, int create_errno) {
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> early_errors;
-    int early_error = 0;
-    {
-        BAIDU_SCOPED_LOCK(_connection_mutex);
-        _allocating_connection = false;
-        early_errors.swap(_early_connection_errors);
-        if (create_rc != 0) {
-            errno = create_errno;
-            return -1;
-        }
-        if (_connection_closed.load(butil::memory_order_relaxed)) {
+        const State state = _state.load(butil::memory_order_relaxed);
+        if (state == FAILED || state == FALLBACK_TCP) {
             errno = ECANCELED;
             return -1;
         }
@@ -342,49 +306,47 @@ int UrmaEndpoint::PublishAllocatedConnection(UrmaConnectionHandle* connection,
             errno = EALREADY;
             return -1;
         }
-        if (!connection || !*connection) {
-            errno = EIO;
-            return -1;
-        }
-        for (const auto& entry : early_errors) {
-            // Compare weak/shared ownership identity without locking so we
-            // avoid pointer-reuse ABA and never drop a stale handle under lock.
-            if (!entry.first.owner_before(*connection) &&
-                !connection->owner_before(entry.first)) {
-                early_error = entry.second ? entry.second : EIO;
-                break;
-            }
-        }
-        if (early_error == 0) {
-            _connection.swap(*connection);
-            _published_connection.store(_connection.get(),
-                                        std::memory_order_release);
+    }
+    UrmaConnectionHandle connection;
+    if (provider->CreateConnection(options, &connection) != 0) {
+        return -1;
+    }
+    if (!connection) {
+        errno = EIO;
+        return -1;
+    }
+    bool accepted = false;
+    {
+        BAIDU_SCOPED_LOCK(_connection_mutex);
+        const State state = _state.load(butil::memory_order_relaxed);
+        if (state != FAILED && state != FALLBACK_TCP && !_connection) {
+            _connection.swap(connection);
+            accepted = true;
         }
     }
-    if (early_error != 0) {
-        if (connection && *connection) {
-            (*connection)->Close();
-        }
-        errno = early_error;
+    if (!accepted) {
+        connection->Close();
+        errno = ECANCELED;
         return -1;
     }
     return 0;
 }
 
+int UrmaEndpoint::EnableReceive() {
+    auto* connection = BorrowConnection();
+    if (!connection) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    return connection->EnableReceive();
+}
+
 void UrmaEndpoint::DeallocateResources() {
     UrmaConnectionHandle closing;
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
-        _connection_closed.store(true, butil::memory_order_release);
-        _published_connection.store(nullptr, std::memory_order_release);
         closing.swap(_connection);
-        cleared_errors.swap(_early_connection_errors);
     }
-    // Close and drop the endpoint's ownership outside locks. Any in-flight
-    // callback or DebugInfo observer retains its own handle until it exits,
-    // allowing hardware resources and JFCE fds to reclaim immediately on TCP
-    // fallback or handshake failure.
     if (closing) {
         closing->Close();
     }
@@ -440,89 +402,51 @@ int UrmaEndpoint::WaitWritable(butil::atomic<int>* butex, int expected,
 }
 
 UrmaConnectionHandle UrmaEndpoint::PinConnection() const {
-    // Synchronize copying _connection with DeallocateResources/Reset under
-    // the leaf _connection_mutex.
     BAIDU_SCOPED_LOCK(_connection_mutex);
-    if (_connection_closed.load(butil::memory_order_relaxed)) {
-        return {};
-    }
     return _connection;
 }
 
-bool UrmaEndpoint::AppendReceivedBytes(SocketUniquePtr& socket,
-                                       const UrmaConnection* expected_connection,
-                                       butil::IOBuf data) {
-    BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    const State state = _state.load(butil::memory_order_acquire);
-    if (!expected_connection ||
-        _connection_closed.load(butil::memory_order_acquire) ||
-        state == FAILED || state == FALLBACK_TCP || socket->Failed() ||
-        expected_connection != BorrowConnection()) {
-        return false;
-    }
-    const size_t bytes = data.size();
-    _input_processor.read_buf().append(data.movable());
-    _pending_received_bytes.fetch_add(bytes);
-    return true;
-}
-
-void UrmaEndpoint::ProcessReceivedBytes(SocketUniquePtr& socket,
-                                        InputMessageClosure* last_msg) {
+bool UrmaEndpoint::Deliver(SocketUniquePtr& socket,
+                           const UrmaConnection* source,
+                           butil::IOBuf data,
+                           InputMessageClosure* last_msg) {
     // Declare local_last_msg outside _dispatch_mutex so its destructor runs
     // the trailing RPC message after releasing _dispatch_mutex.
     InputMessageClosure local_last_msg;
     BAIDU_SCOPED_LOCK(_dispatch_mutex);
-    if (_connection_closed.load(butil::memory_order_acquire) ||
+    if (!source ||
         _state.load(butil::memory_order_acquire) != ESTABLISHED ||
-        socket->Failed()) {
-        return;
+        socket->Failed() ||
+        source != BorrowConnection()) {
+        return false;
     }
-    const int64_t pending = _pending_received_bytes.exchange(
-        0, butil::memory_order_acq_rel);
-    if (pending <= 0) {
-        return;
+    const size_t bytes = data.size();
+    if (bytes == 0) {
+        return true;
     }
     if (!socket->user()) {
         LOG(ERROR) << "URMA socket has no InputMessenger: "
                    << socket->description();
-        return;
+        return false;
     }
+    _input_processor.read_buf().append(data.movable());
     const int64_t now = butil::cpuwide_time_us();
     const int64_t base_realtime = butil::gettimeofday_us() - now;
     _input_processor.ProcessNewMessage(
-        static_cast<ssize_t>(pending), false, now, base_realtime,
+        static_cast<ssize_t>(bytes), false, now, base_realtime,
         last_msg ? last_msg : &local_last_msg);
+    return true;
 }
 
-bool UrmaEndpoint::OnReceivedBytes(SocketUniquePtr& socket,
-                                   const UrmaConnection* expected_connection,
-                                   butil::IOBuf data) {
+bool UrmaEndpoint::OnDeliver(SocketUniquePtr& socket,
+                             const UrmaConnection* source,
+                             butil::IOBuf data,
+                             InputMessageClosure* last_msg) {
     if (!socket->_transport || socket->socket_mode() != SOCKET_MODE_URMA) {
         return false;
     }
     auto* ep = static_cast<UrmaTransport*>(socket->_transport.get())->_urma_ep;
-    return ep && ep->AppendReceivedBytes(socket, expected_connection,
-                                         data.movable());
-}
-
-void UrmaEndpoint::OnInputReady(SocketUniquePtr& socket,
-                                InputMessageClosure* last_msg) {
-    if (!socket->_transport || socket->socket_mode() != SOCKET_MODE_URMA) {
-        return;
-    }
-    auto* ep = static_cast<UrmaTransport*>(socket->_transport.get())->_urma_ep;
-    if (ep) {
-        ep->ProcessReceivedBytes(socket, last_msg);
-    }
-}
-
-static butil::atomic<void (*)(SocketId)> g_on_connection_error_before_fail_hook{
-    nullptr};
-
-void UrmaEndpoint::SetOnConnectionErrorBeforeFailHookForTest(
-        void (*hook)(SocketId)) {
-    g_on_connection_error_before_fail_hook.store(
-        hook, butil::memory_order_release);
+    return ep && ep->Deliver(socket, source, data.movable(), last_msg);
 }
 
 void UrmaEndpoint::OnConnectionError(
@@ -536,52 +460,32 @@ void UrmaEndpoint::OnConnectionError(
     auto* ep = tp->_urma_ep;
     bool should_fail = false;
     UrmaConnectionHandle closing;
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
     const int effective_error = error ? error : EIO;
     if (ep && expected_connection) {
         // Lock only _connection_mutex (never _dispatch_mutex) so an error
         // reported synchronously from an inline RPC handler cannot deadlock.
         BAIDU_SCOPED_LOCK(ep->_connection_mutex);
         const State state = ep->_state.load(butil::memory_order_relaxed);
-        if (!ep->_connection_closed.load(butil::memory_order_relaxed) &&
-            state != FALLBACK_TCP &&
-            state != FAILED) {
-            if (expected_connection.get() == ep->_connection.get()) {
-                // Commit terminal failure atomically under _connection_mutex so
-                // neither a racing FallbackToTcp() nor a concurrent writer can
-                // enter the TCP data path before socket->SetFailed() runs.
-                ep->_failed_error.store(effective_error,
-                                        butil::memory_order_release);
-                tp->_urma_state.store(UrmaTransport::URMA_FAILED,
-                                      butil::memory_order_release);
-                ep->_state.store(FAILED, butil::memory_order_release);
-                ep->_connection_closed.store(true, butil::memory_order_release);
-                ep->_published_connection.store(nullptr,
-                                                std::memory_order_release);
-                // Keep ep->_connection owned until DeallocateResources()/Reset()
-                // so Socket-pinned hot paths that borrowed it via
-                // BorrowConnection() stay valid until Socket recycling.
-                closing = ep->_connection;
-                cleared_errors.swap(ep->_early_connection_errors);
-                should_fail = true;
-            } else if (ep->_allocating_connection && !ep->_connection) {
-                // Capture fatal errors arriving before AllocateResources()
-                // publishes _connection so publication can observe and reject
-                // the failed connection instead of dropping the error.
-                ep->_early_connection_errors.emplace_back(
-                    expected_connection, effective_error);
-            }
+        if (state != FALLBACK_TCP && state != FAILED &&
+            expected_connection.get() == ep->_connection.get()) {
+            // Commit terminal failure atomically under _connection_mutex so
+            // neither a racing FallbackToTcp() nor a concurrent writer can
+            // enter the TCP data path before socket->SetFailed() runs.
+            ep->_failed_error.store(effective_error,
+                                    butil::memory_order_release);
+            tp->_urma_state.store(UrmaTransport::URMA_FAILED,
+                                  butil::memory_order_release);
+            ep->_state.store(FAILED, butil::memory_order_release);
+            // Keep ep->_connection owned until quiescent Reset()/destruction so
+            // lock-free Socket-pinned data paths never dangle.
+            closing = ep->_connection;
+            should_fail = true;
         }
     }
     if (closing) {
         closing->Close();
     }
     if (should_fail) {
-        auto hook = g_on_connection_error_before_fail_hook.load(
-            butil::memory_order_acquire);
-        if (hook) {
-            hook(id);
-        }
         socket->SetFailed(error, "URMA connection failure");
     }
 }
@@ -710,9 +614,7 @@ bool UrmaEndpoint::CompleteHandshake(UrmaTransport* transport) {
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
         const State cur = _state.load(butil::memory_order_relaxed);
-        if (cur == FAILED || cur == FALLBACK_TCP ||
-            _connection_closed.load(butil::memory_order_relaxed) ||
-            !_connection) {
+        if (cur == FAILED || cur == FALLBACK_TCP || !_connection) {
             failed_error = _failed_error.load(butil::memory_order_acquire);
         } else {
             transport->_urma_state.store(UrmaTransport::URMA_ON,
@@ -727,22 +629,18 @@ bool UrmaEndpoint::CompleteHandshake(UrmaTransport* transport) {
 
 void UrmaEndpoint::FallbackToTcp(UrmaTransport* transport, bool process_tcp) {
     UrmaConnectionHandle closing;
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
     int failed_error = 0;
     bool switched_to_tcp = false;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
         const State state = _state.load(butil::memory_order_relaxed);
-        if (state == FAILED) {
+        if (state == FAILED || state == ESTABLISHED) {
             failed_error = _failed_error.load(butil::memory_order_acquire);
         } else {
             transport->_urma_state.store(UrmaTransport::URMA_OFF,
                                          butil::memory_order_release);
             _state.store(FALLBACK_TCP, butil::memory_order_release);
-            _connection_closed.store(true, butil::memory_order_release);
-            _published_connection.store(nullptr, std::memory_order_release);
             closing.swap(_connection);
-            cleared_errors.swap(_early_connection_errors);
             switched_to_tcp = true;
         }
     }
@@ -765,20 +663,24 @@ void UrmaEndpoint::FailHandshake(UrmaTransport* transport, int error,
                << ": " << reason << ", error=" << error
                << " (" << berror(error) << ')';
     UrmaConnectionHandle closing;
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>> cleared_errors;
     const int effective_error = error ? error : EIO;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
-        if (_state.load(butil::memory_order_relaxed) != FAILED) {
+        const State prev = _state.load(butil::memory_order_relaxed);
+        if (prev != FAILED) {
             _failed_error.store(effective_error, butil::memory_order_release);
             _state.store(FAILED, butil::memory_order_release);
         }
         transport->_urma_state.store(UrmaTransport::URMA_FAILED,
                                      butil::memory_order_release);
-        _connection_closed.store(true, butil::memory_order_release);
-        _published_connection.store(nullptr, std::memory_order_release);
-        closing.swap(_connection);
-        cleared_errors.swap(_early_connection_errors);
+        // Once URMA_ON has been published (ESTABLISHED), keep _connection
+        // owned until quiescent Reset()/destruction; before that, release it
+        // immediately so handshake failures reclaim resources right away.
+        if (prev == ESTABLISHED) {
+            closing = _connection;
+        } else {
+            closing.swap(_connection);
+        }
     }
     if (closing) {
         closing->Close();
@@ -855,7 +757,11 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     if (!ep->CompleteHandshake(tp)) {
         return nullptr;
     }
-    ep->ProcessReceivedBytes(s, nullptr);
+    if (ep->EnableReceive() < 0) {
+        const int saved_errno = errno ? errno : EIO;
+        ep->FailHandshake(tp, saved_errno, "enable URMA receive");
+        return nullptr;
+    }
     return nullptr;
 }
 
@@ -937,7 +843,11 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         if (!ep->CompleteHandshake(tp)) {
             return nullptr;
         }
-        ep->ProcessReceivedBytes(s, nullptr);
+        if (ep->EnableReceive() < 0) {
+            const int saved_errno = errno ? errno : EIO;
+            ep->FailHandshake(tp, saved_errno, "enable URMA receive");
+            return nullptr;
+        }
     } else {
         ep->FallbackToTcp(tp, true);
     }
@@ -1055,8 +965,7 @@ void UrmaEndpoint::PollingModeRelease(bthread_tag_t tag) {
 
 int UrmaEndpoint::GlobalInitialize() {
     UrmaConnectionCallbacks callbacks;
-    callbacks.on_bytes = OnReceivedBytes;
-    callbacks.on_input_ready = OnInputReady;
+    callbacks.on_deliver = OnDeliver;
     callbacks.on_error = OnConnectionError;
     return InitializeUrmaConnectionProvider(callbacks);
 }

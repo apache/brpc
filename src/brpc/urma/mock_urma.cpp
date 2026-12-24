@@ -79,31 +79,19 @@ std::map<urma_jetty_t *, std::shared_ptr<std::mutex>> jetty_map;
 std::map<uint32_t, urma_jetty_t *> jetty_id_map;
 std::map<urma_target_jetty_t *, int> target_jetty_map;
 std::atomic<uint32_t> next_jetty_id{1};
-// Deterministic teardown fault injection, exported only by the link-time mock.
+// Deterministic fault injection, exported only by the link-time mock.
 std::atomic<int> fail_jetty_delete{0};
 std::atomic<int> fail_jetty_delete_status{EBUSY};
-std::atomic<int> jetty_delete_calls{0};
 std::atomic<int> jetty_delete_success{0};
 std::atomic<int> fail_jfc_delete_consumed{0};
 std::atomic<int> jfc_delete_calls{0};
 std::atomic<int> jfc_invalid_delete_calls{0};
-std::atomic<bool> inject_next_jfc_error_cr{false};
 std::atomic<bool> fail_jetty_import{false};
-std::atomic<bool> pause_first_jetty_import{false};
-std::atomic<bool> hold_first_jetty_import{false};
-std::atomic<bool> jetty_import_paused{false};
-std::atomic<int> import_seg_calls{0};
-std::atomic<bool> pause_jetty_delete{false};
-std::atomic<bool> jetty_delete_entered{false};
-std::atomic<bool> pause_first_jetty_create{false};
-std::atomic<bool> hold_first_jetty_create{false};
-std::atomic<bool> jetty_create_paused{false};
 std::atomic<int> fail_send_after{-1};
 std::atomic<int> fail_send_eagain_after{-1};
 std::atomic<bool> hold_send_eagain{false};
 std::atomic<int> send_eagain_hits{0};
 std::atomic<bool> hold_send_imm_eagain{false};
-std::atomic<int> fail_send_imm_eagain{0};
 std::atomic<int> send_imm_eagain_hits{0};
 std::atomic<int> fail_send_imm_status_count{0};
 std::atomic<int> fail_send_imm_status{URMA_EINVAL};
@@ -363,35 +351,21 @@ urma_status_t urma_delete_jfce(urma_jfce_t *jfce) {
     return URMA_SUCCESS;
 }
 
-void brpc_urma_mock_inject_next_jfc_error_cr(bool enable) {
-    inject_next_jfc_error_cr.store(enable);
-}
-
 urma_jfc_t *urma_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg) {
-    JfcState *state = nullptr;
-    urma_jfc_t *jfc = nullptr;
-    {
-        std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
-        if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
-            return nullptr;
-        }
-        jfc = new urma_jfc_t;
-        memset(&jfc->jfc_id.eid, 0, sizeof(urma_eid_t));
-        jfc->jfc_id.eid.raw[0] = 1;
-        jfc->jfc_id.uasid = 0;
-        jfc->jfc_id.id = 1;
-        jfc->handle = cfg->user_ctx;
-        jfc->comp_events_acked = 0;
-        jfc->async_events_acked = 0;
-        jfc->jfc_cfg = *cfg;
-        state = new JfcState();
-        jfc_state_map[jfc] = state;
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
+        return nullptr;
     }
-    if (inject_next_jfc_error_cr.exchange(false)) {
-        urma_cr_t err_cr{};
-        err_cr.status = URMA_CR_LOC_LEN_ERR;
-        PushCompletion(jfc, state, err_cr);
-    }
+    urma_jfc_t *jfc = new urma_jfc_t;
+    memset(&jfc->jfc_id.eid, 0, sizeof(urma_eid_t));
+    jfc->jfc_id.eid.raw[0] = 1;
+    jfc->jfc_id.uasid = 0;
+    jfc->jfc_id.id = 1;
+    jfc->handle = cfg->user_ctx;
+    jfc->comp_events_acked = 0;
+    jfc->async_events_acked = 0;
+    jfc->jfc_cfg = *cfg;
+    jfc_state_map[jfc] = new JfcState();
     return jfc;
 }
 
@@ -483,17 +457,9 @@ urma_status_t urma_unregister_seg(urma_target_seg_t *seg) {
     return URMA_SUCCESS;
 }
 
-void brpc_urma_mock_reset_import_seg_calls() {
-    import_seg_calls.store(0);
-}
-int brpc_urma_mock_import_seg_calls() {
-    return import_seg_calls.load();
-}
-
 urma_target_seg_t *urma_import_seg(urma_context_t *ctx, urma_seg_t *seg,
                                    urma_token_t *token_value, uint64_t addr,
                                    urma_import_seg_flag_t flag) {
-    import_seg_calls.fetch_add(1);
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (!ctx || !seg || !token_value ||
         context_map.find(ctx) == context_map.end()) {
@@ -530,27 +496,7 @@ urma_status_t urma_get_async_event(urma_context_t *ctx,
 
 void urma_ack_async_event(urma_async_event_t *event) {}
 
-void brpc_urma_mock_pause_next_jetty_create(bool pause) {
-    if (pause) {
-        jetty_create_paused.store(false);
-        hold_first_jetty_create.store(true);
-        pause_first_jetty_create.store(true);
-    } else {
-        pause_first_jetty_create.store(false);
-        hold_first_jetty_create.store(false);
-    }
-}
-bool brpc_urma_mock_jetty_create_paused() {
-    return jetty_create_paused.load();
-}
-
 urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
-    if (pause_first_jetty_create.exchange(false)) {
-        jetty_create_paused.store(true);
-        while (hold_first_jetty_create.load()) {
-            usleep(1000);
-        }
-    }
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
         return nullptr;
@@ -567,10 +513,6 @@ urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
     return jetty;
 }
 
-void brpc_urma_mock_fail_jetty_delete(int count) {
-    fail_jetty_delete_status.store(EBUSY);
-    fail_jetty_delete.store(count);
-}
 void brpc_urma_mock_fail_jetty_delete_status(int count, int status) {
     fail_jetty_delete_status.store(status);
     fail_jetty_delete.store(count);
@@ -581,24 +523,8 @@ void brpc_urma_mock_reset_jetty_delete_success() {
 int brpc_urma_mock_jetty_delete_success() {
     return jetty_delete_success.load();
 }
-void brpc_urma_mock_reset_jetty_delete_calls() {
-    jetty_delete_calls.store(0);
-}
-int brpc_urma_mock_jetty_delete_calls() {
-    return jetty_delete_calls.load();
-}
-void brpc_urma_mock_pause_jetty_delete(bool pause) {
-    if (pause) jetty_delete_entered.store(false);
-    pause_jetty_delete.store(pause);
-}
-bool brpc_urma_mock_jetty_delete_entered() {
-    return jetty_delete_entered.load();
-}
 
 urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
-    jetty_delete_calls.fetch_add(1);
-    jetty_delete_entered.store(true);
-    while (pause_jetty_delete.load()) usleep(1000);
     int failures = fail_jetty_delete.load();
     while (failures > 0) {
         if (fail_jetty_delete.compare_exchange_weak(failures, failures - 1)) {
@@ -628,31 +554,10 @@ urma_status_t urma_unbind_jetty(urma_jetty_t *jetty) {
 void brpc_urma_mock_fail_next_jetty_import() {
     fail_jetty_import.store(true);
 }
-void brpc_urma_mock_pause_next_jetty_import_and_fail(bool pause) {
-    if (pause) {
-        jetty_import_paused.store(false);
-        hold_first_jetty_import.store(true);
-        pause_first_jetty_import.store(true);
-    } else {
-        pause_first_jetty_import.store(false);
-        hold_first_jetty_import.store(false);
-    }
-}
-bool brpc_urma_mock_jetty_import_paused() {
-    return jetty_import_paused.load();
-}
 
 urma_target_jetty_t *urma_import_jetty(urma_context_t *ctx,
                                        urma_rjetty_t *rjetty,
                                        urma_token_t *token_value) {
-    if (pause_first_jetty_import.exchange(false)) {
-        jetty_import_paused.store(true);
-        while (hold_first_jetty_import.load()) {
-            usleep(1000);
-        }
-        errno = EIO;
-        return nullptr;
-    }
     if (fail_jetty_import.exchange(false)) {
         errno = EIO;
         return nullptr;
@@ -716,9 +621,6 @@ int brpc_urma_mock_send_eagain_hits() {
 }
 void brpc_urma_mock_hold_send_imm_eagain(bool hold) {
     hold_send_imm_eagain.store(hold);
-}
-void brpc_urma_mock_fail_send_imm_eagain(int count) {
-    fail_send_imm_eagain.store(count);
 }
 void brpc_urma_mock_reset_send_imm_eagain_hits() {
     send_imm_eagain_hits.store(0);
@@ -823,15 +725,6 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                 send_imm_eagain_hits.fetch_add(1);
                 if (bad_wr) *bad_wr = current;
                 return URMA_EAGAIN;
-            }
-            int imm_eagain = fail_send_imm_eagain.load();
-            while (imm_eagain > 0) {
-                if (fail_send_imm_eagain.compare_exchange_weak(
-                        imm_eagain, imm_eagain - 1)) {
-                    send_imm_eagain_hits.fetch_add(1);
-                    if (bad_wr) *bad_wr = current;
-                    return URMA_EAGAIN;
-                }
             }
         }
         if (!current->tjetty) {

@@ -18,14 +18,11 @@
 #ifndef BRPC_URMA_ENDPOINT_H
 #define BRPC_URMA_ENDPOINT_H
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <ostream>
 #include <string>
-#include <utility>
-#include <vector>
 
 #include "butil/atomicops.h"
 #include "butil/iobuf.h"
@@ -135,8 +132,6 @@ public:
                                      std::function<void()> init_fn,
                                      std::function<void()> release_fn);
     static void PollingModeRelease(bthread_tag_t tag);
-    static void SetOnConnectionErrorBeforeFailHookForTest(
-        void (*hook)(SocketId));
 
     // ---- Handshake IO helpers (also used by urma_handshake.cpp) ----
     // Read at most @len bytes from the TCP fd into @data; waits on _read_butex
@@ -184,41 +179,37 @@ private:
     static void* ProcessHandshakeAtClient(void* arg);
     static void* ProcessHandshakeAtServer(void* arg);
 
-    // Publish per-connection resources once. DeallocateResources logically
-    // closes and detaches _connection so hardware resources reclaim once the
-    // last in-flight handle exits.
+    // Allocate per-connection resources before enabling CQ callbacks.
+    // DeallocateResources closes and releases _connection at quiescent
+    // Reset()/destruction time.
     int AllocateResources(UrmaConnectionRole role);
-    int PublishAllocatedConnection(UrmaConnectionHandle* connection,
-                                   int create_rc, int create_errno);
+    int EnableReceive();
     void DeallocateResources();
 
     // Translate ParsedHello into UrmaConnectionDescription and import peer.
     int ImportPeer(const ParsedHello& peer);
 
-    // Accept bytes only from the current, open URMA connection and append them
-    // to the input stream. Return false when the delivery is rejected.
-    bool AppendReceivedBytes(SocketUniquePtr& socket,
-                             const UrmaConnection* source,
-                             butil::IOBuf data);
-    // Parse accumulated input. Uses a local InputMessageClosure when last_msg
-    // is nullptr (preserving original dedicated scope), or populates *last_msg.
-    void ProcessReceivedBytes(SocketUniquePtr& socket,
-                              InputMessageClosure* last_msg = nullptr);
-    // Forward on_bytes to the Endpoint using the already pinned Socket.
-    static bool OnReceivedBytes(SocketUniquePtr& socket,
-                                const UrmaConnection* source,
-                                butil::IOBuf data);
-    // Forward input readiness; optional last_msg allows deferred dispatch.
-    static void OnInputReady(SocketUniquePtr& socket,
-                             InputMessageClosure* last_msg);
+    // Accept ordered bytes from the current established URMA connection and
+    // parse them into _input_processor. Uses a local InputMessageClosure when
+    // last_msg is nullptr, or populates *last_msg for deferred dispatch.
+    bool Deliver(SocketUniquePtr& socket,
+                 const UrmaConnection* source,
+                 butil::IOBuf data,
+                 InputMessageClosure* last_msg);
+    static bool OnDeliver(SocketUniquePtr& socket,
+                          const UrmaConnection* source,
+                          butil::IOBuf data,
+                          InputMessageClosure* last_msg);
     // Report an asynchronous error only if its source is the current connection.
     static void OnConnectionError(SocketId socket_id,
                                   const UrmaConnectionHandle& source,
                                   int error);
 
-    // Caller must keep the Socket alive. Reset requires quiescent old users.
+    // Caller must keep the Socket alive. Once URMA_ON is published, _connection
+    // stays stable until quiescent Reset()/destruction, keeping data hot paths
+    // lock-free and refcount-free.
     UrmaConnection* BorrowConnection() const {
-        return _published_connection.load(std::memory_order_acquire);
+        return _connection.get();
     }
     UrmaConnectionHandle PinConnection() const;
 
@@ -248,29 +239,17 @@ private:
     // Handshake state.
     butil::atomic<State> _state{UNINIT};
     int _handshake_version{0};  // 0 = unnegotiated; 2 = v2; 3 = v3
-    butil::atomic<int64_t> _pending_received_bytes{0};
     // Lock order: _dispatch_mutex -> _connection_mutex.
-    // _connection_mutex is a leaf lock protecting _connection,
-    // _published_connection, and _connection_closed; never hold it across
+    // _connection_mutex is a leaf lock protecting handshake/failure state
+    // transitions and _connection mutation; never hold it across
     // ProcessNewMessage, Close, SetFailed, or provider calls.
     mutable butil::Mutex _dispatch_mutex;
     mutable butil::Mutex _connection_mutex;
 
-    // Owned connection handle. Published once per handshake and detached in
-    // DeallocateResources/Reset; Socket-pinned hot paths after URMA_ON use
-    // BorrowConnection while concurrent observers (e.g. DebugInfo) pin it.
+    // Owned connection handle. Stored during handshake before URMA_ON is
+    // published and kept stable until quiescent Reset()/destruction.
     UrmaConnectionHandle _connection;
-    std::atomic<UrmaConnection*> _published_connection{nullptr};
-    // Written under _connection_mutex; read lock-free on the RX hot path to
-    // avoid taking _connection_mutex per delivery.
-    butil::atomic<bool> _connection_closed{false};
-    // Protected by _connection_mutex; records fatal errors arriving between
-    // CreateConnection() registering its CQ/event source and _connection
-    // publication.
-    bool _allocating_connection{false};
     butil::atomic<int> _failed_error{0};
-    std::vector<std::pair<std::weak_ptr<UrmaConnection>, int>>
-        _early_connection_errors;
     InputMessengerProcessor _input_processor;
 
     // Butex for waking the handshake bthread parked in ReadFromFd.
