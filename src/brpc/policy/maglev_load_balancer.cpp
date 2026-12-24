@@ -115,7 +115,10 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
             }
             turn.target += max_weight;
             while (table->slots[turn.next] != EMPTY) {
-                turn.next = (turn.next + turn.skip) % table_size;
+                turn.next += turn.skip;
+                if (turn.next >= table_size) {
+                    turn.next -= table_size;
+                }
             }
             table->slots[turn.next] = i;
             ++turn.nslot;

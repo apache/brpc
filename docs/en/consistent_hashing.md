@@ -26,7 +26,7 @@ The following table shows results of a single test with 600 servers of the same 
 
 | | Selection | Adding 600 servers | Moved by adding 1 server | Moved by adding 30 servers |
 |---|---|---|---|---|
-| c_maglev (table_size=65537) | 0.14us | 8.5ms | 0.96% | 7.21% |
+| c_maglev (table_size=65537) | 0.14us | 3.7ms | 0.96% | 7.21% |
 | c_maglev (table_size=655373) | - | - | 0.40% | 5.48% |
 | c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
 
