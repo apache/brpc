@@ -140,14 +140,21 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
     return table;
 }
 
-size_t MaglevLoadBalancer::ResetTable(TablePtr& bg, const TablePtr& table) {
-    bg = table;
-    // Non-zero so that both buffers are always updated.
+// Modifiers return non-zero so that both buffers are always updated.
+size_t MaglevLoadBalancer::ResetTable(Current& bg, const TablePtr& table) {
+    bg.table = table;
+    bg.all_removed = false;
+    return 1;
+}
+
+size_t MaglevLoadBalancer::MarkAllRemoved(Current& bg) {
+    bg.all_removed = true;
     return 1;
 }
 
 void MaglevLoadBalancer::Rebuild() {
     if (_servers.empty()) {
+        _db_table.Modify(MarkAllRemoved);
         return;
     }
     std::vector<Server> servers;
@@ -225,11 +232,11 @@ int MaglevLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
         LOG(ERROR) << "Controller.set_request_code() is required";
         return EINVAL;
     }
-    butil::DoublyBufferedData<TablePtr>::ScopedPtr s;
+    butil::DoublyBufferedData<Current>::ScopedPtr s;
     if (_db_table.Read(&s) != 0) {
         return ENOMEM;
     }
-    const Table* table = s->get();
+    const Table* table = s->table.get();
     if (table == nullptr) {
         return ENODATA;
     }
@@ -257,7 +264,7 @@ int MaglevLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
             }
         }
     }
-    return EHOSTDOWN;
+    return s->all_removed ? ENODATA : EHOSTDOWN;
 }
 
 bool MaglevLoadBalancer::SetParameters(const butil::StringPiece& params) {
@@ -301,15 +308,15 @@ void MaglevLoadBalancer::Describe(
         return;
     }
     os << "Maglev{table_size=" << _table_size;
-    butil::DoublyBufferedData<TablePtr>::ScopedPtr s;
+    butil::DoublyBufferedData<Current>::ScopedPtr s;
     if (_db_table.Read(&s) != 0) {
         os << " fail to read _db_table";
-    } else if (*s == nullptr) {
+    } else if (s->table == nullptr) {
         os << " n=0";
     } else {
-        os << " n=" << (*s)->servers.size()
-           << " min_slots_per_server=" << (*s)->min_slots_per_server
-           << " max_slots_per_server=" << (*s)->max_slots_per_server;
+        os << " n=" << s->table->servers.size()
+           << " min_slots_per_server=" << s->table->min_slots_per_server
+           << " max_slots_per_server=" << s->table->max_slots_per_server;
     }
     os << '}';
 }

@@ -101,7 +101,7 @@ size_t HRWLoadBalancer::BatchRemove(
     // Changing weights of all servers removes all of them before adding them
     // back. Keep selecting from the removed servers in between, whose sockets
     // are still valid. If the servers are really gone, the sockets are failed
-    // and SelectServer() returns EHOSTDOWN.
+    // and SelectServer() returns ENODATA.
     if (!bg.weight_map.empty()) {
         for (const auto& server : removed) {
             RemoveFromGroup(bg, server.first, server.second);
@@ -203,7 +203,7 @@ int HRWLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
             return 0;
         }
     }
-    return EHOSTDOWN;
+    return s->weight_map.empty() ? ENODATA : EHOSTDOWN;
 }
 
 HRWLoadBalancer* HRWLoadBalancer::New(const butil::StringPiece& params) const {

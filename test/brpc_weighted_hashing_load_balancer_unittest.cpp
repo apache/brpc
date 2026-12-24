@@ -176,12 +176,15 @@ TEST_P(WeightedHashingTest, all_servers_are_gone) {
     LBPtr lb = NewLB(GetParam());
     const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
     ASSERT_EQ(3u, lb->AddServersInBatch(ids));
-    ASSERT_EQ(3u, lb->RemoveServersInBatch(ids));
     for (const brpc::ServerId& id : ids) {
         ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
     }
     brpc::SocketUniquePtr ptr;
+    // Error codes are same with other load balancers: servers are unavailable
+    // or there are no servers.
     ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
+    ASSERT_EQ(3u, lb->RemoveServersInBatch(ids));
+    ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
     // Recover after servers are added.
     const brpc::ServerId id = CreateServer(5, "64");
     ASSERT_TRUE(lb->AddServer(id));

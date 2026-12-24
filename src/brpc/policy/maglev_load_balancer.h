@@ -62,24 +62,31 @@ private:
         size_t max_slots_per_server;
     };
     typedef std::shared_ptr<const Table> TablePtr;
+    struct Current {
+        Current() : all_removed(false) {}
+        TablePtr table;
+        // True if all servers in `table' were removed.
+        bool all_removed;
+    };
 
     static TablePtr BuildTable(std::vector<Server> servers, uint32_t table_size);
-    static size_t ResetTable(TablePtr& bg, const TablePtr& table);
+    static size_t ResetTable(Current& bg, const TablePtr& table);
+    static size_t MarkAllRemoved(Current& bg);
 
     bool SetParameters(const butil::StringPiece& params);
     // Following methods must be called with _mutex held.
     bool AddWithoutRebuild(const ServerId& id);
-    // Do nothing if all servers were removed, which happens when weights of all
-    // servers are changed: they are removed before being added back. The last
-    // table is still used in between, whose sockets are still valid. If the
-    // servers are really gone, the sockets are failed and SelectServer()
-    // returns EHOSTDOWN.
+    // Keep the last table if all servers were removed, which happens when
+    // weights of all servers are changed: they are removed before being added
+    // back. The table is still used in between, whose sockets are still valid.
+    // If the servers are really gone, the sockets are failed and SelectServer()
+    // returns ENODATA.
     void Rebuild();
 
     uint32_t _table_size;
     butil::Mutex _mutex;
     std::map<SocketId, Server> _servers;
-    butil::DoublyBufferedData<TablePtr> _db_table;
+    butil::DoublyBufferedData<Current> _db_table;
 };
 
 }  // namespace policy
