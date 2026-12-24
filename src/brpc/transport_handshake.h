@@ -114,8 +114,7 @@ public:
     // server accepts one. Return false with errno set if the resources failed.
     virtual bool CommitResources() { return true; }
     virtual void OnEstablished() = 0;
-    virtual void OnFallback() = 0;
-    virtual void OnFailed() = 0;
+    virtual void ResetResources() = 0;
 };
 
 // Owns one connection-upgrade attempt, invokes the protocol field codec and

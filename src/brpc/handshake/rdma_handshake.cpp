@@ -439,10 +439,7 @@ public:
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {}
 
-    void OnFallback() override { _endpoint->Reset(); }
-
-    // AfterAppConnected applies the socket's connection timeout policy.
-    void OnFailed() override { _endpoint->Reset(); }
+    void ResetResources() override { _endpoint->Reset(); }
 
 private:
     StepResult PrepareQueue(rdma::RdmaQueueMode mode) {
@@ -580,8 +577,7 @@ public:
 
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {}
-    void OnFallback() override { _endpoint->Reset(); }
-    void OnFailed() override { _endpoint->Reset(); }
+    void ResetResources() override { _endpoint->Reset(); }
 
 private:
     rdma::RdmaEndpoint* _endpoint;
@@ -611,14 +607,7 @@ StepResult RdmaServerHandshakeAdapter::RunServerStep(
         return RunRdmaServerHandshake(source, socket);
     }
 #endif
-    auto* session = GetSession(socket);
-    const auto result = Decline(source, socket);
-    if (result == STEP_FALLBACK) {
-        session->PublishFallback();
-    } else if (socket->parsing_context()) {
-        session->set_phase(ACK_WAIT);
-    }
-    return result;
+    return Decline(source, socket, GetSession(socket));
 }
 
 }  // namespace handshake

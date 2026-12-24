@@ -78,7 +78,7 @@ void ServerHandshakeContext::Destroy() {
 static StepResult FinishWithFailure(HandshakeSession* session,
                                     HandshakeTransport* transport) {
     const int saved_errno = errno != 0 ? errno : EPROTO;
-    transport->OnFailed();
+    transport->ResetResources();
     session->MarkFailed();
     errno = saved_errno;
     return STEP_ERROR;
@@ -93,7 +93,7 @@ static StepResult FinishWithUpgrade(HandshakeSession* session,
 
 static StepResult FinishWithFallback(HandshakeSession* session,
                                      HandshakeTransport* transport) {
-    transport->OnFallback();
+    transport->ResetResources();
     session->PublishFallback();
     return STEP_FALLBACK;
 }

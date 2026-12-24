@@ -310,11 +310,10 @@ public:
     StepResult PrepareResources() override { return STEP_OK; }
     StepResult NegotiateResources() override { return STEP_OK; }
     void OnEstablished() override { high_speed_active = true; }
-    void OnFallback() override {}
-    void OnFailed() override { failed = true; }
+    void ResetResources() override { resources_reset = true; }
 
     bool high_speed_active = false;
-    bool failed = false;
+    bool resources_reset = false;
 };
 
 class TestServerHandshakeAdapter : public HandshakeAdapter {
@@ -604,16 +603,17 @@ TEST(TransportHandshakeTest, blocked_write_stops_after_socket_failure) {
 }
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, established_socket_does_not_restart_handshake) {
-    const SocketMode modes[] = {
+constexpr SocketMode kUpgradeModes[] = {
 #if BRPC_WITH_RDMA
-        SOCKET_MODE_RDMA,
+    SOCKET_MODE_RDMA,
 #endif
 #if BRPC_WITH_UBRING
-        SOCKET_MODE_UBRING,
+    SOCKET_MODE_UBRING,
 #endif
-    };
-    for (SocketMode mode : modes) {
+};
+
+TEST(TransportHandshakeTest, established_socket_does_not_restart_handshake) {
+    for (SocketMode mode : kUpgradeModes) {
         SocketOptions options;
         options.socket_mode = mode;
         SocketId id;
@@ -896,8 +896,8 @@ TEST(TransportHandshakeTest, debug_reads_protocol_version_during_negotiation) {
 TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) {
     class CleanupChangesErrno : public TestHandshakeTransport {
     public:
-        void OnFailed() override {
-            TestHandshakeTransport::OnFailed();
+        void ResetResources() override {
+            TestHandshakeTransport::ResetResources();
             errno = ENOENT;
         }
     } transport;
@@ -907,7 +907,7 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
 
     EXPECT_EQ(STEP_ERROR, session.RunClient(io, &protocol, &transport));
     EXPECT_EQ(EIO, errno);
-    EXPECT_TRUE(transport.failed);
+    EXPECT_TRUE(transport.resources_reset);
     EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
 }
 
@@ -1243,15 +1243,7 @@ TEST(TransportHandshakeTest, custom_app_connect_writes_before_socket_data) {
             done(n == 1 ? 0 : EIO, data);
         }
     };
-    const SocketMode modes[] = {
-#if BRPC_WITH_RDMA
-        SOCKET_MODE_RDMA,
-#endif
-#if BRPC_WITH_UBRING
-        SOCKET_MODE_UBRING,
-#endif
-    };
-    for (SocketMode mode : modes) {
+    for (SocketMode mode : kUpgradeModes) {
         SocketOptions options;
         ASSERT_EQ(0, butil::str2endpoint("127.0.0.1:0", &options.remote_side));
         butil::fd_guard listener(butil::tcp_listen(options.remote_side));
@@ -1284,15 +1276,7 @@ TEST(TransportHandshakeTest, custom_app_connect_writes_before_socket_data) {
 }
 
 TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
-    const SocketMode modes[] = {
-#if BRPC_WITH_RDMA
-        SOCKET_MODE_RDMA,
-#endif
-#if BRPC_WITH_UBRING
-        SOCKET_MODE_UBRING,
-#endif
-    };
-    for (SocketMode mode : modes) {
+    for (SocketMode mode : kUpgradeModes) {
         const auto original = std::make_shared<RecordingAppConnect>();
         SocketOptions options;
         options.user =
@@ -1339,53 +1323,61 @@ TEST(TransportHandshakeTest, inherited_adapter_connect_is_not_wrapped_twice) {
     options.socket_mode = SOCKET_MODE_RDMA;
     HandshakeSocketPair first;
     ASSERT_NO_FATAL_FAILURE(first.Init(options));
-    const auto wrapped = AdapterTransport::Get(first.socket.get())->Connect();
+    const auto wrapped = first.socket->_app_connect;
     ASSERT_NE(nullptr, wrapped);
 
     options.app_connect = wrapped;
     HandshakeSocketPair second;
     ASSERT_NO_FATAL_FAILURE(second.Init(options));
-    EXPECT_EQ(wrapped.get(), AdapterTransport::Get(second.socket.get())->Connect().get());
+    EXPECT_EQ(wrapped.get(), second.socket->_app_connect.get());
+    auto* adapter = AdapterTransport::Get(second.socket.get());
+    adapter->FallbackToTcp();
+    ASSERT_EQ(0, adapter->Reset(2));
+    EXPECT_EQ(UNINITIALIZED, adapter->handshake_phase());
 }
 
 #endif
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, unavailable_upgrade_keeps_tcp_read_callback_after_reset) {
-    const SocketMode modes[] = {
-#if BRPC_WITH_RDMA
-        SOCKET_MODE_RDMA,
-#endif
-#if BRPC_WITH_UBRING
-        SOCKET_MODE_UBRING,
-#endif
-    };
+TEST(TransportHandshakeTest, tcp_only_clients_keep_reader_after_reset) {
     auto custom_read = [](Socket*) {};
-    for (SocketMode mode : modes) {
-        for (bool custom : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << mode << "/" << custom);
-            auto original = std::make_shared<TestAppConnect>();
+    for (SocketMode mode : kUpgradeModes) {
+        struct Case { bool tls; bool custom; };
+        for (auto config : {Case{false, false}, Case{false, true},
+                            Case{true, false}, Case{true, true}}) {
+            SCOPED_TRACE(::testing::Message() << mode << config.tls << config.custom);
             SocketOptions options;
-            options.user = get_or_new_client_side_messenger();
-            options.need_on_edge_trigger = true;
             options.socket_mode = mode;
-            options.app_connect = original;
-            if (custom) {
-                options.on_edge_triggered_events = +custom_read;
+            options.need_on_edge_trigger = true;
+            if (config.tls) {
+                options.initial_ssl_ctx = std::make_shared<SocketSSLContext>();
+            } else {
+                options.app_connect = std::make_shared<TestAppConnect>();
             }
-            HandshakeSocketPair pair;
-            ASSERT_NO_FATAL_FAILURE(pair.Init(options));
-            auto* adapter = AdapterTransport::Get(pair.socket.get());
-            adapter->high_speed_transport()->Release();
-            EXPECT_EQ(original.get(), adapter->Connect().get());
-            EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
-            auto expected = custom ? +custom_read : InputMessenger::OnNewMessages;
-            ASSERT_NE(nullptr, adapter->_on_edge_trigger.target<void (*)(Socket*)>());
-            EXPECT_EQ(expected, *adapter->_on_edge_trigger.target<void (*)(Socket*)>());
+            if (config.custom) {
+                options.on_edge_triggered_events = +custom_read;
+            } else {
+                options.user = get_or_new_client_side_messenger();
+            }
+            SocketId id;
+            ASSERT_EQ(0, Socket::Create(options, &id));
+            SocketUniquePtr socket;
+            ASSERT_EQ(0, Socket::Address(id, &socket));
+            BRPC_SCOPE_EXIT { socket->SetFailed(); };
+            EXPECT_EQ(options.app_connect.get(), socket->_app_connect.get());
+            auto* adapter = AdapterTransport::Get(socket.get());
+            const auto check_reader = [&] {
+                EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
+                const auto reader = adapter->GetOnEdgeTrigger();
+                const auto* fn = reader.target<void (*)(Socket*)>();
+                ASSERT_NE(nullptr, fn);
+                const auto expected = config.custom ? +custom_read
+                                                    : InputMessenger::OnNewMessages;
+                EXPECT_EQ(expected, *fn);
+            };
+            check_reader();
             ASSERT_EQ(0, adapter->Reset(2));
-            EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
-            ASSERT_NE(nullptr, adapter->_on_edge_trigger.target<void (*)(Socket*)>());
-            EXPECT_EQ(expected, *adapter->_on_edge_trigger.target<void (*)(Socket*)>());
+            check_reader();
         }
     }
 }

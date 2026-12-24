@@ -180,6 +180,7 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _default_connect = options.app_connect;
     const bool client = options.fd < 0 ||
         (options.user && options.user == get_client_side_messenger());
+    _tcp_only = client && options.initial_ssl_ctx;
     _on_edge_trigger = options.on_edge_triggered_events;
     if (client && _on_edge_trigger) {
         _on_edge_trigger = OnNewDataFromTcp;
@@ -222,23 +223,17 @@ int AdapterTransport::Reset(int32_t expected_nref) {
 std::shared_ptr<AppConnect> AdapterTransport::Connect() {
     const bool internal =
         dynamic_cast<AdapterConnect*>(_default_connect.get()) != nullptr;
-    if (_default_connect && !internal) {
-        _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
-        if (_upgrade) {
-            _tcp_only = true;
-            FallbackToTcp();
-        }
-        return _default_connect;
-    }
-    if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
+    const bool custom = _default_connect && !internal;
+    if (!custom && !_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
         return internal ? _default_connect : std::make_shared<AdapterConnect>();
     }
-    if (_socket->user() != nullptr &&
-        _socket->user() == get_client_side_messenger()) {
+    if (custom || _tcp_only ||
+        (_socket->user() && _socket->user() == get_client_side_messenger())) {
+        _tcp_only = true;
         _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
     }
-    return nullptr;
+    return custom ? _default_connect : nullptr;
 }
 
 Transport* AdapterTransport::ActiveTransport() {

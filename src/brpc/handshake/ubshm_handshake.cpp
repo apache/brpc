@@ -379,9 +379,7 @@ public:
     void OnEstablished() override {
         _endpoint->SetNegotiatedDataFormat(_protocol->local_format());
     }
-    void OnFallback() override { _endpoint->Reset(); }
-
-    void OnFailed() override { _endpoint->Reset(); }
+    void ResetResources() override { _endpoint->Reset(); }
 
 private:
     ubring::UBShmEndpoint* _endpoint;
@@ -500,8 +498,7 @@ public:
     void OnEstablished() override {
         _endpoint->SetNegotiatedDataFormat(_protocol->local_format());
     }
-    void OnFallback() override { _endpoint->Reset(); }
-    void OnFailed() override { _endpoint->Reset(); }
+    void ResetResources() override { _endpoint->Reset(); }
 
 private:
     ubring::UBShmEndpoint* _endpoint;
@@ -546,14 +543,7 @@ StepResult UBShmServerHandshakeAdapter::RunServerStep(
         return RunUBShmServerHandshake(source, socket);
     }
 #endif
-    auto* session = GetSession(socket);
-    const auto result = Decline(source, socket);
-    if (result == STEP_FALLBACK) {
-        session->PublishFallback();
-    } else if (socket->parsing_context()) {
-        session->set_phase(ACK_WAIT);
-    }
-    return result;
+    return Decline(source, socket, GetSession(socket));
 }
 
 }  // namespace handshake

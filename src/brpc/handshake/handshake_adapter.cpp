@@ -77,7 +77,8 @@ HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
     return nullptr;
 }
 
-StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket) {
+StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
+                                     HandshakeSession* session) {
     if (!socket->parsing_context()) {
         for (auto* registration : Registrations()) {
             if (registration->server != this) {
@@ -110,13 +111,21 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket) {
         }
     }
     if (source->size() < sizeof(uint32_t)) {
+        if (session && socket->parsing_context()) {
+            session->set_phase(ACK_WAIT);
+        }
         return STEP_NEED_MORE;
     }
     uint32_t flags;
     source->cutn(&flags, sizeof(flags));
     socket->reset_parsing_context(nullptr);
-    return !AcceptPositiveAck() && (butil::NetToHost32(flags) & 1)
-        ? STEP_ERROR : STEP_FALLBACK;
+    if (!AcceptPositiveAck() && (butil::NetToHost32(flags) & 1)) {
+        return STEP_ERROR;
+    }
+    if (session) {
+        session->PublishFallback();
+    }
+    return STEP_FALLBACK;
 }
 
 ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {

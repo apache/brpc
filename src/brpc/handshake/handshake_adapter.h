@@ -44,7 +44,8 @@ public:
     virtual ~HandshakeAdapter() = default;
     virtual ParseResult ExecuteServerHandshake(
         butil::IOBuf* source, Socket* socket);
-    StepResult Decline(butil::IOBuf* source, Socket* socket);
+    StepResult Decline(butil::IOBuf* source, Socket* socket,
+                       HandshakeSession* session = nullptr);
 
 protected:
     HandshakeAdapter() = default;
