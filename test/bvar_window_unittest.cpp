@@ -41,40 +41,43 @@ protected:
     void TearDown() {}
 };
 
-class BlockingPerSecond : public bvar::PerSecond<bvar::Adder<int> > {
-public:
-    explicit BlockingPerSecond(bvar::Adder<int>* adder)
-        : bvar::PerSecond<bvar::Adder<int> >(adder), entered(false), release(false) {}
+struct BlockingSample {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
 
-    int get_value(time_t window_size) const override {
+    void block() {
         entered.store(true, std::memory_order_release);
         while (!release.load(std::memory_order_acquire)) {
             usleep(1000);
         }
+    }
+};
+
+class BlockingPerSecond : public bvar::PerSecond<bvar::Adder<int> > {
+public:
+    explicit BlockingPerSecond(bvar::Adder<int>* adder)
+        : bvar::PerSecond<bvar::Adder<int> >(adder) {}
+
+    int get_value(time_t window_size) const override {
+        sample.block();
         return bvar::PerSecond<bvar::Adder<int> >::get_value(window_size);
     }
 
-    mutable std::atomic<bool> entered;
-    mutable std::atomic<bool> release;
+    mutable BlockingSample sample;
 };
 
-TEST_F(WindowTest, stop_series_waits_for_active_sample) {
-    GFLAGS_NAMESPACE::FlagSaver flag_saver;
-    bvar::FLAGS_save_series = true;
-    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
-        "bvar_enable_sampling", "true").empty());
-    bvar::Adder<int> adder;
-    BlockingPerSecond per_second(&adder);
-    ASSERT_EQ(0, per_second.expose("window_stop_active_series_test"));
+template <typename T>
+static void check_stop_waits_for_sample(T& owner, BlockingSample& sample,
+                                        std::string name) {
     const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
-    while (!per_second.entered.load(std::memory_order_acquire) &&
+    while (!sample.entered.load(std::memory_order_acquire) &&
            butil::cpuwide_time_us() < deadline) {
         usleep(1000);
     }
-    const bool entered = per_second.entered.load(std::memory_order_acquire);
+    const bool entered = sample.entered.load(std::memory_order_acquire);
     std::atomic<bool> stopped(false);
     std::thread stopper([&] {
-        per_second.hide_and_stop_series();
+        owner.hide_and_stop_series();
         stopped.store(true, std::memory_order_release);
     });
     // Wait until the stopper has removed the exposure before testing whether
@@ -84,8 +87,7 @@ TEST_F(WindowTest, stop_series_waits_for_active_sample) {
     do {
         std::vector<std::string> names;
         bvar::Variable::list_exposed(&names);
-        hidden = std::find(names.begin(), names.end(),
-                           "window_stop_active_series_test") == names.end();
+        hidden = std::find(names.begin(), names.end(), name) == names.end();
         if (hidden) {
             break;
         }
@@ -97,12 +99,84 @@ TEST_F(WindowTest, stop_series_waits_for_active_sample) {
         usleep(1000);
     }
     const bool stopped_early = stopped.load(std::memory_order_acquire);
-    per_second.release.store(true, std::memory_order_release);
+    sample.release.store(true, std::memory_order_release);
     stopper.join();
     EXPECT_TRUE(entered);
     EXPECT_TRUE(hidden);
     EXPECT_FALSE(stopped_early);
     EXPECT_TRUE(stopped.load(std::memory_order_acquire));
+}
+
+TEST_F(WindowTest, stop_series_waits_for_active_sample) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bvar::FLAGS_save_series = true;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bvar_enable_sampling", "true").empty());
+    bvar::Adder<int> adder;
+    BlockingPerSecond per_second(&adder);
+    ASSERT_EQ(0, per_second.expose("window_stop_active_series_test"));
+    check_stop_waits_for_sample(per_second, per_second.sample, per_second.name());
+}
+
+TEST_F(WindowTest, latency_recorder_stops_all_series_before_base_teardown) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bvar::FLAGS_save_series = true;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bvar_enable_sampling", "true").empty());
+    BlockingSample sample;
+    bvar::LatencyRecorder recorder;
+    // Install the gate before expose() can schedule the percentile callback.
+    recorder._latency_p1._getfn = [](void* arg) -> int64_t {
+        static_cast<BlockingSample*>(arg)->block();
+        return 0;
+    };
+    recorder._latency_p1._arg = &sample;
+    const int rc = recorder.expose("recorder_stop_active_series_test");
+    if (rc != 0) {
+        sample.release.store(true, std::memory_order_release);
+    }
+    ASSERT_EQ(0, rc);
+
+    // Check the destructor's helper while the members are still alive. Their
+    // own destructors would otherwise mask a missing stop in the recorder.
+    const bvar::Variable* members[] = {
+        &recorder._count, &recorder._qps, &recorder._latency_p1,
+        &recorder._latency_p2, &recorder._latency_p3, &recorder._latency_999,
+        &recorder._latency_9999, &recorder._latency_percentiles,
+        &recorder._latency_window, &recorder._max_latency_window
+    };
+    bvar::SeriesOptions options;
+    options.test_only = true;
+    std::ostringstream os;
+    for (const auto* member : members) {
+        EXPECT_EQ(0, member->describe_series(os, options)) << member->name();
+    }
+    check_stop_waits_for_sample(recorder, sample, recorder._latency_p1.name());
+    for (const auto* member : members) {
+        EXPECT_EQ(1, member->describe_series(os, options));
+    }
+    // Destruction calls the same helper again.
+}
+
+TEST_F(WindowTest, latency_recorder_destructor_stops_series_before_members) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    bvar::FLAGS_save_series = true;
+    bool stopped_before_p1_destructor = false;
+    {
+        bvar::LatencyRecorder recorder;
+        auto* p1 = &recorder._latency_p1;
+        ASSERT_EQ(0, p1->expose("recorder_destructor_series_test"));
+        ASSERT_NE(nullptr, p1->_series_sampler);
+
+        // _latency_percentiles is the first base member destroyed. Its unused
+        // exposure handle gives us a checkpoint while p1 is still alive and
+        // before ~PassiveStatus() can mask a missing stop in ~LatencyRecorder().
+        recorder._latency_percentiles._ref = bvar::Variable::SharedExposedRef(
+            nullptr, [p1, &stopped_before_p1_destructor](std::nullptr_t) {
+                stopped_before_p1_destructor = (p1->_series_sampler == nullptr);
+            });
+    }
+    EXPECT_TRUE(stopped_before_p1_destructor);
 }
 
 TEST_F(WindowTest, window) {
