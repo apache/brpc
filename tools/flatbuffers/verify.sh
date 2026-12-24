@@ -45,18 +45,66 @@ uname -sm
     "$root/test/flatbuffers_codegen/echo.fbs" \
     "$root/test/flatbuffers_codegen/runtime.cpp"
 
+download_verified_archive() {
+    local label=$1
+    local url=$2
+    local archive=$3
+    local expected_sha256=$4
+    local checksum=""
+    local tmp="${archive}.tmp"
+    local max_attempts=5
+    local attempt=1
+    local rc=0
+
+    mkdir -p "$(dirname "$archive")"
+    if [[ -f $archive ]]; then
+        checksum=$("$cmake" -E sha256sum "$archive" 2>/dev/null || true)
+        if [[ ${checksum%% *} == "$expected_sha256" ]]; then
+            printf 'Reusing verified %s archive: %s\n' "$label" "$archive"
+            printf '%s\n' "$checksum"
+            return 0
+        fi
+        printf 'Removing %s archive with unexpected checksum: %s\n' "$label" "$archive" >&2
+        rm -f "$archive"
+    fi
+
+    while (( attempt <= max_attempts )); do
+        rm -f "$tmp"
+        if curl --fail --location --silent --show-error \
+                --connect-timeout 15 --speed-time 30 --speed-limit 1024 --max-time 180 \
+                "$url" --output "$tmp"; then
+            checksum=$("$cmake" -E sha256sum "$tmp" 2>/dev/null || true)
+            printf '%s\n' "$checksum"
+            if [[ ${checksum%% *} == "$expected_sha256" ]]; then
+                mv -f "$tmp" "$archive"
+                return 0
+            fi
+            printf '%s archive checksum mismatch (attempt %d/%d)\n' \
+                "$label" "$attempt" "$max_attempts" >&2
+        else
+            rc=$?
+            printf '%s archive download failed with curl exit %d (attempt %d/%d)\n' \
+                "$label" "$rc" "$attempt" "$max_attempts" >&2
+        fi
+        rm -f "$tmp"
+        if (( attempt < max_attempts )); then
+            sleep 3
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    printf '%s archive download failed after %d attempts\n' "$label" "$max_attempts" >&2
+    return 1
+}
+
 # Keep the archive and checksum in sync with MODULE.bazel and WORKSPACE.
 if [[ -z ${FLATBUFFERS_PREFIX:-} ]]; then
     archive="$work/flatbuffers-25.2.10.tar.gz"
-    curl --fail --location --retry 3 \
+    download_verified_archive \
+        FlatBuffers \
         https://github.com/google/flatbuffers/archive/refs/tags/v25.2.10.tar.gz \
-        --output "$archive"
-    checksum=$("$cmake" -E sha256sum "$archive")
-    printf '%s\n' "$checksum"
-    if [[ ${checksum%% *} != b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421 ]]; then
-        printf 'FlatBuffers archive checksum mismatch\n' >&2
-        exit 1
-    fi
+        "$archive" \
+        b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421
     tar -xzf "$archive" -C "$work"
     fb="$work/flatbuffers-install"
     printf 'FlatBuffers build: %s\n' "$work/flatbuffers-build"
@@ -77,15 +125,11 @@ codegen_tests=(flatbuffers_codegen_acceptance)
 if [[ $runtime == ON ]]; then
     # Match the root GTest version without its unverified Git download path.
     archive="$work/googletest-release-1.12.0.tar.gz"
-    curl --fail --location --retry 3 \
+    download_verified_archive \
+        GTest \
         https://github.com/google/googletest/archive/refs/tags/release-1.12.0.tar.gz \
-        --output "$archive"
-    checksum=$("$cmake" -E sha256sum "$archive")
-    printf '%s\n' "$checksum"
-    if [[ ${checksum%% *} != 2a4f11dce6188b256f3650061525d0fe352069e5c162452818efbbf8d0b5fe1c ]]; then
-        printf 'GTest archive checksum mismatch\n' >&2
-        exit 1
-    fi
+        "$archive" \
+        2a4f11dce6188b256f3650061525d0fe352069e5c162452818efbbf8d0b5fe1c
     tar -xzf "$archive" -C "$work"
     gtest="$work/googletest-release-1.12.0"
     printf 'GTest source (1.12.0): %s\nbRPC build: %s\n' "$gtest" "$work/brpc"
