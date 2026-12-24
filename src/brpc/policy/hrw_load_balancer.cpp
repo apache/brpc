@@ -20,6 +20,7 @@
 #include <cmath>                                       // std::log
 #include <limits>                                      // std::numeric_limits
 #include <new>                                         // std::nothrow
+#include <utility>                                     // std::pair
 #include "brpc/socket.h"
 #include "brpc/policy/hrw_load_balancer.h"
 #include "brpc/policy/weighted_hashing.h"
@@ -44,6 +45,10 @@ bool HRWLoadBalancer::Add(Servers& bg, const Server& server) {
     if (bg.weight_map.seek(server.id) != nullptr) {
         return false;
     }
+    if (bg.weight_map.empty()) {
+        // Replace the removed servers.
+        bg.groups.clear();
+    }
     bg.weight_map[server.id] = server.weight;
     auto group = std::find_if(
         bg.groups.begin(), bg.groups.end(),
@@ -57,16 +62,13 @@ bool HRWLoadBalancer::Add(Servers& bg, const Server& server) {
     return true;
 }
 
-bool HRWLoadBalancer::Remove(Servers& bg, const ServerId& id) {
-    uint32_t weight = 0;
-    if (bg.weight_map.erase(id.id, &weight) == 0) {
-        return false;
-    }
+void HRWLoadBalancer::RemoveFromGroup(
+    Servers& bg, SocketId id, uint32_t weight) {
     const auto group = std::find_if(
         bg.groups.begin(), bg.groups.end(),
         [&](const Group& g) { return g.weight == weight; });
     const size_t index =
-        std::find(group->ids.begin(), group->ids.end(), id.id)
+        std::find(group->ids.begin(), group->ids.end(), id)
         - group->ids.begin();
     group->hashes[index] = group->hashes.back();
     group->hashes.pop_back();
@@ -75,7 +77,6 @@ bool HRWLoadBalancer::Remove(Servers& bg, const ServerId& id) {
     if (group->ids.empty()) {
         bg.groups.erase(group);
     }
-    return true;
 }
 
 size_t HRWLoadBalancer::BatchAdd(
@@ -89,11 +90,24 @@ size_t HRWLoadBalancer::BatchAdd(
 
 size_t HRWLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
-    size_t count = 0;
+    std::vector<std::pair<SocketId, uint32_t> > removed;
+    removed.reserve(servers.size());
     for (const ServerId& id : servers) {
-        count += Remove(bg, id);
+        uint32_t weight = 0;
+        if (bg.weight_map.erase(id.id, &weight) != 0) {
+            removed.emplace_back(id.id, weight);
+        }
     }
-    return count;
+    // Changing weights of all servers removes all of them before adding them
+    // back. Keep selecting from the removed servers in between, whose sockets
+    // are still valid. If the servers are really gone, the sockets are failed
+    // and SelectServer() returns EHOSTDOWN.
+    if (!bg.weight_map.empty()) {
+        for (const auto& server : removed) {
+            RemoveFromGroup(bg, server.first, server.second);
+        }
+    }
+    return removed.size();
 }
 
 bool HRWLoadBalancer::AddServer(const ServerId& id) {
@@ -102,7 +116,7 @@ bool HRWLoadBalancer::AddServer(const ServerId& id) {
 }
 
 bool HRWLoadBalancer::RemoveServer(const ServerId& id) {
-    return _db_servers.Modify(Remove, id);
+    return RemoveServersInBatch(std::vector<ServerId>(1, id)) != 0;
 }
 
 size_t HRWLoadBalancer::AddServersInBatch(

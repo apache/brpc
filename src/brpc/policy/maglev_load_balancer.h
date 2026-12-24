@@ -69,6 +69,11 @@ private:
     bool SetParameters(const butil::StringPiece& params);
     // Following methods must be called with _mutex held.
     bool AddWithoutRebuild(const ServerId& id);
+    // Do nothing if all servers were removed, which happens when weights of all
+    // servers are changed: they are removed before being added back. The last
+    // table is still used in between, whose sockets are still valid. If the
+    // servers are really gone, the sockets are failed and SelectServer()
+    // returns EHOSTDOWN.
     void Rebuild();
 
     uint32_t _table_size;

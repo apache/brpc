@@ -58,14 +58,16 @@ private:
         std::vector<SocketId> ids;
     };
     struct Servers {
+        // Servers to select from. When all servers are removed, they're kept
+        // here until new ones are added, see BatchRemove().
         std::vector<Group> groups;
-        // Maps SocketId to weight.
+        // Maps SocketId of added servers to weight.
         butil::FlatMap<SocketId, uint32_t> weight_map;
     };
 
     static bool MakeServer(const ServerId& id, Server* server);
     static bool Add(Servers& bg, const Server& server);
-    static bool Remove(Servers& bg, const ServerId& id);
+    static void RemoveFromGroup(Servers& bg, SocketId id, uint32_t weight);
     static size_t BatchAdd(Servers& bg, const std::vector<Server>& servers);
     static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
 

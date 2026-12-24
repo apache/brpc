@@ -147,7 +147,46 @@ TEST_P(WeightedHashingTest, add_and_remove_servers) {
     ASSERT_TRUE(lb->RemoveServer(ids[0]));
     ASSERT_FALSE(lb->RemoveServer(ids[0]));
     ASSERT_EQ(2u, lb->RemoveServersInBatch(ids));
-    ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
+    ASSERT_EQ(0u, lb->RemoveServersInBatch(ids));
+}
+
+TEST_P(WeightedHashingTest, change_weights_of_all_servers) {
+    LBPtr lb = NewLB(GetParam());
+    const std::vector<brpc::ServerId> old_ids = CreateServers(10, "1");
+    const std::vector<brpc::ServerId> new_ids = CreateServers(10, "64");
+    ASSERT_EQ(10u, lb->AddServersInBatch(old_ids));
+    const std::vector<butil::EndPoint> before = SelectAll(lb.get(), 10000);
+
+    // The naming service removes all servers before adding them back.
+    ASSERT_EQ(10u, lb->RemoveServersInBatch(old_ids));
+    ASSERT_EQ(before, SelectAll(lb.get(), 10000));
+    ASSERT_EQ(10u, lb->AddServersInBatch(new_ids));
+    // Ratios of weights are not changed, so are the results.
+    ASSERT_EQ(before, SelectAll(lb.get(), 10000));
+
+    // Old servers are not used any more.
+    for (const brpc::ServerId& id : new_ids) {
+        ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
+    }
+    brpc::SocketUniquePtr ptr;
+    ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
+}
+
+TEST_P(WeightedHashingTest, all_servers_are_gone) {
+    LBPtr lb = NewLB(GetParam());
+    const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
+    ASSERT_EQ(3u, lb->AddServersInBatch(ids));
+    ASSERT_EQ(3u, lb->RemoveServersInBatch(ids));
+    for (const brpc::ServerId& id : ids) {
+        ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
+    }
+    brpc::SocketUniquePtr ptr;
+    ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
+    // Recover after servers are added.
+    const brpc::ServerId id = CreateServer(5, "64");
+    ASSERT_TRUE(lb->AddServer(id));
+    ASSERT_EQ(0, Select(lb.get(), 1, &ptr));
+    ASSERT_EQ(id.id, ptr->id());
 }
 
 TEST_P(WeightedHashingTest, request_code_is_required) {

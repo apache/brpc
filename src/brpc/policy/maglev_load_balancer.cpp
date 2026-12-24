@@ -64,9 +64,6 @@ MaglevLoadBalancer::MaglevLoadBalancer()
 
 MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
     std::vector<Server> servers, uint32_t table_size) {
-    if (servers.empty()) {
-        return nullptr;
-    }
     // The table depends on the order of filling, which must be same in all
     // clients. Neither SocketId nor EndPoint can be compared: the latter orders
     // IPv6 and unix socket addresses by ids allocated in the process.
@@ -150,6 +147,9 @@ size_t MaglevLoadBalancer::ResetTable(TablePtr& bg, const TablePtr& table) {
 }
 
 void MaglevLoadBalancer::Rebuild() {
+    if (_servers.empty()) {
+        return;
+    }
     std::vector<Server> servers;
     servers.reserve(_servers.size());
     for (const auto& item : _servers) {
