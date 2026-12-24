@@ -73,7 +73,6 @@ public:
     handshake::StepResult BuildHello(bool enabled, std::string* payload) override;
 
     int ProtocolVersion() const override { return _version; }
-    const handshake::FrameSpec& AckFrameSpec() const override;
     handshake::StepResult ParseHello(
         const std::string& payload) override;
     const ParsedHello& remote() const { return _remote; }

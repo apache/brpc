@@ -73,6 +73,9 @@ enum StepResult {
     STEP_ERROR,
 };
 
+// Consume the four-byte network-order ACK, leaving any TCP payload intact.
+StepResult ConsumeAck(butil::IOBuf* input);
+
 // Wire-level participant in a transport upgrade. Implementations own parsed
 // protocol state; HandshakeSession owns framing and phase orchestration.
 class HandshakeProtocol {
@@ -81,14 +84,8 @@ public:
 
     virtual int ProtocolVersion() const = 0;
     virtual const FrameSpec& HelloFrameSpec() const = 0;
-    virtual const FrameSpec& AckFrameSpec() const = 0;
     virtual StepResult BuildHello(bool enabled, std::string* payload) = 0;
     virtual StepResult ParseHello(const std::string& payload) = 0;
-
-    // RDMA and UBSHM use the same four-byte, network-order ACK. Protocols
-    // with a different ACK format may override these methods.
-    virtual StepResult BuildAck(bool enabled, std::string* payload);
-    virtual StepResult ParseAck(const std::string& payload, bool* enabled);
 
     virtual bool HasExtension() const { return false; }
     virtual const FrameSpec& ExtensionFrameSpec() const;
@@ -182,10 +179,6 @@ private:
                          bool enabled);
     StepResult ReceiveHello(HandshakeProtocol* protocol, butil::IOBuf* input,
                             bool* magic_matched);
-    StepResult SendAck(HandshakeIO& io, HandshakeProtocol* protocol,
-                       bool enabled);
-    StepResult ReceiveAck(HandshakeProtocol* protocol, butil::IOBuf* input,
-                          bool* enabled);
     StepResult SendExtension(HandshakeIO& io, HandshakeProtocol* protocol,
                              bool enabled);
     StepResult ReceiveExtension(HandshakeProtocol* protocol, butil::IOBuf* input);

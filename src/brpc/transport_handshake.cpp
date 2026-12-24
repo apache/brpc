@@ -18,7 +18,6 @@
 #include "brpc/transport_handshake.h"
 
 #include <errno.h>
-#include <cstring>
 
 #include "butil/logging.h"
 #include "butil/object_pool.h"
@@ -27,31 +26,15 @@
 namespace brpc {
 namespace handshake {
 
-namespace {
+static constexpr uint32_t ACK_OK = 1;
 
-const size_t COMMON_ACK_SIZE = sizeof(uint32_t);
-const uint32_t COMMON_ACK_OK = 0x1;
-
-}  // namespace
-
-StepResult HandshakeProtocol::BuildAck(bool enabled, std::string* payload) {
-    CHECK(payload != nullptr);
-    const uint32_t flags = butil::HostToNet32(enabled ? COMMON_ACK_OK : 0);
-    payload->assign(reinterpret_cast<const char*>(&flags), sizeof(flags));
-    return STEP_OK;
-}
-
-StepResult HandshakeProtocol::ParseAck(const std::string& payload,
-                                       bool* enabled) {
-    CHECK(enabled != nullptr);
-    if (payload.size() != COMMON_ACK_SIZE) {
-        errno = EPROTO;
-        return STEP_ERROR;
+StepResult ConsumeAck(butil::IOBuf* input) {
+    uint32_t flags;
+    if (input->size() < sizeof(flags)) {
+        return STEP_NEED_MORE;
     }
-    uint32_t flags = 0;
-    memcpy(&flags, payload.data(), sizeof(flags));
-    *enabled = (butil::NetToHost32(flags) & COMMON_ACK_OK) != 0;
-    return STEP_OK;
+    input->cutn(&flags, sizeof(flags));
+    return (butil::NetToHost32(flags) & ACK_OK) ? STEP_OK : STEP_FALLBACK;
 }
 
 const FrameSpec& HandshakeProtocol::ExtensionFrameSpec() const {
@@ -140,29 +123,6 @@ StepResult HandshakeSession::ReceiveHello(
     return protocol->ParseHello(payload);
 }
 
-StepResult HandshakeSession::SendAck(
-    HandshakeIO& io, HandshakeProtocol* protocol, bool enabled) {
-    std::string payload;
-    const StepResult result = protocol->BuildAck(enabled, &payload);
-    if (result != STEP_OK) {
-        return result;
-    }
-    return ConvertFrameResult(
-        FrameCodec::WriteFrame(&io, protocol->AckFrameSpec(), payload));
-}
-
-StepResult HandshakeSession::ReceiveAck(
-    HandshakeProtocol* protocol, butil::IOBuf* input, bool* enabled) {
-    std::string payload;
-    const FrameResult frame_result = FrameCodec::ParseBufferedFrame(
-        input, protocol->AckFrameSpec(), &payload);
-    const StepResult result = ConvertFrameResult(frame_result);
-    if (result != STEP_OK) {
-        return result;
-    }
-    return protocol->ParseAck(payload, enabled);
-}
-
 StepResult HandshakeSession::SendExtension(
     HandshakeIO& io, HandshakeProtocol* protocol, bool enabled) {
     std::string payload;
@@ -249,13 +209,13 @@ StepResult HandshakeSession::RunClientAttempt(
     }
 
     set_phase(HELLO_SEND);
-    const bool hello_sent = SendHello(io, protocol, true) == STEP_OK;
-    std::string payload;
-    if (hello_sent) {
-        set_phase(HELLO_WAIT);
-        hello->frame = FrameCodec::ReadFrame(
-            &io, protocol->HelloFrameSpec(), &payload, &hello->magic);
+    if (SendHello(io, protocol, true) != STEP_OK) {
+        return STEP_ERROR;
     }
+    set_phase(HELLO_WAIT);
+    std::string payload;
+    hello->frame = FrameCodec::ReadFrame(
+        &io, protocol->HelloFrameSpec(), &payload, &hello->magic);
     if (hello->frame != FRAME_OK) {
         if (hello->frame != FRAME_IO_ERROR) {
             errno = EPROTO;
@@ -301,7 +261,8 @@ StepResult HandshakeSession::RunClientAttempt(
     }
 
     set_phase(ACK_SEND);
-    if (SendAck(io, protocol, enabled) != STEP_OK) {
+    const uint32_t ack = butil::HostToNet32(enabled ? ACK_OK : 0);
+    if (io.WriteAll(&ack, sizeof(ack)) != 0) {
         return STEP_ERROR;
     }
 
@@ -397,19 +358,12 @@ StepResult HandshakeSession::RunServer(
         set_phase(ACK_WAIT);
     }
 
-    // Always try the ACK callback once. For a non-blocking server it returns
-    // STEP_NEED_MORE when the ACK has not arrived; when Hello and ACK are
-    // coalesced in the input buffer this consumes the ACK without waiting for
-    // another socket edge.
-    bool peer_enabled = false;
-    StepResult result = ReceiveAck(selected, input, &peer_enabled);
-    if (result == STEP_NEED_MORE) {
+    // The ACK may already be buffered with the hello or extension.
+    const StepResult ack = ConsumeAck(input);
+    if (ack == STEP_NEED_MORE) {
         return STEP_NEED_MORE;
     }
-    if (result == STEP_ERROR || result == STEP_NOT_MINE) {
-        return fail();
-    }
-    if (result == STEP_FALLBACK || !peer_enabled) {
+    if (ack == STEP_FALLBACK) {
         return FinishWithFallback(this, _local_enabled ? transport : nullptr);
     }
     // After a positive ACK, the TCP stream carries no application bytes.

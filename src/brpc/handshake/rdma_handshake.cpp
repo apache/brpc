@@ -93,10 +93,6 @@ void RdmaHandshakeProtocol::PrepareClientEce() {
     }
 }
 
-const handshake::FrameSpec& RdmaHandshakeProtocol::AckFrameSpec() const {
-    return RdmaAckFrameSpec();
-}
-
 namespace v2_wire {
 
 void HelloMessage::Serialize(void* data) const {
@@ -421,11 +417,6 @@ public:
 
     void UsePrivateQueue() { _retried = true; }
     bool shared_rq() const { return _shared_rq; }
-    StepResult PreparePrivateQueue() {
-        _retried = true;
-        return PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
-    }
-
     StepResult NegotiateResources() override {
         return _endpoint->NegotiateUpgradeResources(
                    _protocol->remote(), false) == 0
@@ -487,7 +478,9 @@ int RunRdmaClientHandshake(Transport* high_speed, Socket*,
         }
     } else if (result == STEP_FALLBACK && phase == ACK_SEND &&
                participant.shared_rq() && (hello.accepted || v3.peer_declined())) {
-        result = participant.PreparePrivateQueue();
+        // Keep the acknowledged TCP connection if private RQ setup fails.
+        participant.UsePrivateQueue();
+        result = participant.PrepareResources();
         if (result == STEP_OK) {
             if (ep->ReconnectForHandshake() == 0) {
                 return session.RunClient(session.socket_io(), &v3, &participant)
@@ -558,7 +551,6 @@ public:
     }
 
     StepResult NegotiateResources() override {
-        CHECK(_protocol != nullptr);
         if (_endpoint->NegotiateUpgradeResources(
                 _protocol->remote(), true) == 0) {
             return STEP_OK;

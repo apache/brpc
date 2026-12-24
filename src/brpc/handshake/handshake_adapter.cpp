@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include "butil/sys_byteorder.h"
 
 #include "brpc/handshake/rdma_handshake.h"
 #include "brpc/handshake/ubshm_handshake.h"
@@ -82,8 +81,8 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
                                      const FrameSpec* hello,
                                      HandshakeSession* session) {
     if (hello) {
-        std::string payload;
-        const auto frame = FrameCodec::ParseBufferedFrame(source, *hello, &payload);
+        const auto frame =
+            FrameCodec::ParseBufferedFrame(source, *hello, nullptr);
         if (frame == FRAME_NEED_MORE) {
             return STEP_NEED_MORE;
         }
@@ -93,7 +92,8 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
             return STEP_ERROR;
         }
     }
-    if (source->size() < sizeof(uint32_t)) {
+    const StepResult ack = ConsumeAck(source);
+    if (ack == STEP_NEED_MORE) {
         if (session) {
             session->set_phase(ACK_WAIT);
         } else if (hello) {
@@ -105,10 +105,8 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
         }
         return STEP_NEED_MORE;
     }
-    uint32_t flags;
-    source->cutn(&flags, sizeof(flags));
     socket->reset_parsing_context(nullptr);
-    if (!AcceptPositiveAck() && (butil::NetToHost32(flags) & 1)) {
+    if (ack == STEP_OK && !AcceptPositiveAck()) {
         return STEP_ERROR;
     }
     if (session) {

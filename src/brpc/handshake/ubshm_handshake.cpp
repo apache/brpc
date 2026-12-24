@@ -186,12 +186,6 @@ const handshake::FrameSpec& UBShmHandshakeAdapter::HelloFrameSpec() const {
     return handshake::ubshm_wire::HelloFrameSpec();
 }
 
-const handshake::FrameSpec& UBShmHandshakeAdapter::AckFrameSpec() const {
-    static const handshake::FrameSpec spec(
-        nullptr, 0, sizeof(uint32_t), sizeof(uint32_t), handshake::FrameSpec::FIXED);
-    return spec;
-}
-
 const handshake::FrameSpec&
 UBShmHandshakeAdapter::ExtensionFrameSpec() const {
     static const handshake::FrameSpec spec(
@@ -200,10 +194,9 @@ UBShmHandshakeAdapter::ExtensionFrameSpec() const {
     return spec;
 }
 
-void UBShmHandshakeAdapter::ConfigureClientHello(
-    uint64_t len, const char* shm_name) {
-    _local_len = len;
-    _local_name = shm_name != nullptr ? shm_name : "";
+void UBShmHandshakeAdapter::ConfigureClientHello(const SHM& local_shm) {
+    _local_len = local_shm.len;
+    _local_name = local_shm.name;
     _server_reply = false;
 }
 
