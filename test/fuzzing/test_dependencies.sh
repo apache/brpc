@@ -34,7 +34,14 @@ build_rtmp() {
 }
 
 binary="$work/build/test/fuzz_rtmp"
+# Debian's x86_64 libunwind.a contains non-PIC relocations. Limit the
+# non-PIE link to the static archive checks below.
+archive_link_flags=
+if [ "$(gcc -print-multiarch)" = x86_64-linux-gnu ]; then
+    archive_link_flags=-no-pie
+fi
 build_rtmp -DGPERFTOOLS_TCMALLOC_AND_PROFILER="$lib/libtcmalloc_and_profiler.a" \
+    -DCMAKE_EXE_LINKER_FLAGS="$archive_link_flags" \
     -DGPERFTOOLS_UNWIND_LIBRARY="$lib/libunwind.a"
 readelf -d "$binary" | grep 'NEEDED.*liblzma\.so'
 
@@ -47,22 +54,44 @@ Description: libunwind without compression support
 Version: 1.6
 Libs: -lunwind
 EOF
-PKG_CONFIG_PATH="$work/other" build_rtmp -U'*FUZZ_UNWIND*'
+PKG_CONFIG_PATH="$work/other" build_rtmp
 readelf -d "$binary" | grep 'NEEDED.*liblzma\.so'
+
+# Reconfigure without clearing the cache. A build ID makes the matching
+# archive's private linker flags observable even if the fallback also links.
+mkdir "$work/matching"
+sed "s|^libdir=.*|libdir=$lib|" "$work/other/libunwind.pc" > "$work/matching/libunwind.pc"
+echo 'Libs.private: -llzma -lz -Wl,--build-id=0x0123456789abcdef' >> "$work/matching/libunwind.pc"
+PKG_CONFIG_PATH="$work/matching" build_rtmp
+readelf -n "$binary" | grep -F 'Build ID: 0123456789abcdef'
 
 # Require the loader to select the custom installation over the system copy.
 mkdir -p "$work/prefix/lib"
 cp -a "$lib"/libtcmalloc_and_profiler.so* "$work/prefix/lib/"
 # Distinguish the selected library from the system copy with the same SONAME.
 printf 'custom build' >> "$work/prefix/lib/libtcmalloc_and_profiler.so"
-build_rtmp -UGPERFTOOLS_TCMALLOC_AND_PROFILER -DGperftools_ROOT_DIR="$work/prefix"
+build_rtmp -UCMAKE_EXE_LINKER_FLAGS -UGPERFTOOLS_TCMALLOC_AND_PROFILER \
+    -DGperftools_ROOT_DIR="$work/prefix"
 ldd "$binary" | grep -F "$work/prefix/lib/libtcmalloc_and_profiler.so"
 
-# A stale but still loadable copy must be refreshed on the next packaging run.
-build_rtmp -DBRPC_FUZZ_USE_LEGACY_RPATH=ON
+# Keep both build paths even when the project defaults to the install RPATH.
+build_rtmp -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+ldd "$binary" | grep -F "$work/prefix/lib/libtcmalloc_and_profiler.so"
+
+# A directly copied fuzzer must also find libraries beside the executable.
+mkdir -p "$work/direct/lib"
+cp "$binary" "$work/direct/"
+cp -a "$lib"/libprotobuf.so* "$work/direct/lib/"
+ldd "$work/direct/fuzz_rtmp" | grep -F "$work/direct/lib/libprotobuf.so"
+
+# The installed RPATH must exclude the custom prefix even if CMake would append it.
+build_rtmp -DBRPC_FUZZ_USE_LEGACY_RPATH=ON -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON
 cmake --build "$work/build" --target brpc_fuzzers -j "${JOBS:-4}"
 sh test/fuzzing/package_fuzzers.sh "$work/build"
+readelf -d "$OUT/fuzz_rtmp" | grep '(RPATH)' | grep -F '[$ORIGIN/lib]'
 ldd "$OUT/fuzz_rtmp" | grep -F "$OUT/lib/libprotobuf.so"
+
+# A stale but still loadable copy must be refreshed on the next packaging run.
 name=$(ldd "$binary" | awk '/libtcmalloc_and_profiler\.so/ {print $1}')
 protobuf=$(ldd "$binary" | awk '$1 ~ /^libprotobuf\.so/ {print $3}')
 printf 'stale' >> "$OUT/lib/$name"
@@ -70,6 +99,14 @@ printf 'stale' >> "$OUT/lib/${protobuf##*/}"
 LD_LIBRARY_PATH="$OUT/lib" sh test/fuzzing/package_fuzzers.sh "$work/build"
 cmp "$work/prefix/lib/$name" "$OUT/lib/$name"
 cmp "$protobuf" "$OUT/lib/${protobuf##*/}"
+
+# Ignore stale binaries in the default location after changing output paths.
+cmake -S . -B "$work/build" -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$work/build/custom bin"
+cmake --build "$work/build" --target brpc_fuzzers -j "${JOBS:-4}"
+printf 'stale' > "$binary"
+sh test/fuzzing/package_fuzzers.sh "$work/build"
+cmp "$work/prefix/lib/$name" "$OUT/lib/$name"
+test ! -e "$OUT/brpc-fuzzers.txt"
 
 # A failed install RPATH check must leave the last working binary intact.
 cp "$OUT/fuzz_rtmp" "$work/original"
@@ -92,6 +129,9 @@ include("${FUZZING_DIR}/FuzzPackaging.cmake")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test")
 if(SINGLE_PROBE)
     add_executable(fuzz_probe main.c)
+    if(CMAKE_CONFIGURATION_TYPES)
+        set_target_properties(fuzz_probe PROPERTIES OUTPUT_NAME "probe-$<CONFIG>")
+    endif()
     brpc_install_fuzzers(fuzz_probe)
     return()
 endif()
@@ -103,7 +143,9 @@ target_link_libraries(fuzz_custom PRIVATE "${CMAKE_SOURCE_DIR}/prefix/lib/libtcm
 target_link_libraries(fuzz_system PRIVATE tcmalloc_and_profiler)
 brpc_install_fuzzers(fuzz_custom fuzz_system)
 EOF
-cmake -S "$work" -B "$work/conflict" -DFUZZING_DIR="$PWD/test/fuzzing"
+# A global install RPATH must not hide the custom library during discovery.
+cmake -S "$work" -B "$work/conflict" -DFUZZING_DIR="$PWD/test/fuzzing" \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 cmake --build "$work/conflict"
 if sh test/fuzzing/package_fuzzers.sh "$work/conflict" 2>"$work/error"; then
     echo "Accepted conflicting copies of $name" >&2
@@ -126,3 +168,16 @@ cmake -S "$work" -B "$work/probe" \
 cmake --build "$work/probe" --target brpc_fuzzers
 sh test/fuzzing/package_fuzzers.sh "$work/probe"
 readelf -d "$OUT/fuzz_probe" | grep 'RPATH' | grep -F "\$ORIGIN/lib"
+
+# Install the requested configuration, including its output name and link mode.
+if command -v ninja >/dev/null && cmake --help | grep -q 'Ninja Multi-Config'; then
+    cmake -S "$work" -B "$work/multi" -G "Ninja Multi-Config" \
+        -DFUZZING_DIR="$PWD/test/fuzzing" -DSINGLE_PROBE=ON \
+        -DCMAKE_EXE_LINKER_FLAGS_DEBUG=-static
+    for config in Debug Release; do
+        cmake --build "$work/multi" --config "$config" --target brpc_fuzzers
+        sh test/fuzzing/package_fuzzers.sh "$work/multi" --config "$config"
+        "$OUT/probe-$config"
+    done
+    readelf -d "$OUT/probe-Release" | grep 'RPATH' | grep -F '$ORIGIN/lib'
+fi

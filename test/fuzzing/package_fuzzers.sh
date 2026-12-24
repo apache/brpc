@@ -20,9 +20,13 @@
 # $ORIGIN/lib on installation, so discover dependencies on the build copies.
 set -eu
 build=$1
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-cmake --install "$build" --component brpc_fuzzers --prefix "$stage"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+stage="$work/stage"
+manifest="$work/brpc-fuzzers.txt"
+shift
+cmake --install "$build" --component brpc_fuzzers --prefix "$stage" "$@"
+mv "$stage/brpc-fuzzers.txt" "$manifest"
 mkdir "$stage/lib"
 
 inspect_fuzzer() {
@@ -85,15 +89,15 @@ inspect_fuzzer() {
         done || exit 1
 }
 
-for binary in "$stage"/fuzz_*; do
-    inspect_fuzzer "$build/test/${binary##*/}" copy
-done
+while IFS= read -r binary; do
+    inspect_fuzzer "$binary" copy
+done < "$manifest"
 
 verify_package() {
     libdir=$(realpath "$1/lib")
-    for binary in "$stage"/fuzz_*; do
+    while IFS= read -r binary; do
         inspect_fuzzer "$1/${binary##*/}" verify
-    done
+    done < "$manifest"
 }
 
 # Check the install RPATH before replacing a working package, then check

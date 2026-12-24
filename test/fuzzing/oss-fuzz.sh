@@ -16,6 +16,8 @@
 # limitations under the License.
 #
 
+set -e
+
 if [ "$SANITIZER" = "undefined" ]
 then
     sed -i '/static void DoProfiling/i __attribute__((no_sanitize("undefined")))'   src/brpc/builtin/hotspots_service.cpp
@@ -28,31 +30,33 @@ if [ "$SANITIZER" = "address" ]; then
     WITH_ASAN=ON
 fi
 
-mkdir -p build && cd build || exit 1
+mkdir -p build
+cd build
 
 cmake \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_C_FLAGS="$CFLAGS" -DCMAKE_CXX_FLAGS="$CFLAGS" -DCMAKE_CPP_FLAGS="$CFLAGS" \
     -DCMAKE_EXE_LINKER_FLAGS="$CFLAGS" -DLIB_FUZZING_ENGINE="$LIB_FUZZING_ENGINE" \
     -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF -DWITH_SNAPPY=ON -DBUILD_UNIT_TESTS=ON -DBUILD_FUZZ_TESTS=ON \
-    -DBRPC_FUZZ_USE_LEGACY_RPATH=ON -DWITH_THRIFT=ON -DWITH_ASAN="$WITH_ASAN" ../. || exit 1
+    -DBRPC_FUZZ_USE_LEGACY_RPATH=ON -DWITH_THRIFT=ON -DWITH_ASAN="$WITH_ASAN" ../.
 
 # https://github.com/google/oss-fuzz/pull/10898
-cmake --build . --target brpc_fuzzers -j"$(nproc)" || exit 1
+cmake --build . --target brpc_fuzzers -j"$(nproc)"
 
-sh "$SRC/brpc/test/fuzzing/package_fuzzers.sh" . || exit 1
+sh "$SRC/brpc/test/fuzzing/package_fuzzers.sh" .
 
-cd "$SRC/brpc/test/fuzzing" || exit 1
-zip "$OUT"/fuzz_json_seed_corpus.zip  fuzz_json_seed_corpus/*
-zip "$OUT"/fuzz_uri_seed_corpus.zip   fuzz_uri_seed_corpus/*
-zip "$OUT"/fuzz_redis_seed_corpus.zip fuzz_redis_seed_corpus/*
-zip "$OUT"/fuzz_http_seed_corpus.zip  fuzz_http_seed_corpus/*
-zip "$OUT"/fuzz_butil_seed_corpus.zip fuzz_butil_seed_corpus/*
-zip "$OUT"/fuzz_hpack_seed_corpus.zip fuzz_hpack_seed_corpus/*
-
-# Generate rtmp's seeds gen_rtmp_seed_corpus.py
-python3 gen_rtmp_seed_corpus.py fuzz_rtmp_seed_corpus
-zip "$OUT"/fuzz_rtmp_seed_corpus.zip  fuzz_rtmp_seed_corpus/*
-# Generate thrift's seeds gen_thrift_seed_corpus.py
-python3 gen_thrift_seed_corpus.py fuzz_thrift_seed_corpus
-zip "$OUT"/fuzz_thrift_seed_corpus.zip fuzz_thrift_seed_corpus/*
+cd "$SRC/brpc/test/fuzzing"
+# zip updates existing archives in place, retaining removed seeds. Start
+# with fresh archives and generated inputs even when reusing the workspace.
+stage=$(mktemp -d "$OUT/.seeds.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+for target in json uri redis http butil hpack; do
+    corpus="fuzz_${target}_seed_corpus"
+    zip "$stage/$corpus.zip" "$corpus"/*
+done
+for target in rtmp thrift; do
+    corpus="fuzz_${target}_seed_corpus"
+    python3 "gen_${target}_seed_corpus.py" "$stage/$corpus"
+    (cd "$stage" && zip "$corpus.zip" "$corpus"/*)
+done
+mv "$stage"/*.zip "$OUT/"

@@ -417,6 +417,9 @@ if(BUILD_FUZZ_TESTS)
             # parsing. Keep the selected archive and append Libs.private.
             find_package(PkgConfig QUIET)
             if(PKG_CONFIG_FOUND)
+                # FindPkgConfig caches successful lookups even when the search
+                # path or the selected archive changes between configurations.
+                unset(FUZZ_UNWIND_FOUND CACHE)
                 pkg_check_modules(FUZZ_UNWIND QUIET libunwind)
             endif()
             # A manually selected archive can come from a different prefix
@@ -447,6 +450,11 @@ if(BUILD_FUZZ_TESTS)
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
         target_link_libraries(${target} PRIVATE brpc-static-debug
             brpc_fuzz_gperftools ${LIB_FUZZING_ENGINE})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BRPC_FUZZ_USE_LEGACY_RPATH)
+            # Support copying a fuzzer alongside lib/ without losing build paths.
+            set_property(TARGET ${target} PROPERTY BUILD_WITH_INSTALL_RPATH FALSE)
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN/lib")
+        endif()
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BRPC_FUZZ_USE_LEGACY_RPATH)
         include(fuzzing/FuzzPackaging.cmake)
