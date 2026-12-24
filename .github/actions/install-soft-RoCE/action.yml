@@ -1,20 +1,381 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Install Soft-RoCE
+description: Set up an isolated Soft-RoCE (rdma_rxe) device for RDMA tests on Linux
+
+inputs:
+  rxe-device:
+    description: Name of the Soft-RoCE InfiniBand device to create
+    required: false
+    default: rxe_0
+  netdev:
+    description: Name of the isolated dummy network interface backing the RXE device
+    required: false
+    default: brpcrdma0
+  ip-cidr:
+    description: IPv4 CIDR assigned to the dummy network interface
+    required: false
+    default: 192.0.2.1/24
+
 runs:
   using: "composite"
   steps:
-  - run: |
-      KERNEL_VERSION=$(uname -r | cut -d '-' -f 1)
-      KERNEL_NAME="linux-${KERNEL_VERSION%'.0'}"
-      DOWNLOAD_LINK="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/${KERNEL_NAME}.tar.xz"
-      ETHERNET_CARD=$(ip link | awk -F ": " '$0 !~ "lo|vir|wl|^[^0-9]"{print $2;getline}' | head -1)
-      echo "kernel version is ${KERNEL_VERSION}, download link is ${DOWNLOAD_LINK}, ethernet card is ${ETHERNET_CARD}"
-      wget -q $DOWNLOAD_LINK -O /tmp/$KERNEL_NAME.tar.xz
-      tar xf /tmp/$KERNEL_NAME.tar.xz --directory=/tmp
-      RXE_PATH="/tmp/$KERNEL_NAME/drivers/infiniband/sw/rxe"
-      sed 's/$(CONFIG_RDMA_RXE)/m/g' $RXE_PATH/Makefile > $RXE_PATH/Kbuild
-      make -C /lib/modules/$(uname -r)/build M=$RXE_PATH modules -j
-      sudo modprobe ib_core
-      sudo modprobe rdma_ucm
-      sudo insmod $RXE_PATH/rdma_rxe.ko
-      sudo rdma link add rxe_0 type rxe netdev $ETHERNET_CARD
-      rdma link
-    shell: bash
+    - name: Detect running kernel
+      id: kernel
+      shell: bash
+      run: echo "release=$(uname -r)" >> "${GITHUB_OUTPUT}"
+
+    - name: Cache Soft-RoCE kernel module
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/soft-roce/${{ steps.kernel.outputs.release }}
+        key: ${{ runner.os }}-${{ runner.arch }}-soft-roce-v1-${{ steps.kernel.outputs.release }}
+
+    - name: Restore Soft-RoCE kernel module cache (read-only on pull requests)
+      if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/soft-roce/${{ steps.kernel.outputs.release }}
+        key: ${{ runner.os }}-${{ runner.arch }}-soft-roce-v1-${{ steps.kernel.outputs.release }}
+
+    - name: Install RDMA userspace packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -5 2>/dev/null | head -n 1)" ]; then
+          sudo apt-get "${APT_OPTS[@]}" update
+        fi
+        sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+          ibverbs-providers \
+          ibverbs-utils \
+          iproute2 \
+          kmod \
+          libibverbs-dev \
+          python3 \
+          rdma-core \
+          util-linux
+
+    - name: Load or build rdma_rxe kernel module
+      shell: bash
+      run: |
+        set -euo pipefail
+        APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        KERNEL_REL="$(uname -r)"
+        CACHE_DIR="${HOME}/.cache/soft-roce/${KERNEL_REL}"
+        CACHE_KO="${CACHE_DIR}/rdma_rxe.ko"
+
+        is_rxe_available() {
+          if [ -d /sys/module/rdma_rxe ]; then
+            return 0
+          fi
+          if lsmod | awk '$1 == "rdma_rxe" { found = 1 } END { exit !found }'; then
+            return 0
+          fi
+          if [ -f "/lib/modules/${KERNEL_REL}/modules.builtin" ] &&
+             grep -Eq '(^|/)rdma_rxe\.ko(\.|$)' "/lib/modules/${KERNEL_REL}/modules.builtin"; then
+            return 0
+          fi
+          return 1
+        }
+
+        load_rxe_runtime_deps() {
+          sudo modprobe ib_core
+          sudo modprobe ib_uverbs
+          sudo modprobe rdma_ucm || true
+          sudo modprobe rdma_cm || true
+          sudo modprobe udp_tunnel
+          sudo modprobe ip6_udp_tunnel
+        }
+
+        # Tier 1: built-in / packaged kernel module.
+        if ! is_rxe_available; then
+          if sudo modprobe rdma_rxe 2>/dev/null && is_rxe_available; then
+            echo "Loaded packaged rdma_rxe module"
+          elif apt-cache show "linux-modules-extra-${KERNEL_REL}" >/dev/null 2>&1 &&
+               sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "linux-modules-extra-${KERNEL_REL}" &&
+               sudo modprobe rdma_rxe 2>/dev/null && is_rxe_available; then
+            echo "Loaded rdma_rxe from linux-modules-extra-${KERNEL_REL}"
+          fi
+        fi
+
+        load_rxe_runtime_deps
+
+        # Tier 2: cached out-of-tree rdma_rxe.ko matching the exact kernel release.
+        if ! is_rxe_available && [ -f "${CACHE_KO}" ]; then
+          echo "Trying cached rdma_rxe.ko for ${KERNEL_REL}"
+          if sudo insmod "${CACHE_KO}" && is_rxe_available; then
+            echo "Loaded cached rdma_rxe.ko"
+          else
+            echo "WARNING: cached rdma_rxe.ko failed to load; rebuilding from source"
+            rm -f "${CACHE_KO}"
+          fi
+        fi
+
+        # Tier 3: build drivers/infiniband/sw/rxe against running kernel headers.
+        if ! is_rxe_available; then
+          BUILD_PACKAGES=(
+            build-essential
+            ca-certificates
+            curl
+            xz-utils
+          )
+          if [ ! -d "/lib/modules/${KERNEL_REL}/build" ]; then
+            BUILD_PACKAGES+=("linux-headers-${KERNEL_REL}")
+          fi
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${BUILD_PACKAGES[@]}"
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/soft-roce.XXXXXX")"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          # Do not invoke inside an `if` condition without explicit checks on
+          # every step: Bash suppresses `errexit` inside conditional functions.
+          build_and_load_rxe() {
+            local rxe_dir="$1"
+            [ -f "${rxe_dir}/Makefile" ] || return 1
+            sed 's/$(CONFIG_RDMA_RXE)/m/g' "${rxe_dir}/Makefile" > "${rxe_dir}/Kbuild" || return 1
+            make -C "/lib/modules/${KERNEL_REL}/build" M="${rxe_dir}" CONFIG_RDMA_RXE=m modules -j"$(nproc)" || return 1
+            sudo insmod "${rxe_dir}/rdma_rxe.ko" || return 1
+            is_rxe_available || return 1
+            if mkdir -p "${CACHE_DIR}" &&
+               cp "${rxe_dir}/rdma_rxe.ko" "${CACHE_KO}.tmp.$$" &&
+               mv -f "${CACHE_KO}.tmp.$$" "${CACHE_KO}"; then
+              echo "Cached compiled rdma_rxe.ko at ${CACHE_KO}"
+            else
+              rm -f "${CACHE_KO}.tmp.$$"
+              echo "WARNING: failed to write rdma_rxe.ko to cache; continuing with loaded module"
+            fi
+            return 0
+          }
+
+          try_upstream_rxe() {
+            local ver="$1"
+            local kernel_name="linux-${ver}"
+            local download_link="https://cdn.kernel.org/pub/linux/kernel/v${ver%%.*}.x/${kernel_name}.tar.xz"
+            local archive="${WORK_DIR}/${kernel_name}.tar.xz"
+            echo "Attempting to build rdma_rxe from ${download_link} against ${KERNEL_REL}"
+            curl --fail --location --retry 3 --retry-max-time 240 --connect-timeout 15 --max-time 120 \
+              "${download_link}" -o "${archive}" || return 1
+            tar -xf "${archive}" -C "${WORK_DIR}" "${kernel_name}/drivers/infiniband/sw/rxe" || return 1
+            build_and_load_rxe "${WORK_DIR}/${kernel_name}/drivers/infiniband/sw/rxe" || return 1
+            return 0
+          }
+
+          normalize_kernel_ver() {
+            local ver="$1"
+            if [[ "${ver}" =~ ^([0-9]+\.[0-9]+)\.0$ ]]; then
+              echo "${BASH_REMATCH[1]}"
+            else
+              echo "${ver}"
+            fi
+          }
+
+          CANDIDATE_VERS=()
+          if [ -f /proc/version_signature ]; then
+            SIG_VER="$(awk '{print $3}' /proc/version_signature)"
+            if [[ "${SIG_VER}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              CANDIDATE_VERS+=("$(normalize_kernel_ver "${SIG_VER}")")
+            fi
+          fi
+          BASE_RAW="$(echo "${KERNEL_REL}" | cut -d '-' -f 1)"
+          if [[ "${BASE_RAW}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            BASE_VER="$(normalize_kernel_ver "${BASE_RAW}")"
+            if [ "${#CANDIDATE_VERS[@]}" -eq 0 ] || [ "${CANDIDATE_VERS[0]}" != "${BASE_VER}" ]; then
+              CANDIDATE_VERS+=("${BASE_VER}")
+            fi
+          fi
+
+          for ver in "${CANDIDATE_VERS[@]}"; do
+            if try_upstream_rxe "${ver}"; then
+              echo "Built and loaded rdma_rxe from linux-${ver}"
+              break
+            fi
+            echo "WARNING: upstream linux-${ver} rxe build/load did not succeed"
+            rm -rf "${WORK_DIR:?}/linux-${ver}" "${WORK_DIR:?}/linux-${ver}.tar.xz"
+          done
+
+          if ! is_rxe_available; then
+            echo "Falling back to distro kernel source package for ${KERNEL_REL}"
+            if [ -f /etc/apt/sources.list ]; then
+              awk '/^[[:space:]]*deb[[:space:]]+/ { sub(/^[[:space:]]*deb/, "deb-src"); print }' \
+                /etc/apt/sources.list | sudo tee /etc/apt/sources.list.d/99-soft-roce-src.list >/dev/null
+            fi
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              sudo sed -i -E 's/^Types:[[:space:]]*deb[[:space:]]*$/Types: deb deb-src/' \
+                /etc/apt/sources.list.d/ubuntu.sources
+            fi
+            sudo apt-get "${APT_OPTS[@]}" update
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends dpkg-dev
+
+            SRC_PKG=""
+            SRC_VER=""
+            for pkg in \
+              "linux-headers-${KERNEL_REL}" \
+              "linux-modules-${KERNEL_REL}" \
+              "linux-image-unsigned-${KERNEL_REL}"; do
+              SRC_PKG="$(dpkg-query -W -f='${source:Package}\n' "${pkg}" 2>/dev/null | head -n 1 || true)"
+              if [ -n "${SRC_PKG}" ]; then
+                SRC_VER="$(dpkg-query -W -f='${source:Version}\n' "${pkg}" 2>/dev/null | head -n 1 || true)"
+                break
+              fi
+            done
+            if [ -z "${SRC_PKG}" ]; then
+              echo "ERROR: unable to determine distro kernel source package for ${KERNEL_REL}" >&2
+              exit 1
+            fi
+            echo "Resolved distro kernel source package: ${SRC_PKG} (${SRC_VER:-latest})"
+            if ! apt-cache showsrc --only-source "${SRC_PKG}" 2>/dev/null |
+                 awk -v pkg="${SRC_PKG}" '$1 == "Package:" && $2 == pkg { found = 1 } END { exit !found }'; then
+              echo "ERROR: APT source index has no deb-src entry for ${SRC_PKG}" >&2
+              exit 1
+            fi
+
+            mkdir -p "${WORK_DIR}/distro-src"
+            (
+              cd "${WORK_DIR}/distro-src"
+              if [ -n "${SRC_VER}" ]; then
+                apt-get "${APT_OPTS[@]}" source --only-source "${SRC_PKG}=${SRC_VER}" ||
+                  apt-get "${APT_OPTS[@]}" source --only-source "${SRC_PKG}"
+              else
+                apt-get "${APT_OPTS[@]}" source --only-source "${SRC_PKG}"
+              fi
+            )
+            DISTRO_RXE_MAKEFILE="$(find "${WORK_DIR}/distro-src" -path '*/drivers/infiniband/sw/rxe/Makefile' | head -n 1)"
+            if [ -z "${DISTRO_RXE_MAKEFILE}" ]; then
+              echo "ERROR: drivers/infiniband/sw/rxe/Makefile not found in ${SRC_PKG}" >&2
+              exit 1
+            fi
+            if ! build_and_load_rxe "$(dirname "${DISTRO_RXE_MAKEFILE}")"; then
+              echo "ERROR: failed to build or load rdma_rxe from distro source ${SRC_PKG}" >&2
+              exit 1
+            fi
+          fi
+        fi
+
+        is_rxe_available
+
+    - name: Create isolated dummy interface and attach Soft-RoCE device
+      shell: bash
+      env:
+        RXE_DEV: ${{ inputs.rxe-device }}
+        NETDEV: ${{ inputs.netdev }}
+        IP_CIDR: ${{ inputs.ip-cidr }}
+      run: |
+        set -euo pipefail
+        # Use an isolated dummy netdev rather than eth0 so Soft-RoCE never
+        # collides with host RDMA providers (such as Azure mana_0 on GitHub runners).
+        sudo modprobe dummy
+        if ip link show "${NETDEV}" >/dev/null 2>&1; then
+          if ! ip -j -d link show dev "${NETDEV}" |
+              python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)[0].get("linkinfo", {}).get("info_kind") != "dummy")'; then
+            echo "ERROR: existing netdev ${NETDEV} is not a dummy interface" >&2
+            exit 1
+          fi
+        else
+          sudo ip link add "${NETDEV}" type dummy
+        fi
+        if ! ip -4 -o addr show dev "${NETDEV}" | awk '{print $4}' | grep -Fxq "${IP_CIDR}"; then
+          sudo ip addr add "${IP_CIDR}" dev "${NETDEV}"
+        fi
+        # Raise dummy MTU so Soft-RoCE negotiates 4096-byte IB MTU instead of 1024.
+        sudo ip link set dev "${NETDEV}" mtu 4200 || true
+        sudo ip link set "${NETDEV}" up
+
+        if [ -d "/sys/class/infiniband/${RXE_DEV}" ]; then
+          if ! rdma link show "${RXE_DEV}/1" | grep -Fq "netdev ${NETDEV}"; then
+            echo "ERROR: existing RDMA device ${RXE_DEV} is not bound to ${NETDEV}" >&2
+            exit 1
+          fi
+        else
+          sudo rdma link add "${RXE_DEV}" type rxe netdev "${NETDEV}"
+        fi
+
+        python3 - "${RXE_DEV}" "${NETDEV}" <<'PY'
+        import os
+        import subprocess
+        import sys
+        import time
+
+        rxe_dev, netdev = sys.argv[1], sys.argv[2]
+        port_dir = f"/sys/class/infiniband/{rxe_dev}/ports/1"
+        deadline = time.monotonic() + 10.0
+        last_probe_out = ""
+        while time.monotonic() < deadline:
+            try:
+                with open(f"{port_dir}/state") as fp:
+                    state = fp.read().strip()
+                gids_dir = f"{port_dir}/gids"
+                indices = sorted(os.listdir(gids_dir), key=int, reverse=True)
+            except OSError:
+                time.sleep(0.2)
+                continue
+
+            if state.startswith("4:"):
+                ndevs_dir = f"{port_dir}/gid_attrs/ndevs"
+                matched_gid = None
+                for idx in indices:
+                    try:
+                        with open(f"{gids_dir}/{idx}") as fp:
+                            gid = fp.read().strip()
+                    except OSError:
+                        continue
+                    parts = gid.split(":")
+                    if len(parts) != 8 or not any(int(x, 16) != 0 for x in parts[4:]):
+                        continue
+                    ndev_path = f"{ndevs_dir}/{idx}"
+                    iface = ""
+                    if os.path.exists(ndev_path):
+                        try:
+                            with open(ndev_path) as fp:
+                                iface = fp.read().strip()
+                        except OSError:
+                            continue
+                    if iface and iface != netdev:
+                        continue
+                    matched_gid = (idx, gid)
+                    break
+                if matched_gid is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        probe = subprocess.run(
+                            ["ibv_devinfo", "-d", rxe_dev],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            timeout=remaining,
+                        )
+                    except subprocess.TimeoutExpired:
+                        last_probe_out = "ibv_devinfo timed out"
+                    else:
+                        last_probe_out = probe.stdout
+                        if probe.returncode == 0:
+                            idx, gid = matched_gid
+                            print(f"Soft-RoCE ready: dev={rxe_dev} netdev={netdev} state={state} gid[{idx}]={gid}")
+                            print(probe.stdout)
+                            sys.exit(0)
+            time.sleep(0.2)
+
+        print(f"ERROR: {rxe_dev} on {netdev} did not reach ACTIVE verbs-ready state with a valid GID. Last probe: {last_probe_out}", file=sys.stderr)
+        sys.exit(1)
+        PY
+
+        rdma link
+        ibv_devices

@@ -296,6 +296,7 @@ cc_test(
     name = "brpc_flatbuffers_rdma_unittest",
     srcs = [
         "brpc_flatbuffers_rdma_unittest.cpp",
+        "brpc_rdma_test_flags.h",
         ":flatbuffers_test_messages",
     ],
     copts = COPTS,

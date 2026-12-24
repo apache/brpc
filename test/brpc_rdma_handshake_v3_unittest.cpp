@@ -509,6 +509,9 @@ private:
 };
 
 TEST_F(RdmaTest, client_alloc_resource_fail_fallback_tcp) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Requires simulated resource allocation failure";
+    }
     StartServer();
     ResourceAllocFailGuard alloc_fail_guard(true);
 
@@ -543,6 +546,9 @@ TEST_F(RdmaTest, client_alloc_resource_fail_fallback_tcp) {
 }
 
 TEST_F(RdmaTest, server_alloc_resource_fail_fallback_tcp) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Requires simulated resource allocation failure";
+    }
     StartServer();
     ResourceAllocFailGuard alloc_fail_guard(true);
 

@@ -39,6 +39,7 @@
 #include "brpc/rdma_transport.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
+#include "brpc_rdma_test_flags.h"
 #include "flatbuffers_message_generated.h"
 
 #if !BRPC_WITH_GLOG
@@ -517,8 +518,8 @@ TEST_F(FlatBuffersRdmaTest, HardwareRdmaRoundTrips) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    brpc::rdma_test::ParseRdmaTestFlags(argc, argv);
     testing::InitGoogleTest(&argc, argv);
-    GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
     // RDMA must initialize before any test allocates IOBuf storage.
     brpc::GlobalInitializeOrDie();
     brpc::rdma::GlobalRdmaInitializeOrDie();
