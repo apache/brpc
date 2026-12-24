@@ -44,10 +44,10 @@ ServerHash HashServerAddress(const butil::EndPoint& addr);
 // servers and leaves the algorithm to Selector.
 //
 // Changing the weight of a server makes the naming service remove the server
-// and add it back with the new weight. To not lose the server in between,
-// removals are delayed for -weighted_hashing_remove_delay_ms and take effect
-// together with the next addition. If the server is really gone, its socket is
-// failed and not selected during the delay.
+// and add it back with the new weight. If -weighted_hashing_remove_delay_ms is
+// positive, removals are delayed and take effect together with the next
+// addition, so that the server is not lost in between. If the server is really
+// gone, its socket is failed and not selected during the delay.
 class WeightedHashingLoadBalancer : public LoadBalancer {
 public:
     bool AddServer(const ServerId& id) override;

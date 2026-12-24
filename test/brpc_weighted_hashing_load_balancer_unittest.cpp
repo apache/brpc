@@ -94,11 +94,6 @@ std::string DescribeLB(brpc::LoadBalancer* lb) {
 
 class WeightedHashingTest : public ::testing::TestWithParam<const char*> {
 protected:
-    // Remove servers immediately unless the delay is tested.
-    WeightedHashingTest() {
-        brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 0;
-    }
-
     void TearDown() override {
         for (const brpc::SocketId id : _sockets) {
             brpc::Socket::SetFailed(id);
@@ -196,6 +191,20 @@ TEST_P(WeightedHashingTest, servers_are_not_lost_when_weights_change) {
             }
         }
     }
+}
+
+TEST_P(WeightedHashingTest, remove_immediately_by_default) {
+    LBPtr lb = NewLB(GetParam());
+    const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
+    ASSERT_EQ(3u, lb->AddServersInBatch(ids));
+    ASSERT_TRUE(lb->RemoveServer(ids[0]));
+    brpc::SocketUniquePtr ptr;
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_EQ(0, Select(lb.get(), i, &ptr));
+        ASSERT_NE(ids[0].id, ptr->id());
+    }
+    ASSERT_EQ(2u, lb->RemoveServersInBatch(ids));
+    ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
 }
 
 TEST_P(WeightedHashingTest, removed_servers_are_gone) {

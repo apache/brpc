@@ -28,11 +28,11 @@
 namespace brpc {
 namespace policy {
 
-DEFINE_int32(weighted_hashing_remove_delay_ms, 1000,
-             "Removed servers in c_maglev and c_hrw may still be selected "
-             "within so many milliseconds if they're available and no servers "
-             "are added, so that servers are not lost when their weights are "
-             "changed. 0 means removing immediately");
+DEFINE_int32(weighted_hashing_remove_delay_ms, 0,
+             "If this is positive, servers removed from c_maglev and c_hrw may "
+             "still be selected within so many milliseconds if they're "
+             "available and no servers are added, so that servers are not lost "
+             "when their weights are changed. 0 means removing immediately");
 
 static bool ValidateRemoveDelay(const char*, int32_t delay_ms) {
     return delay_ms >= 0;
@@ -79,8 +79,10 @@ size_t WeightedHashingLoadBalancer::OnAdded(
 
 size_t WeightedHashingLoadBalancer::OnRemoved(
     State& bg, const SelectorPtr& current, int64_t now_us, int64_t delay_us) {
-    // Don't extend the delay of servers removed before.
-    if (bg.previous == nullptr || now_us >= bg.previous_expire_us) {
+    if (delay_us <= 0) {
+        bg.previous.reset();
+    } else if (bg.previous == nullptr || now_us >= bg.previous_expire_us) {
+        // Otherwise don't extend the delay of servers removed before.
         bg.previous = bg.current;
         bg.previous_expire_us = now_us + delay_us;
     }

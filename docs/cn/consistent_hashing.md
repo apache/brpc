@@ -77,8 +77,8 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 
 使用c_maglev时应尽量一次性增删多台server，因为每次变化都会额外移动一些请求。server故障但未从命名服务中移除时，两者都只移动该server上的请求。
 
-权重可以动态调整，不需要额外配置。改变权重时，命名服务会先移除旧权重的server再加入新权重的server，两者会把移除和加入合并为一次切换，因此选择时不会看到server短暂消失，请求也不会因此失败。如果各server权重的比例没有变化，请求的目的地也不会变化。需要经常调整权重时推荐c_hrw，因为它移动的请求更少，也不需要重建查找表。
+权重可以动态调整，不需要额外配置。如果各server权重的比例没有变化，请求的目的地也不会变化。需要经常调整权重时推荐c_hrw，因为它移动的请求更少，也不需要重建查找表。
 
-为此，被移除的server在-weighted_hashing_remove_delay_ms（默认1000）毫秒内、且没有新server加入时，只要连接仍然有效就可能被选中。server真正下线时连接会被关闭，不会被选中。设为0则立即移除。
+改变权重时，命名服务会先移除旧权重的server再加入新权重的server，和wrr一样，在这之间选择不到这些server。如果所有server的权重同时改变，期间的请求可能以ENODATA失败。把-weighted_hashing_remove_delay_ms设为正数（比如1000）可以避免这个问题：移除会和随后的加入合并为一次切换。代价是被移除的server在这段时间内、且没有新server加入时，只要连接仍然有效就可能被选中。server真正下线时连接会被关闭，不会被选中。
 
 如果不需要相同的请求落到相同的server，请使用[wrr](client.md#wrr)等算法。两者都不限制单台server的负载，少数key占据大量流量时，对应的server可能过载，此时可以考虑[c_murmurhash_bl](client.md#c_murmurhash_bl)，但它不支持权重。
