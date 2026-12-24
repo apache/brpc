@@ -64,54 +64,7 @@ std::shared_ptr<AppConnect> RdmaTransport::Connect() {
 
 bool RdmaTransport::UpgradeActive() const {
     const int phase = AdapterTransport::Get(_socket)->handshake_phase();
-    return phase == handshake::ESTABLISHED ||
-           phase == handshake::FAILED_AFTER_UPGRADE;
-}
-
-int RdmaTransport::PrepareUpgradeResources(rdma::RdmaQueueMode mode) {
-    if (_rdma_ep->_queue_mode != mode) {
-        _rdma_ep->DeallocateResources();
-        _rdma_ep->SelectQueueMode(mode);
-    }
-    return _rdma_ep->_connection ? 0 : _rdma_ep->AllocateResources();
-}
-
-int RdmaTransport::NegotiateUpgradeResources(
-    const rdma::ParsedHello& remote, bool server) {
-    if ((_rdma_ep->_queue_mode == rdma::RdmaQueueMode::SHARED_RQ) !=
-        (remote.srq_protocol == 1)) {
-        errno = EPROTO;
-        return -1;
-    }
-    return _rdma_ep->BringUpQp(remote, server);
-}
-
-int RdmaTransport::StartUpgradeEvents() {
-    return _rdma_ep->StartCqEvents();
-}
-
-std::unique_ptr<rdma::RdmaHandshakeAdapter>
-RdmaTransport::CreateClientHandshakeAdapter() {
-    return rdma::CreateClientHandshakeAdapter(_rdma_ep);
-}
-
-std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
-RdmaTransport::CreateServerHandshakeAdapters() {
-    return rdma::CreateServerHandshakeAdapters(_rdma_ep);
-}
-
-bool RdmaTransport::CommitUpgrade() {
-    if (_rdma_ep->_connection && !_rdma_ep->_connection->CommitHandshake()) {
-        errno = ERDMA;
-        return false;
-    }
-    return true;
-}
-
-void RdmaTransport::DeactivateUpgrade() {
-    if (_rdma_ep != nullptr) {
-        _rdma_ep->Reset();
-    }
+    return phase == handshake::ESTABLISHED;
 }
 
 int RdmaTransport::CutFromIOBuf(butil::IOBuf* buf) {

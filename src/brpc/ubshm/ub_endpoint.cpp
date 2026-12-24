@@ -467,6 +467,17 @@ int UBShmEndpoint::GlobalInitialize() {
     return registered == 0 ? 0 : -1;
 }
 
+int UBShmEndpoint::MapRemoteShm(SHM* local, const char* name, uint64_t len,
+                                UbrDataFormat format) {
+    return _ub_ring.load()->UbrMapRemoteShm(local, name, len, format);
+}
+
+void UBShmEndpoint::UnlinkLocalShm() {
+    if (auto* ring = _ub_ring.load()) {
+        ring->UbrUnlinkLocalShm();
+    }
+}
+
 void UBShmEndpoint::GlobalRelease() {
     for (size_t i = 0; i < _poller_groups.size(); ++i) {
         PollingModeRelease(i);
@@ -474,20 +485,9 @@ void UBShmEndpoint::GlobalRelease() {
 }
 
 UBShmEndpoint::PollerGroup::PollerGroup()
-    : pollers(FLAGS_ub_poller_num),
-      startup_result(bthread::butex_create_checked<butil::atomic<int>>()) {
-    CHECK(startup_result != nullptr);
-}
-
-UBShmEndpoint::PollerGroup::~PollerGroup() {
-    bthread::butex_destroy(startup_result);
-}
+    : pollers(FLAGS_ub_poller_num) {}
 
 std::vector<UBShmEndpoint::PollerGroup> UBShmEndpoint::_poller_groups;
-
-#if defined(UNIT_TEST)
-decltype(&bthread_start_background) StartPollingThread = bthread_start_background;
-#endif
 
 void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock,
                                       bool join) {
@@ -537,8 +537,6 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         return 0;
     }
     running.store(true, butil::memory_order_relaxed);
-    group.startup_result->store(PollerGroup::PENDING,
-                                butil::memory_order_relaxed);
     struct FnArgs {
         Poller* poller;
         PollerGroup* group;
@@ -546,14 +544,12 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
     auto fn = [](void* p) -> void* {
         std::unique_ptr<FnArgs> args(static_cast<FnArgs*>(p));
         auto poller = args->poller;
-        auto* startup_result = args->group->startup_result;
-        int result;
-        while ((result = startup_result->load(butil::memory_order_acquire)) ==
-               PollerGroup::PENDING) {
-            bthread::butex_wait(startup_result, PollerGroup::PENDING, nullptr);
-        }
-        if (result == PollerGroup::ABORTED) {
-            return nullptr;
+        {
+            std::unique_lock<bthread::Mutex> lock(args->group->mutex);
+            // An incomplete group never starts its user callbacks.
+            if (args->group->pollers.back().tid == INVALID_BTHREAD) {
+                return nullptr;
+            }
         }
         auto* running = &args->group->running;
         std::unordered_set<PollerSidOp, PollerSidOpHash, PollerSidOpEqual> cq_sids;
@@ -600,19 +596,11 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         pollers[i].callback = callback;
         pollers[i].init_fn = init_fn;
         pollers[i].release_fn = release_fn;
-#if defined(UNIT_TEST)
-        const auto start_polling_thread = StartPollingThread;
-#else
-        const auto start_polling_thread = bthread_start_background;
-#endif
         const int rc = args == nullptr ? ENOMEM
-            : start_polling_thread(&pollers[i].tid, &attr, fn, args);
+            : bthread_start_background(&pollers[i].tid, &attr, fn, args);
         if (rc != 0) {
             pollers[i].tid = INVALID_BTHREAD;
             delete args;
-            group.startup_result->store(PollerGroup::ABORTED,
-                                        butil::memory_order_release);
-            bthread::butex_wake_except(group.startup_result, INVALID_BTHREAD);
             group.Stop(lock, true);
             LOG(ERROR) << "Fail to start ubring polling bthread: "
                        << berror(rc);
@@ -620,9 +608,6 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
             return -1;
         }
     }
-    group.startup_result->store(PollerGroup::SUCCEEDED,
-                                butil::memory_order_release);
-    bthread::butex_wake_except(group.startup_result, INVALID_BTHREAD);
     return 0;
 }
 

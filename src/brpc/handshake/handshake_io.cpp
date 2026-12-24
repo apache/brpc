@@ -113,13 +113,6 @@ int SocketHandshakeIO::ReadExact(void* data, size_t len) {
 int SocketHandshakeIO::WriteAll(const void* data, size_t len) {
     CHECK(data != nullptr);
     CHECK(_socket != nullptr);
-    if (len != 0 && _socket->is_ssl()) {
-        butil::IOBuf frame;
-        if (frame.append(data, len) != 0) {
-            return -1;
-        }
-        return _socket->Write(&frame);
-    }
     const int fd = _socket->fd();
     size_t written = 0;
     while (written < len) {

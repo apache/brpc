@@ -51,19 +51,6 @@ public:
     }
     static UBShmTransport* Get(const Socket* socket);
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
-    int PrepareUpgradeResources(ubring::SHM* local_trx_shm,
-                                const char* shm_name);
-    int NegotiateUpgradeResources(ubring::SHM* local_trx_shm,
-                                  const char* shm_name,
-                                  uint64_t remote_shm_len,
-                                  ubring::UbrDataFormat format);
-    int PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
-                                      ubring::SHM* local_trx_shm,
-                                      ubring::UbrDataFormat format);
-    bool CommitUpgrade();
-    void ActivateUpgrade(ubring::UbrDataFormat format);
-    void DeactivateUpgrade();
-    void FinishUpgrade();
     bool UpgradeActive() const;
     bool UpgradeReady() const { return _ub_ep != nullptr; }
 private:

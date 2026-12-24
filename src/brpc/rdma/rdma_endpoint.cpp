@@ -222,6 +222,32 @@ void RdmaEndpoint::DeallocateResources() {
     }
 }
 
+int RdmaEndpoint::PrepareUpgradeResources(RdmaQueueMode mode) {
+    if (_queue_mode != mode) {
+        DeallocateResources();
+        SelectQueueMode(mode);
+    }
+    return _connection ? 0 : AllocateResources();
+}
+
+int RdmaEndpoint::NegotiateUpgradeResources(
+    const ParsedHello& remote, bool server) {
+    if ((_queue_mode == RdmaQueueMode::SHARED_RQ) !=
+        (remote.srq_protocol == 1)) {
+        errno = EPROTO;
+        return -1;
+    }
+    return BringUpQp(remote, server);
+}
+
+bool RdmaEndpoint::CommitUpgrade() {
+    if (_connection && !_connection->CommitHandshake()) {
+        errno = ERDMA;
+        return false;
+    }
+    return true;
+}
+
 int RdmaEndpoint::StartCqEvents() {
     if (InputMessengerProcessor::STREAM_NONE != _socket->parsing_stream_type()) {
         LOG(WARNING) << "StartCqEvents() called while " << *_socket << " is parsing";

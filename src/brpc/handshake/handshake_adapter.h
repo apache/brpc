@@ -44,11 +44,12 @@ public:
     virtual ~HandshakeAdapter() = default;
     virtual ParseResult ExecuteServerHandshake(
         butil::IOBuf* source, Socket* socket);
-    virtual StepResult RunFallback(butil::IOBuf* source,
-                                   HandshakeSession* session) = 0;
+    StepResult Decline(butil::IOBuf* source, Socket* socket);
 
 protected:
     HandshakeAdapter() = default;
+    virtual const std::string& DeclinedHello(const FrameSpec& spec) const = 0;
+    virtual bool AcceptPositiveAck() const { return false; }
     virtual StepResult RunServerStep(
         butil::IOBuf* source, Socket* socket) = 0;
     virtual HandshakeSession* GetSession(Socket* socket) const = 0;

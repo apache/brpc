@@ -87,14 +87,8 @@ private:
     void CheckUnexpectedTcpData();
     static void OnNewMessagesAfterUpgrade(Socket* socket);
     static void* ProcessClientHandshake(void* arg);
-    using StartBackground = int (*)(bthread_t*, const bthread_attr_t*,
-                                    void* (*)(void*), void*);
-    static int StartClientUpgradeImpl(const Socket* socket,
-                                      void (*done)(int, void*), void* data,
-                                      StartBackground start_background);
-
     const handshake::HandshakeRegistration::Upgrade* const _upgrade;
-    bool _client_socket = false;
+    butil::atomic<bool> _custom_reader_pending{false};
     bool _tcp_only = false;
     handshake::HandshakeSession _handshake;
     TcpTransport _tcp_transport;

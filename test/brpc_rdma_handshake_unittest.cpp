@@ -16,6 +16,7 @@
 // under the License.
 
 #include "brpc_rdma_test_common.h"
+#include "bthread/countdown_event.h"
 
 #if BRPC_WITH_RDMA
 
@@ -769,15 +770,18 @@ TEST_F(RdmaTest, client_rechecks_tcp_eof_after_handshake) {
         AdapterTransport::OnNewDataFromTcp(socket.get());
         ASSERT_EQ(0, socket->_nevent.load(butil::memory_order_relaxed));
 
-        int completion = -1;
-        ASSERT_EQ(0, AdapterTransport::StartClientUpgradeImpl(socket.get(),
-            [](int error, void* arg) { *static_cast<int*>(arg) = error; },
-            &completion,
-            [](bthread_t*, const bthread_attr_t*, void* (*run)(void*), void* arg) {
-                run(arg);
-                return 0;
-            }));
-        EXPECT_EQ(EFAILEDSOCKET, completion);
+        struct Completion {
+            int error = -1;
+            bthread::CountdownEvent done;
+        } completion;
+        ASSERT_EQ(0, AdapterTransport::StartClientUpgrade(socket.get(),
+            [](int error, void* arg) {
+                auto* result = static_cast<Completion*>(arg);
+                result->error = error;
+                result->done.signal();
+            }, &completion));
+        completion.done.wait();
+        EXPECT_EQ(EFAILEDSOCKET, completion.error);
         EXPECT_TRUE(socket->Failed());
         EXPECT_EQ(EEOF, socket->non_zero_error_code());
     }

@@ -327,7 +327,7 @@ protected:
     HandshakeSession* GetSession(Socket* socket) const override;
 
 private:
-    StepResult RunFallback(butil::IOBuf* source, HandshakeSession* session) override;
+    const std::string& DeclinedHello(const FrameSpec& spec) const override;
 #if BRPC_WITH_UBRING
     StepResult RunUBShmServerHandshake(
         butil::IOBuf* source, Socket* socket);
@@ -337,27 +337,16 @@ private:
 };
 
 
-class UBShmFallbackProtocol : public FallbackHandshakeProtocol {
-public:
-    int ProtocolVersion() const override { return ubshm_wire::HELLO_VERSION; }
-    const FrameSpec& HelloFrameSpec() const override {
-        return ubshm_wire::HelloFrameSpec();
-    }
-    const FrameSpec& AckFrameSpec() const override {
-        return ubshm_wire::AckFrameSpec();
-    }
-    StepResult BuildHello(bool enabled, std::string* payload) override {
-        if (enabled) {
-            errno = EPROTO;
-            return STEP_ERROR;
-        }
-        payload->assign(
-            ubshm_wire::HELLO_LEN - ubshm_wire::MAGIC_LEN, '\0');
-        butil::RawPacker(&(*payload)[0])
-            .pack16(static_cast<uint16_t>(ubshm_wire::HELLO_LEN));
-        return STEP_OK;
-    }
-};
+const std::string& UBShmServerHandshakeAdapter::DeclinedHello(
+    const FrameSpec&) const {
+    static const std::string reply = [] {
+        std::string frame(ubshm_wire::HELLO_LEN, '\0');
+        memcpy(&frame[0], ubshm_wire::MAGIC, ubshm_wire::MAGIC_LEN);
+        butil::RawPacker(&frame[ubshm_wire::MAGIC_LEN]).pack16(ubshm_wire::HELLO_LEN);
+        return frame;
+    }();
+    return reply;
+}
 
 #if BRPC_WITH_UBRING
 namespace {
@@ -367,11 +356,11 @@ public:
     UBShmClientHandshakeTransport(
         UBShmTransport* transport, ubring::SHM* local_shm,
         const char* shm_name, ubring::UBShmHandshakeAdapter* protocol)
-        : _transport(transport), _local_shm(local_shm),
+        : _endpoint(transport->GetUBShmEp()), _local_shm(local_shm),
           _shm_name(shm_name), _protocol(protocol) {}
 
     StepResult PrepareResources() override {
-        if (_transport->PrepareUpgradeResources(
+        if (_endpoint->AllocateClientResources(
                 _local_shm, _shm_name) != 0) {
             return STEP_FALLBACK;
         }
@@ -380,22 +369,22 @@ public:
     }
 
     StepResult NegotiateResources() override {
-        return _transport->NegotiateUpgradeResources(
+        return _endpoint->MapRemoteShm(
                    _local_shm, _shm_name, _protocol->remote().len,
                    _protocol->local_format()) == 0
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {
-        _transport->ActivateUpgrade(_protocol->local_format());
+        _endpoint->SetNegotiatedDataFormat(_protocol->local_format());
     }
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
+    void OnFallback() override { _endpoint->Reset(); }
 
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
+    void OnFailed() override { _endpoint->Reset(); }
 
 private:
-    UBShmTransport* _transport;
+    ubring::UBShmEndpoint* _endpoint;
     ubring::SHM* _local_shm;
     const char* _shm_name;
     ubring::UBShmHandshakeAdapter* _protocol;
@@ -415,7 +404,7 @@ int RunUBShmClientHandshake(Transport* high_speed, Socket* socket,
         transport, &local_shm, shm_name.c_str(), &wire);
     const auto result = session.RunClient(session.socket_io(), &wire, &participant);
     if (result == STEP_OK) {
-        transport->FinishUpgrade();
+        transport->GetUBShmEp()->UnlinkLocalShm();
     }
     return result == STEP_ERROR ? errno : 0;
 }
@@ -450,22 +439,13 @@ HandshakeSession* UBShmServerHandshakeAdapter::GetSession(
     return AdapterTransport::Get(socket)->handshake_session();
 }
 
-StepResult UBShmServerHandshakeAdapter::RunFallback(
-    butil::IOBuf* source, HandshakeSession* session) {
-    UBShmFallbackProtocol protocol;
-    std::vector<HandshakeProtocol*> protocols(1, &protocol);
-    FallbackHandshakeTransport transport;
-    return session->RunServer(
-        session->socket_io(), protocols, source, &transport);
-}
-
 #if BRPC_WITH_UBRING
 class UBShmServerHandshakeTransport : public HandshakeTransport {
 public:
     UBShmServerHandshakeTransport(
         UBShmTransport* transport, ubring::UBShmHandshakeAdapter* protocol,
         Socket* socket)
-        : _transport(transport), _protocol(protocol), _socket(socket) {}
+        : _endpoint(transport->GetUBShmEp()), _protocol(protocol), _socket(socket) {}
 
     void OnProtocolSelected(HandshakeProtocol*) override {
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
@@ -475,7 +455,7 @@ public:
 
     StepResult PrepareResources() override {
         if (!ubring::IsUBAvailable()) {
-            _transport->DeactivateUpgrade();
+            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         const ubring::HelloMessage& remote = _protocol->remote();
@@ -500,31 +480,31 @@ public:
             *client_ip_port = '\0';
         }
         if (!ubring::BuildServerShmName(client_name, local_trx_shm.name)) {
-            _transport->DeactivateUpgrade();
+            _endpoint->Reset();
             return STEP_FALLBACK;
         }
-        if (_transport->PrepareServerUpgradeResources(
+        if (_endpoint->AllocateServerResources(
                 &remote_trx_shm, &local_trx_shm,
                 _protocol->local_format()) < 0) {
             LOG(WARNING)
                 << "Fail to allocate ub resources, fallback to tcp:"
                 << _socket->description();
-            _transport->DeactivateUpgrade();
+            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         return STEP_OK;
     }
 
     StepResult NegotiateResources() override { return STEP_OK; }
-    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {
-        _transport->ActivateUpgrade(_protocol->local_format());
+        _endpoint->SetNegotiatedDataFormat(_protocol->local_format());
     }
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
+    void OnFallback() override { _endpoint->Reset(); }
+    void OnFailed() override { _endpoint->Reset(); }
 
 private:
-    UBShmTransport* _transport;
+    ubring::UBShmEndpoint* _endpoint;
     ubring::UBShmHandshakeAdapter* _protocol;
     Socket* _socket;
 };
@@ -539,14 +519,13 @@ StepResult UBShmServerHandshakeAdapter::RunUBShmServerHandshake(
     const uint64_t local_shm_len =
         static_cast<uint64_t>(ubring::FLAGS_data_queue_size) * MB_TO_BYTE;
     wire.ConfigureServerReply(local_shm_len);
-    std::vector<HandshakeProtocol*> protocols(1, &wire);
     UBShmServerHandshakeTransport participant(
         transport, &wire, socket);
     auto* session = GetSession(socket);
     const StepResult result = session->RunServer(
-        session->socket_io(), protocols, source, &participant);
+        session->socket_io(), {&wire}, source, &participant);
     if (result == STEP_OK) {
-        transport->FinishUpgrade();
+        transport->GetUBShmEp()->UnlinkLocalShm();
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
             << "Server handshake ends (use ubring) on "
             << socket->description();
@@ -567,7 +546,14 @@ StepResult UBShmServerHandshakeAdapter::RunServerStep(
         return RunUBShmServerHandshake(source, socket);
     }
 #endif
-    return RunFallback(source, GetSession(socket));
+    auto* session = GetSession(socket);
+    const auto result = Decline(source, socket);
+    if (result == STEP_FALLBACK) {
+        session->PublishFallback();
+    } else if (socket->parsing_context()) {
+        session->set_phase(ACK_WAIT);
+    }
+    return result;
 }
 
 }  // namespace handshake

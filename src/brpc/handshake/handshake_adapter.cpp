@@ -19,7 +19,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <new>
+#include "butil/sys_byteorder.h"
 
 #include "brpc/handshake/rdma_handshake.h"
 #include "brpc/handshake/ubshm_handshake.h"
@@ -38,17 +38,6 @@ const auto& Registrations() {
     };
     return registrations;
 }
-
-class FallbackHandshakeContext : public Destroyable {
-public:
-    FallbackHandshakeContext(HandshakeAdapter* handler, Socket* socket)
-        : adapter(handler), session(socket) {}
-
-    void Destroy() override { delete this; }
-
-    HandshakeAdapter* const adapter;
-    HandshakeSession session;
-};
 
 bool MatchesMagic(const butil::IOBuf& input, const FrameSpec& spec) {
     const size_t len = std::min(input.size(), spec.magic_len);
@@ -88,45 +77,65 @@ HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
     return nullptr;
 }
 
+StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket) {
+    if (!socket->parsing_context()) {
+        for (auto* registration : Registrations()) {
+            if (registration->server != this) {
+                continue;
+            }
+            for (auto* spec : registration->hello_frames) {
+                if (!MatchesMagic(*source, *spec)) {
+                    continue;
+                }
+                std::string payload;
+                const auto frame = FrameCodec::ParseBufferedFrame(source, *spec, &payload);
+                if (frame == FRAME_NEED_MORE) {
+                    return STEP_NEED_MORE;
+                }
+                if (frame != FRAME_OK) {
+                    return STEP_ERROR;
+                }
+                butil::IOBuf reply;
+                if (reply.append(DeclinedHello(*spec)) != 0 ||
+                    socket->Write(&reply) != 0) {
+                    return STEP_ERROR;
+                }
+                auto* context = ServerHandshakeContext::Create(this);
+                if (!context) {
+                    return STEP_ERROR;
+                }
+                socket->reset_parsing_context(context);
+                break;
+            }
+        }
+    }
+    if (source->size() < sizeof(uint32_t)) {
+        return STEP_NEED_MORE;
+    }
+    uint32_t flags;
+    source->cutn(&flags, sizeof(flags));
+    socket->reset_parsing_context(nullptr);
+    return !AcceptPositiveAck() && (butil::NetToHost32(flags) & 1)
+        ? STEP_ERROR : STEP_FALLBACK;
+}
+
 ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {
     auto& processor = socket->fd_input_processor();
     if (!processor.CanProbeHandshake()) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
-    Destroyable* current = socket->parsing_context();
-    auto* context = dynamic_cast<FallbackHandshakeContext*>(current);
-    std::unique_ptr<FallbackHandshakeContext> pending;
-    if (context == nullptr) {
-        if (current != nullptr || source->empty()) {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
-        auto* adapter = HandshakeRegistration::MatchHello(*source);
-        if (adapter == nullptr) {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
-        pending.reset(new (std::nothrow) FallbackHandshakeContext(
-            adapter, socket));
-        if (!pending) {
-            return MakeParseError(PARSE_ERROR_NO_RESOURCE);
-        }
-        context = pending.get();
+    auto* context = dynamic_cast<ServerHandshakeContext*>(socket->parsing_context());
+    auto* adapter = context ? context->adapter() :
+        (!socket->parsing_context() && !source->empty()
+            ? HandshakeRegistration::MatchHello(*source) : nullptr);
+    if (!adapter) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
-
-    const StepResult result = context->adapter->RunFallback(
-        source, &context->session);
+    const auto result = adapter->Decline(source, socket);
     if (result == STEP_NEED_MORE) {
-        if (pending &&
-            context->session.phase(butil::memory_order_acquire) == ACK_WAIT) {
-            socket->reset_parsing_context(pending.release());
-        }
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
-    if (current != nullptr) {
-        socket->reset_parsing_context(nullptr);
-    }
-    if (result == STEP_FALLBACK) {
-        processor.FinishHandshake();
-    }
+    processor.FinishHandshake();
     return MakeParseError(result == STEP_ERROR ? PARSE_ERROR_ABSOLUTELY_WRONG
                                                : PARSE_ERROR_TRY_OTHERS);
 }

@@ -53,17 +53,6 @@ public:
     }
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 
-    // Resource operations consumed by the upper-level handshake coordinator.
-    int PrepareUpgradeResources(rdma::RdmaQueueMode mode);
-    int StartUpgradeEvents();
-    int NegotiateUpgradeResources(const rdma::ParsedHello& remote,
-                                  bool server);
-    std::unique_ptr<rdma::RdmaHandshakeAdapter>
-    CreateClientHandshakeAdapter();
-    std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
-    CreateServerHandshakeAdapters();
-    bool CommitUpgrade();
-    void DeactivateUpgrade();
     bool UpgradeActive() const;
     bool UpgradeReady() const { return _rdma_ep != nullptr; }
 private:

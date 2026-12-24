@@ -1264,41 +1264,6 @@ TEST_F(RdmaTest, cq_callback_outlives_main_socket) {
     cq_socket->SetFailed();
 }
 
-TEST_F(RdmaTest, receive_failure_preserves_connection_for_debug_readers) {
-    SocketOptions options;
-    options.socket_mode = SOCKET_MODE_RDMA;
-    SocketId sid;
-    ASSERT_EQ(0, Socket::Create(options, &sid));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(sid, &socket));
-    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
-    auto* transport = RdmaTransportOf(socket.get());
-    auto* ep = transport->GetRdmaEp();
-    ep->_connection = std::make_shared<rdma::RqConnection>(socket.get());
-    ASSERT_TRUE(transport->CommitUpgrade());
-    std::thread reader([&] {
-        const int64_t deadline = butil::monotonic_time_us() + 2000000;
-        while (!transport->UpgradeActive() && butil::monotonic_time_us() < deadline) {
-            std::this_thread::yield();
-        }
-        ASSERT_TRUE(transport->UpgradeActive());
-        std::ostringstream os;
-        transport->Debug(os);
-        EXPECT_NE(std::string::npos, os.str().find("rdma_private_rq=ON"));
-    });
-    auto* adapter = AdapterTransport::Get(socket.get());
-    adapter->handshake_session()->MarkEstablished();
-    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_TCP_FD);
-    EXPECT_EQ(ERDMA, adapter->StartUpgradeReceive());
-    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_NONE);
-    EXPECT_EQ(handshake::FAILED_AFTER_UPGRADE, adapter->handshake_phase());
-    socket->SetFailed();
-    reader.join();
-    std::ostringstream os;
-    transport->Debug(os);
-    EXPECT_NE(std::string::npos, os.str().find("rdma_private_rq=ON"));
-}
-
 TEST_F(RdmaPollingConcurrencyTest, callback_requests_shutdown) {
     rdma::FLAGS_rdma_poller_num = 1;
     for (bool disable_bthread : {false, true}) {

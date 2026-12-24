@@ -76,12 +76,6 @@ bool AdapterTransport::upgrade_capable(SocketMode mode) const {
 int AdapterTransport::StartClientUpgrade(const Socket* socket,
                                          void (*done)(int, void*),
                                          void* data) {
-    return StartClientUpgradeImpl(socket, done, data, bthread_start_background);
-}
-
-int AdapterTransport::StartClientUpgradeImpl(
-    const Socket* socket, void (*done)(int, void*), void* data,
-    StartBackground start_background) {
     AdapterTransport* adapter = Get(const_cast<Socket*>(socket));
     auto* task = new ClientHandshakeTask{adapter, done, data, SocketUniquePtr()};
     if (Socket::Address(socket->id(), &task->socket) != 0) {
@@ -92,7 +86,7 @@ int AdapterTransport::StartClientUpgradeImpl(
     bthread_t tid;
     bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
     bthread_attr_set_name(&attr, "StartClientUpgrade");
-    const int rc = start_background(&tid, &attr, ProcessClientHandshake, task);
+    const int rc = bthread_start_background(&tid, &attr, ProcessClientHandshake, task);
     if (rc != 0) {
         delete task;
         errno = rc;
@@ -135,6 +129,10 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
         task->done(EPROTO, task->data);
         return nullptr;
     }
+    const bool custom_reader = socket->_on_edge_triggered_events != nullptr;
+    if (custom_reader) {
+        adapter->_custom_reader_pending.store(true, butil::memory_order_release);
+    }
     int error = 0;
     if (socket->Failed()) {
         error = EFAILEDSOCKET;
@@ -144,6 +142,16 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
             adapter->_high_speed_transport.get(), socket, adapter->_handshake);
     } else {
         adapter->FallbackToTcp();
+    }
+    if (custom_reader && error == 0 &&
+        adapter->handshake_phase() == handshake::FALLBACK_TCP) {
+        task->done(socket->Failed() ? EFAILEDSOCKET : 0, task->data);
+        adapter->_custom_reader_pending.store(false, butil::memory_order_release);
+        if (!socket->Failed() &&
+            socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
+            adapter->ProcessTcpEvent();
+        }
+        return nullptr;
     }
     if (error == 0 && !socket->Failed()) {
         // A TCP edge may have arrived while the handshake owned the read.
@@ -170,10 +178,12 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
 void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
-    _client_socket = options.fd < 0 ||
-        (options.user != nullptr && options.user == get_client_side_messenger());
+    const bool client = options.fd < 0 ||
+        (options.user && options.user == get_client_side_messenger());
     _on_edge_trigger = options.on_edge_triggered_events;
-    if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
+    if (client && _on_edge_trigger) {
+        _on_edge_trigger = OnNewDataFromTcp;
+    } else if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
         if (options.user != static_cast<SocketUser*>(get_client_side_messenger())) {
             _on_edge_trigger = OnNewMessagesAfterUpgrade;
         } else {
@@ -202,6 +212,7 @@ int AdapterTransport::Reset(int32_t expected_nref) {
     }
     _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
+    _custom_reader_pending.store(false, butil::memory_order_relaxed);
     if (_tcp_only) {
         FallbackToTcp();
     }
@@ -220,9 +231,6 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
         return _default_connect;
     }
     if (!_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
-        if (_client_socket && _on_edge_trigger) {
-            _on_edge_trigger = OnNewDataFromTcp;
-        }
         return internal ? _default_connect : std::make_shared<AdapterConnect>();
     }
     if (_socket->user() != nullptr &&
@@ -284,8 +292,7 @@ void AdapterTransport::Debug(std::ostream& os) {
     case handshake::EXTENSION_WAIT: state = "EXTENSION_WAIT"; break;
     case handshake::ESTABLISHED: state = "ESTABLISHED"; break;
     case handshake::FALLBACK_TCP: state = "FALLBACK_TCP"; break;
-    case handshake::FAILED:
-    case handshake::FAILED_AFTER_UPGRADE: state = "FAILED"; break;
+    case handshake::FAILED: state = "FAILED"; break;
     }
     os << "\nhandshake_state=" << state
        << "\nhandshake_version=" << _handshake.protocol_version();
@@ -347,7 +354,8 @@ void AdapterTransport::ProcessTcpEvent() {
         if (phase != handshake::UNINITIALIZED &&
             phase < handshake::ESTABLISHED) {
             _handshake.NotifyReadable();
-        } else if (phase == handshake::FALLBACK_TCP) {
+        } else if (phase == handshake::FALLBACK_TCP &&
+                   !_custom_reader_pending.load(butil::memory_order_acquire)) {
             const auto read = _tcp_transport.GetOnEdgeTrigger();
             if (read) {
                 read(_socket);

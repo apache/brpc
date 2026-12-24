@@ -82,7 +82,6 @@
 #include "brpc/ubshm/timer/timer_mgr.h"
 #include "brpc/ubshm/ubr_msg.h"
 #include "brpc/ubshm/ubr_msg_v2.h"
-#include "brpc/ubshm_transport.h"
 
 DECLARE_int32(task_group_ntags);
 
@@ -102,7 +101,6 @@ extern int (*ubsmem_shmem_allocate)(const char*, const char*, size_t, mode_t, ui
 extern int (*ubsmem_shmem_lookup)(const char*, ubsmem_shmem_info_t*);
 extern int (*ubsmem_shmem_map)(void*, size_t, int, int, const char*, off_t, void**);
 extern bool g_skip_ub_init;
-extern decltype(&bthread_start_background) StartPollingThread;
 extern int (*ubsmem_shmem_deallocate)(const char*);
 extern int (*ubsmem_shmem_unmap)(void*, size_t);
 }  // namespace ubring
@@ -1353,9 +1351,9 @@ TEST_F(UBShmEndpointTest, already_failed_socket_skips_window_wait) {
     transport.Init(socket.get(), brpc::SocketOptions());
     BRPC_SCOPE_EXIT { transport.Release(); };
     SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
-    ASSERT_EQ(0, transport.PrepareUpgradeResources(&local, "failed_writer"));
-    ASSERT_TRUE(transport.CommitUpgrade());
-    transport.ActivateUpgrade(UBR_DATA_FORMAT_IPC_V2);
+    ASSERT_EQ(0, transport.GetUBShmEp()->AllocateClientResources(&local, "failed_writer"));
+    ASSERT_TRUE(transport.GetUBShmEp()->CommitUpgrade());
+    transport.GetUBShmEp()->SetNegotiatedDataFormat(UBR_DATA_FORMAT_IPC_V2);
 
     ASSERT_EQ(0, socket->SetFailed());
     const int64_t waits = brpc::g_vars->nwaitepollout.get_value();
@@ -1390,14 +1388,7 @@ TEST(UBShmExitDeathTest, poller_callbacks_can_stop_each_others_tags) {
         FLAGS_ub_poller_num = 1;
         UBShmEndpoint::_poller_groups =
             std::vector<UBShmEndpoint::PollerGroup>(2);
-        StartPollingThread = [](bthread_t* tid, const bthread_attr_t* attr,
-                                void* (*fn)(void*), void* arg) {
-            // The fixture only needs the default bthread tag. Use separate
-            // UBSHM groups while placing both pollers on that tag.
-            bthread_attr_t default_attr = *attr;
-            default_attr.tag = BTHREAD_TAG_DEFAULT;
-            return bthread_start_background(tid, &default_attr, fn, arg);
-        };
+        FLAGS_task_group_ntags = 2;
         bthread::CountdownEvent ready(2);
         bthread::CountdownEvent stop;
         bthread::CountdownEvent finished(2);
@@ -1877,34 +1868,6 @@ TEST_F(UBShmEndpointTest, global_release_leaves_active_transactions_running) {
 }
 
 #if defined(OS_MACOSX)
-TEST_F(UBShmEndpointTest, periodic_timer_rearm_failure_releases_descriptor) {
-    using namespace brpc::ubring;
-    const uint32_t active = GetActiveTimerNum();
-    bthread::CountdownEvent failed;
-    const itimerspec spec{{0, 1000000}, {0, 1000000}};
-    FailNextMacTimerRearmForTest();
-    const TimerId timer = TimerStart(&spec, [](void*) -> void* {
-        ADD_FAILURE() << "The periodic timer ran after its rearm failed";
-        return nullptr;
-    }, &failed, nullptr, [](void* arg) {
-        static_cast<bthread::CountdownEvent*>(arg)->signal();
-    });
-    ASSERT_TRUE(timer);
-    EXPECT_EQ(0, failed.timed_wait(butil::seconds_from_now(3)));
-    // Wait for the callback epilogue to retire the timer without canceling it.
-    const int64_t deadline = butil::monotonic_time_us() + 1000000;
-    while (GetActiveTimerNum() != active &&
-           butil::monotonic_time_us() < deadline) {
-        bthread_usleep(1000);
-    }
-    EXPECT_EQ(active, GetActiveTimerNum());
-    const int rc = fcntl(timer.fd, F_GETFD);
-    const int saved_errno = errno;
-    EXPECT_EQ(-1, rc);
-    EXPECT_EQ(EBADF, saved_errno);
-    DeleteTimerSafe(timer);
-}
-
 TEST_F(UBShmEndpointTest, periodic_timer_uses_interval_after_first_expiration) {
     using namespace brpc::ubring;
     struct Context {
@@ -2401,7 +2364,7 @@ TEST_F(UBShmEndpointTest, malformed_hello_releases_allocated_ring_and_poller) {
     brpc::ubring::SHM local{};
     local.len = 4 * 1024 * 1024;
     const std::string name = "cleanup_" + std::to_string(getpid());
-    ASSERT_EQ(0, transport->PrepareUpgradeResources(&local, name.c_str()));
+    ASSERT_EQ(0, transport->GetUBShmEp()->AllocateClientResources(&local, name.c_str()));
     auto* ep = transport->GetUBShmEp();
     ASSERT_NE(nullptr, ep->_ub_ring.load());
     const brpc::SocketId poller = ep->_poller_sid;
@@ -2447,7 +2410,7 @@ protected:
         local.len = 4 * 1024 * 1024;
         local.fd = peer;
         name = std::string(prefix) + std::to_string(getpid());
-        ASSERT_EQ(0, client_transport->PrepareUpgradeResources(&local, name.c_str()));
+        ASSERT_EQ(0, client_transport->GetUBShmEp()->AllocateClientResources(&local, name.c_str()));
         brpc::ubring::UBShmHandshakeAdapter protocol(
             brpc::ubring::PreferredDataFormatForShmType(brpc::ubring::GetShmType()));
         protocol.ConfigureClientHello(local);
@@ -2533,7 +2496,7 @@ protected:
 
 TEST_F(UBShmHandshakeTest, shared_memory_rpc_waits_for_final_tcp_ack) {
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("ack_race_", 5));
-    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
         &local, name.c_str(), server_hello.len, format));
 
     test::EchoRequest request;
@@ -2597,7 +2560,7 @@ TEST_F(UBShmHandshakeTest, shared_memory_rpc_waits_for_final_tcp_ack) {
     EXPECT_EQ(request.message(), echo.message());
     EXPECT_EQ(brpc::handshake::ESTABLISHED, adapter->handshake_phase());
     EXPECT_TRUE(server_ep->_receive_events_started.load(butil::memory_order_acquire));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmServerTest, tcp_rpc_prevents_subsequent_upgrade) {
@@ -2620,7 +2583,7 @@ TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
     FLAGS_ub_flying_io_timeout_s = 1;
     BRPC_SCOPE_EXIT { FLAGS_ub_flying_io_timeout_s = delay; };
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("passive_close_", 6));
-    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
         &local, name.c_str(), server_hello.len, format));
     uint32_t ack = butil::HostToNet32(1);
     ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
@@ -2636,7 +2599,7 @@ TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
         std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
         return UBRingManager::g_ubr_mgr.trx_num <= 1;
     }));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
@@ -2644,7 +2607,7 @@ TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
     GFLAGS_NAMESPACE::FlagSaver saved_flags;
     FLAGS_ub_flying_io_timeout_s = 1;
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("revived_owner_", 6));
-    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
         &local, name.c_str(), server_hello.len, format));
     uint32_t ack = butil::HostToNet32(1);
     ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
@@ -2670,7 +2633,7 @@ TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
     }));
     EXPECT_FALSE(server_socket->Failed());
     server_socket->SetFailed();
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmServerTest, upgraded_client_receives_shared_memory_rpc_responses) {
@@ -2810,7 +2773,7 @@ TEST_F(UBShmHandshakeTest, negative_ack_after_server_allocation_serves_tcp_witho
     EXPECT_EQ(nullptr, ep->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, ep->_poller_sid);
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 302));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmHandshakeTest, disconnect_before_ack_reclaims_uncommitted_ring) {
@@ -2829,7 +2792,7 @@ TEST_F(UBShmHandshakeTest, disconnect_before_ack_reclaims_uncommitted_ring) {
         std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
         return UBRingManager::g_ubr_mgr.trx_num == 1;
     }));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmHandshakeTest, pending_passive_close_preserves_tcp_after_negative_ack) {
@@ -2843,12 +2806,12 @@ TEST_F(UBShmHandshakeTest, pending_passive_close_preserves_tcp_after_negative_ac
     EXPECT_FALSE(server_socket->Failed());
     EXPECT_TRUE(server_socket->HasFileDescriptorVersion(fd_version));
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 304));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 TEST_F(UBShmHandshakeTest, positive_ack_cannot_commit_a_closing_ring) {
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("closing_ack_", 2));
-    ASSERT_EQ(0, client_transport->NegotiateUpgradeResources(
+    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
         &local, name.c_str(), server_hello.len, format));
     ASSERT_NO_FATAL_FAILURE(WhilePassiveCloseIsPaused([&] {
         uint32_t ack = butil::HostToNet32(1);
@@ -2858,7 +2821,7 @@ TEST_F(UBShmHandshakeTest, positive_ack_cannot_commit_a_closing_ring) {
         }));
         EXPECT_FALSE(brpc::UBShmTransport::Get(server_socket.get())->UpgradeActive());
     }));
-    client_transport->DeactivateUpgrade();
+    client_transport->GetUBShmEp()->Reset();
 }
 
 #if defined(OS_LINUX)

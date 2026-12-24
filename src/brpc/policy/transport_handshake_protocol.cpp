@@ -27,6 +27,9 @@ namespace policy {
 
 ParseResult ParseTransportHandshake(butil::IOBuf* source, Socket* socket,
                                     bool /*read_eof*/, const void* /*arg*/) {
+    if (socket->is_ssl()) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
     const auto* registration =
         handshake::HandshakeRegistration::Find(socket->socket_mode());
     if (registration != nullptr && registration->upgrade != nullptr) {

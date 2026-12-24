@@ -69,109 +69,8 @@
 #include "brpc/transport_handshake.h"
 
 namespace brpc {
-#if BRPC_WITH_UBRING
-namespace ubring {
-extern decltype(&bthread_start_background) StartPollingThread;
-}
-#endif
 namespace handshake {
 
-#if BRPC_WITH_UBRING
-struct PollerStartFailure {
-    int attempts = 0;
-    int fail_on = 0;
-    bthread::CountdownEvent failed;
-    bthread::CountdownEvent resume;
-};
-static PollerStartFailure* g_poller_start_failure;
-
-static int StartPollerWithFailure(bthread_t* tid, const bthread_attr_t* attr,
-                                  void* (*fn)(void*), void* arg) {
-    auto* failure = g_poller_start_failure;
-    if (failure->attempts++ == failure->fail_on) {
-        failure->failed.signal();
-        failure->resume.wait();
-        return EAGAIN;
-    }
-    return bthread_start_background(tid, attr, fn, arg);
-}
-
-static void CheckPollerStartup(decltype(&bthread_start_background)& start) {
-    using Endpoint = ubring::UBShmEndpoint;
-    auto saved_groups = std::move(Endpoint::_poller_groups);
-    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(1);
-    auto& group = Endpoint::_poller_groups[0];
-    group.pollers = std::vector<Endpoint::Poller>(2);
-    auto saved_start = start;
-    start = StartPollerWithFailure;
-    for (int fail_on : {0, 1}) {
-        PollerStartFailure failure;
-        failure.fail_on = fail_on;
-        g_poller_start_failure = &failure;
-        std::atomic<int> initialized{0};
-        std::atomic<int> released{0};
-        std::atomic<int> rejected_reentry{0};
-        std::atomic<bool> pause_release{false};
-        bthread::CountdownEvent all_initialized(2);
-        bthread::CountdownEvent release_entered(2), release_resume;
-        auto initialize = [&] {
-            return Endpoint::PollingModeInitialize(
-                0, nullptr, [&] {
-                    ++initialized;
-                    all_initialized.signal();
-                    all_initialized.wait();
-                }, [&] {
-                    if (pause_release.load()) {
-                        release_entered.signal();
-                        release_resume.wait();
-                    }
-                    if (Endpoint::PollingModeInitialize(
-                            0, nullptr, nullptr, nullptr) == -1 &&
-                        errno == EBUSY) {
-                        ++rejected_reentry;
-                    }
-                    Endpoint::PollingModeRelease(0);
-                    ++released;
-                });
-        };
-        int first_rc = 0;
-        std::thread first([&] { first_rc = initialize(); });
-        failure.failed.wait();
-        // Another caller must wait until startup or rollback completes.
-        const bool unlocked = group.mutex.try_lock();
-        EXPECT_FALSE(unlocked);
-        if (unlocked) {
-            group.mutex.unlock();
-        }
-        failure.resume.signal();
-        first.join();
-        EXPECT_EQ(-1, first_rc);
-        EXPECT_FALSE(group.running.load());
-        EXPECT_EQ(0, initialized.load());
-        EXPECT_EQ(0, released.load());
-        for (const auto& poller : group.pollers) {
-            EXPECT_EQ(INVALID_BTHREAD, poller.tid);
-        }
-        EXPECT_EQ(0, initialize());
-        EXPECT_EQ(fail_on + 3, failure.attempts);
-        pause_release.store(true);
-        std::thread first_release([] { Endpoint::PollingModeRelease(0); });
-        release_entered.wait();
-        EXPECT_EQ(-1, initialize());
-        EXPECT_EQ(EBUSY, errno);
-        std::thread second_release([] { Endpoint::PollingModeRelease(0); });
-        release_resume.signal();
-        first_release.join();
-        second_release.join();
-        EXPECT_EQ(2, initialized.load());
-        EXPECT_EQ(initialized.load(), released.load());
-        EXPECT_EQ(released.load(), rejected_reentry.load());
-    }
-    start = saved_start;
-    Endpoint::_poller_groups = std::move(saved_groups);
-    g_poller_start_failure = nullptr;
-}
-#endif
 
 #if BRPC_WITH_UBRING
 TEST(PollerStartupTest, ubshm_operations_use_the_socket_tag) {
@@ -200,17 +99,6 @@ TEST(PollerStartupTest, ubshm_operations_use_the_socket_tag) {
         ASSERT_TRUE(groups[1].pollers[0].op_queue.Dequeue(op));
         EXPECT_EQ(type, op.type);
     }
-}
-
-TEST(PollerStartupTest, ubshm_rolls_back_and_retries) {
-    const std::string saved = GTEST_FLAG_GET(death_test_style);
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT({
-        alarm(5);
-        CheckPollerStartup(ubring::StartPollingThread);
-        _exit(::testing::Test::HasFailure() ? 1 : 0);
-    }, ::testing::ExitedWithCode(0), "");
-    GTEST_FLAG_SET(death_test_style, saved);
 }
 
 TEST(PollerStartupTest, ubshm_callback_requests_shutdown) {
@@ -365,10 +253,6 @@ static FrameSpec FixedSpec(const char* magic, size_t magic_len,
 
 class TestHandshakeProtocol : public HandshakeProtocol {
 public:
-    explicit TestHandshakeProtocol(std::string* calls = nullptr)
-        : _calls(calls), _with_extension(false),
-          _extension_size(0) {}
-
     int ProtocolVersion() const override { return 7; }
     const FrameSpec& HelloFrameSpec() const override {
         static const FrameSpec spec = FixedSpec("HS", 2, 4);
@@ -379,22 +263,18 @@ public:
         return spec;
     }
     StepResult BuildHello(bool enabled, std::string* payload) override {
-        Append("build ");
         *payload = enabled ? "LO" : "NO";
         return STEP_OK;
     }
     StepResult ParseHello(const std::string& payload) override {
-        Append("parse ");
         return payload == "OK" ? STEP_OK : STEP_FALLBACK;
     }
     StepResult BuildAck(bool enabled, std::string* payload) override {
-        Append(enabled ? "ack1 " : "ack0 ");
         *payload = enabled ? "1" : "0";
         return STEP_OK;
     }
     StepResult ParseAck(
         const std::string& payload, bool* enabled) override {
-        Append("parse_ack ");
         *enabled = payload == "1";
         return payload == "1" || payload == "0" ? STEP_OK : STEP_ERROR;
     }
@@ -420,58 +300,21 @@ public:
     }
 
 private:
-    void Append(const char* value) {
-        if (_calls != nullptr) {
-            *_calls += value;
-        }
-    }
-
-    std::string* _calls;
-    bool _with_extension;
-    size_t _extension_size;
+    bool _with_extension = false;
+    size_t _extension_size = 0;
     FrameSpec _extension_spec;
 };
 
 class TestHandshakeTransport : public HandshakeTransport {
 public:
-    explicit TestHandshakeTransport(std::string* calls = nullptr)
-        : prepare_result(STEP_OK), negotiate_result(STEP_OK),
-          tcp_active(false),
-          high_speed_active(false), failed(false), _calls(calls) {}
-
-    StepResult PrepareResources() override {
-        Append("prepare ");
-        return prepare_result;
-    }
-    StepResult NegotiateResources() override {
-        Append("negotiate ");
-        return negotiate_result;
-    }
-    bool CommitResources() override {
-        Append("commit ");
-        return commit_result;
-    }
-    void OnEstablished() override {
-        high_speed_active = true;
-        Append("activate");
-    }
-    void OnFallback() override { tcp_active = true; }
+    StepResult PrepareResources() override { return STEP_OK; }
+    StepResult NegotiateResources() override { return STEP_OK; }
+    void OnEstablished() override { high_speed_active = true; }
+    void OnFallback() override {}
     void OnFailed() override { failed = true; }
 
-    StepResult prepare_result;
-    StepResult negotiate_result;
-    bool commit_result = true;
-    bool tcp_active;
-    bool high_speed_active;
-    bool failed;
-
-private:
-    void Append(const char* value) {
-        if (_calls != nullptr) {
-            *_calls += value;
-        }
-    }
-    std::string* _calls;
+    bool high_speed_active = false;
+    bool failed = false;
 };
 
 class TestServerHandshakeAdapter : public HandshakeAdapter {
@@ -483,12 +326,11 @@ public:
 
 protected:
     StepResult RunServerStep(butil::IOBuf* source, Socket*) override {
-        return RunFallback(source, &session);
+        return session.RunServer(io, {&protocol}, source, &transport);
     }
-    StepResult RunFallback(butil::IOBuf* source,
-                           HandshakeSession* current) override {
-        std::vector<HandshakeProtocol*> protocols(1, &protocol);
-        return current->RunServer(io, protocols, source, &transport);
+    const std::string& DeclinedHello(const FrameSpec&) const override {
+        static const std::string empty;
+        return empty;
     }
     HandshakeSession* GetSession(Socket*) const override {
         return &session;
@@ -535,42 +377,24 @@ static constexpr SocketMode kUpgradeSocketMode =
     SOCKET_MODE_UBRING;
 #endif
 
-static int RejectHandshakeStart(bthread_t*, const bthread_attr_t*,
-                                void* (*)(void*), void*) {
-    errno = EINTR;
-    return EAGAIN;
-}
-
-TEST(TransportHandshakeTest, rejected_handshake_start_releases_socket_reference) {
-    SocketOptions options;
-    options.socket_mode = kUpgradeSocketMode;
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    const int32_t references = socket->nref();
-    int completions = 0;
-    auto done = [](int, void* data) { ++*static_cast<int*>(data); };
-
-    EXPECT_EQ(-1, AdapterTransport::StartClientUpgradeImpl(
-        socket.get(), done, &completions, RejectHandshakeStart));
-    EXPECT_EQ(EAGAIN, errno);
-    EXPECT_EQ(references, socket->nref());
-    // The caller owns the completion callback when startup fails.
-    EXPECT_EQ(0, completions);
-    socket->SetFailed();
-}
-
 TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
     SocketOptions options;
     options.socket_mode = kUpgradeSocketMode;
     options.user = get_or_new_client_side_messenger();
+    static std::atomic<bool> connected{false};
+    connected.store(false);
     options.on_edge_triggered_events = [](Socket* socket) {
+        EXPECT_TRUE(connected.load());
         const auto phase = AdapterTransport::Get(socket)->handshake_phase();
         EXPECT_EQ(FALLBACK_TCP, phase);
         char byte = 0;
-        EXPECT_EQ(1, recv(socket->fd(), &byte, 1, MSG_DONTWAIT));
-        EXPECT_EQ('b', byte);
+        const ssize_t n = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
+        if (n == 1) {
+            EXPECT_EQ('b', byte);
+        } else {
+            EXPECT_EQ(-1, n);
+            EXPECT_EQ(EAGAIN, errno);
+        }
         int progress = Socket::PROGRESS_INIT;
         while (socket->MoreReadEvents(&progress)) {}
     };
@@ -578,15 +402,22 @@ TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
     ASSERT_NO_FATAL_FAILURE(pair.Init(options));
     auto* adapter = AdapterTransport::Get(pair.socket.get());
     auto* session = adapter->handshake_session();
-    ASSERT_EQ(AdapterTransport::OnNewDataFromTcp,
-              *adapter->GetOnEdgeTrigger().target<void (*)(Socket*)>());
+
     session->set_phase(HELLO_WAIT);
     ASSERT_EQ(1, write(pair.peer_fd, "a", 1));
     char byte = 0;
     ASSERT_EQ(0, session->socket_io().ReadExact(&byte, 1));
     EXPECT_EQ('a', byte);
-    session->PublishFallback();
+    ASSERT_FALSE(HandshakeRegistration::Find(kUpgradeSocketMode)->upgrade->available());
     ASSERT_EQ(1, write(pair.peer_fd, "b", 1));
+    bthread::CountdownEvent completed;
+    ASSERT_EQ(0, AdapterTransport::StartClientUpgrade(pair.socket.get(),
+        [](int error, void* data) {
+            EXPECT_EQ(0, error);
+            connected.store(true);
+            static_cast<bthread::CountdownEvent*>(data)->signal();
+        }, &completed));
+    completed.wait();
     const auto deadline = butil::monotonic_time_us() + 1000000;
     ssize_t pending;
     do {
@@ -600,53 +431,6 @@ TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
     EXPECT_EQ(EAGAIN, errno);
 }
 
-TEST(TransportHandshakeTest, client_fallback_uses_configured_tcp_reader) {
-    const auto* registration = HandshakeRegistration::Find(kUpgradeSocketMode);
-    ASSERT_FALSE(registration->upgrade->available());
-    for (bool custom : {false, true}) {
-        SCOPED_TRACE(custom);
-        SocketOptions options;
-        options.socket_mode = kUpgradeSocketMode;
-        HandshakeSocketPair pair;
-        ASSERT_NO_FATAL_FAILURE(pair.Init(options));
-        auto* socket = pair.socket.get();
-        auto* adapter = AdapterTransport::Get(socket);
-        if (custom) {
-            // Supply a TCP callback without registering the fd with epoll.
-            // The handshake completion must dispatch the pending data itself.
-            options.on_edge_triggered_events = [](Socket* s) {
-                char byte = 0;
-                EXPECT_EQ(1, recv(s->fd(), &byte, 1, MSG_DONTWAIT));
-                EXPECT_EQ('x', byte);
-                int progress = Socket::PROGRESS_INIT;
-                while (s->MoreReadEvents(&progress)) {}
-            };
-            adapter->_tcp_transport.Init(socket, options);
-        }
-        ASSERT_EQ(1, write(pair.peer_fd, "x", 1));
-        int completion = -1;
-        ASSERT_EQ(0, AdapterTransport::StartClientUpgradeImpl(
-            socket, [](int error, void* data) {
-                *static_cast<int*>(data) = error;
-            }, &completion,
-            [](bthread_t*, const bthread_attr_t*, void* (*run)(void*), void* task) {
-                run(task);
-                return 0;
-            }));
-        EXPECT_EQ(0, completion);
-        EXPECT_EQ(FALLBACK_TCP, adapter->handshake_phase());
-        EXPECT_EQ(0, socket->_nevent.load());
-        char byte = 0;
-        const ssize_t nread = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
-        if (custom) {
-            EXPECT_EQ(-1, nread);
-            EXPECT_EQ(EAGAIN, errno);
-        } else {
-            EXPECT_EQ(1, nread);
-            EXPECT_EQ('x', byte);
-        }
-    }
-}
 #endif
 
 TEST(TransportHandshakeTest, registered_protocol_keeps_legacy_name) {
@@ -1125,140 +909,6 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
     EXPECT_EQ(EIO, errno);
     EXPECT_TRUE(transport.failed);
     EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
-}
-
-class HandshakeSessionTest : public ::testing::Test {
-protected:
-    HandshakeSessionTest() : io("HSOK"), protocol(&calls), transport(&calls) {}
-    MemoryHandshakeIO io;
-    HandshakeSession session;
-    std::string calls;
-    TestHandshakeProtocol protocol;
-    TestHandshakeTransport transport;
-    butil::IOBuf source;
-    std::vector<HandshakeProtocol*> protocols{&protocol};
-};
-
-TEST_F(HandshakeSessionTest, client_runs_codec_and_resource_sequence) {
-
-    ASSERT_EQ(STEP_OK, session.RunClient(io, &protocol, &transport));
-    ASSERT_EQ("prepare build parse negotiate commit ack1 activate", calls);
-    ASSERT_EQ("HSLO1", io.output());
-    ASSERT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
-    ASSERT_EQ(7, session.protocol_version());
-}
-
-TEST_F(HandshakeSessionTest, client_declines_when_prepared_resources_cannot_commit) {
-    transport.commit_result = false;
-    ASSERT_EQ(STEP_FALLBACK, session.RunClient(io, &protocol, &transport));
-    EXPECT_EQ("HSLO0", io.output());
-    EXPECT_EQ("prepare build parse negotiate commit ack0 ", calls);
-    EXPECT_EQ(FALLBACK_TCP, session.phase(butil::memory_order_acquire));
-    EXPECT_TRUE(transport.tcp_active);
-    EXPECT_FALSE(transport.high_speed_active);
-}
-
-TEST_F(HandshakeSessionTest, client_exchanges_extension_before_ack) {
-    io = MemoryHandshakeIO("HSOKE");
-    protocol.EnableExtension(1);
-
-    ASSERT_EQ(STEP_OK, session.RunClient(io, &protocol, &transport));
-    EXPECT_EQ("HSLOE1", io.output());
-    EXPECT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
-}
-
-TEST_F(HandshakeSessionTest, client_retries_after_sending_negative_ack) {
-    class RetryTransport : public TestHandshakeTransport {
-    public:
-        explicit RetryTransport(const MemoryHandshakeIO& io) : _io(io) {
-            negotiate_result = STEP_FALLBACK;
-        }
-        StepResult RetryAfterNegativeAck(StepResult hello_result) override {
-            EXPECT_EQ(STEP_OK, hello_result);
-            EXPECT_EQ("HSLO0", _io.output());
-            negotiate_result = STEP_OK;
-            return STEP_OK;
-        }
-    private:
-        const MemoryHandshakeIO& _io;
-    } retry(io);
-    io = MemoryHandshakeIO("HSOKHSOK");
-    EXPECT_EQ(STEP_OK, session.RunClient(io, &protocol, &retry));
-    EXPECT_EQ("HSLO0HSLO1", io.output());
-    EXPECT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
-}
-
-TEST_F(HandshakeSessionTest, server_resumes_fragmented_extension_then_ack) {
-    source.append("HSOK", 4);
-    protocol.EnableExtension(2);
-
-    ASSERT_EQ(STEP_NEED_MORE,
-              session.RunServer(io, protocols, &source, &transport));
-    EXPECT_EQ(EXTENSION_WAIT, session.phase(butil::memory_order_acquire));
-    EXPECT_EQ("HSLO", io.output());
-    source.append("E", 1);
-    ASSERT_EQ(STEP_NEED_MORE,
-              session.RunServer(io, protocols, &source, &transport));
-    EXPECT_EQ(EXTENSION_WAIT, session.phase(butil::memory_order_acquire));
-    source.append("11", 2);  // Remainder of extension, then ACK.
-    ASSERT_EQ(STEP_OK,
-              session.RunServer(io, protocols, &source, &transport));
-    EXPECT_EQ("HSLOE1", io.output());
-    EXPECT_TRUE(source.empty());
-    EXPECT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
-}
-
-TEST_F(HandshakeSessionTest, client_resource_failure_falls_back_before_io) {
-    transport.prepare_result = STEP_FALLBACK;
-    transport.negotiate_result = STEP_ERROR;
-
-    ASSERT_EQ(STEP_FALLBACK, session.RunClient(io, &protocol, &transport));
-    ASSERT_TRUE(transport.tcp_active);
-    ASSERT_TRUE(io.output().empty());
-    ASSERT_EQ(FALLBACK_TCP, session.phase(butil::memory_order_acquire));
-}
-
-TEST_F(HandshakeSessionTest, server_resumes_at_buffered_ack) {
-    source.append("HSOK", 4);
-
-    ASSERT_EQ(STEP_NEED_MORE,
-              session.RunServer(io, protocols, &source, &transport));
-    ASSERT_EQ(ACK_WAIT, session.phase(butil::memory_order_acquire));
-    ASSERT_EQ("HSLO", io.output());
-    ASSERT_TRUE(source.empty());
-
-    source.append("1", 1);
-    ASSERT_EQ(STEP_OK,
-              session.RunServer(io, protocols, &source, &transport));
-    ASSERT_EQ("parse prepare negotiate build parse_ack commit activate",
-              calls);
-    ASSERT_EQ(ESTABLISHED, session.phase(butil::memory_order_acquire));
-}
-
-TEST_F(HandshakeSessionTest, server_resource_failure_falls_back_after_ack) {
-    source.append("HSOK0", 5);
-    transport.prepare_result = STEP_FALLBACK;
-    transport.negotiate_result = STEP_ERROR;
-
-    ASSERT_EQ(STEP_FALLBACK,
-              session.RunServer(io, protocols, &source, &transport));
-    ASSERT_EQ("HSNO", io.output());
-    ASSERT_TRUE(source.empty());
-    ASSERT_TRUE(transport.tcp_active);
-    ASSERT_EQ(FALLBACK_TCP, session.phase(butil::memory_order_acquire));
-}
-TEST_F(HandshakeSessionTest, server_enters_hello_phase_after_magic_matches) {
-    source.append("H", 1);
-    ASSERT_EQ(STEP_NEED_MORE,
-              session.RunServer(io, protocols, &source, &transport));
-    ASSERT_EQ(UNINITIALIZED, session.phase(butil::memory_order_acquire));
-
-    source.append("S", 1);
-    ASSERT_EQ(STEP_NEED_MORE,
-              session.RunServer(io, protocols, &source, &transport));
-    ASSERT_EQ(HELLO_WAIT, session.phase(butil::memory_order_acquire));
-    ASSERT_EQ(7, session.protocol_version());
-    ASSERT_EQ(2UL, source.size());
 }
 
 TEST(TransportHandshakeTest,

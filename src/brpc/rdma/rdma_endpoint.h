@@ -83,6 +83,11 @@ public:
     void SetOutgoingEce(const ibv_ece& ece);
     int CheckConnectDeadline() const;
     int ReconnectForHandshake();
+    int PrepareUpgradeResources(RdmaQueueMode mode);
+    int NegotiateUpgradeResources(const ParsedHello& remote, bool server);
+    bool CommitUpgrade();
+    // Begin delivery after the TCP parser releases the shared parsing context.
+    int StartCqEvents();
 
     // Initialize polling mode for this tag. Creation failures are permanent.
     // Success means all poller threads were created, not that init_fn finished.
@@ -105,10 +110,6 @@ private:
 
     // Release resources
     void DeallocateResources();
-
-    // Enable RDMA delivery only after TCP handshake parsing has returned.
-    // The two streams share the Socket's parsing context and preferred index.
-    int StartCqEvents();
 
     // Select the data path before allocation. Only handshake v3 supports SRQ.
     void SelectQueueMode(RdmaQueueMode mode);

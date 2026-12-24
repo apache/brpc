@@ -66,11 +66,11 @@ struct HelloMessage {
 
 // RDMA adapters implement only protocol fields. HandshakeSession owns frame
 // I/O, length validation, ACK exchange and resource callback ordering.
-class RdmaHandshakeAdapter : public handshake::HandshakeProtocol {
+class RdmaHandshakeProtocol : public handshake::HandshakeProtocol {
 public:
-    RdmaHandshakeAdapter(RdmaEndpoint* ep, int version)
-        : _ep(ep), _version(version), _remote() {}
-    ~RdmaHandshakeAdapter() override = default;
+    RdmaHandshakeProtocol(RdmaEndpoint* ep, int version, bool client)
+        : _ep(ep), _version(version), _client(client), _remote() {}
+    handshake::StepResult BuildHello(bool enabled, std::string* payload) override;
 
     int ProtocolVersion() const override { return _version; }
     const handshake::FrameSpec& AckFrameSpec() const override;
@@ -89,50 +89,13 @@ protected:
 
     RdmaEndpoint* _ep;
     int _version;
+    bool _client;
     ParsedHello _remote;
 
 private:
     bool _peer_declined = false;
-    DISALLOW_COPY_AND_ASSIGN(RdmaHandshakeAdapter);
+    DISALLOW_COPY_AND_ASSIGN(RdmaHandshakeProtocol);
 };
-
-class RdmaClientHandshakeAdapterV2 : public RdmaHandshakeAdapter {
-public:
-    explicit RdmaClientHandshakeAdapterV2(RdmaEndpoint* ep)
-        : RdmaHandshakeAdapter(ep, 2) {}
-    handshake::StepResult BuildHello(
-        bool enabled, std::string* payload) override;
-};
-
-class RdmaServerHandshakeAdapterV2 : public RdmaHandshakeAdapter {
-public:
-    explicit RdmaServerHandshakeAdapterV2(RdmaEndpoint* ep)
-        : RdmaHandshakeAdapter(ep, 2) {}
-    handshake::StepResult BuildHello(
-        bool enabled, std::string* payload) override;
-};
-
-class RdmaClientHandshakeAdapterV3 : public RdmaHandshakeAdapter {
-public:
-    explicit RdmaClientHandshakeAdapterV3(RdmaEndpoint* ep)
-        : RdmaHandshakeAdapter(ep, 3) {}
-    handshake::StepResult BuildHello(
-        bool enabled, std::string* payload) override;
-};
-
-class RdmaServerHandshakeAdapterV3 : public RdmaHandshakeAdapter {
-public:
-    explicit RdmaServerHandshakeAdapterV3(RdmaEndpoint* ep)
-        : RdmaHandshakeAdapter(ep, 3) {}
-    handshake::StepResult BuildHello(
-        bool enabled, std::string* payload) override;
-};
-
-std::unique_ptr<RdmaHandshakeAdapter> CreateClientHandshakeAdapter(
-    RdmaEndpoint* ep);
-
-std::vector<std::unique_ptr<RdmaHandshakeAdapter> >
-CreateServerHandshakeAdapters(RdmaEndpoint* ep);
 
 }  // namespace rdma
 }  // namespace brpc

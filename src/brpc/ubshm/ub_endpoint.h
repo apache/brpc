@@ -113,7 +113,6 @@ public:
 
     static void PollingModeRelease(bthread_tag_t tag);
 
-private:
     // Allocate resources
     // Return 0 if success, -1 if failed and errno set
     int AllocateClientResources(SHM* local_trx_shm, const char* shm_name);
@@ -121,6 +120,10 @@ private:
     int AllocateServerResources(SHM* remote_trx_shm, SHM* local_trx_shm,
                                 UbrDataFormat format);
 
+    int MapRemoteShm(SHM* local, const char* name, uint64_t len, UbrDataFormat format);
+    void UnlinkLocalShm();
+
+private:
     // Release resources
     void DeallocateResources();
 
@@ -198,13 +201,10 @@ private:
 
     // Poller group
     struct BAIDU_CACHELINE_ALIGNMENT PollerGroup {
-        enum StartupResult { PENDING, SUCCEEDED, ABORTED };
         PollerGroup();
-        ~PollerGroup();
         bthread::Mutex mutex;
         std::vector<Poller> pollers;
         butil::atomic<bool> running{false};
-        butil::atomic<int>* startup_result;
         enum StopState { NOT_STOPPING, STOP_REQUESTED, JOINING };
         StopState stop_state{NOT_STOPPING};
         bthread::ConditionVariable stopped;

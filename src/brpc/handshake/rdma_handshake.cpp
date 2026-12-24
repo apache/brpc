@@ -74,11 +74,11 @@ extern bool g_skip_rdma_init;
 DEFINE_bool(rdma_ece, false,
             "Enable end-to-end ECE negotiation in the RDMA v3 handshake");
 
-void RdmaHandshakeAdapter::FillLocalHello(ParsedHello* local) const {
+void RdmaHandshakeProtocol::FillLocalHello(ParsedHello* local) const {
     _ep->GetLocalConnectionInfo(local);
 }
 
-void RdmaHandshakeAdapter::PrepareClientEce() {
+void RdmaHandshakeProtocol::PrepareClientEce() {
     if (!FLAGS_rdma_ece) {
         return;
     }
@@ -92,7 +92,7 @@ void RdmaHandshakeAdapter::PrepareClientEce() {
     }
 }
 
-const handshake::FrameSpec& RdmaHandshakeAdapter::AckFrameSpec() const {
+const handshake::FrameSpec& RdmaHandshakeProtocol::AckFrameSpec() const {
     return RdmaAckFrameSpec();
 }
 
@@ -188,28 +188,6 @@ static handshake::StepResult ParsePayload(
 }
 
 }  // namespace v2_wire
-
-handshake::StepResult RdmaClientHandshakeAdapterV2::BuildHello(
-    bool enabled, std::string* payload) {
-    CHECK(enabled);
-    ParsedHello local{};
-    FillLocalHello(&local);
-    v2_wire::HelloMessage msg{};
-    v2_wire::FillMessage(local, &msg);
-    return v2_wire::SerializePayload(msg, payload);
-}
-
-handshake::StepResult RdmaServerHandshakeAdapterV2::BuildHello(
-    bool enabled, std::string* payload) {
-    v2_wire::HelloMessage msg{};
-    msg.msg_len = HELLO_V2_MSG_LEN_MIN;
-    if (enabled) {
-        ParsedHello local{};
-        FillLocalHello(&local);
-        v2_wire::FillMessage(local, &msg);
-    }
-    return v2_wire::SerializePayload(msg, payload);
-}
 
 namespace v3_wire {
 
@@ -331,24 +309,28 @@ static handshake::StepResult ParsePayload(
 
 }  // namespace v3_wire
 
-handshake::StepResult RdmaClientHandshakeAdapterV3::BuildHello(
+handshake::StepResult RdmaHandshakeProtocol::BuildHello(
     bool enabled, std::string* payload) {
-    CHECK(enabled);
-    PrepareClientEce();
     ParsedHello local{};
-    FillLocalHello(&local);
-    local.path_mtu = GetRdmaActiveMtu();
-    RdmaHello msg;
-    v3_wire::FillLocalRdmaHello(local, &msg);
-    return v3_wire::SerializePayload(msg, payload);
-}
-
-handshake::StepResult RdmaServerHandshakeAdapterV3::BuildHello(
-    bool enabled, std::string* payload) {
+    if (enabled) {
+        if (_client && _version == 3) {
+            PrepareClientEce();
+        }
+        FillLocalHello(&local);
+    }
+    if (_version == 2) {
+        v2_wire::HelloMessage msg{};
+        msg.msg_len = HELLO_V2_MSG_LEN_MIN;
+        if (enabled) {
+            v2_wire::FillMessage(local, &msg);
+        }
+        return v2_wire::SerializePayload(msg, payload);
+    }
     RdmaHello msg;
     if (enabled) {
-        ParsedHello local{};
-        FillLocalHello(&local);
+        if (_client) {
+            local.path_mtu = GetRdmaActiveMtu();
+        }
         v3_wire::FillLocalRdmaHello(local, &msg);
     } else {
         FillDeclinedV3Hello(&msg);
@@ -356,24 +338,11 @@ handshake::StepResult RdmaServerHandshakeAdapterV3::BuildHello(
     return v3_wire::SerializePayload(msg, payload);
 }
 
-handshake::StepResult RdmaHandshakeAdapter::ParseHello(
+handshake::StepResult RdmaHandshakeProtocol::ParseHello(
     const std::string& payload) {
     _remote = ParsedHello{};
     return _version == 2 ? v2_wire::ParsePayload(payload, &_remote)
                          : v3_wire::ParsePayload(payload, &_remote, &_peer_declined);
-}
-
-std::unique_ptr<RdmaHandshakeAdapter> CreateClientHandshakeAdapter(
-    RdmaEndpoint* ep) {
-    return std::make_unique<RdmaClientHandshakeAdapterV3>(ep);
-}
-
-std::vector<std::unique_ptr<RdmaHandshakeAdapter> >
-CreateServerHandshakeAdapters(RdmaEndpoint* ep) {
-    std::vector<std::unique_ptr<RdmaHandshakeAdapter> > adapters;
-    adapters.emplace_back(new RdmaServerHandshakeAdapterV2(ep));
-    adapters.emplace_back(new RdmaServerHandshakeAdapterV3(ep));
-    return adapters;
 }
 
 }  // namespace rdma
@@ -387,7 +356,8 @@ namespace handshake {
 class RdmaServerHandshakeAdapter : public HandshakeAdapter {
 public:
     RdmaServerHandshakeAdapter() = default;
-    StepResult RunFallback(butil::IOBuf* source, HandshakeSession* session) override;
+    const std::string& DeclinedHello(const FrameSpec& spec) const override;
+    bool AcceptPositiveAck() const override { return true; }
 
 protected:
     StepResult RunServerStep(
@@ -406,89 +376,38 @@ private:
 static constexpr uint16_t V2_HELLO_VERSION_INVALID =
     std::numeric_limits<uint16_t>::max();
 
-class RdmaFallbackProtocol : public FallbackHandshakeProtocol {
-public:
-    explicit RdmaFallbackProtocol(int version) : _version(version) {}
-
-    int ProtocolVersion() const override { return _version; }
-    StepResult ParseAck(const std::string& payload, bool* enabled) override {
-        bool ignored = false;
-        const StepResult result = HandshakeProtocol::ParseAck(
-            payload, &ignored);
-        *enabled = false;
-        return result;
-    }
-    const FrameSpec& HelloFrameSpec() const override {
-        return rdma::RdmaHelloFrameSpec(_version);
-    }
-    const FrameSpec& AckFrameSpec() const override {
-        return rdma::RdmaAckFrameSpec();
-    }
-    StepResult BuildHello(bool enabled, std::string* payload) override {
-        if (enabled) {
-            errno = EPROTO;
-            return STEP_ERROR;
-        }
-        if (_version == 2) {
-            payload->assign(
-                rdma::HELLO_V2_MSG_LEN_MIN - rdma::HELLO_MAGIC_LEN -
-                    sizeof(uint16_t),
-                '\0');
-            butil::RawPacker(&(*payload)[0])
-                .pack16(V2_HELLO_VERSION_INVALID);
-            return STEP_OK;
-        }
-
+const std::string& RdmaServerHandshakeAdapter::DeclinedHello(
+    const FrameSpec& spec) const {
+    static const std::string v2 = [] {
+        std::string payload(rdma::HELLO_V2_MSG_LEN_MIN - rdma::HELLO_MAGIC_LEN -
+                            sizeof(uint16_t), '\0');
+        butil::RawPacker(&payload[0]).pack16(V2_HELLO_VERSION_INVALID);
+        std::string frame;
+        CHECK_EQ(FRAME_OK, FrameCodec::Encode(rdma::RdmaHelloFrameSpec(2),
+                                               payload, &frame));
+        return frame;
+    }();
+    static const std::string v3 = [] {
         rdma::RdmaHello reply;
         rdma::FillDeclinedV3Hello(&reply);
-        if (!reply.SerializeToString(payload)) {
-            errno = EPROTO;
-            return STEP_ERROR;
-        }
-        return STEP_OK;
-    }
-
-private:
-    int _version;
-};
+        std::string frame;
+        CHECK_EQ(FRAME_OK, FrameCodec::Encode(rdma::RdmaHelloFrameSpec(3),
+                                               reply.SerializeAsString(), &frame));
+        return frame;
+    }();
+    return &spec == &rdma::RdmaHelloFrameSpec(2) ? v2 : v3;
+}
 
 #if BRPC_WITH_RDMA
 namespace {
 
 class RdmaClientHandshakeTransport : public HandshakeTransport {
 public:
-    RdmaClientHandshakeTransport(
-        RdmaTransport* transport, Socket* socket)
-        : _transport(transport), _socket(socket), _protocol(nullptr) {}
+    explicit RdmaClientHandshakeTransport(RdmaTransport* transport)
+        : _endpoint(transport->GetRdmaEp()), _protocol(nullptr) {}
 
     void OnProtocolSelected(HandshakeProtocol* protocol) override {
-        _protocol = static_cast<rdma::RdmaHandshakeAdapter*>(protocol);
-    }
-
-    HandshakeProtocol* RetryClientHello(
-        HandshakeProtocol* protocol, bool hello_sent,
-        FrameResult frame, const std::string& magic) override {
-        if (_retried || protocol->ProtocolVersion() != 3) {
-            return nullptr;
-        }
-        const bool retry = hello_sent
-            ? ((frame == FRAME_IO_ERROR && magic.empty() &&
-                (errno == EEOF || errno == ECONNRESET)) ||
-               (frame == FRAME_NOT_MINE &&
-                magic == rdma::HELLO_MAGIC))
-            : (errno == EPIPE || errno == ECONNRESET);
-        if (!retry) {
-            return nullptr;
-        }
-        LOG_IF(INFO, rdma::FLAGS_rdma_trace_verbose)
-            << "Retry RDMA handshake with v2 on " << _socket->description();
-        auto* ep = _transport->GetRdmaEp();
-        if (ep->ReconnectForHandshake() != 0) {
-            return nullptr;
-        }
-        _retried = true;
-        _retry_protocol = std::make_unique<rdma::RdmaClientHandshakeAdapterV2>(ep);
-        return _retry_protocol.get();
+        _protocol = static_cast<rdma::RdmaHandshakeProtocol*>(protocol);
     }
 
     StepResult PrepareResources() override {
@@ -504,73 +423,84 @@ public:
         return PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
     }
 
-    StepResult RetryAfterNegativeAck(StepResult hello_result) override {
-        if (_retried || !_shared_rq ||
-            (hello_result != STEP_OK && !_protocol->peer_declined())) {
-            return STEP_FALLBACK;
-        }
-        LOG_IF(INFO, rdma::FLAGS_rdma_trace_verbose)
-            << "Retry RDMA handshake with a private RQ on " << _socket->description();
-        // Preserve the acknowledged TCP connection if allocation fails.
-        const StepResult result = PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
-        if (result != STEP_OK) {
-            return result;
-        }
-        if (_transport->GetRdmaEp()->ReconnectForHandshake() != 0) {
-            return STEP_ERROR;
-        }
+    void UsePrivateQueue() { _retried = true; }
+    bool shared_rq() const { return _shared_rq; }
+    StepResult PreparePrivateQueue() {
         _retried = true;
-        return STEP_OK;
+        return PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
     }
 
     StepResult NegotiateResources() override {
-        return _transport->NegotiateUpgradeResources(
+        return _endpoint->NegotiateUpgradeResources(
                    _protocol->remote(), false) == 0
             ? STEP_OK : STEP_FALLBACK;
     }
 
-    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {}
 
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
+    void OnFallback() override { _endpoint->Reset(); }
 
     // AfterAppConnected applies the socket's connection timeout policy.
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
+    void OnFailed() override { _endpoint->Reset(); }
 
 private:
     StepResult PrepareQueue(rdma::RdmaQueueMode mode) {
-        auto* endpoint = _transport->GetRdmaEp();
-        if (endpoint->CheckConnectDeadline() != 0) {
+        if (_endpoint->CheckConnectDeadline() != 0) {
             return STEP_ERROR;
         }
-        if (_transport->PrepareUpgradeResources(mode) == 0) {
+        if (_endpoint->PrepareUpgradeResources(mode) == 0) {
             return STEP_OK;
         }
-        return endpoint->CheckConnectDeadline() == 0 ? STEP_FALLBACK : STEP_ERROR;
+        return _endpoint->CheckConnectDeadline() == 0 ? STEP_FALLBACK : STEP_ERROR;
     }
 
-    RdmaTransport* _transport;
-    Socket* _socket;
-    rdma::RdmaHandshakeAdapter* _protocol;
-    std::unique_ptr<rdma::RdmaClientHandshakeAdapterV2> _retry_protocol;
+    rdma::RdmaEndpoint* _endpoint;
+    rdma::RdmaHandshakeProtocol* _protocol;
     bool _retried = false;
     bool _shared_rq = false;
 };
 
-int RunRdmaClientHandshake(Transport* high_speed, Socket* socket,
+int RunRdmaClientHandshake(Transport* high_speed, Socket*,
                            HandshakeSession& session) {
     auto* transport = static_cast<RdmaTransport*>(high_speed);
-    auto protocol = transport->CreateClientHandshakeAdapter();
-    CHECK(protocol != nullptr);
-    RdmaClientHandshakeTransport participant(transport, socket);
-    const auto result = session.RunClient(session.socket_io(), protocol.get(),
-                                          &participant);
-    return result == STEP_ERROR ? errno : 0;
+    auto* ep = transport->GetRdmaEp();
+    RdmaClientHandshakeTransport participant(transport);
+    rdma::RdmaHandshakeProtocol v3(ep, 3, true);
+    HandshakeSession::HelloRead hello;
+    auto result = session.RunClientAttempt(session.socket_io(), &v3,
+                                            &participant, &hello);
+    const int phase = session.phase(butil::memory_order_acquire);
+    const bool retry_v2 = result == STEP_ERROR &&
+        ((phase == HELLO_SEND && (errno == EPIPE || errno == ECONNRESET)) ||
+         (phase == HELLO_WAIT &&
+          ((hello.frame == FRAME_IO_ERROR && hello.magic.empty() &&
+            (errno == EEOF || errno == ECONNRESET)) ||
+           (hello.frame == FRAME_NOT_MINE && hello.magic == rdma::HELLO_MAGIC))));
+    if (retry_v2) {
+        if (ep->ReconnectForHandshake() == 0) {
+            rdma::RdmaHandshakeProtocol v2(ep, 2, true);
+            participant.UsePrivateQueue();
+            return session.RunClient(session.socket_io(), &v2, &participant)
+                == STEP_ERROR ? errno : 0;
+        }
+    } else if (result == STEP_FALLBACK && phase == ACK_SEND &&
+               participant.shared_rq() && (hello.accepted || v3.peer_declined())) {
+        result = participant.PreparePrivateQueue();
+        if (result == STEP_OK) {
+            if (ep->ReconnectForHandshake() == 0) {
+                return session.RunClient(session.socket_io(), &v3, &participant)
+                    == STEP_ERROR ? errno : 0;
+            }
+            result = STEP_ERROR;
+        }
+    }
+    return session.FinishClient(result, &participant) == STEP_ERROR ? errno : 0;
 }
 
 int StartRdmaReceive(Transport* high_speed) {
     auto* transport = static_cast<RdmaTransport*>(high_speed);
-    if (transport->StartUpgradeEvents() >= 0) {
+    if (transport->GetRdmaEp()->StartCqEvents() >= 0) {
         return 0;
     }
     // Debug readers can already hold the published connection. Socket
@@ -604,27 +534,15 @@ HandshakeSession* RdmaServerHandshakeAdapter::GetSession(
     return AdapterTransport::Get(socket)->handshake_session();
 }
 
-StepResult RdmaServerHandshakeAdapter::RunFallback(
-    butil::IOBuf* source, HandshakeSession* session) {
-    RdmaFallbackProtocol v2(2);
-    RdmaFallbackProtocol v3(3);
-    std::vector<HandshakeProtocol*> protocols;
-    protocols.push_back(&v2);
-    protocols.push_back(&v3);
-    FallbackHandshakeTransport transport;
-    return session->RunServer(
-        session->socket_io(), protocols, source, &transport);
-}
-
 #if BRPC_WITH_RDMA
 class RdmaServerHandshakeTransport : public HandshakeTransport {
 public:
     RdmaServerHandshakeTransport(
         RdmaTransport* transport, Socket* socket)
-        : _transport(transport), _socket(socket), _protocol(nullptr) {}
+        : _endpoint(transport->GetRdmaEp()), _socket(socket), _protocol(nullptr) {}
 
     void OnProtocolSelected(HandshakeProtocol* protocol) override {
-        _protocol = static_cast<rdma::RdmaHandshakeAdapter*>(protocol);
+        _protocol = static_cast<rdma::RdmaHandshakeProtocol*>(protocol);
     }
 
     StepResult PrepareResources() override {
@@ -634,41 +552,41 @@ public:
                         !GFLAGS_NAMESPACE::GetCommandLineOption(
                             "rdma_accept_srq", &accept_srq) ||
                         accept_srq != "true")) {
-            _transport->DeactivateUpgrade();
+            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         const auto mode = use_srq ? rdma::RdmaQueueMode::SHARED_RQ
                                   : rdma::RdmaQueueMode::PRIVATE_RQ;
-        if (_transport->PrepareUpgradeResources(mode) == 0) {
+        if (_endpoint->PrepareUpgradeResources(mode) == 0) {
             return STEP_OK;
         }
         PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
                       << _socket->description();
-        _transport->DeactivateUpgrade();
+        _endpoint->Reset();
         return STEP_FALLBACK;
     }
 
     StepResult NegotiateResources() override {
         CHECK(_protocol != nullptr);
-        if (_transport->NegotiateUpgradeResources(
+        if (_endpoint->NegotiateUpgradeResources(
                 _protocol->remote(), true) == 0) {
             return STEP_OK;
         }
         PLOG(WARNING) << "Fail to negotiate rdma resources, fallback to tcp:"
                       << _socket->description();
-        _transport->DeactivateUpgrade();
+        _endpoint->Reset();
         return STEP_FALLBACK;
     }
 
-    bool CommitResources() override { return _transport->CommitUpgrade(); }
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {}
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
+    void OnFallback() override { _endpoint->Reset(); }
+    void OnFailed() override { _endpoint->Reset(); }
 
 private:
-    RdmaTransport* _transport;
+    rdma::RdmaEndpoint* _endpoint;
     Socket* _socket;
-    rdma::RdmaHandshakeAdapter* _protocol;
+    rdma::RdmaHandshakeProtocol* _protocol;
 };
 
 StepResult RdmaServerHandshakeAdapter::RunRdmaServerHandshake(
@@ -676,17 +594,12 @@ StepResult RdmaServerHandshakeAdapter::RunRdmaServerHandshake(
     RdmaTransport* transport = RdmaTransport::Get(socket);
     CHECK(transport->GetRdmaEp() != nullptr);
 
-    std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter> > protocols =
-        transport->CreateServerHandshakeAdapters();
-    std::vector<HandshakeProtocol*> protocol_ptrs;
-    protocol_ptrs.reserve(protocols.size());
-    for (size_t i = 0; i < protocols.size(); ++i) {
-        protocol_ptrs.push_back(protocols[i].get());
-    }
+    rdma::RdmaHandshakeProtocol v2(transport->GetRdmaEp(), 2, false);
+    rdma::RdmaHandshakeProtocol v3(transport->GetRdmaEp(), 3, false);
     RdmaServerHandshakeTransport participant(transport, socket);
     auto* session = GetSession(socket);
     return session->RunServer(
-        session->socket_io(), protocol_ptrs, source, &participant);
+        session->socket_io(), {&v2, &v3}, source, &participant);
 }
 #endif
 
@@ -698,7 +611,14 @@ StepResult RdmaServerHandshakeAdapter::RunServerStep(
         return RunRdmaServerHandshake(source, socket);
     }
 #endif
-    return RunFallback(source, GetSession(socket));
+    auto* session = GetSession(socket);
+    const auto result = Decline(source, socket);
+    if (result == STEP_FALLBACK) {
+        session->PublishFallback();
+    } else if (socket->parsing_context()) {
+        session->set_phase(ACK_WAIT);
+    }
+    return result;
 }
 
 }  // namespace handshake

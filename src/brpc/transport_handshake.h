@@ -20,7 +20,7 @@
 
 #include <cstddef>
 #include <string>
-#include <vector>
+#include <initializer_list>
 
 #include "butil/atomicops.h"
 #include "butil/macros.h"
@@ -63,7 +63,6 @@ enum Phase {
     ESTABLISHED = 0x100,
     FALLBACK_TCP = 0x200,
     FAILED = 0x300,
-    FAILED_AFTER_UPGRADE = 0x301,
 };
 
 enum StepResult {
@@ -109,16 +108,6 @@ public:
     virtual ~HandshakeTransport() = default;
 
     virtual void OnProtocolSelected(HandshakeProtocol*) {}
-    // A transport may replace the connection and select a different codec
-    // before peer parameters are applied. Preserve errno on terminal failure.
-    virtual HandshakeProtocol* RetryClientHello(
-        HandshakeProtocol*, bool, FrameResult, const std::string&) {
-        return nullptr;
-    }
-    // After a negative ACK, STEP_OK starts another round on a new connection.
-    virtual StepResult RetryAfterNegativeAck(StepResult /*hello_result*/) {
-        return STEP_FALLBACK;
-    }
     virtual StepResult PrepareResources() = 0;
     virtual StepResult NegotiateResources() = 0;
     // Commit local resources before the client sends a positive ACK or the
@@ -127,24 +116,6 @@ public:
     virtual void OnEstablished() = 0;
     virtual void OnFallback() = 0;
     virtual void OnFailed() = 0;
-};
-
-// Participant for a server that recognizes an upgrade protocol only to
-// negotiate TCP fallback. It owns no high-speed resources.
-class FallbackHandshakeTransport : public HandshakeTransport {
-public:
-    StepResult PrepareResources() override { return STEP_OK; }
-    StepResult NegotiateResources() override { return STEP_OK; }
-    void OnEstablished() override {}
-    void OnFallback() override {}
-    void OnFailed() override {}
-};
-
-class FallbackHandshakeProtocol : public HandshakeProtocol {
-public:
-    StepResult ParseHello(const std::string&) override {
-        return STEP_FALLBACK;
-    }
 };
 
 // Owns one connection-upgrade attempt, invokes the protocol field codec and
@@ -182,18 +153,7 @@ public:
         _phase.store(ESTABLISHED, butil::memory_order_release);
     }
 
-    void MarkFailed() {
-        int phase = _phase.load(butil::memory_order_relaxed);
-        for (;;) {
-            const int next = phase == ESTABLISHED || phase == FAILED_AFTER_UPGRADE
-                ? FAILED_AFTER_UPGRADE : FAILED;
-            if (_phase.compare_exchange_weak(phase, next,
-                                             butil::memory_order_release,
-                                             butil::memory_order_relaxed)) {
-                return;
-            }
-        }
-    }
+    void MarkFailed() { set_phase(FAILED); }
 
     void PublishFallback() {
         _phase.store(FALLBACK_TCP, butil::memory_order_release);
@@ -203,10 +163,18 @@ public:
 
     HandshakeIO& socket_io() { return _socket_io; }
 
+    struct HelloRead {
+        FrameResult frame = FRAME_IO_ERROR;
+        std::string magic;
+        bool accepted = false;
+    };
+    StepResult RunClientAttempt(HandshakeIO& io, HandshakeProtocol* protocol,
+                                HandshakeTransport* transport, HelloRead* hello);
+    StepResult FinishClient(StepResult result, HandshakeTransport* transport);
     StepResult RunClient(HandshakeIO& io, HandshakeProtocol* protocol,
                          HandshakeTransport* transport);
     StepResult RunServer(HandshakeIO& io,
-                         const std::vector<HandshakeProtocol*>& protocols,
+                         std::initializer_list<HandshakeProtocol*> protocols,
                          butil::IOBuf* input,
                          HandshakeTransport* transport);
 
@@ -223,7 +191,7 @@ private:
                              bool enabled);
     StepResult ReceiveExtension(HandshakeProtocol* protocol, butil::IOBuf* input);
     StepResult SelectAndReceiveHello(
-        const std::vector<HandshakeProtocol*>& protocols, butil::IOBuf* input,
+        std::initializer_list<HandshakeProtocol*> protocols, butil::IOBuf* input,
         HandshakeProtocol** selected);
 
     SocketHandshakeIO _socket_io;

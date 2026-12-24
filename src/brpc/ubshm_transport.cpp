@@ -71,45 +71,6 @@ bool UBShmTransport::UpgradeActive() const {
            handshake::ESTABLISHED;
 }
 
-int UBShmTransport::PrepareUpgradeResources(ubring::SHM* local_trx_shm,
-                                            const char* shm_name) {
-    return _ub_ep->AllocateClientResources(local_trx_shm, shm_name);
-}
-
-int UBShmTransport::NegotiateUpgradeResources(ubring::SHM* local_trx_shm,
-                                              const char* shm_name,
-                                              uint64_t remote_shm_len,
-                                              ubring::UbrDataFormat format) {
-    return _ub_ep->_ub_ring.load()->UbrMapRemoteShm(
-        local_trx_shm, shm_name, remote_shm_len, format);
-}
-
-int UBShmTransport::PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
-                                                  ubring::SHM* local_trx_shm,
-                                                  ubring::UbrDataFormat format) {
-    return _ub_ep->AllocateServerResources(
-        remote_trx_shm, local_trx_shm, format);
-}
-
-bool UBShmTransport::CommitUpgrade() {
-    return _ub_ep->CommitUpgrade();
-}
-
-void UBShmTransport::ActivateUpgrade(ubring::UbrDataFormat format) {
-    _ub_ep->SetNegotiatedDataFormat(format);
-}
-
-void UBShmTransport::DeactivateUpgrade() {
-    if (_ub_ep != nullptr) {
-        _ub_ep->Reset();
-    }
-}
-
-void UBShmTransport::FinishUpgrade() {
-    if (_ub_ep != nullptr && _ub_ep->_ub_ring != nullptr) {
-        _ub_ep->_ub_ring.load()->UbrUnlinkLocalShm();
-    }
-}
 
 int UBShmTransport::CutFromIOBuf(butil::IOBuf* buf) {
     butil::IOBuf* data[1] = {buf};

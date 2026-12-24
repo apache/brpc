@@ -43,13 +43,6 @@ static pthread_cond_t g_timer_idle = PTHREAD_COND_INITIALIZER;
 static thread_local TimerFdCtx* g_running_timer = nullptr;
 
 #if defined(OS_MACOSX)
-#if defined(UNIT_TEST)
-static butil::atomic<bool> g_fail_next_rearm(false);
-
-void FailNextMacTimerRearmForTest() {
-    g_fail_next_rearm.store(true, butil::memory_order_relaxed);
-}
-#endif
 
 static int CreateMacTimerFd() {
     int pipefd[2];
@@ -62,13 +55,6 @@ static int CreateMacTimerFd() {
 
 static int ArmMacTimer(int fd, uint32_t generation, int64_t delay_ns,
                        bool one_shot) {
-#if defined(UNIT_TEST)
-    if (!one_shot &&
-        g_fail_next_rearm.exchange(false, butil::memory_order_relaxed)) {
-        errno = EIO;
-        return -1;
-    }
-#endif
     struct kevent event;
     EV_SET(&event, fd, EVFILT_TIMER,
            EV_ADD | EV_ENABLE | (one_shot ? EV_ONESHOT : 0),

@@ -77,9 +77,6 @@ void *TimerEpoll(void *args);
 TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
                    TimerId* registered_timer = nullptr,
                    void (*on_error)(void*) = nullptr);
-#if defined(OS_MACOSX) && defined(UNIT_TEST)
-void FailNextMacTimerRearmForTest();
-#endif
 uint32_t GetActiveTimerNum(void);
 
 // Wait for an active callback before closing its descriptor. Self-cancellation
