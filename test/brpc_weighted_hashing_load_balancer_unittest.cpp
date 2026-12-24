@@ -38,6 +38,7 @@
 #include "brpc/load_balancer.h"
 #include "brpc/policy/hrw_load_balancer.h"
 #include "brpc/policy/maglev_load_balancer.h"
+#include "brpc/policy/weighted_hashing.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
 #include "echo.pb.h"
@@ -748,16 +749,16 @@ TEST_F(HRWTest, grouping_does_not_change_result) {
 
 TEST_F(HRWTest, describe) {
     LBPtr lb = NewLB("c_hrw");
-    ASSERT_EQ("HRW{}", DescribeLB(lb.get()));
+    ASSERT_EQ("HRW{n=0 groups=[]}", DescribeLB(lb.get()));
     const brpc::ServerId light = CreateServer(0, "8");
     ASSERT_TRUE(lb->AddServer(light));
     ASSERT_TRUE(lb->AddServer(CreateServer(1, "64")));
     ASSERT_TRUE(lb->AddServer(CreateServer(2, "64")));
-    ASSERT_EQ("HRW{groups=[{weight=8 n=1}{weight=64 n=2}]}",
+    ASSERT_EQ("HRW{n=3 groups=[{weight=8 n=1}{weight=64 n=2}]}",
               DescribeLB(lb.get()));
     // Groups without servers are removed.
     ASSERT_TRUE(lb->RemoveServer(light));
-    ASSERT_EQ("HRW{groups=[{weight=64 n=2}]}", DescribeLB(lb.get()));
+    ASSERT_EQ("HRW{n=2 groups=[{weight=64 n=2}]}", DescribeLB(lb.get()));
 }
 
 TEST_F(HRWTest, unavailable_server_is_same_as_removed) {

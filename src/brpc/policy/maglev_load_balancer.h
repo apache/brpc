@@ -19,7 +19,13 @@
 #ifndef BRPC_POLICY_MAGLEV_LOAD_BALANCER_H
 #define BRPC_POLICY_MAGLEV_LOAD_BALANCER_H
 
-#include "brpc/policy/weighted_hashing_load_balancer.h"
+#include <map>
+#include <memory>                                      // std::shared_ptr
+#include <vector>
+#include "butil/containers/doubly_buffered_data.h"     // DoublyBufferedData
+#include "butil/synchronization/lock.h"                // butil::Mutex
+#include "brpc/load_balancer.h"
+#include "brpc/policy/weighted_hashing.h"             // ServerHash
 
 namespace brpc {
 namespace policy {
@@ -29,19 +35,46 @@ namespace policy {
 // Servers take turns to fill a lookup table of prime size, a server with
 // weight w takes w/max_weight as many turns as the heaviest one. Selection is
 // a table lookup by request_code. The table is rebuilt when servers change.
-class MaglevLoadBalancer : public WeightedHashingLoadBalancer {
+class MaglevLoadBalancer : public LoadBalancer {
 public:
     MaglevLoadBalancer();
+    bool AddServer(const ServerId& id) override;
+    bool RemoveServer(const ServerId& id) override;
+    size_t AddServersInBatch(const std::vector<ServerId>& servers) override;
+    size_t RemoveServersInBatch(const std::vector<ServerId>& servers) override;
+    int SelectServer(const SelectIn& in, SelectOut* out) override;
     MaglevLoadBalancer* New(const butil::StringPiece& params) const override;
+    void Destroy() override;
     void Describe(std::ostream& os, const DescribeOptions&) override;
 
 private:
-    class Table;
+    struct Server {
+        ServerId id;
+        uint32_t weight;
+        ServerHash hash;
+    };
+    // Immutable after being built, shared by both buffers of _db_table.
+    struct Table {
+        std::vector<SocketId> servers;
+        // Indexes into `servers'.
+        std::vector<uint32_t> slots;
+        size_t min_slots_per_server;
+        size_t max_slots_per_server;
+    };
+    typedef std::shared_ptr<const Table> TablePtr;
 
-    Selector* NewSelector(std::vector<Server> servers) const override;
+    static TablePtr BuildTable(std::vector<Server> servers, uint32_t table_size);
+    static size_t ResetTable(TablePtr& bg, const TablePtr& table);
+
     bool SetParameters(const butil::StringPiece& params);
+    // Following methods must be called with _mutex held.
+    bool AddWithoutRebuild(const ServerId& id);
+    void Rebuild();
 
     uint32_t _table_size;
+    butil::Mutex _mutex;
+    std::map<SocketId, Server> _servers;
+    butil::DoublyBufferedData<TablePtr> _db_table;
 };
 
 }  // namespace policy

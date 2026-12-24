@@ -19,7 +19,10 @@
 #ifndef BRPC_POLICY_HRW_LOAD_BALANCER_H
 #define BRPC_POLICY_HRW_LOAD_BALANCER_H
 
-#include "brpc/policy/weighted_hashing_load_balancer.h"
+#include <vector>
+#include "butil/containers/doubly_buffered_data.h"     // DoublyBufferedData
+#include "butil/containers/flat_map.h"                 // butil::FlatMap
+#include "brpc/load_balancer.h"
 
 namespace brpc {
 namespace policy {
@@ -30,15 +33,49 @@ namespace policy {
 // what straw2 buckets of Ceph CRUSH do.
 // Servers with same weight are grouped: the largest hash in a group is also
 // the highest draw, so ln() is only computed once for each distinct weight.
-class HRWLoadBalancer : public WeightedHashingLoadBalancer {
+class HRWLoadBalancer : public LoadBalancer {
 public:
+    bool AddServer(const ServerId& id) override;
+    bool RemoveServer(const ServerId& id) override;
+    size_t AddServersInBatch(const std::vector<ServerId>& servers) override;
+    size_t RemoveServersInBatch(const std::vector<ServerId>& servers) override;
+    int SelectServer(const SelectIn& in, SelectOut* out) override;
     HRWLoadBalancer* New(const butil::StringPiece& params) const override;
+    void Destroy() override;
     void Describe(std::ostream& os, const DescribeOptions&) override;
 
 private:
-    class Groups;
+    struct Server {
+        SocketId id;
+        uint32_t weight;
+        uint64_t hash;
+    };
+    // Servers with same weight. `hashes' and `ids' are parallel arrays because
+    // selection scans hashes only.
+    struct Group {
+        uint32_t weight;
+        std::vector<uint64_t> hashes;
+        std::vector<SocketId> ids;
+    };
+    struct Servers {
+        std::vector<Group> groups;
+        // Maps SocketId to weight.
+        butil::FlatMap<SocketId, uint32_t> weight_map;
+    };
 
-    Selector* NewSelector(std::vector<Server> servers) const override;
+    static bool MakeServer(const ServerId& id, Server* server);
+    static bool Add(Servers& bg, const Server& server);
+    static bool Remove(Servers& bg, const ServerId& id);
+    static size_t BatchAdd(Servers& bg, const std::vector<Server>& servers);
+    static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
+
+    // Get the server with the highest draw among those accepted by `filter'.
+    // Returns INVALID_SOCKET_ID if there's none.
+    template <typename Filter>
+    static SocketId Pick(const Servers& servers, uint64_t key,
+                         const Filter& filter);
+
+    butil::DoublyBufferedData<Servers> _db_servers;
 };
 
 }  // namespace policy
