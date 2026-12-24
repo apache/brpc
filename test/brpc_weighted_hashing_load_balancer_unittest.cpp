@@ -31,6 +31,7 @@
 #include "butil/macros.h"
 #include "butil/string_printf.h"
 #include "butil/time.h"
+#include "bthread/bthread.h"
 #include "brpc/channel.h"
 #include "brpc/controller.h"
 #include "brpc/excluded_servers.h"
@@ -38,7 +39,6 @@
 #include "brpc/load_balancer.h"
 #include "brpc/policy/hrw_load_balancer.h"
 #include "brpc/policy/maglev_load_balancer.h"
-#include "brpc/policy/weighted_hashing.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
 #include "echo.pb.h"
@@ -46,6 +46,7 @@
 namespace brpc {
 namespace policy {
 DECLARE_uint32(maglev_table_size);
+DECLARE_int32(weighted_hashing_remove_delay_ms);
 }
 }
 
@@ -93,6 +94,11 @@ std::string DescribeLB(brpc::LoadBalancer* lb) {
 
 class WeightedHashingTest : public ::testing::TestWithParam<const char*> {
 protected:
+    // Remove servers immediately unless the delay is tested.
+    WeightedHashingTest() {
+        brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 0;
+    }
+
     void TearDown() override {
         for (const brpc::SocketId id : _sockets) {
             brpc::Socket::SetFailed(id);
@@ -150,46 +156,90 @@ TEST_P(WeightedHashingTest, add_and_remove_servers) {
     ASSERT_EQ(0u, lb->RemoveServersInBatch(ids));
 }
 
-TEST_P(WeightedHashingTest, change_weights_of_all_servers) {
-    LBPtr lb = NewLB(GetParam());
-    const std::vector<brpc::ServerId> old_ids = CreateServers(10, "1");
-    const std::vector<brpc::ServerId> new_ids = CreateServers(10, "64");
-    ASSERT_EQ(10u, lb->AddServersInBatch(old_ids));
-    const std::vector<butil::EndPoint> before = SelectAll(lb.get(), 10000);
+TEST_P(WeightedHashingTest, servers_are_not_lost_when_weights_change) {
+    // Never expire during the test.
+    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 3600 * 1000;
+    const size_t NKEY = 20000;
+    // Change weights of some servers and all servers.
+    for (const int nchange : { 5, 20 }) {
+        SCOPED_TRACE(nchange);
+        LBPtr lb = NewLB(GetParam());
+        LBPtr expected_lb = NewLB(GetParam());
+        const std::vector<brpc::ServerId> ids = CreateServers(20, "64");
+        ASSERT_EQ(20u, lb->AddServersInBatch(ids));
+        const std::vector<butil::EndPoint> before = SelectAll(lb.get(), NKEY);
 
-    // The naming service removes all servers before adding them back.
-    ASSERT_EQ(10u, lb->RemoveServersInBatch(old_ids));
-    ASSERT_EQ(before, SelectAll(lb.get(), 10000));
-    ASSERT_EQ(10u, lb->AddServersInBatch(new_ids));
-    // Ratios of weights are not changed, so are the results.
-    ASSERT_EQ(before, SelectAll(lb.get(), 10000));
+        const std::vector<brpc::ServerId> old_ids(
+            ids.begin(), ids.begin() + nchange);
+        std::vector<brpc::ServerId> new_ids;
+        for (int i = 0; i < nchange; ++i) {
+            new_ids.push_back(CreateServer(i, i % 2 ? "58" : "70"));
+        }
+        // The naming service removes servers with old weights before adding
+        // them with new ones. Nothing is changed in between.
+        ASSERT_EQ(old_ids.size(), lb->RemoveServersInBatch(old_ids));
+        ASSERT_EQ(before, SelectAll(lb.get(), NKEY));
+        ASSERT_EQ(new_ids.size(), lb->AddServersInBatch(new_ids));
 
-    // Old servers are not used any more.
-    for (const brpc::ServerId& id : new_ids) {
-        ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
+        // All changes take effect after adding.
+        std::vector<brpc::ServerId> final_ids(ids.begin() + nchange, ids.end());
+        final_ids.insert(final_ids.end(), new_ids.begin(), new_ids.end());
+        ASSERT_EQ(20u, expected_lb->AddServersInBatch(final_ids));
+        const std::vector<butil::EndPoint> after = SelectAll(lb.get(), NKEY);
+        ASSERT_NE(before, after);
+        ASSERT_EQ(SelectAll(expected_lb.get(), NKEY), after);
+        for (size_t i = 0; i < 1000; ++i) {
+            brpc::SocketUniquePtr ptr;
+            ASSERT_EQ(0, Select(lb.get(), i, &ptr));
+            for (const brpc::ServerId& id : old_ids) {
+                ASSERT_NE(id.id, ptr->id());
+            }
+        }
     }
-    brpc::SocketUniquePtr ptr;
-    ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
 }
 
-TEST_P(WeightedHashingTest, all_servers_are_gone) {
+TEST_P(WeightedHashingTest, removed_servers_are_gone) {
+    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 3600 * 1000;
     LBPtr lb = NewLB(GetParam());
     const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
     ASSERT_EQ(3u, lb->AddServersInBatch(ids));
-    for (const brpc::ServerId& id : ids) {
-        ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
-    }
+    // Sockets of removed servers are failed, which are not selected even if
+    // the removal is delayed.
+    ASSERT_TRUE(lb->RemoveServer(ids[0]));
+    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[0].id));
     brpc::SocketUniquePtr ptr;
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_EQ(0, Select(lb.get(), i, &ptr));
+        ASSERT_NE(ids[0].id, ptr->id());
+    }
     // Error codes are same with other load balancers: servers are unavailable
     // or there are no servers.
+    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[1].id));
+    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[2].id));
     ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
-    ASSERT_EQ(3u, lb->RemoveServersInBatch(ids));
+    ASSERT_EQ(2u, lb->RemoveServersInBatch(ids));
     ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
     // Recover after servers are added.
     const brpc::ServerId id = CreateServer(5, "64");
     ASSERT_TRUE(lb->AddServer(id));
     ASSERT_EQ(0, Select(lb.get(), 1, &ptr));
     ASSERT_EQ(id.id, ptr->id());
+}
+
+TEST_P(WeightedHashingTest, removal_takes_effect_after_delay) {
+    // The socket may be still valid because it's shared by other channels.
+    LBPtr lb = NewLB(GetParam());
+    const std::vector<brpc::ServerId> ids = CreateServers(1, "64");
+    ASSERT_TRUE(lb->AddServer(ids[0]));
+    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 10;
+    ASSERT_TRUE(lb->RemoveServer(ids[0]));
+    brpc::SocketUniquePtr ptr;
+    const int64_t start_us = butil::cpuwide_time_us();
+    while (Select(lb.get(), 1, &ptr) == 0) {
+        ASSERT_LT(butil::cpuwide_time_us(), start_us + 5000000L);
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
 }
 
 TEST_P(WeightedHashingTest, request_code_is_required) {
@@ -733,16 +783,16 @@ TEST_F(HRWTest, grouping_does_not_change_result) {
 
 TEST_F(HRWTest, describe) {
     LBPtr lb = NewLB("c_hrw");
-    ASSERT_EQ("HRW{n=0 groups=[]}", DescribeLB(lb.get()));
+    ASSERT_EQ("HRW{}", DescribeLB(lb.get()));
     const brpc::ServerId light = CreateServer(0, "8");
     ASSERT_TRUE(lb->AddServer(light));
     ASSERT_TRUE(lb->AddServer(CreateServer(1, "64")));
     ASSERT_TRUE(lb->AddServer(CreateServer(2, "64")));
-    ASSERT_EQ("HRW{n=3 groups=[{weight=8 n=1}{weight=64 n=2}]}",
+    ASSERT_EQ("HRW{groups=[{weight=8 n=1}{weight=64 n=2}]}",
               DescribeLB(lb.get()));
     // Groups without servers are removed.
     ASSERT_TRUE(lb->RemoveServer(light));
-    ASSERT_EQ("HRW{n=2 groups=[{weight=64 n=2}]}", DescribeLB(lb.get()));
+    ASSERT_EQ("HRW{groups=[{weight=64 n=2}]}", DescribeLB(lb.get()));
 }
 
 TEST_F(HRWTest, unavailable_server_is_same_as_removed) {

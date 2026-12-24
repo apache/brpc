@@ -43,6 +43,8 @@ c_hrw is recommended in general: traffic strictly follows the weights, the fewes
 
 Add or remove servers in one batch if possible when using c_maglev, because each change moves some extra requests. When a server fails but is not removed from the naming service, both only move the requests to that server.
 
-Weights can be adjusted dynamically without extra settings. Requests do not fail even if weights of all servers are changed at the same time: both load balancers keep using the previous servers until the new ones take effect. If the ratios between weights are not changed, destinations of requests are not changed either. c_hrw is recommended when weights are adjusted frequently, because it moves fewer requests and has no table to rebuild.
+Weights can be adjusted dynamically without extra settings. When weights change, the naming service removes servers with old weights before adding them with new ones. Both load balancers merge the removal and the addition into one switch, so servers never disappear from selection in between and requests do not fail. If the ratios between weights are not changed, destinations of requests are not changed either. c_hrw is recommended when weights are adjusted frequently, because it moves fewer requests and has no table to rebuild.
+
+For this purpose, a removed server may still be selected within -weighted_hashing_remove_delay_ms (default 1000) milliseconds if its connection is still valid and no servers are added. Connections to servers that are really gone are closed, so these servers are not selected. Set the flag to 0 to remove servers immediately.
 
 If the same requests do not have to go to the same server, use other algorithms such as [wrr](client.md#wrr). Neither of the two bounds the load of a server. When a few keys take most of the traffic, the servers of these keys may be overloaded. Consider [c_murmurhash_bl](client.md#c_murmurhash_bl) in this case, which does not support weights.
