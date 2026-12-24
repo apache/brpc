@@ -287,6 +287,20 @@ locality-aware，优先选择延时低的下游，直到其延时高于其他机
 
 即带负载上限的一致性哈希（"Consistent Hashing with Bounded Loads"，Mirrokni等，CACM 2017）。哈希环与`c_murmurhash`完全相同，但每台服务器额外有容量上限`ceil(load_factor * 平均在途请求数)`。当哈希命中的服务器已达上限时，请求沿哈希环顺时针溢出到下一台有余量的服务器，因此热点key不再压垮单台服务器，且溢出请求总是落到环上固定的后继节点，对cache仍然友好。系数默认来自-chash_bounded_load_factor（默认1.25，必须大于1），可按channel覆盖：`c_murmurhash_bl:load_factor=1.5`。`replicas`参数与`c_murmurhash`相同。
 
+### c_maglev
+
+即带权重的Maglev一致性哈希（"Maglev: A Fast and Reliable Software Network Load Balancer"，Eisenbud等，NSDI 2016）。各服务器按权重轮流填充一张固定大小的查找表，选择时用request_code查表，开销为O(1)。和`c_murmurhash`一样需要设置Controller.set_request_code()。
+
+权重取自实例tag，要求同wrr。tag为空且未设置-default_weight_of_wlb时权重为1。改变权重或增删服务器时会重建查找表，除了必须迁移的请求外，还有少量请求的目的地会变化。
+
+查找表大小默认由-maglev_table_size控制（默认65537），可按channel覆盖：`c_maglev:table_size=655373`，必须是不大于5000011的质数。它必须大于服务器数量，否则部分服务器没有流量。一台服务器的流量误差约为1/槽数，其中槽数约为`table_size * 权重 / 总权重`。当服务器很多或权重相差悬殊时，应调大table_size，代价是重建更慢。访问同一集群的所有client应使用相同的table_size，修改它会使几乎所有请求的目的地发生变化。
+
+### c_hrw
+
+即带权重的rendezvous哈希，又称highest random weight(HRW)。对每个request_code，每台服务器计算`ln(u) / 权重`，其中u是由request_code和服务器地址哈希得到的(0,1)之间的数，选择值最大的服务器，与Ceph CRUSH的straw2算法相同。需要设置Controller.set_request_code()，权重的设置方式同`c_maglev`，没有其他参数。
+
+它没有查找表，流量严格按权重分布，改变权重或增删服务器时只迁移必须迁移的请求。代价是选择开销为O(N)，适合服务器数量不多或权重经常变化的场景。相同权重的服务器会合并计算，所以不同的权重值越少，选择越快。如果同一地址以不同的tag出现多次，只有权重最大的那个会被选中。
+
 ### 从集群宕机后恢复时的客户端限流
 
 集群宕机指的是集群中所有server都处于不可用的状态。由于健康检查机制，当集群恢复正常后，server会间隔性地上线。当某一个server上线后，所有的流量会发送过去，可能导致服务再次过载。若熔断开启，则可能导致其它server上线前该server再次熔断，集群永远无法恢复。作为解决方案，brpc提供了在集群宕机后恢复时的限流机制：当集群中没有可用server时，集群进入恢复状态，假设正好能服务所有请求的server数量为min_working_instances，当前集群可用的server数量为q，则在恢复状态时，client接受请求的概率为q/min_working_instances，否则丢弃；若一段时间hold_seconds内q保持不变，则把流量重新发送全部可用的server上，并离开恢复状态。在恢复阶段时，可以通过判断controller.ErrorCode()是否等于brpc::ERJECT来判断该次请求是否被拒绝，被拒绝的请求不会被框架重试。
