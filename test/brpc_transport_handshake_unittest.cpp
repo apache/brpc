@@ -17,12 +17,6 @@
 
 #include <gtest/gtest.h>
 
-// GoogleTest 1.11 and earlier expose flags without getter/setter macros.
-#ifndef GTEST_FLAG_GET
-#define GTEST_FLAG_GET(name) ::testing::GTEST_FLAG(name)
-#define GTEST_FLAG_SET(name, value) (::testing::GTEST_FLAG(name) = (value))
-#endif
-
 #include <errno.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -53,69 +47,12 @@
 #include "brpc/policy/nshead_protocol.h"
 #include "brpc/policy/transport_handshake_protocol.h"
 #include "brpc/protocol.h"
-#if BRPC_WITH_UBRING
-#include "brpc/ubshm/ub_endpoint.h"
-#endif
 #include "brpc/socket.h"
 #include "brpc/tcp_transport.h"
 #include "brpc/transport_handshake.h"
 
 namespace brpc {
 namespace handshake {
-
-
-#if BRPC_WITH_UBRING
-TEST(PollerStartupTest, ubshm_operations_use_the_socket_tag) {
-    using Endpoint = ubring::UBShmEndpoint;
-    auto saved_groups = std::move(Endpoint::_poller_groups);
-    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(2);
-    BRPC_SCOPE_EXIT { Endpoint::_poller_groups = std::move(saved_groups); };
-
-    SocketOptions options;
-    options.bthread_tag = 1;
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    BRPC_SCOPE_EXIT { socket->SetFailed(); };
-
-    Endpoint endpoint(socket.get());
-    endpoint._poller_sid = id;
-    endpoint._poller.store(&endpoint.SocketPollers()[0]);
-    using Op = Endpoint::PollerSidOp;
-    for (const auto type : {Op::ADD, Op::MOD, Op::REMOVE}) {
-        endpoint.PollerRegisterEvent(type);
-        Op op{};
-        auto& groups = Endpoint::_poller_groups;
-        ASSERT_FALSE(groups[0].pollers[0].op_queue.Dequeue(op));
-        ASSERT_TRUE(groups[1].pollers[0].op_queue.Dequeue(op));
-        EXPECT_EQ(type, op.type);
-    }
-}
-
-TEST(PollerStartupTest, ubshm_callback_requests_shutdown) {
-    using Endpoint = ubring::UBShmEndpoint;
-    auto saved_groups = std::move(Endpoint::_poller_groups);
-    Endpoint::_poller_groups = std::vector<Endpoint::PollerGroup>(1);
-    Endpoint::_poller_groups[0].pollers = std::vector<Endpoint::Poller>(1);
-    bthread::CountdownEvent released, finish_release;
-    BRPC_SCOPE_EXIT {
-        finish_release.signal();
-        Endpoint::PollingModeRelease(0);
-        EXPECT_EQ(INVALID_BTHREAD, Endpoint::_poller_groups[0].pollers[0].tid);
-        Endpoint::_poller_groups = std::move(saved_groups);
-    };
-    ASSERT_EQ(0, Endpoint::PollingModeInitialize(0, [] {
-        Endpoint::PollingModeRelease(0);
-    }, nullptr, [&] {
-        released.signal();
-        finish_release.wait();
-    }));
-    ASSERT_EQ(0, released.timed_wait(butil::milliseconds_from_now(1000)));
-    EXPECT_EQ(-1, Endpoint::PollingModeInitialize(0, nullptr, nullptr, nullptr));
-    EXPECT_EQ(EBUSY, errno);
-}
-#endif
 
 class HandshakeSocketPair {
 public:
@@ -236,10 +173,10 @@ public:
     StepResult PrepareResources() override { return STEP_OK; }
     StepResult NegotiateResources() override { return STEP_OK; }
     void OnEstablished() override { high_speed_active = true; }
-    void ResetResources() override { resources_reset = true; }
+    void ResetResources() override { ++resets; }
 
     bool high_speed_active = false;
-    bool resources_reset = false;
+    int resets = 0;
 };
 
 class TestServerHandshakeAdapter : public HandshakeAdapter {
@@ -396,6 +333,24 @@ TEST(TransportHandshakeTest, adapter_retains_context_for_fragmented_extension) {
     EXPECT_EQ(ESTABLISHED, adapter.session.phase(butil::memory_order_acquire));
     EXPECT_TRUE(source.empty());
     EXPECT_EQ(nullptr, socket->parsing_context());
+}
+
+TEST(TransportHandshakeTest, server_releases_resources_before_decline_ack) {
+    class DecliningTransport : public TestHandshakeTransport {
+        StepResult NegotiateResources() override { return STEP_FALLBACK; }
+    } transport;
+    TestHandshakeIO io;
+    TestHandshakeProtocol protocol;
+    HandshakeSession session;
+    butil::IOBuf input;
+    input.append("HSOK", 4);
+    ASSERT_EQ(STEP_NEED_MORE,
+              session.RunServer(io, {&protocol}, &input, &transport));
+    EXPECT_EQ(1, transport.resets);
+    input.append("0", 1);
+    EXPECT_EQ(STEP_FALLBACK,
+              session.RunServer(io, {&protocol}, &input, &transport));
+    EXPECT_EQ(1, transport.resets);
 }
 
 TEST(TransportHandshakeTest, adapter_rejects_tcp_data_coalesced_with_upgrade_ack) {
@@ -701,7 +656,7 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
 
     EXPECT_EQ(STEP_ERROR, session.RunClient(io, &protocol, &transport));
     EXPECT_EQ(EIO, errno);
-    EXPECT_TRUE(transport.resources_reset);
+    EXPECT_EQ(1, transport.resets);
     EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
 }
 

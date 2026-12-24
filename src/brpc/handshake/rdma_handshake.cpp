@@ -66,6 +66,7 @@ DEFINE_int32(rdma_client_handshake_version, 3,
              "Clients always start with v3 and retry v2 once if the peer rejects v3.");
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_connect_srq);
+DECLARE_bool(rdma_accept_srq);
 
 extern const uint16_t MIN_QP_SIZE;
 extern const uint16_t MIN_BLOCK_SIZE;
@@ -542,12 +543,8 @@ public:
 
     StepResult PrepareResources() override {
         const bool use_srq = _protocol->remote().srq_protocol == 1;
-        std::string accept_srq;
-        if (use_srq && (!rdma::IsSrqAvailable() ||
-                        !GFLAGS_NAMESPACE::GetCommandLineOption(
-                            "rdma_accept_srq", &accept_srq) ||
-                        accept_srq != "true")) {
-            _endpoint->Reset();
+        if (use_srq &&
+            (!rdma::FLAGS_rdma_accept_srq || !rdma::IsSrqAvailable())) {
             return STEP_FALLBACK;
         }
         const auto mode = use_srq ? rdma::RdmaQueueMode::SHARED_RQ
@@ -557,7 +554,6 @@ public:
         }
         PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
                       << _socket->description();
-        _endpoint->Reset();
         return STEP_FALLBACK;
     }
 
@@ -569,7 +565,6 @@ public:
         }
         PLOG(WARNING) << "Fail to negotiate rdma resources, fallback to tcp:"
                       << _socket->description();
-        _endpoint->Reset();
         return STEP_FALLBACK;
     }
 

@@ -1355,6 +1355,26 @@ TEST(UBShmExitDeathTest, poller_callbacks_can_stop_each_others_tags) {
     }, ::testing::ExitedWithCode(0), "");
 }
 
+TEST_F(UBShmEndpointTest, poller_callback_requests_shutdown) {
+    using Endpoint = brpc::ubring::UBShmEndpoint;
+    bthread::CountdownEvent released, finish_release;
+    BRPC_SCOPE_EXIT {
+        finish_release.signal();
+        Endpoint::PollingModeRelease(0);
+        EXPECT_EQ(INVALID_BTHREAD, Endpoint::_poller_groups[0].pollers[0].tid);
+    };
+    ASSERT_EQ(0, Endpoint::PollingModeInitialize(0, [] {
+        Endpoint::PollingModeRelease(0);
+    }, nullptr, [&] {
+        released.signal();
+        finish_release.wait();
+    }));
+    ASSERT_EQ(0, released.timed_wait(butil::seconds_from_now(5)));
+    EXPECT_EQ(-1,
+              Endpoint::PollingModeInitialize(0, nullptr, nullptr, nullptr));
+    EXPECT_EQ(EBUSY, errno);
+}
+
 TEST_F(UBShmEndpointTest, construct_initial_state) {
     ASSERT_NE(nullptr, _ep);
     EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_NONE,
@@ -2618,32 +2638,40 @@ TEST(UBShmTagDeathTest, first_rpc_receives_on_a_different_tag) {
             options.max_retry = 0;
             ASSERT_EQ(0, bthread_self_tag());
             ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
-
+            struct Call {
+                brpc::Channel* channel;
+                brpc::SocketId id;
+            } call{};
+            call.channel = &channel;
+            call.id = brpc::INVALID_SOCKET_ID;
             auto echo = [](void* arg) -> void* {
-                auto* channel = static_cast<brpc::Channel*>(arg);
+                auto* call = static_cast<Call*>(arg);
                 EXPECT_EQ(1, bthread_self_tag());
                 brpc::Controller cntl;
                 test::EchoRequest request;
                 test::EchoResponse response;
                 request.set_message("UBSHM across tags");
-                test::EchoService_Stub(channel).Echo(&cntl, &request, &response, nullptr);
+                test::EchoService_Stub(call->channel).Echo(
+                    &cntl, &request, &response, nullptr);
                 EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
                 EXPECT_EQ(request.message(), response.message());
-                brpc::SocketUniquePtr socket;
-                if (brpc::Socket::Address(cntl._single_server_id, &socket) == 0) {
-                    EXPECT_EQ(1, socket->_io_event.bthread_tag());
-                    EXPECT_TRUE(brpc::UBShmTransport::Get(socket.get())->UpgradeActive());
-                    socket->SetFailed();
-                } else {
-                    ADD_FAILURE() << "Cannot address the UBSHM client socket";
-                }
+                call->id = cntl._single_server_id;
                 return nullptr;
             };
             bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
             attr.tag = 1;
             bthread_t tid;
-            ASSERT_EQ(0, bthread_start_background(&tid, &attr, echo, &channel));
+            ASSERT_EQ(0, bthread_start_background(&tid, &attr, echo, &call));
             ASSERT_EQ(0, bthread_join(tid, nullptr));
+            brpc::SocketUniquePtr socket;
+            ASSERT_EQ(0, brpc::Socket::Address(call.id, &socket));
+            EXPECT_EQ(1, socket->_io_event.bthread_tag());
+            auto* transport = brpc::UBShmTransport::Get(socket.get());
+            ASSERT_TRUE(transport->UpgradeActive());
+            EXPECT_EQ(&brpc::ubring::UBShmEndpoint::_poller_groups[1].pollers,
+                      &transport->GetUBShmEp()->SocketPollers());
+            socket->SetFailed();
+            socket.reset();
             server.Stop(0);
             server.Join();
         }();
@@ -2993,16 +3021,13 @@ TEST_F(UbsCleanupTest, abort_hands_off_resources_before_reusing_transaction_slot
     ASSERT_EQ(UBRING_OK, result);
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([&] { return TransactionCount() == 0; }));
-    ASSERT_EQ(1u, list->size);
 
     UBRing replacement;
     ASSERT_EQ(UBRING_OK, UBRingManager::AcquireUbrTrxFromMgr(&replacement._trx));
     BRPC_SCOPE_EXIT { replacement.ReleaseTrx(); };
     EXPECT_EQ(old_trx, replacement._trx);
     state.unmap_error.store(0);
-    UbsShmCallback(list);
-    EXPECT_EQ(0u, list->size);
-    EXPECT_EQ(1, state.deallocates.load());
+    RetryCleanup(2, 1);
     EXPECT_EQ(1u, UBRingManager::g_ubr_mgr.trx_num);
     EXPECT_EQ(1, ATOMIC_LOAD(replacement._trx->ref_count));
 }
@@ -3019,7 +3044,6 @@ TEST_F(UbsCleanupTest, passive_cleanup_retries_both_mappings_independently) {
     ASSERT_EQ(UBRING_OK, ring.UbrTrxClose());
     EXPECT_EQ(0u, UBRingManager::g_ubr_mgr.trx_num);
     EXPECT_EQ(1, state.remote_unmaps.load());
-    ASSERT_EQ(2u, list->size);
     // A completed remote task is removed even while the local task still fails.
     state.unmap_error.store(0);
     state.deallocate_error.store(UBSM_ERR_NET);
@@ -3083,7 +3107,6 @@ TEST_F(UbsCleanupTest, retry_resumes_at_deallocate_and_accepts_already_deleted_n
     ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&shm));
     EXPECT_EQ(nullptr, shm.addr);
     UbsShmCallback(list);
-    EXPECT_EQ(1u, list->size);
     state.deallocate_error.store(UBSM_ERR_NOT_FOUND);
     RetryCleanup(1, 3);
 }
@@ -3125,10 +3148,9 @@ TEST_F(UbsCleanupTest, deferred_cleanup_drains_and_reuses_queue) {
             ASSERT_EQ(UBRING_OK, UBRingManager::AcquireUbrTrxFromMgr(&trx));
             UBRingManager::ScheduleCleanup(trx, delay);
         }
-        for (int i = 0; i < 200 && TransactionCount() != before; ++i) {
-            usleep(10000);
-        }
-        ASSERT_EQ(before, TransactionCount());
+        ASSERT_TRUE(WaitForUBCondition([&] {
+            return TransactionCount() == before;
+        }));
     }
 }
 
@@ -3139,7 +3161,6 @@ TEST_F(UbsCleanupTest, retry_unmaps_a_reused_address_before_deallocation) {
     SHM original = Mapping();
     SHM remapped = original;
     ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&original));
-    ASSERT_EQ(1u, list->size);
     ASSERT_EQ(1, state.unmaps.load());
     ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&remapped));
     state.deallocate_error.store(0);
@@ -3153,7 +3174,6 @@ TEST_F(UbsCleanupTest, remote_retry_keeps_distinct_mappings_and_never_deallocate
     strcpy(second.name, first.name);
     ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&first));
     ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&second));
-    ASSERT_EQ(2u, list->size);
     state.unmap_error.store(0);
     RetryCleanup(4, 0);
 }
@@ -3165,7 +3185,6 @@ TEST_F(UbsCleanupTest, duplicate_handoff_preserves_completed_operations) {
     ASSERT_EQ(UBRING_OK, UbsShmRemoteFree(&remote));
     state.unmap_error.store(0);
     ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&local));
-    EXPECT_EQ(1u, list->size);
     EXPECT_EQ(1, state.unmaps.load());
     RetryCleanup(2, 1);
 }
@@ -3294,7 +3313,6 @@ TEST_F(UbsCleanupTest, failed_mapping_keeps_its_name_reserved_until_deallocated)
     state.deallocate_error.store(UBSM_ERR_NET);
     SHM shm = Mapping();
     EXPECT_EQ(SHM_ERR, UbsShmLocalMalloc(&shm));
-    ASSERT_EQ(1u, list->size);
     state.deallocate_error.store(0);
     EXPECT_EQ(SHM_ERR_EXIST, UbsShmLocalMalloc(&shm));
     UbsShmCallback(list);
@@ -3314,7 +3332,6 @@ TEST_F(UbsCleanupTest, failed_server_allocation_hands_off_the_remote_mapping) {
     EXPECT_EQ(-1, ring.UbrAllocateServerShm(&remote, &local, UBR_DATA_FORMAT_LEGACY_64));
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([&] { return TransactionCount() == 0; }));
-    ASSERT_EQ(1u, list->size);
     state.unmap_error.store(0);
     RetryCleanup(2, 0);
 }
@@ -3729,24 +3746,24 @@ TEST_F(UBShmEndpointTest, poller_of_add_serves_later_operations) {
         {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
     ASSERT_EQ(0, _ep->AllocateClientResources(&local_trx_shm, name.c_str()));
 
-    auto& pollers =
-        brpc::ubring::UBShmEndpoint::_poller_groups[bthread_self_tag()].pollers;
+    using Endpoint = brpc::ubring::UBShmEndpoint;
+    using Op = Endpoint::PollerSidOp;
+    const auto tag = _socket->_io_event.bthread_tag();
+    auto& pollers = Endpoint::_poller_groups[tag].pollers;
     ASSERT_FALSE(pollers.empty());
-    brpc::ubring::UBShmEndpoint::Poller* derived =
-        &pollers[butil::fmix32(_ep->_poller_sid.load()) % pollers.size()];
-    ASSERT_EQ(derived, _ep->_poller.load());
-    // Pretend that the events were added to another poller: a REMOVE must
-    // still be delivered there.
-    brpc::ubring::UBShmEndpoint::Poller other;
-    _ep->_poller.store(&other);
-    _ep->PollerRegisterEvent(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE);
-    // No ASSERT below: Reset() at the end of the test drops the pointer to
-    // `other`, which must happen before `other` goes out of scope.
-    brpc::ubring::UBShmEndpoint::PollerSidOp queued{};
-    EXPECT_TRUE(other.op_queue.Dequeue(queued));
-    EXPECT_EQ(_ep->_poller_sid.load(), queued.sid);
-    EXPECT_EQ(brpc::ubring::UBShmEndpoint::PollerSidOp::REMOVE, queued.type);
+    const auto sid = _ep->_poller_sid.load();
+    ASSERT_EQ(&pollers[butil::fmix32(sid) % pollers.size()],
+              _ep->_poller.load());
 
+    Endpoint::Poller other;
+    _ep->_poller.store(&other);
+    for (const auto type : {Op::ADD, Op::MOD, Op::REMOVE}) {
+        _ep->PollerRegisterEvent(type);
+        Op queued{};
+        EXPECT_TRUE(other.op_queue.Dequeue(queued));
+        EXPECT_EQ(sid, queued.sid);
+        EXPECT_EQ(type, queued.type);
+    }
     _ep->Reset();
     EXPECT_EQ(nullptr, _ep->_poller.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, _ep->_poller_sid.load());

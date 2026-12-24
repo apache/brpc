@@ -78,7 +78,9 @@ void ServerHandshakeContext::Destroy() {
 static StepResult FinishWithFailure(HandshakeSession* session,
                                     HandshakeTransport* transport) {
     const int saved_errno = errno != 0 ? errno : EPROTO;
-    transport->ResetResources();
+    if (transport != nullptr) {
+        transport->ResetResources();
+    }
     session->MarkFailed();
     errno = saved_errno;
     return STEP_ERROR;
@@ -93,7 +95,9 @@ static StepResult FinishWithUpgrade(HandshakeSession* session,
 
 static StepResult FinishWithFallback(HandshakeSession* session,
                                      HandshakeTransport* transport) {
-    transport->ResetResources();
+    if (transport != nullptr) {
+        transport->ResetResources();
+    }
     session->PublishFallback();
     return STEP_FALLBACK;
 }
@@ -318,6 +322,9 @@ StepResult HandshakeSession::RunServer(
         return STEP_NOT_MINE;
     }
 
+    auto fail = [&] {
+        return FinishWithFailure(this, _local_enabled ? transport : nullptr);
+    };
     HandshakeProtocol* selected = nullptr;
     if (previous_phase != ACK_WAIT && previous_phase != EXTENSION_WAIT) {
         _local_enabled = false;
@@ -338,32 +345,27 @@ StepResult HandshakeSession::RunServer(
         }
         CHECK(selected != nullptr);
         transport->OnProtocolSelected(selected);
-        bool enabled = result == STEP_OK;
-
-        if (enabled) {
+        if (result == STEP_OK) {
             set_phase(PREPARING);
             result = transport->PrepareResources();
-            if (result != STEP_OK && result != STEP_FALLBACK) {
-                return FinishWithFailure(this, transport);
+            if (result == STEP_OK) {
+                set_phase(NEGOTIATING);
+                result = transport->NegotiateResources();
             }
-            enabled = result == STEP_OK;
         }
-
-        if (enabled) {
-            set_phase(NEGOTIATING);
-            result = transport->NegotiateResources();
-            if (result != STEP_OK && result != STEP_FALLBACK) {
-                return FinishWithFailure(this, transport);
-            }
-            enabled = result == STEP_OK;
+        if (result == STEP_FALLBACK) {
+            // Release partial resources before waiting for the peer's ACK.
+            transport->ResetResources();
+        } else if (result != STEP_OK) {
+            return FinishWithFailure(this, transport);
         }
 
         set_phase(HELLO_SEND);
-        _local_enabled = enabled;
-        if (SendHello(io, selected, enabled) != STEP_OK) {
-            return FinishWithFailure(this, transport);
+        _local_enabled = result == STEP_OK;
+        if (SendHello(io, selected, _local_enabled) != STEP_OK) {
+            return fail();
         }
-        set_phase(enabled && selected->HasExtension()
+        set_phase(_local_enabled && selected->HasExtension()
                       ? EXTENSION_WAIT
                       : ACK_WAIT);
     } else {
@@ -382,14 +384,15 @@ StepResult HandshakeSession::RunServer(
             return STEP_NEED_MORE;
         }
         if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
+            return fail();
         }
         if (result == STEP_FALLBACK) {
+            transport->ResetResources();
             _local_enabled = false;
         }
         set_phase(EXTENSION_SEND);
         if (SendExtension(io, selected, _local_enabled) != STEP_OK) {
-            return FinishWithFailure(this, transport);
+            return fail();
         }
         set_phase(ACK_WAIT);
     }
@@ -404,22 +407,19 @@ StepResult HandshakeSession::RunServer(
         return STEP_NEED_MORE;
     }
     if (result == STEP_ERROR || result == STEP_NOT_MINE) {
-        return FinishWithFailure(this, transport);
+        return fail();
     }
-    if (result == STEP_FALLBACK) {
-        return FinishWithFallback(this, transport);
-    }
-    if (!peer_enabled) {
-        return FinishWithFallback(this, transport);
+    if (result == STEP_FALLBACK || !peer_enabled) {
+        return FinishWithFallback(this, _local_enabled ? transport : nullptr);
     }
     // After a positive ACK, the TCP stream carries no application bytes.
     if (!_local_enabled || !input->empty()) {
         errno = EPROTO;
-        return FinishWithFailure(this, transport);
+        return fail();
     }
 
     if (!transport->CommitResources()) {
-        return FinishWithFailure(this, transport);
+        return fail();
     }
     return FinishWithUpgrade(this, transport);
 }

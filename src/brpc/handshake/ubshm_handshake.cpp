@@ -416,7 +416,6 @@ public:
 
     StepResult PrepareResources() override {
         if (!ubring::IsUBAvailable()) {
-            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         const ubring::HelloMessage& remote = _protocol->remote();
@@ -441,7 +440,6 @@ public:
             *client_ip_port = '\0';
         }
         if (!ubring::BuildServerShmName(client_name, local_trx_shm.name)) {
-            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         if (_endpoint->AllocateServerResources(
@@ -450,7 +448,6 @@ public:
             LOG(WARNING)
                 << "Fail to allocate ub resources, fallback to tcp:"
                 << _socket->description();
-            _endpoint->Reset();
             return STEP_FALLBACK;
         }
         return STEP_OK;
