@@ -16,7 +16,6 @@
 // under the License.
 
 #include <algorithm>                         // std::sort
-#include <atomic>
 #include <memory>                            // std::unique_ptr
 #include <thread>
 #include <gflags/gflags.h>
@@ -268,19 +267,19 @@ TEST(KeyTest, reuse_key_during_thread_exit) {
         int new_data = 0;
         bthread_key_t key;
         ASSERT_EQ(0, bthread_key_create2(&key, check_metadata_dtor, &old_data));
-        std::atomic<bool> ready(false);
-        std::atomic<bool> finish(false);
+        butil::atomic<bool> ready(false);
+        butil::atomic<bool> finish(false);
         std::thread worker([&] {
             EXPECT_EQ(0, bthread_setspecific(key, &old_data));
-            ready.store(true, std::memory_order_release);
-            while (!finish.load(std::memory_order_acquire)) {
+            ready.store(true, butil::memory_order_release);
+            while (!finish.load(butil::memory_order_acquire)) {
                 std::this_thread::yield();
             }
         });
-        while (!ready.load(std::memory_order_acquire)) {
+        while (!ready.load(butil::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        finish.store(true, std::memory_order_release);
+        finish.store(true, butil::memory_order_release);
         EXPECT_EQ(0, bthread_key_delete(key));
         for (int i = 0; i < 100; ++i) {
             bthread_key_t reused_key;
