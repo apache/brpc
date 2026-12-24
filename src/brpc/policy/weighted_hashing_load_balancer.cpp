@@ -17,27 +17,13 @@
 
 
 #include <string.h>                                    // strlen
-#include <gflags/gflags.h>
 #include "butil/strings/string_number_conversions.h"   // StringToUint
 #include "butil/third_party/murmurhash3/murmurhash3.h" // MurmurHash3_x64_128
-#include "butil/time.h"                                // cpuwide_time_us
-#include "brpc/reloadable_flags.h"
 #include "brpc/socket.h"
 #include "brpc/policy/weighted_hashing_load_balancer.h"
 
 namespace brpc {
 namespace policy {
-
-DEFINE_int32(weighted_hashing_remove_delay_ms, 0,
-             "If this is positive, servers removed from c_maglev and c_hrw may "
-             "still be selected within so many milliseconds if they're "
-             "available and no servers are added, so that servers are not lost "
-             "when their weights are changed. 0 means removing immediately");
-
-static bool ValidateRemoveDelay(const char*, int32_t delay_ms) {
-    return delay_ms >= 0;
-}
-BRPC_VALIDATE_GFLAG(weighted_hashing_remove_delay_ms, ValidateRemoveDelay);
 
 ServerHash HashServerAddress(const butil::EndPoint& addr) {
     const butil::EndPointStr str = butil::endpoint2str(addr);
@@ -69,38 +55,24 @@ static bool GetWeight(const ServerId& server, uint32_t* weight) {
     return false;
 }
 
-// Modifiers return non-zero so that both buffers are always updated.
-size_t WeightedHashingLoadBalancer::OnAdded(
-    State& bg, const SelectorPtr& current) {
-    bg.current = current;
-    bg.previous.reset();
+size_t WeightedHashingLoadBalancer::ResetSelector(
+    SelectorPtr& bg, const SelectorPtr& selector) {
+    bg = selector;
+    // Non-zero so that both buffers are always updated.
     return 1;
 }
 
-size_t WeightedHashingLoadBalancer::OnRemoved(
-    State& bg, const SelectorPtr& current, int64_t now_us, int64_t delay_us) {
-    if (delay_us <= 0) {
-        bg.previous.reset();
-    } else if (bg.previous == nullptr || now_us >= bg.previous_expire_us) {
-        // Otherwise don't extend the delay of servers removed before.
-        bg.previous = bg.current;
-        bg.previous_expire_us = now_us + delay_us;
+void WeightedHashingLoadBalancer::Rebuild() {
+    SelectorPtr selector;
+    if (!_servers.empty()) {
+        std::vector<Server> servers;
+        servers.reserve(_servers.size());
+        for (const auto& item : _servers) {
+            servers.push_back(item.second);
+        }
+        selector.reset(NewSelector(std::move(servers)));
     }
-    bg.current = current;
-    return 1;
-}
-
-WeightedHashingLoadBalancer::SelectorPtr
-WeightedHashingLoadBalancer::BuildSelector() const {
-    if (_servers.empty()) {
-        return nullptr;
-    }
-    std::vector<Server> servers;
-    servers.reserve(_servers.size());
-    for (const auto& item : _servers) {
-        servers.push_back(item.second);
-    }
-    return SelectorPtr(NewSelector(std::move(servers)));
+    _db_selector.Modify(ResetSelector, selector);
 }
 
 bool WeightedHashingLoadBalancer::AddServer(const ServerId& id) {
@@ -127,7 +99,7 @@ size_t WeightedHashingLoadBalancer::AddServersInBatch(
         n += _servers.emplace(id.id, server).second;
     }
     if (n != 0) {
-        _db_state.Modify(OnAdded, BuildSelector());
+        Rebuild();
     }
     LOG_IF(ERROR, n != servers.size())
         << "Fail to AddServersInBatch, expected " << servers.size()
@@ -143,9 +115,7 @@ size_t WeightedHashingLoadBalancer::RemoveServersInBatch(
         n += _servers.erase(id.id);
     }
     if (n != 0) {
-        const SelectorPtr current = BuildSelector();
-        _db_state.Modify(OnRemoved, current, butil::cpuwide_time_us(),
-                         FLAGS_weighted_hashing_remove_delay_ms * 1000L);
+        Rebuild();
     }
     return n;
 }
@@ -156,19 +126,14 @@ int WeightedHashingLoadBalancer::SelectServer(
         LOG(ERROR) << "Controller.set_request_code() is required";
         return EINVAL;
     }
-    butil::DoublyBufferedData<State>::ScopedPtr s;
-    if (_db_state.Read(&s) != 0) {
+    butil::DoublyBufferedData<SelectorPtr>::ScopedPtr s;
+    if (_db_selector.Read(&s) != 0) {
         return ENOMEM;
     }
-    if (s->previous != nullptr
-        && butil::cpuwide_time_us() < s->previous_expire_us
-        && s->previous->Select(in.request_code, in.excluded, out->ptr) == 0) {
-        return 0;
-    }
-    if (s->current == nullptr) {
+    if (*s == nullptr) {
         return ENODATA;
     }
-    return s->current->Select(in.request_code, in.excluded, out->ptr);
+    return (*s)->Select(in.request_code, in.excluded, out->ptr);
 }
 
 void WeightedHashingLoadBalancer::Destroy() {
@@ -176,11 +141,11 @@ void WeightedHashingLoadBalancer::Destroy() {
 }
 
 bool WeightedHashingLoadBalancer::DescribeSelector(std::ostream& os) {
-    butil::DoublyBufferedData<State>::ScopedPtr s;
-    if (_db_state.Read(&s) != 0 || s->current == nullptr) {
+    butil::DoublyBufferedData<SelectorPtr>::ScopedPtr s;
+    if (_db_selector.Read(&s) != 0 || *s == nullptr) {
         return false;
     }
-    s->current->Describe(os);
+    (*s)->Describe(os);
     return true;
 }
 

@@ -26,9 +26,9 @@ The following table shows results of a single test with 600 servers of the same 
 
 | | Selection | Adding 600 servers | Moved by adding 1 server | Moved by adding 30 servers |
 |---|---|---|---|---|
-| c_maglev (table_size=65537) | 0.14us | 3.7ms | 0.96% | 7.21% |
+| c_maglev (table_size=65537) | 0.14us | 3.4ms | 0.96% | 7.21% |
 | c_maglev (table_size=655373) | - | - | 0.40% | 5.48% |
-| c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
+| c_hrw | 1.4us | 0.4ms | 0.17% | 4.78% |
 
 ## How to choose
 
@@ -45,6 +45,6 @@ Add or remove servers in one batch if possible when using c_maglev, because each
 
 Weights can be adjusted dynamically without extra settings. If the ratios between weights are not changed, destinations of requests are not changed either. c_hrw is recommended when weights are adjusted frequently, because it moves fewer requests and has no table to rebuild.
 
-When weights change, the naming service removes servers with old weights before adding them with new ones. As in wrr, these servers can't be selected in between, and requests may fail with ENODATA if weights of all servers are changed at the same time. Set -weighted_hashing_remove_delay_ms to a positive number (e.g. 1000) to avoid this: the removal and the following addition are merged into one switch. The price is that a removed server may still be selected within the delay if its connection is still valid and no servers are added. Connections to servers that are really gone are closed, so these servers are not selected.
+When weights change, the naming service removes servers with old weights before adding them with new ones. As in wrr, these servers can't be selected in between. Avoid changing weights of all servers at the same time, otherwise requests in between may fail with ENODATA. The gap is longer in c_maglev, which has to rebuild the table.
 
 If the same requests do not have to go to the same server, use other algorithms such as [wrr](client.md#wrr). Neither of the two bounds the load of a server. When a few keys take most of the traffic, the servers of these keys may be overloaded. Consider [c_murmurhash_bl](client.md#c_murmurhash_bl) in this case, which does not support weights.

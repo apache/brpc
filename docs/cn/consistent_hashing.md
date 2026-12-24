@@ -60,9 +60,9 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 
 | | 选择 | 加入600台server | 新增1台后移动的请求 | 新增30台后移动的请求 |
 |---|---|---|---|---|
-| c_maglev（table_size=65537） | 0.14us | 3.7ms | 0.96% | 7.21% |
+| c_maglev（table_size=65537） | 0.14us | 3.4ms | 0.96% | 7.21% |
 | c_maglev（table_size=655373） | - | - | 0.40% | 5.48% |
-| c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
+| c_hrw | 1.4us | 0.4ms | 0.17% | 4.78% |
 
 ## 如何选择
 
@@ -79,6 +79,6 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 
 权重可以动态调整，不需要额外配置。如果各server权重的比例没有变化，请求的目的地也不会变化。需要经常调整权重时推荐c_hrw，因为它移动的请求更少，也不需要重建查找表。
 
-改变权重时，命名服务会先移除旧权重的server再加入新权重的server，和wrr一样，在这之间选择不到这些server。如果所有server的权重同时改变，期间的请求可能以ENODATA失败。把-weighted_hashing_remove_delay_ms设为正数（比如1000）可以避免这个问题：移除会和随后的加入合并为一次切换。代价是被移除的server在这段时间内、且没有新server加入时，只要连接仍然有效就可能被选中。server真正下线时连接会被关闭，不会被选中。
+改变权重时，命名服务会先移除旧权重的server再加入新权重的server，和wrr一样，在这之间选择不到这些server。应避免同时改变所有server的权重，否则期间的请求可能以ENODATA失败。c_maglev需要重建查找表，这段时间更长。
 
 如果不需要相同的请求落到相同的server，请使用[wrr](client.md#wrr)等算法。两者都不限制单台server的负载，少数key占据大量流量时，对应的server可能过载，此时可以考虑[c_murmurhash_bl](client.md#c_murmurhash_bl)，但它不支持权重。

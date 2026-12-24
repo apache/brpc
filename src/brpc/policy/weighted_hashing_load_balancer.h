@@ -42,12 +42,6 @@ ServerHash HashServerAddress(const butil::EndPoint& addr);
 
 // Base of consistent hashing with weights(c_maglev and c_hrw), which manages
 // servers and leaves the algorithm to Selector.
-//
-// Changing the weight of a server makes the naming service remove the server
-// and add it back with the new weight. If -weighted_hashing_remove_delay_ms is
-// positive, removals are delayed and take effect together with the next
-// addition, so that the server is not lost in between. If the server is really
-// gone, its socket is failed and not selected during the delay.
 class WeightedHashingLoadBalancer : public LoadBalancer {
 public:
     bool AddServer(const ServerId& id) override;
@@ -65,7 +59,7 @@ protected:
     };
 
     // Select from a fixed set of servers. Must be immutable after being built
-    // because it's shared by threads and both buffers of _db_state.
+    // because it's shared by threads and both buffers of _db_selector.
     class Selector {
     public:
         virtual ~Selector() {}
@@ -84,25 +78,17 @@ protected:
 
 private:
     typedef std::shared_ptr<const Selector> SelectorPtr;
-    struct State {
-        State() : previous_expire_us(0) {}
-        // Null if there're no servers.
-        SelectorPtr current;
-        // Selector before servers were removed, used until the time.
-        SelectorPtr previous;
-        int64_t previous_expire_us;
-    };
 
-    static size_t OnAdded(State& bg, const SelectorPtr& current);
-    static size_t OnRemoved(State& bg, const SelectorPtr& current,
-                            int64_t now_us, int64_t delay_us);
+    static size_t ResetSelector(SelectorPtr& bg, const SelectorPtr& selector);
 
+    // Build a selector from _servers and switch to it.
     // Must be called with _mutex held.
-    SelectorPtr BuildSelector() const;
+    void Rebuild();
 
     butil::Mutex _mutex;
     std::map<SocketId, Server> _servers;
-    butil::DoublyBufferedData<State> _db_state;
+    // Null if there're no servers.
+    butil::DoublyBufferedData<SelectorPtr> _db_selector;
 };
 
 }  // namespace policy

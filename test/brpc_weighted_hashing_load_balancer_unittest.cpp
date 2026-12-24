@@ -31,7 +31,6 @@
 #include "butil/macros.h"
 #include "butil/string_printf.h"
 #include "butil/time.h"
-#include "bthread/bthread.h"
 #include "brpc/channel.h"
 #include "brpc/controller.h"
 #include "brpc/excluded_servers.h"
@@ -46,7 +45,6 @@
 namespace brpc {
 namespace policy {
 DECLARE_uint32(maglev_table_size);
-DECLARE_int32(weighted_hashing_remove_delay_ms);
 }
 }
 
@@ -151,49 +149,31 @@ TEST_P(WeightedHashingTest, add_and_remove_servers) {
     ASSERT_EQ(0u, lb->RemoveServersInBatch(ids));
 }
 
-TEST_P(WeightedHashingTest, servers_are_not_lost_when_weights_change) {
-    // Never expire during the test.
-    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 3600 * 1000;
+TEST_P(WeightedHashingTest, change_weights) {
     const size_t NKEY = 20000;
-    // Change weights of some servers and all servers.
-    for (const int nchange : { 5, 20 }) {
-        SCOPED_TRACE(nchange);
-        LBPtr lb = NewLB(GetParam());
-        LBPtr expected_lb = NewLB(GetParam());
-        const std::vector<brpc::ServerId> ids = CreateServers(20, "64");
-        ASSERT_EQ(20u, lb->AddServersInBatch(ids));
-        const std::vector<butil::EndPoint> before = SelectAll(lb.get(), NKEY);
+    LBPtr lb = NewLB(GetParam());
+    LBPtr expected_lb = NewLB(GetParam());
+    const std::vector<brpc::ServerId> ids = CreateServers(20, "64");
+    ASSERT_EQ(20u, lb->AddServersInBatch(ids));
 
-        const std::vector<brpc::ServerId> old_ids(
-            ids.begin(), ids.begin() + nchange);
-        std::vector<brpc::ServerId> new_ids;
-        for (int i = 0; i < nchange; ++i) {
-            new_ids.push_back(CreateServer(i, i % 2 ? "58" : "70"));
-        }
-        // The naming service removes servers with old weights before adding
-        // them with new ones. Nothing is changed in between.
-        ASSERT_EQ(old_ids.size(), lb->RemoveServersInBatch(old_ids));
-        ASSERT_EQ(before, SelectAll(lb.get(), NKEY));
-        ASSERT_EQ(new_ids.size(), lb->AddServersInBatch(new_ids));
-
-        // All changes take effect after adding.
-        std::vector<brpc::ServerId> final_ids(ids.begin() + nchange, ids.end());
-        final_ids.insert(final_ids.end(), new_ids.begin(), new_ids.end());
-        ASSERT_EQ(20u, expected_lb->AddServersInBatch(final_ids));
-        const std::vector<butil::EndPoint> after = SelectAll(lb.get(), NKEY);
-        ASSERT_NE(before, after);
-        ASSERT_EQ(SelectAll(expected_lb.get(), NKEY), after);
-        for (size_t i = 0; i < 1000; ++i) {
-            brpc::SocketUniquePtr ptr;
-            ASSERT_EQ(0, Select(lb.get(), i, &ptr));
-            for (const brpc::ServerId& id : old_ids) {
-                ASSERT_NE(id.id, ptr->id());
-            }
-        }
+    // The naming service removes servers with old weights before adding them
+    // with new ones.
+    const std::vector<brpc::ServerId> old_ids(ids.begin(), ids.begin() + 5);
+    std::vector<brpc::ServerId> new_ids;
+    for (int i = 0; i < 5; ++i) {
+        new_ids.push_back(CreateServer(i, i % 2 ? "58" : "70"));
     }
+    ASSERT_EQ(5u, lb->RemoveServersInBatch(old_ids));
+    ASSERT_EQ(5u, lb->AddServersInBatch(new_ids));
+
+    // Same as adding servers with new weights at first.
+    std::vector<brpc::ServerId> final_ids(ids.begin() + 5, ids.end());
+    final_ids.insert(final_ids.end(), new_ids.begin(), new_ids.end());
+    ASSERT_EQ(20u, expected_lb->AddServersInBatch(final_ids));
+    ASSERT_EQ(SelectAll(expected_lb.get(), NKEY), SelectAll(lb.get(), NKEY));
 }
 
-TEST_P(WeightedHashingTest, remove_immediately_by_default) {
+TEST_P(WeightedHashingTest, remove_servers) {
     LBPtr lb = NewLB(GetParam());
     const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
     ASSERT_EQ(3u, lb->AddServersInBatch(ids));
@@ -207,48 +187,24 @@ TEST_P(WeightedHashingTest, remove_immediately_by_default) {
     ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
 }
 
-TEST_P(WeightedHashingTest, removed_servers_are_gone) {
-    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 3600 * 1000;
+TEST_P(WeightedHashingTest, all_servers_are_gone) {
     LBPtr lb = NewLB(GetParam());
     const std::vector<brpc::ServerId> ids = CreateServers(3, "64");
     ASSERT_EQ(3u, lb->AddServersInBatch(ids));
-    // Sockets of removed servers are failed, which are not selected even if
-    // the removal is delayed.
-    ASSERT_TRUE(lb->RemoveServer(ids[0]));
-    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[0].id));
-    brpc::SocketUniquePtr ptr;
-    for (int i = 0; i < 1000; ++i) {
-        ASSERT_EQ(0, Select(lb.get(), i, &ptr));
-        ASSERT_NE(ids[0].id, ptr->id());
+    for (const brpc::ServerId& id : ids) {
+        ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
     }
     // Error codes are same with other load balancers: servers are unavailable
     // or there are no servers.
-    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[1].id));
-    ASSERT_EQ(0, brpc::Socket::SetFailed(ids[2].id));
+    brpc::SocketUniquePtr ptr;
     ASSERT_EQ(EHOSTDOWN, Select(lb.get(), 1, &ptr));
-    ASSERT_EQ(2u, lb->RemoveServersInBatch(ids));
+    ASSERT_EQ(3u, lb->RemoveServersInBatch(ids));
     ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
     // Recover after servers are added.
     const brpc::ServerId id = CreateServer(5, "64");
     ASSERT_TRUE(lb->AddServer(id));
     ASSERT_EQ(0, Select(lb.get(), 1, &ptr));
     ASSERT_EQ(id.id, ptr->id());
-}
-
-TEST_P(WeightedHashingTest, removal_takes_effect_after_delay) {
-    // The socket may be still valid because it's shared by other channels.
-    LBPtr lb = NewLB(GetParam());
-    const std::vector<brpc::ServerId> ids = CreateServers(1, "64");
-    ASSERT_TRUE(lb->AddServer(ids[0]));
-    brpc::policy::FLAGS_weighted_hashing_remove_delay_ms = 10;
-    ASSERT_TRUE(lb->RemoveServer(ids[0]));
-    brpc::SocketUniquePtr ptr;
-    const int64_t start_us = butil::cpuwide_time_us();
-    while (Select(lb.get(), 1, &ptr) == 0) {
-        ASSERT_LT(butil::cpuwide_time_us(), start_us + 5000000L);
-        bthread_usleep(1000);
-    }
-    ASSERT_EQ(ENODATA, Select(lb.get(), 1, &ptr));
 }
 
 TEST_P(WeightedHashingTest, request_code_is_required) {
