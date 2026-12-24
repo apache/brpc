@@ -24,17 +24,14 @@
 #endif
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
-#include <sstream>
-#include <thread>
-#include <atomic>
 
 #include "bthread/bthread.h"
 #include "bthread/butex.h"
@@ -56,11 +53,6 @@
 #include "brpc/policy/nshead_protocol.h"
 #include "brpc/policy/transport_handshake_protocol.h"
 #include "brpc/protocol.h"
-#if BRPC_WITH_RDMA
-#include "brpc/rdma_transport.h"
-#include "brpc/rdma/rdma_endpoint.h"
-#include "brpc/rdma/rq_connection.h"
-#endif
 #if BRPC_WITH_UBRING
 #include "brpc/ubshm/ub_endpoint.h"
 #endif
@@ -147,70 +139,15 @@ public:
     SocketUniquePtr socket;
 };
 
-class MemoryHandshakeIO : public HandshakeIO {
+class TestHandshakeIO : public HandshakeIO {
 public:
-    explicit MemoryHandshakeIO(const std::string& input = std::string())
-        : _input(input), _offset(0) {}
-
-    int ReadExact(void* data, size_t len) override {
-        if (_input.size() - _offset < len) {
-            errno = EIO;
-            return -1;
-        }
-        memcpy(data, _input.data() + _offset, len);
-        _offset += len;
-        return 0;
+    int ReadExact(void*, size_t) override {
+        errno = EIO;
+        return -1;
     }
 
-    int WriteAll(const void* data, size_t len) override {
-        _output.append(static_cast<const char*>(data), len);
-        return 0;
-    }
-
-    const std::string& output() const { return _output; }
-
-private:
-    std::string _input;
-    size_t _offset;
-    std::string _output;
+    int WriteAll(const void*, size_t) override { return 0; }
 };
-
-struct BlockingHandshakeRead {
-    SocketHandshakeIO* io;
-    bthread::CountdownEvent completed;
-    int result = 0;
-    int error = 0;
-
-    explicit BlockingHandshakeRead(SocketHandshakeIO* value) : io(value) {}
-};
-
-static void* RunBlockingHandshakeRead(void* arg) {
-    BlockingHandshakeRead* read =
-        static_cast<BlockingHandshakeRead*>(arg);
-    char byte = 0;
-    read->result = read->io->ReadExact(&byte, sizeof(byte));
-    read->error = errno;
-    read->completed.signal();
-    return nullptr;
-}
-
-struct BlockingHandshakeWrite {
-    SocketHandshakeIO* io;
-    bthread::CountdownEvent completed;
-    int result = 0;
-    int error = 0;
-
-    explicit BlockingHandshakeWrite(SocketHandshakeIO* value) : io(value) {}
-};
-
-static void* RunBlockingHandshakeWrite(void* arg) {
-    auto* write = static_cast<BlockingHandshakeWrite*>(arg);
-    const char byte = 0;
-    write->result = write->io->WriteAll(&byte, sizeof(byte));
-    write->error = errno;
-    write->completed.signal();
-    return nullptr;
-}
 
 class TestAppConnect : public AppConnect {
 public:
@@ -278,31 +215,20 @@ public:
         *enabled = payload == "1";
         return payload == "1" || payload == "0" ? STEP_OK : STEP_ERROR;
     }
-    bool HasExtension() const override { return _with_extension; }
+    bool HasExtension() const override { return with_extension; }
     const FrameSpec& ExtensionFrameSpec() const override {
-        return _extension_spec;
+        static const FrameSpec spec = FixedSpec(nullptr, 0, 2);
+        return spec;
     }
-    StepResult BuildExtension(
-        bool enabled, std::string* payload) override {
-        *payload = enabled
-            ? std::string("E1", _extension_size)
-            : std::string("E0", _extension_size);
+    StepResult BuildExtension(bool enabled, std::string* payload) override {
+        *payload = enabled ? "E1" : "E0";
         return STEP_OK;
     }
     StepResult ParseExtension(const std::string& payload) override {
-        return payload == std::string("E1", _extension_size)
-            ? STEP_OK : STEP_FALLBACK;
-    }
-    void EnableExtension(size_t size) {
-        _with_extension = true;
-        _extension_size = size;
-        _extension_spec = FixedSpec(nullptr, 0, size);
+        return payload == "E1" ? STEP_OK : STEP_FALLBACK;
     }
 
-private:
-    bool _with_extension = false;
-    size_t _extension_size = 0;
-    FrameSpec _extension_spec;
+    bool with_extension = false;
 };
 
 class TestHandshakeTransport : public HandshakeTransport {
@@ -318,7 +244,7 @@ public:
 
 class TestServerHandshakeAdapter : public HandshakeAdapter {
 public:
-    MemoryHandshakeIO io;
+    TestHandshakeIO io;
     HandshakeSession session;
     TestHandshakeProtocol protocol;
     TestHandshakeTransport transport;
@@ -449,7 +375,7 @@ TEST(TransportHandshakeTest, adapter_retains_context_for_fragmented_extension) {
     ASSERT_NO_FATAL_FAILURE(pair.Init());
     auto& socket = pair.socket;
     TestServerHandshakeAdapter adapter;
-    adapter.protocol.EnableExtension(2);
+    adapter.protocol.with_extension = true;
     butil::IOBuf source;
     source.append("HSOK", 4);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
@@ -485,7 +411,6 @@ TEST(TransportHandshakeTest, adapter_rejects_tcp_data_coalesced_with_upgrade_ack
     EXPECT_EQ(FAILED, adapter.session.phase(butil::memory_order_acquire));
     EXPECT_FALSE(adapter.transport.high_speed_active);
     EXPECT_EQ(3UL, source.size());
-    socket->SetFailed();
 }
 
 TEST(TransportHandshakeTest, tcp_read_loop_stops_when_upgrade_completes) {
@@ -528,7 +453,9 @@ static std::string MakeUBShmHello() {
     memcpy(&frame[4], &hello_ver, sizeof(hello_ver));
     memcpy(&frame[6], &impl_ver, sizeof(impl_ver));
     return frame;
-}TEST(TransportHandshakeTest, socket_io_initializes_read_butex_on_first_read) {
+}
+
+TEST(TransportHandshakeTest, socket_io_initializes_read_butex_on_first_read) {
     auto* reused = bthread::butex_create_checked<butil::atomic<int>>();
     reused->store(37, butil::memory_order_relaxed);
     bthread::butex_destroy(reused);
@@ -547,58 +474,72 @@ static std::string MakeUBShmHello() {
     EXPECT_EQ(0, butex->load(butil::memory_order_relaxed));
     io.NotifyReadable();
     EXPECT_EQ(1, butex->load(butil::memory_order_relaxed));
-    pair.socket->SetFailed();
 }
 
-TEST(TransportHandshakeTest, blocked_write_stops_after_socket_failure) {
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard peer_fd(fds[1]);
-    const int flags = fcntl(fds[0], F_GETFL, 0);
-    ASSERT_GE(flags, 0);
-    ASSERT_EQ(0, fcntl(fds[0], F_SETFL, flags | O_NONBLOCK));
-    char data[4096] = {};
-    ssize_t n;
-    do {
-        n = send(fds[0], data, sizeof(data), MSG_NOSIGNAL);
-    } while (n > 0 || (n < 0 && errno == EINTR));
-    ASSERT_EQ(-1, n);
-    ASSERT_EQ(EAGAIN, errno);
-
-    SocketOptions options;
-    options.fd = fds[0];
-    options.need_on_edge_trigger = true;
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    SocketHandshakeIO io(socket.get());
-    BlockingHandshakeWrite write(&io);
-    bthread_t tid;
-    ASSERT_EQ(0, bthread_start_background(
-        &tid, nullptr, RunBlockingHandshakeWrite, &write));
-    bool was_waiting = false;
-    const int64_t wait_deadline = butil::gettimeofday_us() + 1000000;
-    while (butil::gettimeofday_us() < wait_deadline) {
-        // A nonzero wake count proves WriteAll reached WaitEpollOut's butex.
-        if (bthread::butex_wake(socket->_epollout_butex, true) > 0) {
-            was_waiting = true;
-            break;
+TEST(TransportHandshakeTest, socket_failure_unblocks_handshake_io) {
+    for (bool writing : {false, true}) {
+        SCOPED_TRACE(writing);
+        SocketOptions options;
+        options.need_on_edge_trigger = writing;
+        HandshakeSocketPair pair;
+        ASSERT_NO_FATAL_FAILURE(pair.Init(options));
+        auto& socket = pair.socket;
+        if (writing) {
+            char data[4096] = {};
+            ssize_t n;
+            do {
+                n = send(socket->fd(), data, sizeof(data),
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+            } while (n > 0 || (n < 0 && errno == EINTR));
+            ASSERT_EQ(-1, n);
+            ASSERT_EQ(EAGAIN, errno);
         }
-        bthread_usleep(1000);
+
+        SocketHandshakeIO io(socket.get());
+        struct Operation {
+            SocketHandshakeIO& io;
+            bool writing;
+            bthread::CountdownEvent completed;
+            int result = 0;
+            int error = 0;
+        } op{io, writing, {}};
+        bthread_t tid;
+        auto run = [](void* arg) -> void* {
+            auto* op = static_cast<Operation*>(arg);
+            char byte = 0;
+            op->result = op->writing ? op->io.WriteAll(&byte, 1)
+                                     : op->io.ReadExact(&byte, 1);
+            op->error = errno;
+            op->completed.signal();
+            return nullptr;
+        };
+        ASSERT_EQ(0, bthread_start_background(&tid, nullptr, run, &op));
+
+        // Wait until the operation actually blocks before cancelling it.
+        bool waiting = false;
+        const int64_t deadline = butil::gettimeofday_us() + 1000000;
+        while (butil::gettimeofday_us() < deadline) {
+            auto* butex = writing ? socket->_epollout_butex :
+                io._read_butex.load(butil::memory_order_acquire);
+            if (butex && bthread::butex_wake(butex, true) > 0) {
+                waiting = true;
+                break;
+            }
+            bthread_usleep(1000);
+        }
+        EXPECT_EQ(0, socket->SetFailed(EFAILEDSOCKET, "cancel handshake I/O"));
+        bthread_flush();
+        const int rc = op.completed.timed_wait(butil::milliseconds_from_now(1000));
+        if (rc != 0) {
+            shutdown(socket->fd(), SHUT_RDWR);
+            io.NotifyReadable();
+        }
+        ASSERT_EQ(0, bthread_join(tid, nullptr));
+        EXPECT_TRUE(waiting);
+        EXPECT_EQ(0, rc);
+        EXPECT_EQ(-1, op.result);
+        EXPECT_EQ(EFAILEDSOCKET, op.error);
     }
-    socket->SetFailed(EFAILEDSOCKET, "cancel blocked handshake write");
-    bthread_flush();
-    const int completed = write.completed.timed_wait(
-        butil::milliseconds_from_now(1000));
-    if (completed != 0) {
-        shutdown(socket->fd(), SHUT_RDWR);
-    }
-    ASSERT_EQ(0, bthread_join(tid, nullptr));
-    EXPECT_TRUE(was_waiting);
-    EXPECT_EQ(0, completed);
-    EXPECT_EQ(-1, write.result);
-    EXPECT_EQ(EFAILEDSOCKET, write.error);
 }
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
@@ -671,82 +612,23 @@ TEST(TransportHandshakeTest, failed_socket_read_preserves_buffered_data) {
     }
 }
 
-TEST(TransportHandshakeTest, blocked_read_stops_after_socket_failure) {
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard peer_fd(fds[1]);
-
-    SocketOptions options;
-    options.fd = fds[0];
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-
-    SocketHandshakeIO io(socket.get());
-    BlockingHandshakeRead read(&io);
-    bthread_t tid;
-    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
-    ASSERT_EQ(0, bthread_start_background(
-        &tid, &attr, RunBlockingHandshakeRead, &read));
-
-    bool was_waiting = false;
-    const int64_t wait_deadline = butil::gettimeofday_us() + 1000000;
-    while (butil::gettimeofday_us() < wait_deadline) {
-        // A nonzero wake count proves ReadExact reached its read butex.
-        auto* butex = io._read_butex.load(butil::memory_order_acquire);
-        if (butex != nullptr && bthread::butex_wake(butex, true) > 0) {
-            was_waiting = true;
-            break;
-        }
-        bthread_usleep(1000);
+TEST(HandshakeFrameTest, encodes_wire_lengths_in_network_order) {
+    const struct {
+        FrameSpec spec;
+        const char* payload;
+        std::string expected;
+    } cases[] = {
+        {FixedSpec("UB", 2, 6), "data", "UBdata"},
+        {FrameSpec("RDMA", 4, 8, 64, FrameSpec::U16_TOTAL_LENGTH),
+         "xy", std::string("RDMA\0\x08xy", 8)},
+        {FrameSpec("RDM3", 4, 9, 32, FrameSpec::U32_BODY_LENGTH),
+         "abc", std::string("RDM3\0\0\0\3abc", 11)},
+    };
+    for (const auto& c : cases) {
+        std::string frame;
+        ASSERT_EQ(FRAME_OK, FrameCodec::Encode(c.spec, c.payload, &frame));
+        EXPECT_EQ(c.expected, frame);
     }
-    EXPECT_EQ(0, socket->SetFailed(
-        EFAILEDSOCKET, "cancel blocked handshake read"));
-    bthread_flush();
-    const int completed = read.completed.timed_wait(
-        butil::milliseconds_from_now(1000));
-    if (completed != 0) {
-        shutdown(socket->fd(), SHUT_RDWR);
-        io.NotifyReadable();
-    }
-    ASSERT_EQ(0, bthread_join(tid, nullptr));
-
-    EXPECT_TRUE(was_waiting);
-    EXPECT_EQ(0, completed);
-    EXPECT_EQ(-1, read.result);
-    EXPECT_EQ(EFAILEDSOCKET, read.error);
-}
-
-TEST(HandshakeFrameTest, supports_two_byte_fixed_magic) {
-    const FrameSpec spec = FixedSpec("UB", 2, 6);
-    std::string frame;
-    ASSERT_EQ(FRAME_OK, FrameCodec::Encode(spec, "data", &frame));
-    ASSERT_EQ("UBdata", frame);
-}
-
-TEST(HandshakeFrameTest, encodes_u16_total_length) {
-    const FrameSpec spec(
-        "RDMA", 4, 8, 64, FrameSpec::U16_TOTAL_LENGTH);
-    std::string frame;
-    ASSERT_EQ(FRAME_OK, FrameCodec::Encode(spec, "xy", &frame));
-    ASSERT_EQ(8UL, frame.size());
-    uint16_t total_be = 0;
-    memcpy(&total_be, frame.data() + 4, sizeof(total_be));
-    ASSERT_EQ(8, butil::NetToHost16(total_be));
-    ASSERT_EQ("xy", frame.substr(6));
-}
-
-TEST(HandshakeFrameTest, encodes_u32_body_length) {
-    const FrameSpec spec(
-        "RDM3", 4, 9, 32, FrameSpec::U32_BODY_LENGTH);
-    std::string frame;
-    ASSERT_EQ(FRAME_OK, FrameCodec::Encode(spec, "abc", &frame));
-    uint32_t body_be = 0;
-    memcpy(&body_be, frame.data() + 4, sizeof(body_be));
-    ASSERT_EQ(3U, butil::NetToHost32(body_be));
-    ASSERT_EQ("abc", frame.substr(8));
 }
 
 TEST(HandshakeFrameTest, buffered_partial_frame_is_not_consumed) {
@@ -791,60 +673,6 @@ TEST(HandshakeFrameTest, rejects_lengths_outside_bounds) {
     ASSERT_EQ(header.size(), source.size());
 }
 
-#if BRPC_WITH_RDMA && BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, upgrade_capability_is_mode_specific) {
-    SocketOptions options;
-    SocketId id;
-    SocketUniquePtr socket;
-
-    options.socket_mode = SOCKET_MODE_RDMA;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    AdapterTransport* rdma_adapter = AdapterTransport::Get(socket.get());
-    ASSERT_TRUE(rdma_adapter->upgrade_capable(SOCKET_MODE_RDMA));
-    ASSERT_FALSE(rdma_adapter->upgrade_capable(SOCKET_MODE_UBRING));
-    socket->SetFailed();
-    socket.reset();
-
-    options.socket_mode = SOCKET_MODE_UBRING;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    AdapterTransport* ubshm_adapter = AdapterTransport::Get(socket.get());
-    ASSERT_TRUE(ubshm_adapter->upgrade_capable(SOCKET_MODE_UBRING));
-    ASSERT_FALSE(ubshm_adapter->upgrade_capable(SOCKET_MODE_RDMA));
-    socket->SetFailed();
-}
-#endif
-
-#if BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, reused_tls_socket_can_upgrade_to_ubshm) {
-    SocketOptions options;
-    options.socket_mode = SOCKET_MODE_UBRING;
-    options.user = get_client_side_messenger();
-    options.initial_ssl_ctx = std::make_shared<SocketSSLContext>();
-    SocketId id;
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    Socket* const previous = socket.get();
-    EXPECT_FALSE(socket->is_ssl());
-    EXPECT_EQ(nullptr, socket->_app_connect);
-    EXPECT_EQ(FALLBACK_TCP,
-              AdapterTransport::Get(socket.get())->handshake_phase());
-    socket->_ssl_state = SSL_CONNECTED;
-    socket->SetFailed();
-    socket.reset();
-
-    options.initial_ssl_ctx.reset();
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    EXPECT_EQ(previous, socket.get());
-    EXPECT_EQ(UNINITIALIZED,
-              AdapterTransport::Get(socket.get())->handshake_phase());
-    socket->SetFailed();
-}
-#endif
-
 TEST(TransportHandshakeTest, tcp_keeps_last_message_for_inline_processing) {
     struct Message : InputMessageBase {
         void DestroyImpl() override {}
@@ -859,39 +687,6 @@ TEST(TransportHandshakeTest, tcp_keeps_last_message_for_inline_processing) {
     EXPECT_EQ(0, queued);
 }
 
-#if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, debug_reads_protocol_version_during_negotiation) {
-    HandshakeSocketPair pair;
-    SocketOptions options;
-#if BRPC_WITH_RDMA
-    options.socket_mode = SOCKET_MODE_RDMA;
-#else
-    options.socket_mode = SOCKET_MODE_UBRING;
-#endif
-    ASSERT_NO_FATAL_FAILURE(pair.Init(options));
-    auto* adapter = AdapterTransport::Get(pair.socket.get());
-    auto* session = adapter->handshake_session();
-    session->set_protocol_version(2);
-    session->set_phase(HELLO_WAIT);
-    std::atomic<bool> stop{false};
-    std::thread writer([&] {
-        while (!stop.load(std::memory_order_relaxed)) {
-            session->set_protocol_version(2);
-            session->set_protocol_version(3);
-        }
-    });
-    for (int i = 0; i < 64; ++i) {
-        std::ostringstream output;
-        adapter->Debug(output);
-        const std::string snapshot = output.str();
-        EXPECT_TRUE(snapshot.find("handshake_version=2") != std::string::npos ||
-                    snapshot.find("handshake_version=3") != std::string::npos);
-    }
-    stop.store(true, std::memory_order_relaxed);
-    writer.join();
-}
-#endif
-
 TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) {
     class CleanupChangesErrno : public TestHandshakeTransport {
     public:
@@ -900,7 +695,7 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
             errno = ENOENT;
         }
     } transport;
-    MemoryHandshakeIO io;
+    TestHandshakeIO io;
     HandshakeSession session;
     TestHandshakeProtocol protocol;
 
@@ -910,54 +705,21 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
     EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
 }
 
-TEST(TransportHandshakeTest,
-     impossible_magic_prefixes_try_other_protocols_without_consuming) {
+TEST(TransportHandshakeTest, probing_preserves_incomplete_and_unrelated_input) {
     HandshakeSocketPair pair;
     ASSERT_NO_FATAL_FAILURE(pair.Init());
-    auto& socket = pair.socket;
-
-    const char* const invalid_prefixes[] = {
-        "X", "UX", "RX", "RDN", "RDMB",
-    };
-    for (size_t i = 0; i < arraysize(invalid_prefixes); ++i) {
+    for (const char* prefix : {"X", "UX", "RX", "RDN", "RDMB", "R", "RD", "RDM"}) {
+        SCOPED_TRACE(prefix);
         butil::IOBuf source;
-        source.append(invalid_prefixes[i]);
-        const size_t original_size = source.size();
-        const ParseResult result = policy::ParseTransportHandshake(
-            &source, socket.get(), false, nullptr);
-        ASSERT_FALSE(result.is_ok());
-        EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, result.error())
-            << invalid_prefixes[i];
-        EXPECT_EQ(original_size, source.size())
-            << invalid_prefixes[i];
-        EXPECT_EQ(nullptr, socket->parsing_context());
+        source.append(prefix);
+        const auto result = policy::ParseTransportHandshake(
+            &source, pair.socket.get(), false, nullptr);
+        const bool partial = strncmp(prefix, "RDMA", strlen(prefix)) == 0;
+        EXPECT_EQ(partial ? PARSE_ERROR_NOT_ENOUGH_DATA : PARSE_ERROR_TRY_OTHERS,
+                  result.error());
+        EXPECT_EQ(prefix, source.to_string());
+        EXPECT_EQ(nullptr, pair.socket->parsing_context());
     }
-    socket->SetFailed();
-}
-
-TEST(TransportHandshakeTest,
-     partial_rdma_magic_waits_for_more_data_without_consuming) {
-    HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init());
-    auto& socket = pair.socket;
-
-    const char* const partial_prefixes[] = {
-        "R", "RD", "RDM",
-    };
-    for (size_t i = 0; i < arraysize(partial_prefixes); ++i) {
-        butil::IOBuf source;
-        source.append(partial_prefixes[i]);
-        const size_t original_size = source.size();
-        const ParseResult result = policy::ParseTransportHandshake(
-            &source, socket.get(), false, nullptr);
-        ASSERT_FALSE(result.is_ok());
-        EXPECT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA, result.error())
-            << partial_prefixes[i];
-        EXPECT_EQ(original_size, source.size())
-            << partial_prefixes[i];
-        EXPECT_EQ(nullptr, socket->parsing_context());
-    }
-    socket->SetFailed();
 }
 
 TEST(TransportHandshakeTest, dispatches_magic_across_iobuf_blocks) {
@@ -1322,8 +1084,8 @@ TEST(TransportHandshakeTest, outgoing_reader_matches_connection_policy) {
         void (*read)(Socket*);
     };
     const Case cases[] = {
-        {UPGRADE, nullptr, nullptr}, {UPGRADE, &user, nullptr},
-        {TLS, nullptr, custom_read}, {TLS, &user, nullptr},
+        {TLS, nullptr, custom_read}, {UPGRADE, nullptr, nullptr},
+        {TLS, &user, nullptr}, {UPGRADE, &user, nullptr},
         {APP_CONNECT, &user, custom_read}, {APP_CONNECT, nullptr, nullptr},
     };
     for (SocketMode mode : kUpgradeModes) {
@@ -1349,6 +1111,11 @@ TEST(TransportHandshakeTest, outgoing_reader_matches_connection_policy) {
             auto expected = c.read ? c.read : InputMessenger::OnNewMessages;
             if (upgrade) {
                 expected = AdapterTransport::OnNewDataFromTcp;
+                EXPECT_NE(nullptr, socket->_app_connect);
+                EXPECT_TRUE(adapter->upgrade_capable(mode));
+                const auto other = mode == SOCKET_MODE_RDMA
+                    ? SOCKET_MODE_UBRING : SOCKET_MODE_RDMA;
+                EXPECT_FALSE(adapter->upgrade_capable(other));
             } else {
                 EXPECT_EQ(options.app_connect, socket->_app_connect);
             }

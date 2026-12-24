@@ -113,7 +113,7 @@ public:
     // Commit local resources before the client sends a positive ACK or the
     // server accepts one. Return false with errno set if the resources failed.
     virtual bool CommitResources() { return true; }
-    virtual void OnEstablished() = 0;
+    virtual void OnEstablished() {}
     virtual void ResetResources() = 0;
 };
 

@@ -642,57 +642,41 @@ TEST_F(RdmaTest, complete_rpc_after_negative_ack_or_allocation_failure) {
     }
 }
 
-TEST_F(RdmaTest, provisional_rq_errors_preserve_tcp_fallback) {
-    StartServer();
-    butil::fd_guard sockfd;
-    ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
-    auto held = WaitForServerSocket();
-    Socket* socket = held.get();
-    ASSERT_NE(nullptr, socket);
-    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, socket);
-    const uint64_t fd_version = socket->fd_version();
-    auto* endpoint = RdmaTransportOf(socket)->GetRdmaEp();
-    auto pending = std::make_shared<rdma::RqConnection>(socket);
-    endpoint->_connection = pending;
+TEST_F(RdmaTest, provisional_rq_error_allows_only_tcp_fallback) {
+    for (bool accept : {false, true}) {
+        SCOPED_TRACE(accept);
+        StartServer();
+        butil::fd_guard sockfd;
+        ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
+        auto held = WaitForServerSocket();
+        Socket* socket = held.get();
+        ASSERT_NE(nullptr, socket);
+        ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, socket);
+        auto* transport = RdmaTransportOf(socket);
+        auto pending = std::make_shared<rdma::RqConnection>(socket);
+        transport->GetRdmaEp()->_connection = pending;
+        const uint64_t fd_version = socket->fd_version();
+        pending->FailFromAsyncEvent();
+        ASSERT_FALSE(socket->Failed());
 
-    pending->FailFromAsyncEvent();
-    ASSERT_FALSE(socket->Failed());
-    ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, true, 124));
-    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, socket);
-    pending->FailFromAsyncEvent();
-    EXPECT_FALSE(socket->Failed());
-    EXPECT_TRUE(socket->HasFileDescriptorVersion(fd_version));
-    ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, false, 125));
-
-    sockfd.reset(-1);
-    held.reset();
-    ASSERT_TRUE(WaitForServerSocketGone());
-    StopServer();
-}
-
-TEST_F(RdmaTest, positive_ack_cannot_commit_a_failed_qp) {
-    StartServer();
-    butil::fd_guard sockfd;
-    ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
-    auto held = WaitForServerSocket();
-    Socket* socket = held.get();
-    ASSERT_NE(nullptr, socket);
-    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, socket);
-    auto* transport = RdmaTransportOf(socket);
-    auto pending = std::make_shared<rdma::RqConnection>(socket);
-    transport->GetRdmaEp()->_connection = pending;
-
-    pending->FailFromAsyncEvent();
-    ASSERT_FALSE(socket->Failed());
-    const uint32_t accepted_ack = butil::HostToNet32(1);
-    ASSERT_TRUE(WriteAll(sockfd, &accepted_ack, sizeof(accepted_ack)));
-    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, socket);
-    EXPECT_FALSE(transport->UpgradeActive());
-
-    sockfd.reset(-1);
-    held.reset();
-    ASSERT_TRUE(WaitForServerSocketGone());
-    StopServer();
+        if (accept) {
+            const uint32_t ack = butil::HostToNet32(rdma::HELLO_ACK_RDMA_OK);
+            ASSERT_TRUE(WriteAll(sockfd, &ack, sizeof(ack)));
+            ASSERT_HANDSHAKE_PHASE(handshake::FAILED, socket);
+            EXPECT_FALSE(transport->UpgradeActive());
+        } else {
+            ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, true, 124));
+            ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, socket);
+            pending->FailFromAsyncEvent();
+            EXPECT_FALSE(socket->Failed());
+            EXPECT_TRUE(socket->HasFileDescriptorVersion(fd_version));
+            ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, false, 125));
+        }
+        sockfd.reset(-1);
+        held.reset();
+        ASSERT_TRUE(WaitForServerSocketGone());
+        StopServer();
+    }
 }
 
 TEST_F(RdmaTest, v2_server_preserves_coalesced_ack_after_extension) {

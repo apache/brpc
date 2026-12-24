@@ -111,14 +111,7 @@ public:
     const HelloMessage& remote() const { return _remote; }
     UbrDataFormat local_format() const { return _local_format; }
 
-    handshake::StepResult BuildHello(
-        bool enabled, uint64_t len, const char* shm_name,
-        std::string* payload) const;
-    handshake::StepResult ParseHello(
-        const std::string& payload, HelloMessage* message) const;
-
 private:
-    bool NegotiationValid(const HelloMessage& message) const;
     uint64_t _local_len;
     std::string _local_name;
     bool _server_reply;

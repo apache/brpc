@@ -432,7 +432,6 @@ public:
     }
 
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
-    void OnEstablished() override {}
 
     void ResetResources() override { _endpoint->Reset(); }
 
@@ -575,7 +574,6 @@ public:
     }
 
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
-    void OnEstablished() override {}
     void ResetResources() override { _endpoint->Reset(); }
 
 private:

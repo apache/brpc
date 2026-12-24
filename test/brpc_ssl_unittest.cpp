@@ -38,7 +38,6 @@
 #include "brpc/socket_map.h"
 #include "brpc/controller.h"
 #include "brpc/details/ssl_helper.h"
-#include "brpc/handshake/rdma_handshake_constants.h"
 #include "echo.pb.h"
 
 namespace brpc {

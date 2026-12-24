@@ -207,20 +207,6 @@ void UBShmHandshakeAdapter::ConfigureClientHello(
     _server_reply = false;
 }
 
-handshake::StepResult UBShmHandshakeAdapter::BuildHello(
-    bool enabled, std::string* payload) {
-    const char* name = nullptr;
-    if (enabled) {
-        name = _server_reply ? _remote.shm_name : _local_name.c_str();
-    }
-    return BuildHello(enabled, enabled ? _local_len : 0, name, payload);
-}
-
-handshake::StepResult UBShmHandshakeAdapter::ParseHello(
-    const std::string& payload) {
-    return ParseHello(payload, &_remote);
-}
-
 handshake::StepResult UBShmHandshakeAdapter::BuildExtension(
     bool enabled, std::string* payload) {
     const HelloFormatExtension extension = {
@@ -247,19 +233,16 @@ handshake::StepResult UBShmHandshakeAdapter::ParseExtension(
 }
 
 handshake::StepResult UBShmHandshakeAdapter::BuildHello(
-    bool enabled, uint64_t len, const char* shm_name,
-    std::string* payload) const {
+    bool enabled, std::string* payload) {
     HelloMessage message{};
     message.msg_len = static_cast<uint16_t>(
         handshake::ubshm_wire::HELLO_LEN);
     if (enabled) {
         message.hello_ver = handshake::ubshm_wire::HELLO_VERSION;
         message.impl_ver = handshake::ubshm_wire::IMPL_VERSION;
-        message.len = len;
-        if (shm_name == nullptr) {
-            errno = EINVAL;
-            return handshake::STEP_ERROR;
-        }
+        message.len = _local_len;
+        const char* shm_name =
+            _server_reply ? _remote.shm_name : _local_name.c_str();
         const size_t shm_name_len =
             strnlen(shm_name, SHM_MAX_NAME_LEN);
         memcpy(message.shm_name, shm_name, shm_name_len);
@@ -273,18 +256,19 @@ handshake::StepResult UBShmHandshakeAdapter::BuildHello(
 }
 
 handshake::StepResult UBShmHandshakeAdapter::ParseHello(
-    const std::string& payload, HelloMessage* message) const {
+    const std::string& payload) {
     if (payload.size() != handshake::ubshm_wire::HELLO_LEN -
                               handshake::ubshm_wire::MAGIC_LEN) {
         errno = EPROTO;
         return handshake::STEP_ERROR;
     }
-    message->Deserialize(payload.data());
-    if (message->msg_len != handshake::ubshm_wire::HELLO_LEN) {
+    _remote.Deserialize(payload.data());
+    if (_remote.msg_len != handshake::ubshm_wire::HELLO_LEN) {
         errno = EPROTO;
         return handshake::STEP_ERROR;
     }
-    if (!NegotiationValid(*message)) {
+    if (_remote.hello_ver != handshake::ubshm_wire::HELLO_VERSION ||
+        _remote.impl_ver != handshake::ubshm_wire::IMPL_VERSION) {
         return handshake::STEP_FALLBACK;
     }
     // Deserialize terminates the decoded name for safe C-string use. Inspect
@@ -296,12 +280,6 @@ handshake::StepResult UBShmHandshakeAdapter::ParseHello(
         return handshake::STEP_ERROR;
     }
     return handshake::STEP_OK;
-}
-
-bool UBShmHandshakeAdapter::NegotiationValid(
-    const HelloMessage& message) const {
-    return message.hello_ver == handshake::ubshm_wire::HELLO_VERSION &&
-           message.impl_ver == handshake::ubshm_wire::IMPL_VERSION;
 }
 
 }  // namespace ubring
