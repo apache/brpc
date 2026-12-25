@@ -1094,6 +1094,10 @@ uint32_t TransactionCount() {
     std::lock_guard<pthread_mutex_t> lock(UBRingManager::g_ubr_trx_mgr_mtx);
     return UBRingManager::g_ubr_mgr.trx_num;
 }
+
+bool WaitForTransactionsReleased() {
+    return WaitForUBCondition([] { return TransactionCount() == 0; });
+}
 }  // namespace
 
 namespace brpc {
@@ -1977,7 +1981,7 @@ TEST_F(UBRingLifetimeTest, timed_out_close_detaches_before_pool_slot_reuse) {
     ASSERT_EQ(UBRING_ERR_TIMEOUT, ring.UbrTrxClose());
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([&] { return GetActiveTimerNum() == timers; }));
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
 
     UBRing replacement;
     SHM next = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
@@ -2081,7 +2085,7 @@ TEST_F(UBRingLifetimeTest, zero_cleanup_delay_releases_the_transaction) {
     EXPECT_EQ(UBRING_ERR_TIMEOUT, ring.UbrTrxClose());
     EXPECT_EQ(nullptr, ring._trx);
     ASSERT_TRUE(WaitForUBCondition([&] { return GetActiveTimerNum() == timers; }));
-    EXPECT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    EXPECT_TRUE(WaitForTransactionsReleased());
 }
 
 TEST_F(UBRingLifetimeTest, released_ipc_name_survives_old_mapping_cleanup) {
@@ -2936,6 +2940,8 @@ protected:
         return shm;
     }
     void UseMappedBuffers() {
+        state.shm_exists = false;
+        state.unmap_error.store(0);
         brpc::ubring::ubsmem_shmem_map = [](
             void*, size_t len, int, int, const char*, off_t, void** address) {
             *address = ubs_cleanup->NextMapping(len);
@@ -2991,7 +2997,7 @@ TEST_F(UbsCleanupTest, abort_hands_off_resources_before_reusing_transaction_slot
     abort.join();
     ASSERT_EQ(UBRING_OK, result);
     EXPECT_EQ(nullptr, ring._trx);
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
 
     UBRing replacement;
     ASSERT_EQ(UBRING_OK, UBRingManager::AcquireUbrTrxFromMgr(&replacement._trx));
@@ -3186,7 +3192,7 @@ TEST_F(UbsCleanupTest, rejected_handoff_keeps_a_cleanup_reference_and_retries) {
         if (!resumed) {
             state.resume.signal();
         }
-        EXPECT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+        EXPECT_TRUE(WaitForTransactionsReleased());
     };
     ASSERT_EQ(0, state.entered.timed_wait(butil::milliseconds_from_now(3000)));
     EXPECT_EQ(UBRING_OK, rc);
@@ -3196,43 +3202,41 @@ TEST_F(UbsCleanupTest, rejected_handoff_keeps_a_cleanup_reference_and_retries) {
     state.unmap_error.store(0);
     state.resume.signal();
     resumed = true;
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
     EXPECT_EQ(1, state.deallocates.load());
 }
 
-TEST_F(UbsCleanupTest, allocation_waits_for_old_cleanup_before_reusing_a_name) {
+class UbsNameReuseTest : public UbsCleanupTest,
+                         public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(DeferredCleanup, UbsNameReuseTest, testing::Bool());
+
+TEST_P(UbsNameReuseTest, old_handle_cannot_free_replacement) {
     using namespace brpc::ubring;
     state.unmap_error.store(0);
-    state.deallocate_error.store(UBSM_ERR_NET);
+    const bool deferred = GetParam();
+    if (deferred) {
+        state.deallocate_error.store(UBSM_ERR_NET);
+    }
     SHM old_shm = Mapping();
     ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
-    ASSERT_EQ(1u, list->size);
-    SHM new_shm = Mapping();
-    state.deallocate_error.store(0);
-    EXPECT_EQ(SHM_ERR_EXIST, UbsShmLocalMalloc(&new_shm));
-    EXPECT_EQ(0, state.allocations);
-    EXPECT_EQ(1, state.generation);
-    EXPECT_TRUE(state.shm_exists);
-    UbsShmCallback(list);
+    SHM replacement = Mapping();
+    if (deferred) {
+        ASSERT_EQ(1u, list->size);
+        state.deallocate_error.store(0);
+        EXPECT_EQ(SHM_ERR_EXIST, UbsShmLocalMalloc(&replacement));
+        EXPECT_EQ(0, state.allocations);
+        EXPECT_EQ(1, state.generation);
+        EXPECT_TRUE(state.shm_exists);
+        UbsShmCallback(list);
+    }
     ASSERT_EQ(0u, list->size);
-    ASSERT_EQ(UBRING_OK, UbsShmLocalMalloc(&new_shm));
+    ASSERT_EQ(UBRING_OK, UbsShmLocalMalloc(&replacement));
     EXPECT_EQ(2, state.generation);
     UbsShmCallback(list);
     EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
     EXPECT_TRUE(state.shm_exists);
-    EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&new_shm));
-}
-
-TEST_F(UbsCleanupTest, released_local_handle_cannot_free_reused_name) {
-    using namespace brpc::ubring;
-    state.unmap_error.store(0);
-    SHM old_shm = Mapping();
-    ASSERT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
-    SHM replacement = Mapping();
-    ASSERT_EQ(UBRING_OK, UbsShmLocalMalloc(&replacement));
-    EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&old_shm));
-    EXPECT_TRUE(state.shm_exists);
-    EXPECT_EQ(1, state.deallocates.load());
+    EXPECT_EQ(deferred ? 2 : 1, state.deallocates.load());
     EXPECT_EQ(UBRING_OK, UbsShmLocalFree(&replacement));
 }
 
@@ -3302,7 +3306,7 @@ TEST_F(UbsCleanupTest, failed_server_allocation_hands_off_the_remote_mapping) {
     SHM local = Mapping();
     EXPECT_EQ(-1, ring.UbrAllocateServerShm(&remote, &local, UBR_DATA_FORMAT_LEGACY_64));
     EXPECT_EQ(nullptr, ring._trx);
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
     state.unmap_error.store(0);
     RetryCleanup(2, 0);
 }
@@ -3366,7 +3370,7 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
     }
     EXPECT_EQ(-1, result);
     EXPECT_EQ(nullptr, ring._trx);
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
     EXPECT_EQ(0u, list->size);
     EXPECT_EQ(4, state.unmaps.load());
     EXPECT_EQ(1, state.deallocates.load());
@@ -3482,7 +3486,7 @@ TEST_F(UbsCleanupTest, device_faults_during_server_construction_abort_the_upgrad
         SHM local = Mapping();
         EXPECT_EQ(-1, ring.UbrAllocateServerShm(&remote, &local, UBR_DATA_FORMAT_LEGACY_64));
         EXPECT_EQ(nullptr, ring._trx);
-        ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+        ASSERT_TRUE(WaitForTransactionsReleased());
         EXPECT_EQ(stage == 0 ? 1 : 2, state.unmaps.load());
         EXPECT_EQ(stage == 0 ? 0 : 1, state.deallocates.load());
     }
@@ -3506,8 +3510,6 @@ TEST_F(UbsCleanupTest, fault_on_reused_name_reaches_the_open_transaction) {
 
 TEST_F(UbsCleanupTest, device_fault_before_client_negotiation_prevents_activation) {
     using namespace brpc::ubring;
-    state.shm_exists = false;
-    state.unmap_error.store(0);
     UseMappedBuffers();
     UBRing ring;
     SHM local = Mapping();
@@ -3518,14 +3520,12 @@ TEST_F(UbsCleanupTest, device_fault_before_client_negotiation_prevents_activatio
     EXPECT_EQ(-1, ring.UbrMapRemoteShm(&local, "client_fault", local.len,
                                     UBR_DATA_FORMAT_LEGACY_64));
     EXPECT_EQ(UBRING_OK, ring.UbrTrxAbort());
-    ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    ASSERT_TRUE(WaitForTransactionsReleased());
     EXPECT_EQ(1, state.unmaps.load());
 }
 
 TEST_F(UbsCleanupTest, device_fault_after_initialization_cleans_mapping_without_peer_name) {
     using namespace brpc::ubring;
-    state.shm_exists = false;
-    state.unmap_error.store(0);
     UseMappedBuffers();
     UBRing ring;
     SHM remote = Mapping(true);
@@ -3534,7 +3534,7 @@ TEST_F(UbsCleanupTest, device_fault_after_initialization_cleans_mapping_without_
     EXPECT_FALSE(ATOMIC_LOAD(ring._trx->initializing));
     EXPECT_EQ(UBRING_OK, UBRingManager::UbEventCallback(remote.name));
     EXPECT_EQ(UBRING_OK, ring.UbrTrxClose());
-    EXPECT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
+    EXPECT_TRUE(WaitForTransactionsReleased());
     EXPECT_EQ(2, state.unmaps.load());
     EXPECT_EQ(1, state.deallocates.load());
 }

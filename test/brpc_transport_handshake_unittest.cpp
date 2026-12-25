@@ -224,6 +224,19 @@ public:
     }
 };
 
+static bool WaitForInputConsumed(int fd) {
+    const auto deadline = butil::monotonic_time_us() + 1000000;
+    do {
+        char byte;
+        const ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n != 1) {
+            return n < 0 && errno == EAGAIN;
+        }
+        bthread_usleep(1000);
+    } while (butil::monotonic_time_us() < deadline);
+    return false;
+}
+
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
 static constexpr SocketMode kUpgradeSocketMode =
 #if BRPC_WITH_RDMA
@@ -239,19 +252,22 @@ TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
     static std::atomic<bool> connected{false};
     connected.store(false);
     options.on_edge_triggered_events = [](Socket* socket) {
-        EXPECT_TRUE(connected.load());
-        const auto phase = AdapterTransport::Get(socket)->handshake_phase();
-        EXPECT_EQ(FALLBACK_TCP, phase);
-        char byte = 0;
-        const ssize_t n = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
-        if (n == 1) {
-            EXPECT_EQ('b', byte);
-        } else {
-            EXPECT_EQ(-1, n);
-            EXPECT_EQ(EAGAIN, errno);
-        }
         int progress = Socket::PROGRESS_INIT;
-        while (socket->MoreReadEvents(&progress)) {}
+        do {
+            char byte;
+            const ssize_t n = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
+            if (n == 1) {
+                EXPECT_TRUE(connected.load());
+                EXPECT_EQ(FALLBACK_TCP,
+                          AdapterTransport::Get(socket)->handshake_phase());
+                EXPECT_EQ('b', byte);
+                EXPECT_EQ(1, write(socket->fd(), &byte, 1));
+            } else if (n == 0) {
+                EXPECT_TRUE(socket->Failed());
+            } else {
+                EXPECT_EQ(EAGAIN, errno);
+            }
+        } while (socket->MoreReadEvents(&progress));
     };
     HandshakeSocketPair pair;
     ASSERT_NO_FATAL_FAILURE(pair.Init(options));
@@ -273,17 +289,10 @@ TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
             static_cast<bthread::CountdownEvent*>(data)->signal();
         }, &completed));
     completed.wait();
-    const auto deadline = butil::monotonic_time_us() + 1000000;
-    ssize_t pending;
-    do {
-        pending = recv(pair.socket->fd(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (pending != 1) {
-            break;
-        }
-        bthread_usleep(1000);
-    } while (butil::monotonic_time_us() < deadline);
-    EXPECT_EQ(-1, pending);
-    EXPECT_EQ(EAGAIN, errno);
+    // Wait for the reader to check the byte before closing its peer.
+    char reply[1];
+    ASSERT_TRUE(pair.ReadReply(reply));
+    EXPECT_EQ('b', reply[0]);
 }
 
 #endif
@@ -409,42 +418,41 @@ TEST(TransportHandshakeTest, socket_failure_unblocks_handshake_io) {
         HandshakeSocketPair pair;
         ASSERT_NO_FATAL_FAILURE(pair.Init(options));
         auto& socket = pair.socket;
+        // Observe a partial transfer before cancelling the socket.
         if (writing) {
-            char data[4096] = {};
-            ssize_t n;
-            do {
-                n = send(socket->fd(), data, sizeof(data),
-                         MSG_NOSIGNAL | MSG_DONTWAIT);
-            } while (n > 0 || (n < 0 && errno == EINTR));
-            ASSERT_EQ(-1, n);
-            ASSERT_EQ(EAGAIN, errno);
+            int sndbuf = 4096;
+            ASSERT_EQ(0, setsockopt(socket->fd(), SOL_SOCKET, SO_SNDBUF,
+                                    &sndbuf, sizeof(sndbuf)));
+        } else {
+            ASSERT_EQ(1, write(pair.peer_fd, "x", 1));
         }
-
         SocketHandshakeIO io(socket.get());
         struct Operation {
             SocketHandshakeIO& io;
             bool writing;
-            bthread::CountdownEvent started;
             bthread::CountdownEvent completed;
             int result = 0;
             int error = 0;
-        } op{io, writing, {}, {}};
+        } op{io, writing, {}};
         bthread_t tid;
         auto run = [](void* arg) -> void* {
             auto* op = static_cast<Operation*>(arg);
-            char byte = 0;
-            op->started.signal();
-            op->result = op->writing ? op->io.WriteAll(&byte, 1)
-                                     : op->io.ReadExact(&byte, 1);
+            std::string data(op->writing ? 256 * 1024 : 2, 'x');
+            op->result = op->writing ? op->io.WriteAll(data.data(), data.size())
+                                     : op->io.ReadExact(&data[0], data.size());
             op->error = errno;
             op->completed.signal();
             return nullptr;
         };
         ASSERT_EQ(0, bthread_start_background(&tid, nullptr, run, &op));
 
-        EXPECT_EQ(0, op.started.timed_wait(butil::milliseconds_from_now(1000)));
-        EXPECT_EQ(ETIMEDOUT,
-                  op.completed.timed_wait(butil::milliseconds_from_now(10)));
+        if (writing) {
+            pollfd pfd = {pair.peer_fd, POLLIN, 0};
+            EXPECT_EQ(1, poll(&pfd, 1, 1000));
+            EXPECT_TRUE(pfd.revents & POLLIN);
+        } else {
+            EXPECT_TRUE(WaitForInputConsumed(socket->fd()));
+        }
         EXPECT_EQ(0, socket->SetFailed(EFAILEDSOCKET, "cancel handshake I/O"));
         const int rc = op.completed.timed_wait(butil::milliseconds_from_now(1000));
         if (rc != 0) {
