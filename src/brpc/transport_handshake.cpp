@@ -70,8 +70,9 @@ static StepResult FinishWithFailure(HandshakeSession* session,
 }
 
 static StepResult FinishWithUpgrade(HandshakeSession* session,
-                                    HandshakeTransport* transport) {
-    transport->OnEstablished();
+                                    HandshakeTransport* transport,
+                                    const HandshakeProtocol& protocol) {
+    transport->OnEstablished(protocol);
     session->MarkEstablished();
     return STEP_OK;
 }
@@ -176,13 +177,15 @@ StepResult HandshakeSession::RunClient(
     HandshakeIO& io, HandshakeProtocol* protocol,
     HandshakeTransport* transport) {
     HelloRead hello;
-    return FinishClient(RunClientAttempt(io, protocol, transport, &hello), transport);
+    const auto result = RunClientAttempt(io, protocol, transport, &hello);
+    return FinishClient(result, transport, *protocol);
 }
 
-StepResult HandshakeSession::FinishClient(StepResult result,
-                                          HandshakeTransport* transport) {
+StepResult HandshakeSession::FinishClient(
+    StepResult result, HandshakeTransport* transport,
+    const HandshakeProtocol& protocol) {
     if (result == STEP_OK) {
-        return FinishWithUpgrade(this, transport);
+        return FinishWithUpgrade(this, transport, protocol);
     }
     return result == STEP_FALLBACK ? FinishWithFallback(this, transport)
                                    : FinishWithFailure(this, transport);
@@ -373,7 +376,7 @@ StepResult HandshakeSession::RunServer(
     if (!transport->CommitResources()) {
         return fail();
     }
-    return FinishWithUpgrade(this, transport);
+    return FinishWithUpgrade(this, transport, *selected);
 }
 
 }  // namespace handshake

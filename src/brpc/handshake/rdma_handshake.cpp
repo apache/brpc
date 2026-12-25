@@ -488,7 +488,8 @@ int RunRdmaClientHandshake(Transport* high_speed, Socket*,
             result = STEP_ERROR;
         }
     }
-    return session.FinishClient(result, &participant) == STEP_ERROR ? errno : 0;
+    return session.FinishClient(result, &participant, v3) == STEP_ERROR
+        ? errno : 0;
 }
 
 int StartRdmaReceive(Transport* high_speed) {
@@ -506,18 +507,16 @@ int StartRdmaReceive(Transport* high_speed) {
 
 const HandshakeRegistration& GetRdmaHandshakeRegistration() {
     static RdmaServerHandshakeAdapter server;
-#if BRPC_WITH_RDMA
-    static const auto operations =
-        HandshakeRegistration::ForTransport<RdmaTransport>(
-            rdma::IsRdmaAvailable, RunRdmaClientHandshake, StartRdmaReceive);
-    const auto* const upgrade = &operations;
-#else
-    const HandshakeRegistration::Upgrade* upgrade = nullptr;
-#endif
     static const HandshakeRegistration registration = {
         SOCKET_MODE_RDMA, &server,
-        {&rdma::RdmaHelloFrameSpec(2), &rdma::RdmaHelloFrameSpec(3)}, upgrade,
+        {&rdma::RdmaHelloFrameSpec(2), &rdma::RdmaHelloFrameSpec(3)},
         nullptr,
+#if BRPC_WITH_RDMA
+        RdmaTransport::UpgradeReady, rdma::IsRdmaAvailable,
+        RunRdmaClientHandshake, StartRdmaReceive,
+#else
+        nullptr, nullptr, nullptr, nullptr,
+#endif
     };
     return registration;
 }

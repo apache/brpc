@@ -28,7 +28,6 @@
 namespace brpc {
 class RdmaTransport : public Transport {
 friend class TransportFactory;
-friend struct handshake::HandshakeRegistration;
 friend class rdma::RdmaEndpoint;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -53,8 +52,10 @@ public:
     }
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const RdmaTransport*>(t)->_rdma_ep != nullptr;
+    }
     bool UpgradeActive() const;
-    bool UpgradeReady() const { return _rdma_ep != nullptr; }
 private:
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);
     static bool OptionsAvailableOverRdma(const ServerOptions* opt);

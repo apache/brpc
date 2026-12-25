@@ -32,7 +32,7 @@ ParseResult ParseTransportHandshake(butil::IOBuf* source, Socket* socket,
     }
     const auto* registration =
         handshake::HandshakeRegistration::Find(socket->socket_mode());
-    if (registration != nullptr && registration->upgrade != nullptr) {
+    if (registration != nullptr && registration->run_client != nullptr) {
         return AdapterTransport::Get(socket)->ProcessUpgradeReadable(source);
     }
     return handshake::ParseFallbackHandshake(source, socket);

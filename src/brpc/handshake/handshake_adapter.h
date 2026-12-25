@@ -19,7 +19,6 @@
 #define BRPC_HANDSHAKE_HANDSHAKE_ADAPTER_H
 
 #include <initializer_list>
-#include <memory>
 
 #include "butil/macros.h"
 #include "brpc/socket_mode.h"
@@ -62,21 +61,16 @@ private:
 ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket);
 
 struct HandshakeRegistration {
-    struct Upgrade {
-        std::unique_ptr<Transport> (*create)();
-        int (*init_context)(bool server, const void* options);
-        bool (*ready)(Transport*);
-        bool (*available)();
-        // The client handshake and receive startup return 0 or an error code.
-        int (*run_client)(Transport*, Socket*, HandshakeSession&);
-        int (*start_receive)(Transport*);
-    };
-
     SocketMode mode;
     HandshakeAdapter* server;
     std::initializer_list<const FrameSpec*> hello_frames;
-    const Upgrade* upgrade;
     bool (*match_hello_fields)(const butil::IOBuf&);
+
+    // Disabled transports still recognize and decline their hello frames.
+    bool (*ready)(const Transport*);
+    bool (*available)();
+    int (*run_client)(Transport*, Socket*, HandshakeSession&);
+    int (*start_receive)(Transport*);
 
     static const HandshakeRegistration* Find(SocketMode mode);
     struct HelloMatch {
@@ -84,21 +78,6 @@ struct HandshakeRegistration {
         const FrameSpec* frame;
     };
     static HelloMatch MatchHello(const butil::IOBuf& input);
-
-    template <typename T>
-    static Upgrade ForTransport(
-        bool (*available)(),
-        int (*run_client)(Transport*, Socket*, HandshakeSession&),
-        int (*start_receive)(Transport*)) {
-        return {
-            []() -> std::unique_ptr<Transport> { return std::make_unique<T>(); },
-            T::ContextInitOrDie,
-            [](Transport* t) { return static_cast<T*>(t)->UpgradeReady(); },
-            available,
-            run_client,
-            start_receive,
-        };
-    }
 };
 
 }  // namespace handshake

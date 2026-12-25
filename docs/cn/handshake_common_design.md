@@ -8,8 +8,8 @@ RDMA 和 UBSHM 共用握手流程，以 TCP 交换控制帧。升级成功后使
 | 组件 | 职责 |
 | --- | --- |
 | `AdapterTransport` | 持有 TCP 与高速 Transport，启动握手、分发输入并选择数据面 |
-| `HandshakeSession` | 编排客户端和服务端流程，管理帧收发、增量解析和终态发布 |
-| `HandshakeProtocol` | 编解码 hello、ACK 和扩展帧，校验协议版本及字段 |
+| `HandshakeSession` | 编排单次握手，处理公共 ACK、增量解析和终态发布 |
+| `HandshakeProtocol` | 编解码 Hello 和扩展帧，校验协议版本及字段 |
 | `HandshakeTransport` | 准备和协商资源，处理升级、回退及失败清理 |
 | `RdmaEndpoint` / `UBShmEndpoint` | 管理传输资源和数据面 |
 

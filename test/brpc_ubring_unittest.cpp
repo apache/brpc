@@ -2836,6 +2836,7 @@ struct UbsCleanupState {
     std::vector<std::vector<uint8_t>> mappings;
     int fault_stage = -1;
     std::atomic<bool> block_unmap{false};
+    int pause_on_unmap = 0;
     std::atomic<bool> in_unmap{false};
     std::atomic<bool> finalized_during_unmap{false};
     bthread::CountdownEvent entered;
@@ -2873,11 +2874,11 @@ protected:
         SetShmType(SHM_TYPE_UBS);
         ubsmem_shmem_unmap = [](void* address, size_t) {
             auto& state = *ubs_cleanup;
-            ++state.unmaps;
+            const int call = ++state.unmaps;
             if (address == &state.remote) {
                 ++state.remote_unmaps;
             }
-            if (state.block_unmap.load()) {
+            if (state.block_unmap.load() || call == state.pause_on_unmap) {
                 state.in_unmap.store(true);
                 state.entered.signal();
                 state.resume.wait();
@@ -2947,6 +2948,19 @@ protected:
             *address = ubs_cleanup->NextMapping(len);
             return 0;
         };
+    }
+    void CheckTimerProgress() {
+        using namespace brpc::ubring;
+        bthread::CountdownEvent fired;
+        itimerspec spec{};
+        spec.it_value.tv_nsec = MSEC_TO_NSEC;
+        const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
+            static_cast<bthread::CountdownEvent*>(arg)->signal();
+            return nullptr;
+        }, &fired);
+        ASSERT_TRUE(timer);
+        EXPECT_EQ(0, fired.timed_wait(butil::milliseconds_from_now(1000)));
+        DeleteTimerSafe(timer);
     }
     void RetryCleanup(int unmaps, int deallocates) {
         brpc::ubring::UbsShmCallback(list);
@@ -3047,11 +3061,8 @@ TEST_F(UbsCleanupTest, transaction_unmap_leaves_the_timer_thread_available) {
     FLAGS_ub_flying_io_timeout_s = 0;
     state.unmap_error.store(0);
     state.block_unmap.store(true);
-    bool resumed = false;
     BRPC_SCOPE_EXIT {
-        if (!resumed) {
-            state.resume.signal();
-        }
+        state.resume.signal();
         EXPECT_TRUE(WaitForUBCondition([&] {
             return ATOMIC_LOAD(ring._trx->ref_count) == 1;
         }));
@@ -3059,21 +3070,7 @@ TEST_F(UbsCleanupTest, transaction_unmap_leaves_the_timer_thread_available) {
     ASSERT_EQ(UBRING_OK, UBRing::UbrAddAsynClearTimer(ring._trx));
     ASSERT_EQ(0, state.entered.timed_wait(butil::milliseconds_from_now(1000)));
 
-    bthread::CountdownEvent fired;
-    itimerspec spec{};
-    spec.it_value.tv_nsec = MSEC_TO_NSEC;
-    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
-        static_cast<bthread::CountdownEvent*>(arg)->signal();
-        return nullptr;
-    }, &fired);
-    ASSERT_TRUE(timer);
-    const int rc = fired.timed_wait(butil::milliseconds_from_now(1000));
-    EXPECT_EQ(0, rc);
-    if (rc != 0) {
-        state.resume.signal();
-        resumed = true;
-        fired.wait();
-    }
+    CheckTimerProgress();
 }
 
 TEST_F(UbsCleanupTest, retry_resumes_at_deallocate_and_accepts_already_deleted_names) {
@@ -3176,14 +3173,7 @@ TEST_F(UbsCleanupTest, rejected_handoff_keeps_a_cleanup_reference_and_retries) {
     event.flag = UBR_STATE_CONNECTED;
     trx->ubr_tx.local_tx_event_q.addr = reinterpret_cast<uint8_t*>(&event);
     g_shm_list = nullptr;
-    ubsmem_shmem_unmap = [](void*, size_t) {
-        auto& state = *ubs_cleanup;
-        if (++state.unmaps == 2) {
-            state.entered.signal();
-            state.resume.wait();
-        }
-        return state.unmap_error.load();
-    };
+    state.pause_on_unmap = 2;
     const RETURN_CODE rc = ring.UbrTrxAbort();
     bool resumed = false;
     BRPC_SCOPE_EXIT {
@@ -3325,14 +3315,7 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
         }
         return 0;
     };
-    ubsmem_shmem_unmap = [](void*, size_t) {
-        auto& state = *ubs_cleanup;
-        if (++state.unmaps == 3) {
-            state.entered.signal();
-            state.resume.wait();
-        }
-        return state.unmap_error.load();
-    };
+    state.pause_on_unmap = 3;
     UBRing ring;
     SHM remote = Mapping(true);
     SHM local = Mapping();
@@ -3566,17 +3549,7 @@ TEST_F(UbsCleanupTest, finalize_waits_for_an_active_retry_callback) {
         state.resume.signal();
         FAIL() << "Retry callback did not start";
     }
-    bthread::CountdownEvent timer_fired;
-    itimerspec spec{};
-    spec.it_value.tv_nsec = MSEC_TO_NSEC;
-    const TimerId timer = TimerStart(&spec, [](void* arg) -> void* {
-        static_cast<bthread::CountdownEvent*>(arg)->signal();
-        return nullptr;
-    }, &timer_fired);
-    EXPECT_TRUE(timer);
-    if (timer) {
-        EXPECT_EQ(0, timer_fired.timed_wait(butil::milliseconds_from_now(1000)));
-    }
+    CheckTimerProgress();
     bthread::CountdownEvent started;
     bthread::CountdownEvent finished;
     RETURN_CODE rc = UBRING_ERR;
@@ -3585,14 +3558,11 @@ TEST_F(UbsCleanupTest, finalize_waits_for_an_active_retry_callback) {
         rc = UbsShmFini();
         finished.signal();
     });
-    started.wait();
+    EXPECT_EQ(0, started.timed_wait(butil::milliseconds_from_now(1000)));
     EXPECT_NE(0, finished.timed_wait(butil::milliseconds_from_now(30)));
     EXPECT_EQ(0, state.finalizes.load());
     state.resume.signal();
     close.join();
-    if (timer) {
-        timer_fired.wait();
-    }
     EXPECT_EQ(UBRING_OK, rc);
     EXPECT_FALSE(state.finalized_during_unmap.load());
     EXPECT_EQ(1, state.finalizes.load());

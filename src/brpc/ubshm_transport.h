@@ -25,12 +25,8 @@
 #include "brpc/ubshm/ubr_data_format.h"
 
 namespace brpc {
-namespace handshake {
-struct HandshakeRegistration;
-}
 class UBShmTransport : public Transport {
 friend class TransportFactory;
-friend struct handshake::HandshakeRegistration;
 friend class ubring::UBShmEndpoint;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -51,8 +47,10 @@ public:
     }
     static UBShmTransport* Get(const Socket* socket);
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const UBShmTransport*>(t)->_ub_ep != nullptr;
+    }
     bool UpgradeActive() const;
-    bool UpgradeReady() const { return _ub_ep != nullptr; }
 private:
     static bool OptionsAvailableForUB(const ChannelOptions* opt);
     static bool OptionsAvailableOverUB(const ServerOptions* opt);

@@ -167,7 +167,9 @@ public:
     StepResult NegotiateResources(HandshakeProtocol&) override {
         return STEP_OK;
     }
-    void OnEstablished() override { high_speed_active = true; }
+    void OnEstablished(const HandshakeProtocol&) override {
+        high_speed_active = true;
+    }
     void ResetResources() override { ++resets; }
 
     bool high_speed_active = false;
@@ -279,16 +281,13 @@ TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
     char byte = 0;
     ASSERT_EQ(0, session->socket_io().ReadExact(&byte, 1));
     EXPECT_EQ('a', byte);
-    ASSERT_FALSE(HandshakeRegistration::Find(kUpgradeSocketMode)->upgrade->available());
+    ASSERT_FALSE(HandshakeRegistration::Find(kUpgradeSocketMode)->available());
     ASSERT_EQ(1, write(pair.peer_fd, "b", 1));
-    bthread::CountdownEvent completed;
     ASSERT_EQ(0, AdapterTransport::StartClientUpgrade(pair.socket.get(),
-        [](int error, void* data) {
+        [](int error, void*) {
             EXPECT_EQ(0, error);
             connected.store(true);
-            static_cast<bthread::CountdownEvent*>(data)->signal();
-        }, &completed));
-    completed.wait();
+        }, nullptr));
     // Wait for the reader to check the byte before closing its peer.
     char reply[1];
     ASSERT_TRUE(pair.ReadReply(reply));

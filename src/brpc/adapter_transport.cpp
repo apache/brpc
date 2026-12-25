@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 #include "brpc/input_messenger.h"
 #include "brpc/handshake/handshake_adapter.h"
@@ -53,8 +54,10 @@ struct ClientHandshakeTask {
 }  // namespace
 
 AdapterTransport::AdapterTransport(
-    FactoryKey, const handshake::HandshakeRegistration::Upgrade* upgrade)
-    : _upgrade(upgrade) {}
+    FactoryKey, const handshake::HandshakeRegistration& registration,
+    std::unique_ptr<Transport> high_speed)
+    : _registration(registration),
+      _high_speed_transport(std::move(high_speed)) {}
 AdapterTransport::~AdapterTransport() = default;
 
 AdapterTransport* AdapterTransport::Get(Socket* socket) {
@@ -68,9 +71,8 @@ const AdapterTransport* AdapterTransport::Get(const Socket* socket) {
 }
 
 bool AdapterTransport::upgrade_capable(SocketMode mode) const {
-    return _socket->socket_mode() == mode && !_socket->is_ssl() &&
-           _high_speed_transport &&
-           _upgrade->ready(_high_speed_transport.get());
+    return _registration.mode == mode && !_socket->is_ssl() &&
+           _registration.ready(_high_speed_transport.get());
 }
 
 int AdapterTransport::StartClientUpgrade(const Socket* socket,
@@ -124,12 +126,6 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
         static_cast<ClientHandshakeTask*>(arg));
     AdapterTransport* adapter = task->adapter;
     Socket* socket = task->socket.get();
-    if (!adapter->_upgrade) {
-        socket->SetFailed(EPROTO, "Unsupported client transport handshake");
-        adapter->_handshake.MarkFailed();
-        task->done(EPROTO, task->data);
-        return nullptr;
-    }
     const bool custom_reader = socket->_on_edge_triggered_events != nullptr;
     if (custom_reader) {
         adapter->_custom_reader_pending.store(true, butil::memory_order_release);
@@ -138,8 +134,8 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
     if (socket->Failed()) {
         error = EFAILEDSOCKET;
         adapter->_handshake.MarkFailed();
-    } else if (adapter->_upgrade->available()) {
-        error = adapter->_upgrade->run_client(
+    } else if (adapter->_registration.available()) {
+        error = adapter->_registration.run_client(
             adapter->_high_speed_transport.get(), socket, adapter->_handshake);
     } else {
         adapter->FallbackToTcp();
@@ -191,23 +187,16 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _handshake.Reset(socket);
     _tcp_transport.Init(socket, options);
 
-    if (_upgrade) {
-        _high_speed_transport = _upgrade->create();
-        _high_speed_transport->Init(socket, options);
-    }
+    _high_speed_transport->Init(socket, options);
 }
 
 void AdapterTransport::Release() {
-    if (_high_speed_transport) {
-        _high_speed_transport->Release();
-    }
+    _high_speed_transport->Release();
     _tcp_transport.Release();
 }
 
 int AdapterTransport::Reset(int32_t expected_nref) {
-    if (_high_speed_transport) {
-        _high_speed_transport->Reset(expected_nref);
-    }
+    _high_speed_transport->Reset(expected_nref);
     _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
     _custom_reader_pending.store(false, butil::memory_order_relaxed);
@@ -234,9 +223,7 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
 }
 
 Transport* AdapterTransport::ActiveTransport() {
-    if (_high_speed_transport &&
-        _handshake.phase(butil::memory_order_acquire) ==
-            handshake::ESTABLISHED) {
+    if (handshake_phase() == handshake::ESTABLISHED) {
         return _high_speed_transport.get();
     }
     return &_tcp_transport;
@@ -268,9 +255,7 @@ void AdapterTransport::QueueMessage(InputMessageClosure& input_msg,
 }
 
 void AdapterTransport::Debug(std::ostream& os) {
-    if (_high_speed_transport) {
-        _high_speed_transport->Debug(os);
-    }
+    _high_speed_transport->Debug(os);
     const char* state = "UNKNOWN";
     switch (_handshake.phase(butil::memory_order_acquire)) {
     case handshake::UNINITIALIZED: state = "UNINITIALIZED"; break;
@@ -303,7 +288,7 @@ void AdapterTransport::FallbackToTcp() {
 }
 
 int AdapterTransport::StartUpgradeReceive() {
-    const int error = _upgrade->start_receive(_high_speed_transport.get());
+    const int error = _registration.start_receive(_high_speed_transport.get());
     if (error != 0) {
         _handshake.MarkFailed();
     }

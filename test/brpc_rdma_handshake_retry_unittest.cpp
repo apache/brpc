@@ -609,8 +609,7 @@ TEST_F(RdmaTest, expired_deadline_before_client_allocation_fails_handshake) {
 
     socket->_connect_deadline_us = butil::gettimeofday_us() - 1;
     auto* adapter = AdapterTransport::Get(socket.get());
-    const auto* upgrade = handshake::GetRdmaHandshakeRegistration().upgrade;
-    EXPECT_EQ(ETIMEDOUT, upgrade->run_client(
+    EXPECT_EQ(ETIMEDOUT, handshake::GetRdmaHandshakeRegistration().run_client(
         RdmaTransportOf(socket.get()), socket.get(), *adapter->handshake_session()));
     EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
 }

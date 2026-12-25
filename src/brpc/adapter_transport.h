@@ -41,7 +41,8 @@ friend class TransportFactory;
 
 public:
     AdapterTransport(FactoryKey,
-                     const handshake::HandshakeRegistration::Upgrade* upgrade);
+                     const handshake::HandshakeRegistration& registration,
+                     std::unique_ptr<Transport> high_speed);
     ~AdapterTransport() override;
 
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -87,7 +88,7 @@ private:
     void CheckUnexpectedTcpData();
     static void OnNewMessagesAfterUpgrade(Socket* socket);
     static void* ProcessClientHandshake(void* arg);
-    const handshake::HandshakeRegistration::Upgrade* const _upgrade;
+    const handshake::HandshakeRegistration& _registration;
     butil::atomic<bool> _custom_reader_pending{false};
     bool _tcp_only = false;
     handshake::HandshakeSession _handshake;
