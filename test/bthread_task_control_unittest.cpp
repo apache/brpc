@@ -465,9 +465,14 @@ TEST(TaskControlTest, getconcurrency_after_worker_creation_failure) {
         ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(4, 0));
         bthread::FLAGS_bthread_concurrency = 4;
         EXPECT_EQ(4, bthread_getconcurrency());
-
+    });
+    // TaskTracer installs a process-global signal handler before starting
+    // workers, so run the post-init partial growth check in a fresh process.
+    run_isolated([] {
+        bthread::g_worker_pthread_create = record_worker_create;
+        bthread::FLAGS_bthread_concurrency = 4;
         ASSERT_EQ(0, bthread_setconcurrency_by_tag(4, 0));
-        fail_create_at = 7;  // Only the first of three new workers starts.
+        fail_create_at = 6;  // Only the first of three new workers starts.
         ASSERT_EQ(EPERM, bthread_setconcurrency(7));
         EXPECT_EQ(4, concurrency_at_failure);
         EXPECT_EQ(5, bthread_getconcurrency());
