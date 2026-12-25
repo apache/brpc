@@ -17,14 +17,9 @@
 
 #include <cmath>
 #include <gflags/gflags.h>
+#include "bthread/bthread.h"
 #include "brpc/errno.pb.h"
 #include "brpc/policy/auto_concurrency_limiter.h"
-
-namespace bthread {
-
-DECLARE_int32(bthread_concurrency);
-
-}  // namespace bthread
 
 namespace brpc {
 namespace policy {
@@ -234,7 +229,8 @@ void AutoConcurrencyLimiter::UpdateQps(double qps) {
 }
 
 void AutoConcurrencyLimiter::AdjustMaxConcurrency(int next_max_concurrency) {
-    next_max_concurrency = std::max(bthread::FLAGS_bthread_concurrency, next_max_concurrency);
+    next_max_concurrency = std::max(bthread_getconcurrency(),
+                                    next_max_concurrency);
     if (next_max_concurrency != _max_concurrency) {
         _max_concurrency = next_max_concurrency;
     }

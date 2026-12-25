@@ -347,11 +347,13 @@ TEST(TaskControlTest, remote_submission_validates_tags) {
 // Only the creating thread touches these in each isolated process.
 std::vector<pthread_t> created_workers;
 int fail_create_at = 0;
+int concurrency_at_failure = 0;
 
 int record_worker_create(pthread_t* tid, const pthread_attr_t* attr,
                          void* (*fn)(void*), void* arg) noexcept {
     static int attempts = 0;
     if (++attempts == fail_create_at) {
+        concurrency_at_failure = bthread_getconcurrency();
         return EAGAIN;
     }
     int rc = pthread_create(tid, attr, fn, arg);
@@ -453,6 +455,23 @@ TEST(TaskControlTest, retry_disabling_lazy_growth) {
         ASSERT_TRUE(set_min_concurrency(0));
         EXPECT_EQ(7, g_task_control->normal_concurrency());
         EXPECT_EQ(0, g_task_control->lazy_concurrency_limit());
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_after_worker_creation_failure) {
+    run_isolated([] {
+        bthread::g_worker_pthread_create = record_worker_create;
+        fail_create_at = 1;
+        ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(4, 0));
+        bthread::FLAGS_bthread_concurrency = 4;
+        EXPECT_EQ(4, bthread_getconcurrency());
+
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(4, 0));
+        fail_create_at = 7;  // Only the first of three new workers starts.
+        ASSERT_EQ(EPERM, bthread_setconcurrency(7));
+        EXPECT_EQ(4, concurrency_at_failure);
+        EXPECT_EQ(5, bthread_getconcurrency());
+        EXPECT_EQ(5, g_task_control->normal_concurrency());
     });
 }
 #endif
@@ -930,6 +949,80 @@ TEST(TaskControlTest, signal_task_during_lazy_concurrency_changes) {
             ASSERT_TRUE(set_min_concurrency(0));
             ASSERT_EQ(limit, g_task_control->normal_concurrency());
         }
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_during_startup) {
+    run_isolated([] {
+        ASSERT_EQ(0, bthread_setconcurrency(4));
+        // Direct assignments bypass the flag validators.
+        bthread::FLAGS_bthread_min_concurrency = 5;
+        ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(5, 0));
+        ASSERT_EQ(nullptr, g_task_control);
+        bthread::FLAGS_bthread_concurrency = 6;
+        ASSERT_EQ(6, bthread_getconcurrency());
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn([](bthread_tag_t) {
+            EXPECT_EQ(6, bthread_getconcurrency());
+        }));
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(5, 0));
+        EXPECT_EQ(6, bthread_getconcurrency());
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_during_concurrency_changes) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        std::atomic<bool> stop{false};
+        std::atomic<int> observed{0};
+        std::thread reader([&] {
+            while (!stop.load()) {
+                int limit = bthread_getconcurrency();
+                // Exclude intermediate counts during worker creation.
+                ASSERT_TRUE(limit == 4 || limit == 8 ||
+                            limit == 12 || limit == 16) << limit;
+                observed = limit;
+            }
+        });
+        BRPC_SCOPE_EXIT {
+            stop = true;
+            reader.join();
+        };
+
+        auto saw_limit = [&](int limit) {
+            return wait_until([&] { return observed == limit; });
+        };
+        ASSERT_TRUE(saw_limit(4));
+        ASSERT_EQ(0, bthread_setconcurrency(8));
+        ASSERT_TRUE(saw_limit(8));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency(16));
+        ASSERT_TRUE(saw_limit(16));
+        ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+                         "bthread_concurrency", "12").empty());
+        ASSERT_TRUE(saw_limit(12));
+        ASSERT_TRUE(set_min_concurrency(0));
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(10, 0));
+        ASSERT_TRUE(saw_limit(16));
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_after_stale_flag_write) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(1));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency(8));
+
+        // Simulate gflags restoring an older value without running the validator.
+        bthread::FLAGS_bthread_concurrency = 4;
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(5, 0));
+        EXPECT_EQ(8, bthread_getconcurrency());
+
+        bthread::FLAGS_bthread_concurrency = 4;
+        EXPECT_TRUE(set_min_concurrency(6));
+        ASSERT_TRUE(set_min_concurrency(0));
+        EXPECT_EQ(8, g_task_control->normal_concurrency());
+        EXPECT_EQ(EPERM, bthread_setconcurrency(7));
+        EXPECT_EQ(8, bthread_getconcurrency());
     });
 }
 
