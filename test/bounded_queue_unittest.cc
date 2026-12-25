@@ -23,6 +23,14 @@
 
 namespace {
 
+TEST(BoundedQueueTest, max_capacity) {
+    char storage[36 * sizeof(int)];
+    butil::BoundedQueue<int> q(storage, sizeof(storage),
+                               butil::NOT_OWN_STORAGE);
+
+    EXPECT_EQ(static_cast<size_t>(0xFFFFFFFFULL), q.max_capacity());
+}
+
 TEST(BoundedQueueTest, sanity) {
     const int N = 36;
     char storage[N * sizeof(int)];
