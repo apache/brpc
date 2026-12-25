@@ -156,7 +156,12 @@ jobs:
 
       - name: Cache FlatBuffers, GTest, and Gperftools dependencies
         id: deps-cache
-        if: matrix.system != 'bazel' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: >-
+          matrix.system != 'bazel' &&
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' ||
+           github.event_name == 'schedule' ||
+           github.event_name == 'workflow_dispatch')
         uses: actions/cache@v6
         with:
           path: |
@@ -167,7 +172,12 @@ jobs:
 
       - name: Restore FlatBuffers, GTest, and Gperftools dependencies (read-only on pull requests)
         id: deps-cache-restore
-        if: matrix.system != 'bazel' && (github.event_name != 'push' || github.ref != 'refs/heads/master')
+        if: >-
+          matrix.system != 'bazel' &&
+          !(github.ref == 'refs/heads/master' &&
+            (github.event_name == 'push' ||
+             github.event_name == 'schedule' ||
+             github.event_name == 'workflow_dispatch'))
         uses: actions/cache/restore@v6
         with:
           path: |
