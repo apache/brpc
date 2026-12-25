@@ -41,6 +41,7 @@
 #include "brpc/retry_policy.h"
 #include "brpc/stream_impl.h"
 #include "brpc/policy/streaming_rpc_protocol.h" // FIXME
+#include "brpc/policy/mysql/mysql.h"
 #include "brpc/rpc_dump.h"
 #include "brpc/details/usercode_backup_pool.h"  // RunUserCode
 #include "brpc/mongo_service_adaptor.h"
@@ -150,6 +151,11 @@ Controller::Controller(const Inheritable& parent_ctx) {
 struct SessionKVFlusher {
     Controller* cntl;
 };
+
+void ControllerPrivateAccessor::set_mysql_statement_stub(MysqlStatementStub* stub) {
+    delete _cntl->_mysql_statement_stub;
+    _cntl->_mysql_statement_stub = stub;
+}
 static std::ostream& operator<<(std::ostream& os, const SessionKVFlusher& f) {
     f.cntl->FlushSessionKV(os);
     return os;
@@ -412,6 +418,7 @@ void Controller::ResetNonPods() {
         _server->_session_local_data_pool->Return(_session_local_data);
     }
     _mongo_session_data.reset();
+    delete _mysql_statement_stub;
     delete _sampled_request;
 
     if (!is_used_by_rpc() && _correlation_id != INVALID_BTHREAD_ID) {
@@ -519,7 +526,7 @@ void Controller::ResetPods() {
     _request_streams.clear();
     _response_streams.clear();
     _remote_stream_settings = nullptr;
-    _session_data = nullptr;
+    _mysql_statement_stub = nullptr;
     _auth_flags = 0;
     _rpc_received_us = 0;
 }
@@ -1101,8 +1108,14 @@ void Controller::Call::OnComplete(
                 if (c->_stream_creator == nullptr) {
                     sending_sock->SetFailed();
                 }
-            } else {
+            } else if (responded) {
                 sending_sock->OnProgressiveReadCompleted();
+            } else {
+                // The RPC ended before the response headers arrived (e.g.
+                // timed out or cancelled after an interim 1xx response), so
+                // no progressive read will complete later to release the
+                // socket. Fail it now to avoid keeping the connection open.
+                sending_sock->SetFailed();
             }
         }
         if (does_error_affect_main_socket(error_code)) {
@@ -1420,12 +1433,7 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         _stream_creator != nullptr) { // let user decides the sending_sock
         // in the callback(according to connection_type) directly
         _current_call.sending_sock.reset(tmp_sock.release());
-        // TODO(gejun): Setting preferred index of single-connected socket
-        // has two issues:
-        //   1. race conditions. If a set perferred_index is overwritten by
-        //      another thread, the response back has to check protocols one
-        //      by one. This is a performance issue, correctness is unaffected.
-        //   2. thrashing between different protocols. Also a performance issue.
+        // Concurrent calls sharing this socket may update the response parser hint.
         _current_call.sending_sock->set_preferred_index(_preferred_index);
     } else {
         int rc = 0;

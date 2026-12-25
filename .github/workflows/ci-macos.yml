@@ -26,6 +26,24 @@ jobs:
         protobuf: [protobuf@21, protobuf@29]
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Cache FlatBuffers and GTest dependencies
+      id: deps-cache
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ${{ runner.temp }}/flatbuffers-codegen/flatbuffers-install
+          ${{ runner.temp }}/flatbuffers-codegen/googletest-release-1.12.0.tar.gz
+        key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.12.0-2a4f11dc-clang++
+    - name: Restore FlatBuffers and GTest dependencies (read-only on pull requests)
+      id: deps-cache-restore
+      if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ runner.temp }}/flatbuffers-codegen/flatbuffers-install
+          ${{ runner.temp }}/flatbuffers-codegen/googletest-release-1.12.0.tar.gz
+        key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.12.0-2a4f11dc-clang++
     - name: Install codegen dependencies
       run: |
         brew install cmake openssl gflags leveldb snappy gperftools
@@ -41,9 +59,16 @@ jobs:
       env:
         CXX: clang++
         JOBS: 2
+        CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-cache-restore.outputs.cache-hit == 'true' }}
       run: |
         export CMAKE_PREFIX_PATH="$(brew --prefix ${{ matrix.protobuf }});$(brew --prefix)"
         export OPENSSL_ROOT_DIR="$(brew --prefix openssl)"
+        fb_prefix="$RUNNER_TEMP/flatbuffers-codegen/flatbuffers-install"
+        if [[ "$CACHE_HIT" == "true" && -x "$fb_prefix/bin/flatc" && -f "$fb_prefix/lib/libflatbuffers.a" ]]; then
+          export FLATBUFFERS_PREFIX="$fb_prefix"
+        else
+          rm -rf "$fb_prefix" "$RUNNER_TEMP/flatbuffers-codegen/googletest-release-1.12.0.tar.gz"
+        fi
         bash tools/flatbuffers/verify.sh "$RUNNER_TEMP/flatbuffers-codegen"
 
   compile-with-make-cmake-protobuf21:

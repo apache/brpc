@@ -65,7 +65,13 @@ class GateTest(unittest.TestCase):
 
     def test_successful_report_matches_discovery(self):
         self.report()
-        self.assertEqual(2, gate.verify_gtests(self.xml, self.listing, 2)["executed"])
+        self.assertEqual(2, gate.verify_gtests(self.xml, self.listing)["executed"])
+
+    def test_newly_discovered_case_is_accepted_when_executed(self):
+        self.listing.write_text("Suite.\n  First\n  Second\n  Third\n")
+        self.report(("Third", "First", "Second"))
+        self.assertEqual({"executed": 3, "failed": 0, "skipped": 0},
+                         gate.verify_gtests(self.xml, self.listing))
 
     def test_parameterized_listing(self):
         self.assertEqual({"Typed/0.Works/1"}, gate.list_gtests(
@@ -82,47 +88,64 @@ class GateTest(unittest.TestCase):
 
     def test_empty_or_missing_xml_rejected(self):
         with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
+            gate.verify_gtests(self.xml, self.listing)
         self.report(())
         with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
+            gate.verify_gtests(self.xml, self.listing)
 
-    def test_filtered_and_unexpected_count_rejected(self):
+    def test_filtered_report_identifies_missing_case(self):
         self.report(("First",))
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
-        self.report()
-        # The expected count is exact: both fewer and more cases are rejected.
-        for count in (1, 3):
-            with self.subTest(count=count), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, count)
+        with self.assertRaises(ValueError) as error:
+            gate.verify_gtests(self.xml, self.listing)
+        self.assertIn("discovered=2", str(error.exception))
+        self.assertIn("executed=1", str(error.exception))
+        self.assertIn("missing=Suite.Second", str(error.exception))
+
+    def test_same_count_different_names_rejected(self):
+        self.report(("First", "Third"))
+        with self.assertRaises(ValueError) as error:
+            gate.verify_gtests(self.xml, self.listing)
+        self.assertIn("missing=Suite.Second", str(error.exception))
+        self.assertIn("unexpected=Suite.Third", str(error.exception))
 
     def test_failure_error_skip_disabled_rejected(self):
-        for tag in ("failure", "error", "skipped"):
-            root = self.report()
+        for tag, attribute in (("failure", "failures"), ("error", "errors"), ("skipped", "skipped")):
+            root = self.report(**{attribute: "1"})
             ET.SubElement(next(root.iter("testcase")), tag)
             self.save(root)
-            with self.subTest(tag=tag), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, 2)
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, r"Suite\.First reported " + tag):
+                gate.verify_gtests(self.xml, self.listing)
         for attribute in ("failures", "errors", "disabled", "skipped"):
             self.report(**{attribute: "1"})
             with self.subTest(attribute=attribute), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, 2)
+                gate.verify_gtests(self.xml, self.listing)
 
     def test_unexecuted_and_duplicate_cases_rejected(self):
         root = self.report()
         next(root.iter("testcase")).set("status", "notrun")
         self.save(root)
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
-        self.report(("First", "First"))
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
+        with self.assertRaisesRegex(ValueError, r"Suite\.First"):
+            gate.verify_gtests(self.xml, self.listing)
+        self.report(("First", "Second", "First"))
+        with self.assertRaisesRegex(ValueError, r"duplicate=Suite\.First"):
+            gate.verify_gtests(self.xml, self.listing)
 
     def test_incorrect_root_count_rejected(self):
         self.report(tests="999")
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
+        with self.assertRaisesRegex(ValueError, "tests=999"):
+            gate.verify_gtests(self.xml, self.listing)
+
+    @mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"})
+    def test_actions_annotates_failure_and_preserves_original_message(self):
+        work = self.root / "work"
+        argv = [str(SCRIPT), "--build-system", "cmake", "--work", str(work)]
+        message = "missing=Suite.Second\r\n50% executed"
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            with mock.patch.object(gate.Runner, "run", side_effect=ValueError(message)):
+                self.assertEqual(1, gate.main())
+        self.assertEqual("::error::FlatBuffers ON gate failed: missing=Suite.Second%0D%0A50%25 executed\n",
+                         out.getvalue())
+        self.assertEqual(message.encode() + b"\n", (work / "evidence/failure.txt").read_bytes())
 
     def test_ctest_requires_runtime_and_acceptance(self):
         self.report(("acceptance", "runtime"))

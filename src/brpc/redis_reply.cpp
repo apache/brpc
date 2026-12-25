@@ -521,14 +521,35 @@ void RedisReply::SetArray(int size) {
     _data.array.replies = subs;
 }
 
+// A simple string and an error are serialized as "+<payload>\r\n" and
+// "-<payload>\r\n", without a length prefix, so the payload is constrained
+// twice over. RESP forbids a CR or an LF anywhere in these two types, and a
+// CRLF in the payload additionally breaks the framing: a reader ends the reply
+// at the first CRLF, as ConsumePartialIOBuf does with cut_until(&str, "\r\n"),
+// so the bytes behind it are read as a further reply. Map both characters to
+// spaces, as redis does in addReplyErrorFormat(). Bulk strings carry a length
+// and stay binary-safe.
+static void ReplaceCRLFWithSpace(char* d, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        if (d[i] == '\r' || d[i] == '\n') {
+            d[i] = ' ';
+        }
+    }
+}
+
 void RedisReply::SetStringImpl(const butil::StringPiece& str, RedisReplyType type) {
     if (_type != REDIS_REPLY_NIL) {
         Reset();
     }
     const size_t size = str.size();
+    const bool is_inlined =
+        (type == REDIS_REPLY_STATUS || type == REDIS_REPLY_ERROR);
     if (size < sizeof(_data.short_str)) {
         memcpy(_data.short_str, str.data(), size);
         _data.short_str[size] = '\0';
+        if (is_inlined) {
+            ReplaceCRLFWithSpace(_data.short_str, size);
+        }
     } else {
         char* d = (char*)_arena->allocate((size/8 + 1) * 8);
         if (!d) {
@@ -537,6 +558,9 @@ void RedisReply::SetStringImpl(const butil::StringPiece& str, RedisReplyType typ
         }
         memcpy(d, str.data(), size);
         d[size] = '\0';
+        if (is_inlined) {
+            ReplaceCRLFWithSpace(d, size);
+        }
         _data.long_str = d;
     }
     _type = type;
@@ -553,7 +577,7 @@ void RedisReply::FormatStringImpl(const char* fmt, va_list args, RedisReplyType 
         LOG(FATAL) << "Fail to vsnprintf into buf=" << (void*)buf << " size=" << sizeof(buf);
         return;
     } else if (ret < (int)sizeof(buf)) {
-        return SetStringImpl(buf, type);
+        return SetStringImpl(butil::StringPiece(buf, ret), type);
     } else {
         std::string str;
         str.reserve(ret + 1);

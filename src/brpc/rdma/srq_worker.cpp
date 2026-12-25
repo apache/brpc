@@ -2302,9 +2302,9 @@ int SrqConnection::PrepareSendBatchLocked(SendInput& input, SendBatch& batch,
         bool in_pool = true;
         bool has_user_data = false;
         while (input.index < input.count && nsg < _max_sge && length < _remote_block_size) {
-            ssize_t n = CutRdmaSges(input.from[input.index], batch.sges[prepared], &nsg,
-                                    &record->payload, _max_sge, _remote_block_size - length,
-                                    &in_pool, &has_user_data);
+            ssize_t n = CutRdmaSges(
+                input.from[input.index], _max_sge, _remote_block_size - length,
+                batch.sges[prepared], &nsg, &record->payload, &in_pool, &has_user_data);
             if (n < 0) {
                 int error = errno;
                 LOG(ERROR) << "Fail to prepare SRQ send SGEs, worker=" << _worker.get()
@@ -2720,7 +2720,7 @@ void SrqConnection::Consume(Socket* socket, butil::IOBuf data) {
                 socket) {
                 auto* transport = static_cast<RdmaTransport*>(socket->_transport.get());
                 auto* ep = transport->GetRdmaEp();
-                if (ep->Deliver(this, &data, data.size(), last_msg) < 0) {
+                if (ep->Deliver(this, &data, data.size(), &last_msg) < 0) {
                     Close(EPROTO);
                 }
             }

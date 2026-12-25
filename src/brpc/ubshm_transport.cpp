@@ -137,8 +137,8 @@ void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 
-void UBShmTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+void UBShmTransport::QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                                 int* num_bthread_created) {
     if (last_msg) {
         return;
     }

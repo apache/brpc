@@ -27,6 +27,26 @@ jobs:
         cxx: [g++-11, clang++-14]
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Cache FlatBuffers, GTest, and Gperftools dependencies
+      id: deps-cache
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ${{ runner.temp }}/gperftools-install
+          ${{ runner.temp }}/flatbuffers-codegen/flatbuffers-install
+          ${{ runner.temp }}/flatbuffers-codegen/googletest-release-1.12.0.tar.gz
+        key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.12.0-2a4f11dc-gperf-2.16-f12624af-${{ matrix.cxx }}
+    - name: Restore FlatBuffers, GTest, and Gperftools dependencies (read-only on pull requests)
+      id: deps-cache-restore
+      if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ runner.temp }}/gperftools-install
+          ${{ runner.temp }}/flatbuffers-codegen/flatbuffers-install
+          ${{ runner.temp }}/flatbuffers-codegen/googletest-release-1.12.0.tar.gz
+        key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.12.0-2a4f11dc-gperf-2.16-f12624af-${{ matrix.cxx }}
     - name: Install codegen dependencies
       run: |
         sudo apt-get update
@@ -36,24 +56,57 @@ jobs:
     - name: Build isolated Gperftools
       env:
         CXX: ${{ matrix.cxx }}
+        CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-cache-restore.outputs.cache-hit == 'true' }}
       run: |
-        archive="$RUNNER_TEMP/gperftools-2.16.tar.gz"
-        curl --fail --location --retry 3 \
-          https://github.com/gperftools/gperftools/releases/download/gperftools-2.16/gperftools-2.16.tar.gz \
-          --output "$archive"
-        printf '%s  %s\n' f12624af5c5987f2cc830ee534f754c3c5961eec08004c26a8b80de015cf056f "$archive" | sha256sum --check
-        tar -xzf "$archive" -C "$RUNNER_TEMP"
-        cd "$RUNNER_TEMP/gperftools-2.16"
-        ./configure --prefix="$RUNNER_TEMP/gperftools-install" \
-          --enable-frame-pointers --disable-libunwind
-        make -j2
-        make install
-        printf 'CMAKE_PREFIX_PATH=%s\n' "$RUNNER_TEMP/gperftools-install" >> "$GITHUB_ENV"
+        prefix="$RUNNER_TEMP/gperftools-install"
+        if [[ "$CACHE_HIT" != "true" || ! -d "$prefix/lib" || ! -d "$prefix/include/gperftools" ]]; then
+          rm -rf "$prefix"
+          archive="$RUNNER_TEMP/gperftools-2.16.tar.gz"
+          expected_sha256="f12624af5c5987f2cc830ee534f754c3c5961eec08004c26a8b80de015cf056f"
+          url="https://github.com/gperftools/gperftools/releases/download/gperftools-2.16/gperftools-2.16.tar.gz"
+          tmp="${archive}.tmp"
+          downloaded=false
+          for attempt in 1 2 3 4 5; do
+            rm -f "$tmp"
+            if curl --fail --location --silent --show-error \
+                 --connect-timeout 15 --speed-time 30 --speed-limit 1024 --max-time 180 \
+                 "$url" --output "$tmp" &&
+               printf '%s  %s\n' "$expected_sha256" "$tmp" | sha256sum --check; then
+              mv -f "$tmp" "$archive"
+              downloaded=true
+              break
+            fi
+            printf 'Gperftools download attempt %d/5 failed\n' "$attempt" >&2
+            rm -f "$tmp"
+            if (( attempt < 5 )); then
+              sleep 3
+            fi
+          done
+          if [[ $downloaded != true ]]; then
+            printf 'Failed to download verified %s\n' "$archive" >&2
+            exit 1
+          fi
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/gperftools-2.16"
+          ./configure --prefix="$prefix" \
+            --enable-frame-pointers --disable-libunwind
+          make -j2
+          make install
+        fi
+        printf 'CMAKE_PREFIX_PATH=%s\n' "$prefix" >> "$GITHUB_ENV"
     - name: Verify FlatBuffers generation and runtime
       env:
         CXX: ${{ matrix.cxx }}
         JOBS: 2
-      run: bash tools/flatbuffers/verify.sh "$RUNNER_TEMP/flatbuffers-codegen"
+        CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-cache-restore.outputs.cache-hit == 'true' }}
+      run: |
+        fb_prefix="$RUNNER_TEMP/flatbuffers-codegen/flatbuffers-install"
+        if [[ "$CACHE_HIT" == "true" && -x "$fb_prefix/bin/flatc" && -f "$fb_prefix/lib/libflatbuffers.a" ]]; then
+          export FLATBUFFERS_PREFIX="$fb_prefix"
+        else
+          rm -rf "$fb_prefix" "$RUNNER_TEMP/flatbuffers-codegen/googletest-release-1.12.0.tar.gz"
+        fi
+        bash tools/flatbuffers/verify.sh "$RUNNER_TEMP/flatbuffers-codegen"
 
   compile-with-make:
     name: compile-with-make (${{ matrix.name }})
