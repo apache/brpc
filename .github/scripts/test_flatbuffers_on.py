@@ -273,6 +273,71 @@ class GateTest(unittest.TestCase):
                 runner.copy_source()
         self.assertFalse((runner.work / "source/link/file").exists())
 
+    def test_source_internal_relative_file_symlink_is_preserved(self):
+        runner = self.runner()
+        (runner.source / "AGENTS.md").write_text("agent guide")
+        (runner.source / "CLAUDE.md").symlink_to("AGENTS.md")
+        (runner.source / "docs").mkdir()
+        (runner.source / "docs/guide.md").symlink_to("../AGENTS.md")
+        self.listing.write_bytes(b"CLAUDE.md\0docs/guide.md\0AGENTS.md\0")
+        with mock.patch.object(runner, "step", return_value=self.listing):
+            destination = runner.copy_source()
+        self.assertFalse((destination / "AGENTS.md").is_symlink())
+        for rel, target in (("CLAUDE.md", "AGENTS.md"), ("docs/guide.md", "../AGENTS.md")):
+            copied = destination / rel
+            self.assertTrue(copied.is_symlink())
+            self.assertEqual(target, os.readlink(copied))
+            self.assertEqual("agent guide", copied.read_text())
+
+    def test_source_unsafe_file_symlinks_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_file = outside / "secret.txt"
+        outside_file.write_text("must not be copied")
+        cases = (
+            ("absolute", str(outside_file)),
+            ("escaping", "../../outside/secret.txt"),
+            ("reentering", "../source/AGENTS.md"),
+            ("dangling", "missing.txt"),
+            ("directory", "subdir"),
+            ("chained", "next.md"),
+        )
+        for case, link_target in cases:
+            with self.subTest(case=case):
+                case_root = self.root / ("case-" + case)
+                source = case_root / "source"
+                source.mkdir(parents=True)
+                (source / "AGENTS.md").write_text("agent guide")
+                (source / "subdir").mkdir()
+                (source / "next.md").symlink_to("AGENTS.md")
+                bad_link = source / "bad_link"
+                bad_link.symlink_to(link_target, target_is_directory=(case == "directory"))
+                listing = case_root / "list.txt"
+                listing.write_bytes(b"AGENTS.md\0bad_link\0")
+                runner = gate.Runner(argparse.Namespace(
+                    source=source, work=case_root / "work",
+                    build_system="cmake", dependency_prefix=[]))
+                with mock.patch.object(runner, "step", return_value=listing):
+                    with self.assertRaises(ValueError):
+                        runner.copy_source()
+                self.assertFalse(os.path.lexists(runner.work / "source/bad_link"))
+        with self.subTest(case="internal_dir_symlink_ancestor"):
+            case_root = self.root / "case-ancestor"
+            source = case_root / "source"
+            source.mkdir(parents=True)
+            (source / "real_dir").mkdir()
+            (source / "real_dir/file.txt").write_text("data")
+            (source / "dir_link").symlink_to("real_dir", target_is_directory=True)
+            listing = case_root / "list.txt"
+            listing.write_bytes(b"dir_link/file.txt\0")
+            runner = gate.Runner(argparse.Namespace(
+                source=source, work=case_root / "work",
+                build_system="cmake", dependency_prefix=[]))
+            with mock.patch.object(runner, "step", return_value=listing):
+                with self.assertRaises(ValueError):
+                    runner.copy_source()
+            self.assertFalse(os.path.lexists(runner.work / "source/dir_link"))
+
     def test_cmake_uses_explicit_openssl_prefix(self):
         runner = self.runner()
         runner.args.protoc = None
