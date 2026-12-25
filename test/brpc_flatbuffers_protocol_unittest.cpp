@@ -139,8 +139,6 @@ void ExpectReply(const Message& response, const Message& request,
     }
 }
 
-namespace frpc = brpc::policy::frpc;
-
 // Metadata field values. Tests change them to build malformed frames.
 struct RequestFields {
     uint32_t service_id = 0;
@@ -170,7 +168,7 @@ std::string EncodeRequestMeta(const RequestFields& f, bool extended = false) {
     if (extended) {
         future = fbb.CreateString("unknown future field");
     }
-    frpc::RequestMetaBuilder meta(fbb);
+    brpc_frpc::RequestMetaBuilder meta(fbb);
     meta.add_service_id(f.service_id);
     meta.add_method_id(f.method_id);
     meta.add_message_size(f.message_size);
@@ -190,7 +188,7 @@ std::string EncodeResponseMeta(const ResponseFields& f, bool extended = false) {
     if (extended) {
         future = fbb.CreateString("unknown future field");
     }
-    frpc::ResponseMetaBuilder meta(fbb);
+    brpc_frpc::ResponseMetaBuilder meta(fbb);
     meta.add_error_code(f.error_code);
     meta.add_message_size(f.message_size);
     meta.add_attachment_size(f.attachment_size);
@@ -217,7 +215,7 @@ const T* VerifiedMeta(const std::string& bytes, std::vector<uint64_t>* storage) 
 
 bool DecodeRequestMeta(const std::string& bytes, RequestFields* f) {
     std::vector<uint64_t> storage;
-    const frpc::RequestMeta* meta = VerifiedMeta<frpc::RequestMeta>(bytes, &storage);
+    const brpc_frpc::RequestMeta* meta = VerifiedMeta<brpc_frpc::RequestMeta>(bytes, &storage);
     if (meta == nullptr) {
         return false;
     }
@@ -231,7 +229,7 @@ bool DecodeRequestMeta(const std::string& bytes, RequestFields* f) {
 
 bool DecodeResponseMeta(const std::string& bytes, ResponseFields* f) {
     std::vector<uint64_t> storage;
-    const frpc::ResponseMeta* meta = VerifiedMeta<frpc::ResponseMeta>(bytes, &storage);
+    const brpc_frpc::ResponseMeta* meta = VerifiedMeta<brpc_frpc::ResponseMeta>(bytes, &storage);
     if (meta == nullptr) {
         return false;
     }

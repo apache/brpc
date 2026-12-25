@@ -19,11 +19,10 @@
 // `meta_size' bytes holding one of these tables, then the FlatBuffers message
 // and the attachment. New fields must be appended; never reorder, renumber or
 // remove fields.
-//
-// After editing, regenerate flatbuffers_rpc_meta_generated.h with
-// tools/flatbuffers/gen_rpc_meta.sh.
 
-namespace brpc.policy.frpc;
+// Older flatc emits unqualified flatbuffers:: names. Keep these tables
+// outside brpc so brpc::flatbuffers cannot shadow the runtime namespace.
+namespace brpc_frpc;
 
 table RequestMeta {
   service_id:uint32;

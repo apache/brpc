@@ -58,30 +58,8 @@ find_program(BRPC_FLATC_EXECUTABLE NAMES brpc_flatc HINTS "${BRPC_ROOT}/bin")
 if(NOT FLATBUFFERS_INCLUDE_DIR OR NOT FLATC_EXECUTABLE OR NOT BRPC_FLATC_EXECUTABLE)
     message(FATAL_ERROR "Set FLATBUFFERS_INCLUDE_DIR, FLATC_EXECUTABLE and BRPC_FLATC_EXECUTABLE")
 endif()
-if(NOT EXISTS "${FLATBUFFERS_INCLUDE_DIR}/flatbuffers/base.h")
-    message(FATAL_ERROR "FLATBUFFERS_INCLUDE_DIR must contain flatbuffers/base.h")
-endif()
-foreach(_part MAJOR MINOR REVISION)
-    file(STRINGS "${FLATBUFFERS_INCLUDE_DIR}/flatbuffers/base.h" _version_line
-        REGEX "^#define[ \t]+FLATBUFFERS_VERSION_${_part}[ \t]+[0-9]+")
-    if(NOT _version_line MATCHES "FLATBUFFERS_VERSION_${_part}[ \t]+([0-9]+)")
-        message(FATAL_ERROR "Cannot read FlatBuffers ${_part} version from base.h")
-    endif()
-    set(_fb_${_part} "${CMAKE_MATCH_1}")
-endforeach()
-set(_headers_version "${_fb_MAJOR}.${_fb_MINOR}.${_fb_REVISION}")
-execute_process(COMMAND "${FLATC_EXECUTABLE}" --version
-    RESULT_VARIABLE _flatc_result OUTPUT_VARIABLE _flatc_version
-    ERROR_VARIABLE _flatc_error OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 5)
-if(NOT _flatc_result STREQUAL "0" OR
-   NOT _flatc_version MATCHES "flatc version ([0-9]+\\.[0-9]+\\.[0-9]+)")
-    message(FATAL_ERROR "Cannot execute official flatc --version: ${_flatc_error}")
-endif()
-set(_compiler_version "${CMAKE_MATCH_1}")
-if(NOT _compiler_version VERSION_EQUAL _headers_version)
-    message(FATAL_ERROR
-        "FlatBuffers headers ${_headers_version} do not match flatc ${_compiler_version}")
-endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CheckFlatBuffers.cmake")
+check_flatbuffers_version()
 execute_process(COMMAND "${BRPC_FLATC_EXECUTABLE}" --help
     RESULT_VARIABLE _brpc_flatc_result OUTPUT_QUIET ERROR_VARIABLE _brpc_flatc_error TIMEOUT 5)
 if(NOT _brpc_flatc_result STREQUAL "0")
@@ -121,8 +99,9 @@ if(_protobuf_target_include_dirs)
     list(APPEND _protobuf_include_dirs ${_protobuf_target_include_dirs})
 endif()
 target_include_directories(benchmark_fb_dependencies INTERFACE
-    "${BRPC_INCLUDE_DIR}" "${FLATBUFFERS_INCLUDE_DIR}" ${_protobuf_include_dirs}
-    "${GFLAGS_INCLUDE_DIR}")
+    "${BRPC_INCLUDE_DIR}" ${_protobuf_include_dirs})
+target_include_directories(benchmark_fb_dependencies SYSTEM INTERFACE
+    "${FLATBUFFERS_INCLUDE_DIR}" "${GFLAGS_INCLUDE_DIR}")
 target_compile_features(benchmark_fb_dependencies INTERFACE cxx_std_${_cxx_standard})
 target_link_libraries(benchmark_fb_dependencies INTERFACE
     "${_BRPC_LIBRARY}" protobuf::libprotobuf "${GFLAGS_LIBRARY}" "${LEVELDB_LIBRARY}"
@@ -195,4 +174,4 @@ if(BUILD_TESTING)
             --client "$<TARGET_FILE:benchmark_fb_client>")
     set_tests_properties(benchmark_fb_smoke PROPERTIES TIMEOUT 50 LABELS "flatbuffers;smoke")
 endif()
-message(STATUS "benchmark_fb: brpc=${_BRPC_LIBRARY}, FlatBuffers=${_headers_version}")
+message(STATUS "benchmark_fb: brpc=${_BRPC_LIBRARY}")
