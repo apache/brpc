@@ -239,7 +239,6 @@ else ifeq ($(SYSTEM),Darwin)
 endif
 
 ifeq ($(WITH_FLATBUFFERS),1)
-FLATC ?= flatc
 FLATBUFFERS_TEST_HEADER = $(FLATBUFFERS_TEST_GEN_DIR)/flatbuffers_message_generated.h
 FLATBUFFERS_TEST_HDRPATHS = -I$(FLATBUFFERS_TEST_GEN_DIR) $(HDRPATHS)
 FLATBUFFERS_TEST_TARGETS = brpc_flatbuffers_unittest brpc_flatbuffers_protocol_unittest
@@ -247,13 +246,15 @@ ifeq ($(WITH_RDMA),1)
 FLATBUFFERS_TEST_TARGETS += brpc_flatbuffers_rdma_unittest
 endif
 
-$(FLATBUFFERS_TEST_HEADER):flatbuffers_message.fbs
+$(FLATBUFFERS_TEST_HEADER): flatbuffers_message.fbs ../config.mk $(FLATC)
 	@mkdir -p $(FLATBUFFERS_TEST_GEN_DIR)
 	$(FLATC) --cpp -o $(FLATBUFFERS_TEST_GEN_DIR) $<
 
 $(FLATBUFFERS_TEST_TARGETS:=.o):%.o:%.cpp $(FLATBUFFERS_TEST_HEADER) | libbrpc.dbg.$(SOEXT)
 	@echo "> Compiling $@"
 	$(CXX) -c $(FLATBUFFERS_TEST_HDRPATHS) $(CXXFLAGS) $< -o $@
+
+brpc_flatbuffers_protocol_unittest.o: ../src/brpc/policy/flatbuffers_rpc_meta.fbs ../config.mk $(FLATC)
 
 $(FLATBUFFERS_TEST_TARGETS): %: %.o | libbrpc.dbg.$(SOEXT)
 	@echo "> Linking $@"

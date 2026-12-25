@@ -517,8 +517,32 @@ fi
 
 if [ $WITH_FLATBUFFERS != 0 ]; then
     FLATBUFFERS_HDR=$(find_dir_of_header_or_die flatbuffers/flatbuffers.h) || exit 1
+    if [ -z "$FLATC" ]; then
+        FLATC=$(find_bin_or_die flatc) || exit 1
+    fi
+    FLATC=$(command -v "$FLATC") || { echo "Cannot find flatc" >&2; exit 1; }
+    case "$FLATC" in
+        /*) ;;
+        *) FLATC="$PWD/$FLATC" ;;
+    esac
+    FB_VERSION=$(awk '
+        $2 == "FLATBUFFERS_VERSION_MAJOR" { major = $3 }
+        $2 == "FLATBUFFERS_VERSION_MINOR" { minor = $3 }
+        $2 == "FLATBUFFERS_VERSION_REVISION" { rev = $3 }
+        END { print major "." minor "." rev }
+    ' "$FLATBUFFERS_HDR/flatbuffers/base.h") || exit 1
+    FLATC_VERSION=$("$FLATC" --version) || exit 1
+    if [ "${FLATC_VERSION#flatc version }" != "$FB_VERSION" ]; then
+        echo "FlatBuffers headers $FB_VERSION do not match $FLATC_VERSION" >&2
+        exit 1
+    fi
+    if [ "${FB_VERSION%%.*}" -lt 2 ]; then
+        echo "FlatBuffers 2 or newer is required" >&2
+        exit 1
+    fi
     append_to_output_headers "$FLATBUFFERS_HDR"
-    print_success "Found FlatBuffers headers: $FLATBUFFERS_HDR"
+    append_to_output "FLATC=$FLATC"
+    print_success "Found FlatBuffers $FB_VERSION: $FLATBUFFERS_HDR and $FLATC"
 fi
 
 if [ $WITH_GOOGLE_CRC32C != 0 ]; then
@@ -744,7 +768,7 @@ print_info "C++ std:   $CXXFLAGS"
 print_info "System:    $SYSTEM"
 if [ $WITH_GLOG -ne 0 ]; then print_info "With glog: yes"; fi
 if [ $WITH_THRIFT -ne 0 ]; then print_info "With thrift: yes"; fi
-if [ $WITH_FLATBUFFERS -ne 0 ]; then print_info "With FlatBuffers: yes (headers only)"; fi
+if [ $WITH_FLATBUFFERS -ne 0 ]; then print_info "With FlatBuffers: yes"; fi
 if [ $WITH_RDMA -ne 0 ]; then print_info "With RDMA: yes"; fi
 if [ $WITH_URMA -ne 0 ]; then print_info "With URMA: yes"; fi
 if [ $WITH_MESALINK -ne 0 ]; then print_info "With MesaLink: yes"; fi

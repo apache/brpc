@@ -10,7 +10,7 @@ bRPC 提供基于 IOBuf 的 FlatBuffers 消息、构造器、服务描述及 `fb
 
 | 构建方式 | 启用选项 | 可供独立 example 使用的运行库前缀 |
 | --- | --- | --- |
-| CMake | `-DWITH_FLATBUFFERS=ON` | `<build>/output` |
+| CMake | `-DWITH_FLATBUFFERS=ON` | `cmake --install` 的安装前缀 |
 | Make | `config_brpc.sh --with-flatbuffers` | `<checkout>/output` |
 | Bazel | build/test 命令均传 `--define=BRPC_WITH_FLATBUFFERS=true` | 原始 Bazel 输出不是 example 所需的安装前缀 |
 
@@ -21,43 +21,33 @@ Channel、Controller、Server 的内存布局，只用 protobuf 的代码与两�
 先按[入门指南](getting_started.md)准备 C++ 工具链、Protobuf 编译器及开发库、gflags、
 LevelDB、OpenSSL、zlib。FlatBuffers RPC **并不消除 Protobuf 依赖**。
 
-FlatBuffers 支持要求 **C++17 及以上**，库本身以及所有包含 FlatBuffers 头文件或生成代码的编译单元
-都必须满足。CMake 和 `config_brpc.sh --with-flatbuffers` 会自动选用 C++17，低于 C++17 时头文件会
+bRPC 支持 **FlatBuffers 2.0.0 及以上版本**。库本身以及所有包含 FlatBuffers 头文件或生成代码的编译单元
+都需要 **C++17 及以上版本**。CMake 和 `config_brpc.sh --with-flatbuffers` 会自动选用 C++17，低于 C++17 时头文件会
 以 `#error` 报错。这样过度对齐的对象在各处都使用同一套 aligned `new`，不会混用 C++14 和 C++17
 的分配规则。只用 protobuf 的构建保持原有标准不变。
 
 | 组件 | FlatBuffers 或测试依赖 |
 | --- | --- |
-| bRPC 消息及 RPC 运行库 | FlatBuffers 头文件，不链接 `libflatbuffers` |
+| bRPC 消息及 RPC 运行库 | FlatBuffers 头文件及版本匹配、可在构建机运行的 `flatc`，用于构建时生成 FRPC 元数据 |
 | 官方 schema 代码生成 | 与头文件版本一致的 `flatc` |
 | bRPC 服务代码生成 | `brpc_flatc`，其构建另需匹配的官方头文件和 `libflatbuffers` |
 | example 烟测 | Python 3，不需要 GoogleTest |
 | 库单元测试 | GoogleTest 及项目原有测试依赖 |
 
-本仓库的 Bazel 和 ON gate 固定使用 **FlatBuffers 25.2.10**。复现该流程时，应使用同版本的
-头文件、官方 `flatc` 和用于构建 `brpc_flatc` 的库。不要删除生成头文件中的版本断言。
+CMake 和 Make 会检查 `flatc --version` 与 `flatbuffers/base.h` 中的主版本号、次版本号和修订号是否一致。
+CMake 的运行库、测试和 example 都用 `FLATC_EXECUTABLE` 指定官方编译器。选择 Make 时，
+请为 `config_brpc.sh` 设置环境变量 `FLATC`。example 另用 `BRPC_FLATC_EXECUTABLE` 指定 bRPC
+服务生成器，只有该生成器需要链接 `libflatbuffers`。
 
-三个容易混淆的参数：
-
-- 根项目 CMake 的库测试：`FLATBUFFERS_FLATC_EXECUTABLE` 指向官方 `flatc`。
-- 生成器验收及 example：`FLATC_EXECUTABLE` 指向官方 `flatc`。
-- example：`BRPC_FLATC_EXECUTABLE` 指向 bRPC 的 `brpc_flatc`，不能填成官方 `flatc`。
+bRPC、生成器和应用应使用同一版本的 FlatBuffers。切换版本后，在新目录中重新生成绑定并编译，
+保留 `flatc` 生成的版本检查。用自定义安装前缀运行 `tools/flatbuffers/verify.sh` 的步骤见
+[生成器说明](../../tools/flatbuffers/README.md#using-another-flatbuffers-version)。
 
 各阶段还必须使用兼容的同一套 Protobuf。当 CMake 检测到 `Protobuf_VERSION > 4.21` 时，
 还需要匹配的 Abseil 依赖；生成器验收和 example 需要 Protobuf 的 CMake config 包
 导出传递依赖。运行库与 example 最低要求 CMake 3.16；下文 CTest 命令使用 3.17+ 的 `--no-tests=error`
 防止空测试误报成功。只有 3.16 时，可直接执行 `smoke.py`。以下按 Linux/macOS 的
 Unix Makefiles 或 Ninja 单配置生成器编写。
-
-运行库使用了 FlatBuffers builder 的内部结构，目前只支持 25.2.10，其他版本会在编译期报错。
-版本不一致时应重新生成头文件，不要删除或放宽上游生成代码中的版本断言。Bzlmod 和 WORKSPACE
-使用同一个源码归档，并用校验和锁定内容；未采用 `bazel_dep`，是为了避免引入 gRPC、多语言工具
-以及与 bRPC 冲突的 BoringSSL 依赖。
-
-如需使用其他 FlatBuffers 版本，需要修改运行库、生成器和 codegen 测试中的版本检查，
-再用该版本完整运行 `tools/flatbuffers/verify.sh`。步骤见生成器
-[README](../../tools/flatbuffers/README.md#using-another-flatbuffers-version)，
-其中以 23.5.26 为例，仅适用于 CMake 构建。
 
 ## 2. 用 CMake 构建启用后的运行库
 
@@ -82,9 +72,10 @@ printf 'WORK=%s\n' "$WORK"
 `FB` 必须是可写的安装前缀，不是源码目录：
 
 ```sh
-FB_SOURCE=/absolute/path/to/flatbuffers-25.2.10-source
+FB_SOURCE=/absolute/path/to/flatbuffers-source
 cmake -S "$FB_SOURCE" -B "$WORK/flatbuffers" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DCMAKE_INSTALL_PREFIX="$FB" -DCMAKE_INSTALL_LIBDIR=lib \
   -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATC=ON \
   -DFLATBUFFERS_BUILD_FLATLIB=ON -DFLATBUFFERS_BUILD_SHAREDLIB=OFF \
@@ -93,6 +84,9 @@ cmake --build "$WORK/flatbuffers" --parallel "$JOBS"
 cmake --install "$WORK/flatbuffers"
 "$FB/bin/flatc" --version
 ```
+
+使用新版 GCC 构建 FlatBuffers 2.0.0 时，如果上游的 `-Werror` 使编译器警告导致构建失败，
+可在配置 FlatBuffers 时增加 `-DFLATBUFFERS_CXX_FLAGS=-Wno-error`。
 
 构建静态运行库，不启用库单元测试，因此这一阶段不需要 GoogleTest：
 
@@ -103,6 +97,7 @@ cmake -S "$REPO" -B "$WORK/runtime" \
   -DOPENSSL_ROOT_DIR="$OPENSSL" \
   -DCMAKE_INSTALL_PREFIX="$WORK/prefix" \
   -DWITH_FLATBUFFERS=ON -DBUILD_SHARED_LIBS=OFF \
+  -DFLATC_EXECUTABLE="$FB/bin/flatc" \
   -DFLATBUFFERS_INCLUDE_DIR="$FB/include" \
   -DBUILD_UNIT_TESTS=OFF -DDOWNLOAD_GTEST=OFF -DBUILD_BRPC_TOOLS=OFF
 cmake --build "$WORK/runtime" --parallel "$JOBS"
@@ -191,19 +186,22 @@ example 会读取该前缀真实的 `include/butil/config.h`。
 在独立可写 checkout 中配置，沿用前述依赖变量：
 
 ```sh
-sh config_brpc.sh --with-flatbuffers \
+FLATC="$FB/bin/flatc" sh config_brpc.sh --with-flatbuffers \
   --headers="$FB/include $DEPS/include $OPENSSL/include" \
   --libs="$DEPS/lib $OPENSSL/lib" --cc="${CC:-cc}" --cxx="${CXX:-c++}"
 make -j"$JOBS"
 ```
 
 按平台替换为实际 `lib64` 或库目录。产出的 `output/` 可以替换 example 命令中的 `$WORK/prefix`，作为 `BRPC_ROOT`。
-Make 单测通过 `FLATC="$FB/bin/flatc"` 选择官方生成器，但还需要已安装的 GoogleTest 库和
+运行库和单测共用记录在 `config.mk` 中的 `FLATC` 路径。Make 在 schema 所在目录生成 FRPC 头文件，
+`make clean` 会删除该文件。单测还需要已安装的 GoogleTest 库和
 gperftools，不是只提供 GoogleTest 源码即可；执行时也需能够加载 `test/libbrpc.dbg.*`。
 下方 ON runner 会构建 GoogleTest、设置测试库路径并校验报告；gperftools 等系统测试依赖
 仍需预先安装。
 
 ### Bazel
+
+Bzlmod 和 WORKSPACE 使用同一个经校验和锁定的 FlatBuffers 25.2.10 源码包构建 `flatc` 和 `runtime_cc`。
 
 ```sh
 bazel build --define=BRPC_WITH_FLATBUFFERS=true //:brpc
@@ -216,7 +214,7 @@ example 需要 CMake 安装前缀或 Make `output/` 的 include/lib 布局。
 
 ### 库单测与 ON gate
 
-单独配置库单测时，设置 `BUILD_UNIT_TESTS=ON`、匹配的 `FLATBUFFERS_FLATC_EXECUTABLE`；
+单独配置库单测时，设置 `BUILD_UNIT_TESTS=ON`、匹配的 `FLATC_EXECUTABLE`；
 若 `DOWNLOAD_GTEST=OFF`，还需指定 `BRPC_SYSTEM_GTEST_SOURCE_DIR`。
 构建并运行 `brpc_flatbuffers_unittest`、`brpc_flatbuffers_protocol_unittest`。
 仅打开库的 FlatBuffers 选项，不会自动执行测试。
@@ -232,18 +230,22 @@ python3 "$REPO/.github/scripts/flatbuffers-on.py" \
   --dependency-prefix "$DEPS" --dependency-prefix "$OPENSSL"
 ```
 
-该门禁要求 FlatBuffers 25.2.10。不传 `--flatbuffers-prefix` 时会下载、校验并构建该版本。
-GoogleTest 默认下载并校验固定的 1.14.0，也可用 `--gtest-source` 复用源码。
-平台常规依赖仍需预先安装。Make/Bazel 模式验证两组库测试，只有 CMake 模式额外构建
-生成器和 example。
+CMake 和 Make 模式可通过 `--flatbuffers-prefix` 复用包含匹配的头文件、`bin/flatc` 和
+`lib/libflatbuffers.a` 的安装前缀。不指定前缀时，脚本下载、校验并构建 `--flatbuffers-version`
+指定的版本（2.0.0、23.5.26 或默认的 25.2.10）。同时指定两个选项时，安装版本必须与指定版本一致。
 
-检查 `WORK/on-gate/evidence/summary.json`：`status` 应为 `passed`，应包含所有预期测试，
+CMake 和 Make 模式默认下载并校验 GoogleTest 1.14.0，也可用 `--gtest-source` 复用源码。
+平台常规依赖仍需预先安装。Make 和 Bazel 模式验证两组库测试。CMake 模式还会比较
+启用和关闭 FlatBuffers 时的类布局，并测试生成器和 example。
+
+检查 `$WORK/on-gate/evidence/summary.json`，`status` 应为 `passed`，应包含所有预期测试，
 执行数量非零，失败和跳过均为零。各步骤命令、日志及 XML 即使失败也会保留；
 空测试、过滤后少跑或跳过不会被当作成功。
 
-[CI 工作流](../../.github/workflows/flatbuffers-on.yml)覆盖 Linux CMake/Make 的 GCC、Clang，
-Linux Bazel GCC，以及 macOS CMake。本地 gate 通过，不代表 GitHub 托管矩阵或另一套依赖
-组合已经通过。
+[CI 工作流](../../.github/workflows/flatbuffers-on.yml)在 Linux 上用 GCC 和 Clang 验证 CMake 和 Make，
+用 GCC 验证 Bazel。macOS 上用 CMake 和 Apple Clang 分别验证 `protobuf@29` 和 `protobuf@21`。
+Ubuntu 22.04 的 CMake GCC 任务验证上述三个 FlatBuffers 版本，其余任务使用 25.2.10。
+本地运行仅验证所选配置。
 
 ## 5. 常见问题
 
@@ -260,6 +262,9 @@ Linux Bazel GCC，以及 macOS CMake。本地 gate 通过，不代表 GitHub 托
 | `LINK_SO=ON` 找不到库或动态加载失败 | 先用 `BUILD_SHARED_LIBS=ON` 构建 `brpc-shared`，再检查共享库及传递依赖的运行时搜索路径。 |
 | 连接拒绝或超时 | 等待 readiness，用当前端口，确保同一主机/容器且服务端未超过生命周期；不能计作 schema 拒绝成功。 |
 
+部分 `flatc` 版本（如 2.0.0 和 23.5.26）生成的代码使用相对名称 `flatbuffers::`。
+请将业务 schema 放在 `brpc` 以外的命名空间（如 `myapp.rpc`），避免该名称被解析为 `brpc::flatbuffers`。
+
 ## 6. 消息构造和所有权
 
 先用上游 `flatc --cpp` 生成 `*_generated.h`，再将
@@ -267,30 +272,33 @@ Linux Bazel GCC，以及 macOS CMake。本地 gate 通过，不代表 GitHub 托
 调用 `Finish(root)` 后，通过 `ReleaseMessage()` 取得消息。
 
 * 大消息要在构造时传入预估大小，例如 `MessageBuilder builder(payload_size + 256);`。默认初始大小是 1 KB，每次扩容都会重新申请缓冲区并拷贝已有数据。在我们的 benchmark 中，不预留大小构造 1 MB 的回包会让 server CPU 翻倍，主要来自反复分配和缺页。
-* `ReleaseMessage()` 不复制 payload。返回的 Message 是 move-only 对象，持有 IOBuf block 引用；builder 复用或析构后，消息仍然有效。
-* Message 和 builder 被移动后，源对象仍可复用。移动启用了 shared string 的 builder 会清空去重缓存，但已生成的 offset 不受影响。
+* `MessageBuilder` 自带分配器，不可拷贝、移动或交换，也不支持从普通的
+  `::flatbuffers::FlatBufferBuilder` 导入。构造消息时按引用传递 builder，
+  只通过 `ReleaseMessage()` 取出结果。
+* `ReleaseMessage()` 不复制 payload，取出消息后会调用 builder 的 `Reset()`。
+  返回的 `Message` 只支持移动，持有 IOBuf block 引用。builder 复用或析构后消息仍然有效。
+  `Message` 被移动后，源对象仍可复用。
 * `Message::CopyFrom` 和 `MergeFrom` 共享同一个引用计数 IOBuf block，不复制
   payload 或 metadata。通过任一别名修改数据，其他别名也会看到变化。有并发读者时，
   写操作必须由外部同步保护。
-* 从普通 `::flatbuffers::FlatBufferBuilder` 导入时，会复制 payload 和 scratch，
-  保留未完成 table 的状态。旧缓冲区由原分配器释放；若源 builder 拥有该分配器，
-  导入后也会销毁它。导入过程不猜测应使用 `free` 还是 `delete[]`，也不要求 payload
-  前有预留空间。
-* 只使用 MessageBuilder 自身提供的 move、swap 和 release 操作。不要通过基类
-  cast 转移对象，也不要调用继承来的 raw-buffer release；这类 detached buffer
-  会保留成员 allocator 的地址。
-* payload 前预留 64 字节并初始化为零。`reduce_meta_size_and_get_buf` 可以缩短
+* `ReleaseMessage()` 在 payload 前预留 64 字节并初始化为零。`reduce_meta_size_and_get_buf` 可以缩短
   这段空间；扩大时返回失败，原对象保持不变。缩短 metadata 不会移动或改写 payload。
-* 序列化 const Message 时，输出 IOBuf 会继续引用原存储。它不是 copy-on-write；仍有读者或序列化结果存活时，不要修改 payload 或 metadata。
+* `data()` 和 `mutable_data()` 指向 payload，长度为 `size()`。
+  `mutable_buf_begin()` 指向前缀起点，前缀长度为 `get_meta_size()`。
+* `append_msg_to_iobuf(buf)` 和 `SerializeFbToIOBUF(&msg, buf)` 按引用追加前缀和 payload。
+  仍有读者或序列化结果存活时，不要修改这两段数据。`fb_rpc` 传输时会去掉预留前缀，
+  单独生成 FRPC 元数据。
 * 分配长度在转成 SingleIOBuf 的 uint32_t 长度前会检查。SlabAllocator/builder
   的分配失败会终止进程，release build 也一样，不受 `crash_on_fatal_log` 影响。
   这是因为 FlatBuffers 的 `vector_downward` 无法在分配器返回 null 后继续工作。
   解析时复制数据所需的内存若分配失败，则返回 false，保留原 Message。
 
-`ParseFbFromIOBUF` 负责检查长度和 framing，解析后的 Message 持有自己的存储引用，
-但该接口不负责限制接收消息大小。若 `msg_size` 来自不可信对端，调用方必须先按
-自己的 max-message-size 策略检查，再调用解析接口。分片或未对齐的数据会在
-schema 校验前复制到新存储，因此大小限制必须放在解析之前。
+调用 `msg.parse_msg_from_iobuf(buf, msg_size, meta_size)` 或
+`ParseFbFromIOBUF(&msg, msg_size, buf, meta_size)` 时，`buf` 应恰好包含
+`meta_size` 字节的前缀和 `msg_size` 字节的 payload。仅有 payload 时，像 `fb_rpc` 一样
+传入 `meta_size = 0`，这也是自由函数中该参数的默认值。
+若 `msg_size` 来自不可信对端，调用方必须先检查消息大小是否超出限制，再调用解析接口。
+分片或未对齐的数据会在 schema 校验前复制到新存储。
 
 连续输入的 payload 地址按 64 字节对齐时，解析可以共享原存储。MessageBuilder
 的分配按 64 字节对齐，但最终 payload 只保证满足 schema 的对齐要求，所以本地
@@ -353,6 +361,9 @@ metadata 是一个 FlatBuffers table，定义在 [flatbuffers_rpc_meta.fbs](../.
 * `RequestMeta`：service ID、method ID、message 大小、attachment 大小和 correlation ID。
 * `ResponseMeta`：错误码、message 大小、attachment 大小和 correlation ID。
 
-仓库里提交的 `flatbuffers_rpc_meta_generated.h` 由 `flatc` 25.2.10 生成；修改 schema 后用 `tools/flatbuffers/gen_rpc_meta.sh` 重新生成，生成头过期时 ON 门禁会失败。新字段只能追加在 table 末尾，不要重排、重新编号、改类型或删除已有字段。读取方会校验 table 并忽略不认识的字段，所以 schema 更新的对端仍然兼容。校验失败的 metadata 会导致连接关闭。大小超过 `INT32_MAX`、payload 长度不一致或 body 过大都会被拒绝。错误响应带非零错误码且没有 payload。Method ID 是稀疏的 wire ID，不是数组下标：只有保留显式 ID 时，增加、删除或重排声明才不会改变已有方法的 ID。这并不意味着旧的按序号编号的 schema 能兼容，已删除的 ID 也绝不能复用。
+CMake、Make 和 Bazel 在构建时使用匹配的 `flatc` 从 schema 生成 `flatbuffers_rpc_meta_generated.h`，
+该头文件不入库。schema 使用顶层命名空间 `brpc_frpc`，避免旧版生成代码中的 `flatbuffers::` 被遮蔽。
+
+新字段只能追加在 table 末尾，不要重排、重新编号、改类型或删除已有字段。读取方会校验 table 并忽略不认识的字段，所以 schema 更新的对端仍然兼容。校验失败的 metadata 会导致连接关闭。大小超过 `INT32_MAX`、payload 长度不一致或 body 过大都会被拒绝。错误响应带非零错误码且没有 payload。Method ID 是稀疏的 wire ID，不是数组下标：只有保留显式 ID 时，增加、删除或重排声明才不会改变已有方法的 ID。这并不意味着旧的按序号编号的 schema 能兼容，已删除的 ID 也绝不能复用。
 
 magic 是 `FRPC`，不是 `BRPC`；和 `baidu_std` 的 `PRPC` 一样，server 靠它在与其他协议共用的端口上识别协议。新连接会紧跟 `baidu_std` 之后尝试 `fb_rpc`，而不是按 ID（30）的顺序。该格式不保证与更早的实验性 FRPC 版本兼容，那些版本使用了不同的 magic、service hash 或字节序。库的全局 Protocol hook 签名保持不变，现有协议回调实现无需修改。自定义的数字协议 ID 不得与新分配的内置 ID 重叠，`PROTOCOL_FLATBUFFERS_RPC` 使用 ID 30。

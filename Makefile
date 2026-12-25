@@ -239,13 +239,26 @@ PROTOS=$(BRPC_PROTOS) src/idl_options.proto
 .PHONY:all
 all:  protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) output/include output/lib output/bin
 
+FB_META_H = src/brpc/policy/flatbuffers_rpc_meta_generated.h
+ifeq ($(WITH_FLATBUFFERS),1)
+$(FB_META_H): src/brpc/policy/flatbuffers_rpc_meta.fbs config.mk $(FLATC)
+	@set -e; tmp=$$(mktemp -d "$(@D)/.flatc.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(FLATC) --cpp -o "$$tmp" $<; \
+	mv -f "$$tmp/$(@F)" $@
+
+src/brpc/flatbuffers/message.o src/brpc/flatbuffers/message.dbg.o: config.mk
+src/brpc/policy/flatbuffers_protocol.o \
+src/brpc/policy/flatbuffers_protocol.dbg.o output/include: $(FB_META_H)
+endif
+
 .PHONY:debug
 debug: test/libbrpc.dbg.$(SOEXT) test/libbvar.dbg.a
 
 .PHONY:clean
 clean:
 	@echo "> Cleaning"
-	rm -rf src/mcpack2pb/generator.o protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) $(OBJS) output/include output/lib output/bin $(PROTOS:.proto=.pb.h) $(PROTOS:.proto=.pb.cc)
+	rm -rf src/mcpack2pb/generator.o protoc-gen-mcpack libbrpc.a libbrpc.$(SOEXT) $(OBJS) output/include output/lib output/bin $(FB_META_H) $(PROTOS:.proto=.pb.h) $(PROTOS:.proto=.pb.cc)
 
 .PHONY:clean_debug
 clean_debug:

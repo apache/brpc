@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include "brpc/flatbuffers/message.h"
 #include "brpc/flatbuffers/service.h"
@@ -42,6 +43,11 @@ using brpc::flatbuffers::SlabAllocator;
 using brpc::flatbuffers::ServiceDescriptor;
 using brpc::flatbuffers::BrpcDescriptorTable;
 using brpc_fbtest::Payload;
+
+static_assert(!std::is_copy_constructible<MessageBuilder>::value);
+static_assert(!std::is_copy_assignable<MessageBuilder>::value);
+static_assert(!std::is_move_constructible<MessageBuilder>::value);
+static_assert(!std::is_move_assignable<MessageBuilder>::value);
 
 void FinishPayload(::flatbuffers::FlatBufferBuilder& builder,
                    const std::string& text, int64_t value = 42) {
@@ -174,163 +180,32 @@ TEST(FlatbuffersTest, MergeFromAndCopyFromShareStorage) {
     EXPECT_EQ(0u, merged.size());
 }
 
-TEST(FlatbuffersTest, BuilderMoveAndReuse) {
-    MessageBuilder first(8);
-    auto str = first.CreateString(std::string(8192, 'x'));
-    MessageBuilder second(std::move(first));
-    second.Finish(brpc_fbtest::CreatePayload(second, 8, str));
-    Message msg = second.ReleaseMessage();
-    ASSERT_TRUE(msg.Verify<Payload>());
-    EXPECT_EQ(8192u, msg.GetRoot<Payload>()->message()->size());
-    FinishPayload(first, std::string(16, 'x'));
-    ExpectPayload(first.ReleaseMessage(), 16);
-    FinishPayload(second, std::string(63, 'x'));
-    first = std::move(second);
-    MessageBuilder* alias = &first;
-    first = std::move(*alias);
-    ExpectPayload(first.ReleaseMessage(), 63);
-    FinishPayload(second, std::string(1024, 'x'));
-    ExpectPayload(second.ReleaseMessage(), 1024);
-}
-
-TEST(FlatbuffersTest, BuilderSwapFinishedAndUnfinished) {
-    MessageBuilder first;
-    FinishPayload(first, std::string(16, 'x'));
-    MessageBuilder second;
-    auto str = second.CreateString(std::string(63, 'x'));
-    first.Swap(second);
-    ExpectPayload(second.ReleaseMessage(), 16);
-    first.Finish(brpc_fbtest::CreatePayload(first, 9, str));
-    Message msg = first.ReleaseMessage();
-    ASSERT_TRUE(msg.Verify<Payload>());
-    EXPECT_EQ(9, msg.GetRoot<Payload>()->value());
-    EXPECT_EQ(63u, msg.GetRoot<Payload>()->message()->size());
-}
-
-TEST(FlatbuffersTest, SharedStringsAfterMoveAndImport) {
-    MessageBuilder first(8);
-    auto old = first.CreateSharedString("shared");
-    MessageBuilder second(std::move(first));
-    auto same = second.CreateSharedString("shared");
-    auto other = second.CreateSharedString("other");
-    std::vector<::flatbuffers::Offset<::flatbuffers::String> > strings = {
-        old, same, other};
-    second.Finish(second.CreateVector(strings));
-    Message msg = second.ReleaseMessage();
-    auto root = ::flatbuffers::GetRoot<
-        ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String> > >(
-            msg.data());
-    EXPECT_EQ("shared", root->Get(0)->str());
-    EXPECT_EQ("shared", root->Get(1)->str());
-    EXPECT_EQ("other", root->Get(2)->str());
-    ::flatbuffers::FlatBufferBuilder foreign;
-    auto text = foreign.CreateSharedString("shared");
-    MessageBuilder imported(std::move(foreign));
-    imported.CreateSharedString("after import");
-    imported.Finish(brpc_fbtest::CreatePayload(imported, 1, text));
-    ASSERT_TRUE(imported.ReleaseMessage().Verify<Payload>());
-}
-
-class CountingAllocator : public ::flatbuffers::Allocator {
-public:
-    CountingAllocator(int* allocations, int* frees, int* destructors)
-        : _allocations(allocations), _frees(frees), _destructors(destructors) {}
-    ~CountingAllocator() override { ++*_destructors; }
-    uint8_t* allocate(size_t n) override {
-        ++*_allocations;
-        return new uint8_t[n];
+TEST(FlatbuffersTest, BuilderGrowthAndReusePreserveReleasedMessages) {
+    MessageBuilder builder(8);
+    std::vector<Message> messages;
+    for (int round = 0; round < 3; ++round) {
+        // Grow the buffer again after caching the shared string's offset.
+        const std::string text(128, 'a' + round);
+        auto str = builder.CreateSharedString(text);
+        auto values = builder.CreateVector(std::vector<int32_t>(4096, round));
+        EXPECT_EQ(str.o, builder.CreateSharedString(text).o);
+        builder.Finish(brpc_fbtest::CreatePayload(builder, round, str, values));
+        const uint8_t* data = builder.GetBufferPointer();
+        messages.push_back(builder.ReleaseMessage());
+        EXPECT_EQ(data, messages.back().data());
+        EXPECT_EQ(0u, builder.GetSize());
     }
-    void deallocate(uint8_t* p, size_t) override {
-        ++*_frees;
-        delete[] p;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const Message& msg = messages[i];
+        ASSERT_TRUE(msg.Verify<Payload>());
+        const Payload* root = msg.GetRoot<Payload>();
+        EXPECT_EQ(static_cast<int64_t>(i), root->value());
+        ASSERT_NE(nullptr, root->message());
+        EXPECT_EQ(std::string(128, 'a' + i), root->message()->str());
+        ASSERT_NE(nullptr, root->values());
+        ASSERT_EQ(4096u, root->values()->size());
+        EXPECT_EQ(static_cast<int32_t>(i), root->values()->Get(4095));
     }
-private:
-    int* _allocations;
-    int* _frees;
-    int* _destructors;
-};
-
-TEST(FlatbuffersTest, ImportForeignAllocatorAndScratch) {
-    int allocations = 0;
-    int frees = 0;
-    int destructors = 0;
-    Message msg;
-    {
-        ::flatbuffers::FlatBufferBuilder foreign(8,
-            new CountingAllocator(&allocations, &frees, &destructors), true);
-        auto text = foreign.CreateString(std::string(8192, 'x'));
-        const auto table = foreign.StartTable();
-        foreign.AddOffset(Payload::VT_MESSAGE, text);
-        foreign.AddElement<int64_t>(Payload::VT_VALUE, 123, 0);
-        MessageBuilder imported(std::move(foreign));
-        EXPECT_EQ(allocations, frees);
-        EXPECT_EQ(1, destructors);
-        imported.Finish(::flatbuffers::Offset<Payload>(imported.EndTable(table)));
-        msg = imported.ReleaseMessage();
-        FinishPayload(foreign, "reuse source");
-    }
-    ASSERT_TRUE(msg.Verify<Payload>());
-    EXPECT_EQ(123, msg.GetRoot<Payload>()->value());
-    EXPECT_EQ(8192u, msg.GetRoot<Payload>()->message()->size());
-    EXPECT_EQ(allocations, frees);
-    EXPECT_EQ(1, destructors);
-}
-
-TEST(FlatbuffersTest, ImportBorrowedAllocatorDoesNotOwnAllocator) {
-    int allocations = 0;
-    int frees = 0;
-    int destructors = 0;
-    Message msg;
-    {
-        CountingAllocator allocator(&allocations, &frees, &destructors);
-        ::flatbuffers::FlatBufferBuilder foreign(8, &allocator, false);
-        FinishPayload(foreign, std::string(1024, 'x'));
-        MessageBuilder imported(std::move(foreign));
-        EXPECT_EQ(allocations, frees);
-        EXPECT_EQ(0, destructors);
-        msg = imported.ReleaseMessage();
-    }
-    EXPECT_EQ(1, destructors);
-    ExpectPayload(msg, 1024);
-}
-
-TEST(FlatbuffersTest, ImportFinishedDefaultBuilderAndEmpty) {
-    ::flatbuffers::FlatBufferBuilder foreign(8);
-    FinishPayload(foreign, std::string(8192, 'x'));
-    MessageBuilder imported(std::move(foreign));
-    ExpectPayload(imported.ReleaseMessage(), 8192);
-    ::flatbuffers::FlatBufferBuilder empty;
-    imported = std::move(empty);
-    FinishPayload(imported, std::string(16, 'x'));
-    ExpectPayload(imported.ReleaseMessage(), 16);
-    FinishPayload(imported, std::string(63, 'x'));
-    ::flatbuffers::FlatBufferBuilder& alias = imported;
-    imported = std::move(alias);
-    ExpectPayload(imported.ReleaseMessage(), 63);
-}
-
-TEST(FlatbuffersTest, AllocatorFrontBackAndMove) {
-    SlabAllocator first;
-    uint8_t* data = first.allocate(64);
-    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(data) %
-                  brpc::flatbuffers::kBufferAlignment);
-    memset(data, 'f', 16);
-    memset(data + 48, 'b', 16);
-    SlabAllocator second(std::move(first));
-    size_t previous = 64;
-    for (size_t next : {128u, 512u, 8192u, 16384u}) {
-        data = second.reallocate_downward(data, previous, next, 16, 16);
-        EXPECT_EQ(std::string(16, 'f'), std::string((char*)data, 16));
-        EXPECT_EQ(std::string(16, 'b'), std::string((char*)data + next - 16, 16));
-        previous = next;
-    }
-    first = std::move(second);
-    SlabAllocator* alias = &first;
-    first = std::move(*alias);
-    first.deallocate(data, 16384);
-    second.deallocate(nullptr, 0);
-    data = second.allocate(32);
-    second.deallocate(data, 32);
 }
 
 TEST(FlatbuffersTest, SerializeConstAndRetainWireStorage) {
@@ -483,21 +358,16 @@ TEST_F(FlatbuffersDeathTest, AllocationFailureIsChecked) {
         allocator.allocate(1024 * 1024);
     }, "Fail to allocate");
     EXPECT_DEATH({
-        SlabAllocator allocator;
-        uint8_t* data = allocator.allocate(1024 * 1024);
+        MessageBuilder builder(8);
+        builder.CreateString("first");
         butil::iobuf::blockmem_allocate = FailBlockAllocation;
-        allocator.reallocate_downward(data, 1024 * 1024, 2 * 1024 * 1024, 8, 8);
+        builder.CreateString(std::string(1024 * 1024, 'x'));
     }, "Fail to allocate");
 }
 
 TEST_F(FlatbuffersDeathTest, RejectsUnsafeAllocatorInputsAndUnfinishedRelease) {
     EXPECT_DEATH({ SlabAllocator a; a.allocate(0); }, "");
     EXPECT_DEATH({ SlabAllocator a; a.allocate(std::numeric_limits<size_t>::max()); }, "");
-    EXPECT_DEATH({
-        SlabAllocator a;
-        uint8_t* p = a.allocate(8);
-        a.reallocate_downward(p, 8, 16, 8, 1);
-    }, "");
     EXPECT_DEATH({ MessageBuilder builder; builder.ReleaseMessage(); }, "Finish");
 }
 

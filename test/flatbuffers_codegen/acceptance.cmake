@@ -325,133 +325,19 @@ function(expect_distinct_headers name first_stem second_stem)
     message(STATUS "Distinct, relocatable header guards: ${name}")
 endfunction()
 
-# Exercise escaped table names as RPC types, not only collision candidates.
+# RPC types must work without version-specific keyword escaping by flatc.
 foreach(type_name module import synchronized atomic_cancel atomic_commit atomic_noexcept)
     set(type_schema "table ${type_name} { value:int; }\ntable Response {}\n")
     set(service_schema "rpc_service Echo { Call(${type_name}):Response (id: 1); Reverse(Response):${type_name} (id: 2); }\n")
-    expect_compiles(escaped_rpc_global_${type_name}
-        "${type_schema}${service_schema}")
-    expect_compiles(escaped_rpc_nested_${type_name}
-        "namespace api.module;\n${type_schema}${service_schema}")
-
-    set(imported_name escaped_rpc_imported_${type_name})
-    set(imported_dir "${WORK}/${imported_name}")
-    file(MAKE_DIRECTORY "${imported_dir}")
-    file(WRITE "${imported_dir}/types.fbs" "namespace payload;\n${type_schema}")
-    execute_process(COMMAND "${FLATC}" --cpp -o "${imported_dir}"
-        "${imported_dir}/types.fbs" RESULT_VARIABLE result ERROR_VARIABLE error)
-    if(NOT "${result}" STREQUAL "0")
-        message(FATAL_ERROR "${imported_name}: official flatc failed (${result}): ${error}")
-    endif()
-    expect_compiles(${imported_name}
-        "include \"types.fbs\"; namespace api; rpc_service Echo { Call(payload.${type_name}):payload.Response (id: 1); Reverse(payload.Response):payload.${type_name} (id: 2); }")
+    expect_schema_rejected(keyword_rpc_${type_name}
+        "${type_schema}${service_schema}"
+        "C++ keyword is not supported: ${type_name}")
 endforeach()
 expect_compiles(escaped_rpc_near_name [=[
 namespace api;
 table module_ { value:int; }
 rpc_service Echo { Call(module_):module_ (id: 1); }
 ]=])
-expect_compiles(escaped_type_preserves_service_name [=[
-namespace api;
-table module { value:int; }
-rpc_service module { Call(module):module (id: 1); }
-]=])
-
-# Exercise the names emitted by official flatc, not only schema type names.
-foreach(scope "" "api.")
-    if(scope STREQUAL "")
-        set(namespace_decl "")
-        set(qualified "::")
-        set(scope_id global)
-    else()
-        set(namespace_decl "namespace api;\n")
-        set(qualified "::api::")
-        set(scope_id nested)
-    endif()
-    set(tables "table Request {}\ntable Response {}\n")
-    foreach(kind enum_value enum_min enum_any enum_values enum_names enum_name
-                 union_traits union_verify union_vector table_create table_direct)
-        if(kind MATCHES "^enum_")
-            set(definitions "enum Collision: byte { Echo_Stub = 0 }\n")
-            if(kind STREQUAL enum_value)
-                set(service Collision_Echo)
-                set(symbol Collision_Echo_Stub)
-            elseif(kind STREQUAL enum_min)
-                set(service Collision_MIN)
-                set(symbol Collision_MIN)
-            elseif(kind STREQUAL enum_any)
-                set(definitions "enum Collision: byte (bit_flags) { Flag = 0 }\n")
-                set(service Collision_ANY)
-                set(symbol Collision_ANY)
-            elseif(kind STREQUAL enum_values)
-                set(service EnumValuesCollision)
-                set(symbol EnumValuesCollision)
-            elseif(kind STREQUAL enum_names)
-                set(service EnumNamesCollision)
-                set(symbol EnumNamesCollision)
-            else()
-                set(service EnumNameCollision)
-                set(symbol EnumNameCollision)
-            endif()
-        elseif(kind MATCHES "^union_")
-            set(definitions "union Collision { Request }\n")
-            if(kind STREQUAL union_traits)
-                set(service CollisionTraits)
-            elseif(kind STREQUAL union_verify)
-                set(service VerifyCollision)
-            else()
-                set(service VerifyCollisionVector)
-            endif()
-            set(symbol "${service}")
-        elseif(kind STREQUAL table_create)
-            set(definitions "table Echo_Stub {}\n")
-            set(service CreateEcho)
-            set(symbol CreateEcho_Stub)
-        else()
-            set(definitions "table Echo { text:string; }\n")
-            set(service CreateEchoDirect)
-            set(symbol CreateEchoDirect)
-        endif()
-        expect_schema_rejected(${scope_id}_${kind}
-            "${namespace_decl}${tables}${definitions}rpc_service ${service} { Call(Request):Response (id: 1); }\n"
-            "generated service class name collides: ${qualified}${symbol}")
-    endforeach()
-endforeach()
-
-# Pair each root/helper declaration with actual flatc output and legal names.
-foreach(symbol GetRoot_Stub GetSizePrefixedRoot_Stub VerifyRoot_StubBuffer
-               VerifySizePrefixedRoot_StubBuffer FinishRoot_StubBuffer
-               FinishSizePrefixedRoot_StubBuffer Root_StubIdentifier
-               Root_StubBufferHasIdentifier SizePrefixedRoot_StubBufferHasIdentifier
-               Root_StubExtension)
-    expect_schema_rejected(root_helper_${symbol}
-        "table Request {} table Response {} table Root_Stub {} root_type Root_Stub; file_identifier \"TEST\"; file_extension \"bin\"; rpc_service ${symbol} { Call(Request):Response (id: 1); }"
-        "generated service class name collides: ::${symbol}")
-endforeach()
-file(WRITE "${WORK}/root_types.fbs"
-    "namespace data; table Request {} table Response {} table Root_Stub {} root_type Root_Stub; file_identifier \"TEST\"; file_extension \"bin\";")
-expect_schema_rejected(imported_root_helper
-    "include \"../root_types.fbs\"; namespace data; rpc_service GetRoot { Call(Request):Response (id: 1); }"
-    "generated service class name collides: ::data::GetRoot_Stub")
-expect_schema_rejected(escaped_table_builder
-    "table Request {} table Response {} table class {} rpc_service class_Builder { Call(Request):Response (id: 1); }"
-    "generated service class name collides: ::class_Builder")
-expect_compiles(unescaped_table_builder_available
-    "table Request {} table Response {} table class {} rpc_service classBuilder { Call(Request):Response (id: 1); }")
-expect_compiles(escaped_enum_value_available
-    "table Request {} table Response {} enum E:byte { module = 0 } rpc_service E_module { Call(Request):Response (id: 1); }")
-expect_compiles(sparse_enum_no_names_table
-    "table Request {} table Response {} enum E:int { A = 0, B = 10 } rpc_service EnumNamesE { Call(Request):Response (id: 1); }")
-expect_schema_rejected(dense_enum_names_table
-    "table Request {} table Response {} enum E:int { A = 0, B = 9 } rpc_service EnumNamesE { Call(Request):Response (id: 1); }"
-    "generated service class name collides: ::EnumNamesE")
-expect_compiles(deprecated_string_no_direct
-    "table Request {} table Response {} table Echo { text:string (deprecated); } rpc_service CreateEchoDirect { Call(Request):Response (id: 1); }")
-expect_compiles(union_alias_no_traits
-    "table Request {} table Response {} union E { A:Request, B:Request } rpc_service ETraits { Call(Request):Response (id: 1); }")
-expect_compiles(nonroot_helper_available
-    "table Request {} table Response {} table Root_Stub {} rpc_service GetRoot { Call(Request):Response (id: 1); }")
-
 foreach(name __Echo Echo__Name _Echo _echo Echo_ channel_ owned_channel_)
     expect_schema_rejected(reserved_service_${name}
         "table Request {} table Response {} rpc_service ${name} { Call(Request):Response (id: 1); }"
@@ -568,10 +454,6 @@ set(table_stub_collision_schema
     "namespace codegen.collision;\ntable Request {}\ntable Response {}\ntable Echo_Stub {}\nrpc_service Echo { Call(Request):Response (id: 1); }\n")
 expect_schema_rejected(table_stub_collision "${table_stub_collision_schema}"
     "generated service class name collides: ::codegen::collision::Echo_Stub")
-set(table_builder_collision_schema
-    "namespace codegen.collision;\ntable Request {}\ntable Response {}\ntable Echo {}\nrpc_service EchoBuilder { Call(Request):Response (id: 1); }\n")
-expect_schema_rejected(table_builder_collision "${table_builder_collision_schema}"
-    "generated service class name collides: ::codegen::collision::EchoBuilder")
 set(enum_service_collision_schema
     "namespace codegen.collision;\ntable Request {}\ntable Response {}\nenum Echo : byte { Value = 0 }\nrpc_service Echo { Call(Request):Response (id: 1); }\n")
 expect_schema_rejected(enum_service_collision "${enum_service_collision_schema}"

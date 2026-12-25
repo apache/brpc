@@ -22,9 +22,13 @@ example build are described in the guide's
 [verification section](../../docs/en/flatbuffers.md#verify-with-the-clientserver-example).
 `BRPC_ROOT` must be an install prefix (or a Make `output/` directory) of a bRPC
 built with FlatBuffers ON; the example reads its `include/butil/config.h` and
-rejects an OFF build. The example compiles as C++17, which FlatBuffers support
-requires. Both `flatc` and `brpc_flatc` write generated code only to
-the build directory; do not commit `*_generated.h` or `*.brpc.fb.*`.
+rejects an OFF build. The example requires C++17 and the same FlatBuffers
+version (2.0.0 or later) used to build bRPC. Set `FLATBUFFERS_INCLUDE_DIR`
+to the directory containing `flatbuffers/flatbuffers.h` and `FLATC_EXECUTABLE`
+to the matching official `flatc` used to generate bRPC's FRPC metadata.
+Set `BRPC_FLATC_EXECUTABLE` to the service generator built with the matching
+`libflatbuffers`. Both tools write generated code only to the build directory.
+Regenerate it when changing versions and keep it out of source control.
 
 To link the shared library, build and install the runtime with
 `-DBUILD_SHARED_LIBS=ON` and the `brpc-shared` target, then configure the

@@ -29,15 +29,6 @@
 #include <utility>
 #include <flatbuffers/flatbuffers.h>
 
-#if !defined(FLATBUFFERS_VERSION_MAJOR) || \
-    !defined(FLATBUFFERS_VERSION_MINOR) || \
-    !defined(FLATBUFFERS_VERSION_REVISION) || \
-    FLATBUFFERS_VERSION_MAJOR != 25 || \
-    FLATBUFFERS_VERSION_MINOR != 2 || \
-    FLATBUFFERS_VERSION_REVISION != 10
-#error "bRPC FlatBuffers support requires FlatBuffers 25.2.10"
-#endif
-
 #include "butil/macros.h"
 #include "butil/single_iobuf.h"
 #include "brpc/nonreflectable_message.h"
@@ -45,11 +36,15 @@
 namespace brpc {
 namespace flatbuffers {
 
+static_assert(FLATBUFFERS_VERSION_MAJOR >= 2,
+              "bRPC FlatBuffers support requires FlatBuffers 2.0 or later");
+
 // Space preceding a payload, available to a future RPC transport.
 constexpr uint32_t kDefaultMetaSize = 64;
 // IOBuf slices need not start at an aligned address. The allocator corrects it.
 constexpr size_t kBufferAlignment = 64;
 
+class Message;
 class MessageBuilder;
 
 // FlatBufferBuilder cannot recover from a null allocation. Allocation failure
@@ -57,25 +52,28 @@ class MessageBuilder;
 // builds.
 class SlabAllocator : public ::flatbuffers::Allocator {
 public:
-    SlabAllocator() : _data(nullptr), _capacity(0) {}
-    SlabAllocator(SlabAllocator&& other) noexcept : SlabAllocator() {
-        swap(other);
-    }
-    SlabAllocator& operator=(SlabAllocator&& other) noexcept;
-
+    SlabAllocator() = default;
     uint8_t* allocate(size_t size) override;
     void deallocate(uint8_t* p, size_t size) override;
-    uint8_t* reallocate_downward(uint8_t* old_p, size_t old_size,
-                                 size_t new_size, size_t in_use_back,
-                                 size_t in_use_front) override;
-    void swap(SlabAllocator& other) noexcept;
 
 private:
     DISALLOW_COPY_AND_ASSIGN(SlabAllocator);
-friend class MessageBuilder;
-    butil::SingleIOBuf _iobuf;
-    uint8_t* _data;
-    size_t _capacity;
+    friend class MessageBuilder;
+
+    void CheckInitialSize(size_t initial_size) const;
+    Message ReleasePayload(const uint8_t* msg_data, uint32_t msg_size);
+
+    // Allocator::reallocate_downward keeps both blocks alive while copying
+    // the payload and scratch space. Only one remains when it returns.
+    struct Slot {
+        butil::SingleIOBuf storage;
+        uint8_t* data = nullptr;
+    };
+    Slot _slots[2];
+
+    const butil::SingleIOBuf& active_storage() const {
+        return _slots[_slots[0].data ? 0 : 1].storage;
+    }
 };
 
 // Construct the allocator before the FlatBufferBuilder base uses it, and
@@ -142,7 +140,7 @@ public:
 
 private:
     DISALLOW_COPY_AND_ASSIGN(Message);
-friend class MessageBuilder;
+    friend class SlabAllocator;
     Message(const butil::IOBuf::BlockRef& ref, uint32_t meta_size,
             uint32_t msg_size);
     butil::SingleIOBuf _iobuf;
@@ -150,34 +148,36 @@ friend class MessageBuilder;
     uint32_t _msg_size;
 };
 
+// FlatBufferBuilder's layout varies across releases. Keep operations on the
+// base inline so they use the same headers as the caller's object definition.
 class MessageBuilder : private SlabAllocatorMember,
                        public ::flatbuffers::FlatBufferBuilder {
 public:
-    explicit MessageBuilder(size_t initial_size = 1024);
-    MessageBuilder(MessageBuilder&& other);
-    MessageBuilder& operator=(MessageBuilder&& other);
+    explicit MessageBuilder(size_t initial_size = 1024)
+        : ::flatbuffers::FlatBufferBuilder(
+              initial_size, &slab_allocator_, false, kBufferAlignment) {
+        slab_allocator_.CheckInitialSize(initial_size);
+    }
 
-    // Importing a foreign builder copies its payload and scratch data,
-    // retaining build state. Its original allocator frees the source
-    // allocation correctly. No free()/delete[] guess or spare-prefix
-    // assumption is made.
-    explicit MessageBuilder(::flatbuffers::FlatBufferBuilder&& src);
-    MessageBuilder& operator=(::flatbuffers::FlatBufferBuilder&& src);
-
-    void Swap(MessageBuilder& other);
-    // Requires Finish(). The returned message shares storage without copying;
-    // both this builder and a moved-from builder may immediately be reused.
-    Message ReleaseMessage();
+    // Call after Finish(). The message shares the completed buffer and the
+    // builder can immediately be reused.
+    Message ReleaseMessage() {
+        const uint32_t msg_size = GetSize();
+        Message msg = slab_allocator_.ReleasePayload(
+            msg_size > 0 ? GetBufferPointer() : nullptr, msg_size);
+        // Drop the builder's reference so reuse cannot overwrite this message.
+        Reset();
+        return msg;
+    }
 
 private:
     DISALLOW_COPY_AND_ASSIGN(MessageBuilder);
-    void ClearStringPool();
-    // The inherited release methods would retain a pointer to our member
-    // allocator after this builder dies. Only ReleaseMessage is supported.
+    // The base must keep using this builder's allocator for its lifetime.
+    using ::flatbuffers::FlatBufferBuilder::Swap;
+    using ::flatbuffers::FlatBufferBuilder::SwapBufAllocator;
     using ::flatbuffers::FlatBufferBuilder::Release;
     using ::flatbuffers::FlatBufferBuilder::ReleaseRaw;
     void ReleaseBufferPointer() = delete;
-    using ::flatbuffers::FlatBufferBuilder::SwapBufAllocator;
 };
 
 bool ParseFbFromIOBUF(Message* msg, size_t msg_size, const butil::IOBuf& buf,

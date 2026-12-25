@@ -331,7 +331,7 @@ TEST_F(FlatBuffersRdmaTest, ZeroLocalKeyIsExplicitlyRegistered) {
     g_use_zero_lkey = true;
     uint8_t* data = allocator.allocate(size);
     g_use_zero_lkey = false;
-    const auto* block = allocator._iobuf.get_cur_ref().block;
+    const auto* block = allocator.active_storage().get_cur_ref().block;
     ASSERT_EQ(brpc::rdma::RDMA_LOCAL_ONLY, brpc::rdma::BlockMetaKind(*block));
     EXPECT_EQ(0u, brpc::rdma::BlockKeys(*block).lkey);
     allocator.deallocate(data, size);

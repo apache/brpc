@@ -93,72 +93,26 @@ uint8_t* AlignPayload(uint8_t* data) {
 
 }  // namespace
 
-SlabAllocator& SlabAllocator::operator=(SlabAllocator&& other) noexcept {
-    if (this != &other) {
-        SlabAllocator tmp(std::move(other));
-        swap(tmp);
-    }
-    return *this;
-}
-
-void SlabAllocator::swap(SlabAllocator& other) noexcept {
-    _iobuf.swap(other._iobuf);
-    std::swap(_data, other._data);
-    std::swap(_capacity, other._capacity);
-}
-
 uint8_t* SlabAllocator::allocate(size_t size) {
     RELEASE_ASSERT_VERBOSE(size > 0 && size < FLATBUFFERS_MAX_BUFFER_SIZE,
                            "Invalid FlatBuffers allocation size");
-    RELEASE_ASSERT_VERBOSE(_data == nullptr,
-                           "Allocator already has a live buffer");
-    butil::SingleIOBuf storage;
+    Slot& slot = _slots[_slots[0].data ? 1 : 0];
+    RELEASE_ASSERT_VERBOSE(!slot.data, "No free FlatBuffers allocator slot");
     const uint32_t allocation_size = static_cast<uint32_t>(
         size + kDefaultMetaSize + kBufferAlignment - 1);
     uint8_t* raw = static_cast<uint8_t*>(
-        AllocateStorage(&storage, allocation_size));
+        AllocateStorage(&slot.storage, allocation_size));
     RELEASE_ASSERT_VERBOSE(raw != nullptr,
                            "Fail to allocate FlatBuffers storage");
-    _data = AlignPayload(raw + kDefaultMetaSize);
-    _capacity = size;
-    _iobuf.swap(storage);
-    return _data;
+    slot.data = AlignPayload(raw + kDefaultMetaSize);
+    return slot.data;
 }
 
 void SlabAllocator::deallocate(uint8_t* p, size_t /*size*/) {
-    if (!p) {
-        return;
-    }
-    RELEASE_ASSERT_VERBOSE(p == _data,
-                           "Invalid FlatBuffers deallocation pointer");
-    _iobuf.reset();
-    _data = nullptr;
-    _capacity = 0;
-}
-
-uint8_t* SlabAllocator::reallocate_downward(
-    uint8_t* old_p, size_t old_size, size_t new_size,
-    size_t in_use_back, size_t in_use_front) {
-    RELEASE_ASSERT_VERBOSE(old_p != nullptr && old_p == _data &&
-                               old_size == _capacity,
-                           "Invalid FlatBuffers reallocation buffer");
-    RELEASE_ASSERT_VERBOSE(new_size > old_size,
-                           "FlatBuffers reallocation must grow");
-    RELEASE_ASSERT_VERBOSE(in_use_back <= old_size &&
-                               in_use_front <= old_size - in_use_back,
-                           "Invalid FlatBuffers scratch or payload size");
-    // Keep the old allocation alive until BOTH data and scratch are copied.
-    SlabAllocator replacement;
-    uint8_t* data = replacement.allocate(new_size);
-    if (in_use_back) {
-        memcpy(data + new_size - in_use_back,
-               old_p + old_size - in_use_back, in_use_back);
-    }
-    if (in_use_front) {
-        memcpy(data, old_p, in_use_front);
-    }
-    swap(replacement);
-    return _data;
+    Slot& slot = _slots[_slots[0].data == p ? 0 : 1];
+    RELEASE_ASSERT_VERBOSE(slot.data == p, "Invalid FlatBuffers deallocation pointer");
+    slot.storage.reset();
+    slot.data = nullptr;
 }
 
 Message::Message(const butil::IOBuf::BlockRef& ref, uint32_t meta_size,
@@ -264,86 +218,18 @@ void* Message::reduce_meta_size_and_get_buf(uint32_t new_size) {
     return mutable_buf_begin();
 }
 
-MessageBuilder::MessageBuilder(size_t initial_size)
-    : ::flatbuffers::FlatBufferBuilder(
-          initial_size, &slab_allocator_, false, kBufferAlignment) {
+void SlabAllocator::CheckInitialSize(size_t initial_size) const {
     RELEASE_ASSERT_VERBOSE(initial_size > 0 &&
                                initial_size < FLATBUFFERS_MAX_BUFFER_SIZE,
                            "Invalid FlatBuffers initial size");
 }
 
-MessageBuilder::MessageBuilder(MessageBuilder&& other) : MessageBuilder() {
-    Swap(other);
-}
-
-MessageBuilder& MessageBuilder::operator=(MessageBuilder&& other) {
-    if (this != &other) {
-        MessageBuilder tmp(std::move(other));
-        Swap(tmp);
-    }
-    return *this;
-}
-
-void MessageBuilder::ClearStringPool() {
-    // FlatBuffers' shared-string comparator stores a vector_downward pointer.
-    // Discard only this optional cache when moving between vector objects.
-    delete string_pool;
-    string_pool = nullptr;
-}
-
-void MessageBuilder::Swap(MessageBuilder& other) {
-    if (this == &other) {
-        return;
-    }
-    ClearStringPool();
-    other.ClearStringPool();
-    slab_allocator_.swap(other.slab_allocator_);
-    ::flatbuffers::FlatBufferBuilder::Swap(other);
-    // Each builder must continue to refer to its OWN allocator member.
-    buf_.swap_allocator(other.buf_);
-}
-
-MessageBuilder::MessageBuilder(::flatbuffers::FlatBufferBuilder&& src)
-    : ::flatbuffers::FlatBufferBuilder(std::move(src)) {
-    ClearStringPool();
-    RELEASE_ASSERT_VERBOSE(minalign_ <= kBufferAlignment,
-                           "Unsupported FlatBuffers alignment");
-    decltype(buf_) replacement(
-        buf_.capacity() ? buf_.capacity() : 1024,
-        &slab_allocator_, false, kBufferAlignment);
-    if (buf_.capacity()) {
-        replacement.push(buf_.data(), buf_.size());
-        for (::flatbuffers::uoffset_t i = 0; i < buf_.scratch_size(); ++i) {
-            replacement.scratch_push_small(buf_.scratch_data()[i]);
-        }
-    }
-    // The temporary returns the original buffer to its actual allocator.
-    buf_.swap(replacement);
-}
-
-MessageBuilder& MessageBuilder::operator=(
-    ::flatbuffers::FlatBufferBuilder&& src) {
-    if (static_cast<::flatbuffers::FlatBufferBuilder*>(this) != &src) {
-        MessageBuilder tmp(std::move(src));
-        Swap(tmp);
-    }
-    return *this;
-}
-
-Message MessageBuilder::ReleaseMessage() {
-    RELEASE_ASSERT_VERBOSE(finished && buf_.size() > 0,
+Message SlabAllocator::ReleasePayload(const uint8_t* msg_data, uint32_t msg_size) {
+    RELEASE_ASSERT_VERBOSE(msg_data != nullptr && msg_size > 0,
                            "Finish the FlatBuffer before releasing a message");
-    const uint32_t msg_size = static_cast<uint32_t>(buf_.size());
-    const uint8_t* msg_data = buf_.data();
-    const butil::SingleIOBuf& storage = slab_allocator_._iobuf;
+    const butil::SingleIOBuf& storage = active_storage();
     const uint8_t* raw = static_cast<const uint8_t*>(storage.get_begin());
-    RELEASE_ASSERT_VERBOSE(raw != nullptr, "Missing FlatBuffers storage");
-    RELEASE_ASSERT_VERBOSE(msg_data >= raw + kDefaultMetaSize,
-                           "Missing FlatBuffers metadata prefix");
     const size_t begin = msg_data - raw - kDefaultMetaSize;
-    RELEASE_ASSERT_VERBOSE(
-        begin + kDefaultMetaSize + msg_size <= storage.get_length(),
-        "FlatBuffers message exceeds storage");
     const butil::IOBuf::BlockRef& ref = storage.get_cur_ref();
     const butil::IOBuf::BlockRef sub_ref = {
         ref.offset + static_cast<uint32_t>(begin),
@@ -351,7 +237,6 @@ Message MessageBuilder::ReleaseMessage() {
     Message msg(sub_ref, kDefaultMetaSize, msg_size);
     // Never expose stale scratch or allocator bytes in the reserved prefix.
     memset(msg.mutable_buf_begin(), 0, kDefaultMetaSize);
-    Reset();
     return msg;
 }
 

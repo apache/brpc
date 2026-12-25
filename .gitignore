@@ -9,6 +9,7 @@
 *.log
 *.pb.cc
 *.pb.h
+/src/brpc/policy/flatbuffers_rpc_meta_generated.h
 *.prof
 *.so
 *.dylib

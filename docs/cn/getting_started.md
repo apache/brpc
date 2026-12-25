@@ -453,9 +453,12 @@ bRPC默认**不**链接 [libunwind](https://github.com/libunwind/libunwind)。�
 
 建议使用最新版本的libunwind。
 
-## flatbuffers: 25.2.10
+## FlatBuffers 2.0.0 及以上
 
-可选依赖，默认不启用。bRPC 使用了 FlatBuffers builder 的内部接口，只接受该版本；使用其他版本见 [FlatBuffers 消息](flatbuffers.md)。
+可选依赖，默认关闭。启用 [FlatBuffers RPC](flatbuffers.md) 时需要 C++17 及以上版本。
+构建时，bRPC 用与 FlatBuffers 头文件版本一致的 `flatc` 生成 FRPC 元数据。可通过 CMake 的
+`-DFLATC_EXECUTABLE` 或运行 `config_brpc.sh` 时的 `FLATC` 环境变量指定生成器。
+只有独立的服务生成器 `brpc_flatc` 需要链接 `libflatbuffers`。
 
 # 实例追踪
 
