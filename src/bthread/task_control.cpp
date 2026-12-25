@@ -69,8 +69,6 @@ DEFINE_bool(parking_lot_no_signal_when_no_waiter, false,
             "In busy worker scenarios, signal overhead can be reduced.");
 DEFINE_bool(enable_bthread_priority_queue, false, "Whether to enable priority queue");
 
-DECLARE_int32(bthread_concurrency);
-DECLARE_int32(bthread_min_concurrency);
 DECLARE_int32(bthread_parking_lot_of_each_tag);
 
 extern pthread_mutex_t g_task_control_mutex;
@@ -797,14 +795,11 @@ void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
             start_index = 0;
         }
     }
-    // Lazy growth only uses the normal budget. The unlocked comparison is a
-    // hint. Recheck the normal count under the mutex before creating a worker.
-    if (num_task > 0 &&
-        FLAGS_bthread_min_concurrency > 0 &&    // test min_concurrency for performance
-        normal_concurrency() < FLAGS_bthread_concurrency) {
-        // TODO: Reduce this lock
+    // Both the normal count and the lazy limit can change before we lock.
+    int limit = lazy_concurrency_limit();
+    if (num_task > 0 && normal_concurrency() < limit) {
         BAIDU_SCOPED_LOCK(g_task_control_mutex);
-        if (normal_concurrency() < FLAGS_bthread_concurrency) {
+        if (normal_concurrency() < lazy_concurrency_limit()) {
             add_workers(1, tag, false);
         }
     }
