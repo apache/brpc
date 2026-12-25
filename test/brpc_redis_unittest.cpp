@@ -2198,6 +2198,39 @@ TEST_F(RedisTest, server_closes_connection_when_overcrowded) {
     ASSERT_LT(write(fd, req.data(), 1), 1);
 }
 
+TEST_F(RedisTest, server_closes_connection_when_overcrowded_per_read) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
+    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+    // One complete command per read, replies are never read.
+    const int N = 64;
+    const std::string cmd = MakeBigReplyCommand(1024 * 1024);
+    for (int i = 0; i < N; ++i) {
+        if (write(fd, cmd.data(), cmd.size()) != (ssize_t)cmd.size()) {
+            break;
+        }
+        usleep(1000);
+    }
+    usleep(500 * 1000);
+    const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
+    ASSERT_GE(ncalled, 8);
+    ASSERT_LT(ncalled, N / 2);
+    char buf[65536];
+    ssize_t nr = 0;
+    while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
+    ASSERT_TRUE(nr == 0 || errno == ECONNRESET);
+}
+
 TEST_F(RedisTest, server_keeps_args_of_incomplete_command) {
     BigReplyCommandHandler handler;
     brpc::Server server;

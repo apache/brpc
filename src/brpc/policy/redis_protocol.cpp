@@ -194,18 +194,24 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
                 !server->options().ignore_eovercrowded &&
                 socket->is_overcrowded();
         };
-        while (true) {
-            if (overcrowded()) {
-                LOG(WARNING) << "Close " << *socket
-                             << " because its unwritten replies exceed "
-                                "-socket_max_unwritten_bytes";
-                return MakeParseError(PARSE_ERROR_NO_RESOURCE,
-                                      "Connection is overcrowded");
+        auto reject_if_overcrowded = [&]() {
+            if (!overcrowded()) {
+                return false;
             }
+            LOG(WARNING) << "Close " << *socket
+                         << " because its unwritten replies exceed "
+                            "-socket_max_unwritten_bytes";
+            return true;
+        };
+        while (true) {
             std::vector<butil::StringPiece> next_args;
             err = ctx->parser.Consume(*source, &next_args, &ctx->arena);
             if (err != PARSE_OK) {
                 break;
+            }
+            if (reject_if_overcrowded()) {
+                return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                      "Connection is overcrowded");
             }
             if (ConsumeCommand(ctx, current_args, false, &appender) != 0) {
                 return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
@@ -220,6 +226,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
                     return MakeParseError(PARSE_ERROR_NO_RESOURCE);
                 }
             }
+        }
+        if (reject_if_overcrowded()) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                  "Connection is overcrowded");
         }
         if (ConsumeCommand(ctx, current_args,
                     true /*must be the last message*/, &appender) != 0) {
