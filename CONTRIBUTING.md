@@ -6,6 +6,7 @@ If you can solve any of [the issues](https://github.com/apache/brpc/issues), you
 
 Before the PR:
 
+* Keep the PR small and focused on one purpose; see [Pull request scope](#pull-request-scope).
 * Make sure your code style conforms to [google C++ coding style](https://google.github.io/styleguide/cppguide.html). Indentation is preferred to be 4 spaces.
 * The code appears where it should be. For example the code to support an extra protocol should not be put in general classes like server.cpp, channel.cpp, while a general modification would better not be hidden inside a very specific protocol.
 * Has unittests.
@@ -13,6 +14,20 @@ Before the PR:
 After the PR:
 
 * Make sure the [GitHub Actions](https://github.com/apache/brpc/actions) passed.
+
+## Pull request scope
+
+Keep each pull request focused on a single, well-defined purpose so it is easy
+to review, bisect, cherry-pick, and revert independently:
+
+* Split unrelated changes into separate PRs. Do not mix production bugfixes or
+  behavior changes with CI, tooling, formatting, pure refactoring, or unrelated
+  test changes.
+* If working on CI, tests, or a feature uncovers a latent production bug, file
+  the bugfix (with its own targeted unit test) as a standalone prerequisite PR
+  and reference it from the follow-up PR.
+* Keep commits within a PR focused and logically self-contained; avoid
+  drive-by cleanups outside the scope of the change.
 
 ## Review workflow labels
 
