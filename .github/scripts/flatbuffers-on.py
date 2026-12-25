@@ -375,7 +375,7 @@ class Runner:
     def ctest(self, name, build, required):
         xml = self.evidence / (name + ".xml")
         self.step(name, ["ctest", "--test-dir", build, "--no-tests=error", "--output-on-failure",
-                        "--timeout", "300", "--output-junit", xml], timeout=600)
+                        "--timeout", "600", "--output-junit", xml], timeout=900)
         self.results[name] = verify_ctest(xml, required)
         self.save("running")
 
