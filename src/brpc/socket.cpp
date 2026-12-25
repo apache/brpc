@@ -334,6 +334,16 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
         return _socket_and_control_bits.extra() & (uint16_t)1;
     }
 
+    // Whether the bytes of a raw request have already been added to
+    // Socket::_unwritten_bytes before Setup().
+    bool is_unwritten_accounted() const {
+        return _socket_and_control_bits.extra() & ((uint16_t)1 << 2);
+    }
+    void set_unwritten_accounted() {
+        _socket_and_control_bits.set_extra(
+            _socket_and_control_bits.extra() | ((uint16_t)1 << 2));
+    }
+
     Socket* get_socket() const {
         return _socket_and_control_bits.get();
     }
@@ -399,7 +409,9 @@ void Socket::WriteRequest::Setup(Socket* s) {
                 return;
             }
         }
-        s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
+        if (!is_unwritten_accounted()) {
+            s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
+        }
     }
     const uint32_t pc = pipelined_count();
     if (pc) {
@@ -522,7 +534,8 @@ void Socket::ReturnSuccessfulWriteRequest(Socket::WriteRequest* p) {
 
 void Socket::ReturnFailedWriteRequest(Socket::WriteRequest* p, int error_code,
                                       const std::string& error_text) {
-    if (!p->reset_pipelined_count_and_user_message()) {
+    const bool accounted = p->is_unwritten_accounted();
+    if (!p->reset_pipelined_count_and_user_message() || accounted) {
         CancelUnwrittenBytes(p->data.size());
     }
     p->data.clear();  // data is probably not written.
@@ -561,7 +574,8 @@ void Socket::ReleaseAllFailedWriteRequests(Socket::WriteRequest* req) {
     // Notice that `req' is not tail if Address after IsWriteComplete fails.
     do {
         req = ReleaseWriteRequestsExceptLast(req, error_code, error_text);
-        if (!req->reset_pipelined_count_and_user_message()) {
+        const bool accounted = req->is_unwritten_accounted();
+        if (!req->reset_pipelined_count_and_user_message() || accounted) {
             CancelUnwrittenBytes(req->data.size());
         }
         req->data.clear();  // MUST, otherwise IsWriteComplete is false
@@ -1747,15 +1761,14 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
         // lock-free, but the duration is so short(1~2 instructions,
         // depending on compiler) that the spin rarely occurs in practice
         // (I've not seen any spin in highly contended tests).
-        // Requests with a raw buffer and no pipelined count need no ordered
-        // Setup(), account their bytes now so that is_overcrowded() sees
-        // them while the previous write is still in flight. Otherwise a
-        // tight loop of writes to a peer that does not read could queue
-        // arbitrary bytes before IsWriteComplete() runs Setup() on them.
-        if (req->user_message() == DUMMY_USER_MESSAGE &&
-            req->pipelined_count() == 0 &&
-            req->get_auth_flags() == 0) {
-            req->Setup(this);
+        // Account raw buffers now so that is_overcrowded() sees writes
+        // queued behind the in-flight one. Setup() still runs later in
+        // IsWriteComplete() to register pipelined metadata in order and skips
+        // the already performed accounting.
+        if (req->user_message() == DUMMY_USER_MESSAGE) {
+            req->set_unwritten_accounted();
+            _unwritten_bytes.fetch_add(req->data.size(),
+                                       butil::memory_order_relaxed);
         }
         req->next.store(prev_head, butil::memory_order_release);
         return 0;

@@ -2153,7 +2153,7 @@ static bool ReadFully(int fd, std::string* out, size_t size) {
     return true;
 }
 
-TEST_F(RedisTest, server_rejects_commands_when_overcrowded) {
+TEST_F(RedisTest, server_closes_connection_when_overcrowded) {
     BigReplyCommandHandler handler;
     brpc::Server server;
     brpc::ServerOptions server_options;
@@ -2167,7 +2167,9 @@ TEST_F(RedisTest, server_rejects_commands_when_overcrowded) {
 
     butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
     ASSERT_GE(fd, 0);
-    // All commands are likely to be got by one read of the server.
+    // Pipeline commands without reading the replies. The server must stop
+    // processing and close the connection once the limit is exceeded, instead
+    // of queueing all the replies.
     const int N = 200;
     const size_t SIZE = 1024 * 1024;
     std::string req;
@@ -2175,35 +2177,17 @@ TEST_F(RedisTest, server_rejects_commands_when_overcrowded) {
         req += MakeBigReplyCommand(SIZE);
     }
     ASSERT_EQ((ssize_t)req.size(), write(fd, req.data(), req.size()));
-    // Don't read replies until the server processed all commands.
     usleep(500 * 1000);
     const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
     ASSERT_GE(ncalled, 8);
     ASSERT_LT(ncalled, N / 2);
 
-    // Each command still has its reply.
-    const std::string header = "$" + std::to_string(SIZE) + "\r\n";
-    const std::string error = "-ERR Connection is overcrowded\r\n";
-    int nerror = 0;
-    std::string buf;
-    for (int i = 0; i < N; ++i) {
-        ASSERT_TRUE(ReadFully(fd, &buf, 1));
-        if (buf[0] == '-') {
-            ++nerror;
-            ASSERT_TRUE(ReadFully(fd, &buf, error.size() - 1));
-            ASSERT_EQ(error.substr(1), buf);
-        } else {
-            ASSERT_TRUE(ReadFully(fd, &buf, header.size() - 1 + SIZE + 2));
-            ASSERT_EQ(header.substr(1), buf.substr(0, header.size() - 1));
-        }
-    }
-    ASSERT_EQ(N - ncalled, nerror);
-
-    // The connection is usable again.
-    const std::string cmd = MakeBigReplyCommand(3);
-    ASSERT_EQ((ssize_t)cmd.size(), write(fd, cmd.data(), cmd.size()));
-    ASSERT_TRUE(ReadFully(fd, &buf, 9));
-    ASSERT_EQ("$3\r\nxxx\r\n", buf);
+    // The connection is closed after the replies already sent.
+    char buf[65536];
+    ssize_t nr = 0;
+    while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
+    ASSERT_TRUE(nr == 0 || errno == ECONNRESET);
+    ASSERT_LT(write(fd, req.data(), 1), 1);
 }
 
 TEST_F(RedisTest, server_keeps_args_of_incomplete_command) {

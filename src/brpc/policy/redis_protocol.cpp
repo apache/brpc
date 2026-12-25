@@ -58,16 +58,8 @@ struct InputResponse : public InputMessageBase {
 int ConsumeCommand(RedisConnContext* ctx,
                    const std::vector<butil::StringPiece>& args,
                    bool flush_batched,
-                   bool overcrowded,
                    butil::IOBufAppender* appender) {
     RedisReply output(&ctx->arena);
-    // Commands of a transaction or a batch depend on each other, don't reject
-    // some of them in the middle.
-    if (overcrowded && !ctx->transaction_handler && ctx->batched_size == 0) {
-        output.SetError("ERR Connection is overcrowded");
-        output.SerializeTo(appender);
-        return 0;
-    }
     RedisCommandHandlerResult result = REDIS_CMD_HANDLED;
     if (ctx->transaction_handler) {
         result = ctx->transaction_handler->Run(ctx, args, &output, flush_batched);
@@ -192,19 +184,30 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
         if (err != PARSE_OK) {
             return MakeParseError(err);
         }
-        // The peer may pipeline commands without reading the replies.
-        auto overcrowded = [server, socket]() {
-            return !server->options().ignore_eovercrowded &&
+        // The peer may pipeline commands without reading the replies. Close
+        // the connection once the unwritten replies exceed the limit rather
+        // than replying an error to every command, which would still grow the
+        // socket queue without bound. Commands of an open transaction or batch
+        // depend on each other, don't stop in the middle.
+        auto overcrowded = [ctx, server, socket]() {
+            return !ctx->transaction_handler && ctx->batched_size == 0 &&
+                !server->options().ignore_eovercrowded &&
                 socket->is_overcrowded();
         };
         while (true) {
+            if (overcrowded()) {
+                LOG(WARNING) << "Close " << *socket
+                             << " because its unwritten replies exceed "
+                                "-socket_max_unwritten_bytes";
+                return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                      "Connection is overcrowded");
+            }
             std::vector<butil::StringPiece> next_args;
             err = ctx->parser.Consume(*source, &next_args, &ctx->arena);
             if (err != PARSE_OK) {
                 break;
             }
-            if (ConsumeCommand(ctx, current_args, false, overcrowded(),
-                               &appender) != 0) {
+            if (ConsumeCommand(ctx, current_args, false, &appender) != 0) {
                 return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
             }
             current_args.swap(next_args);
@@ -219,8 +222,7 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
             }
         }
         if (ConsumeCommand(ctx, current_args,
-                    true /*must be the last message*/, overcrowded(),
-                    &appender) != 0) {
+                    true /*must be the last message*/, &appender) != 0) {
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
         WriteRedisReplies(socket, &appender);
