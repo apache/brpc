@@ -390,6 +390,7 @@ class Runner:
         destination = self.work / "source"
         destination.mkdir()
         count = 0
+        copied = set()
         links = []
         for name in set(listing.read_bytes().split(b"\0")):
             if not name:
@@ -423,9 +424,10 @@ class Runner:
                     raise ValueError("Unresolvable checkout symlink: " + str(relative)) from error
                 if self.source not in resolved.parents or not resolved.is_file():
                     raise ValueError("Unsafe checkout symlink: " + str(relative))
-                links.append((relative, link_target))
+                links.append((relative, link_target, resolved.relative_to(self.source)))
                 continue
-            if self.source not in path.resolve().parents:
+            resolved = path.resolve()
+            if self.source not in resolved.parents:
                 raise ValueError("Unsafe checkout path: " + str(relative))
             if not path.exists():
                 continue
@@ -434,9 +436,13 @@ class Runner:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+            copied.add(resolved.relative_to(self.source))
             count += 1
+        for relative, _, target_relative in links:
+            if target_relative not in copied:
+                raise ValueError("Checkout symlink target is not in copy set: " + str(relative))
         # Create symlinks only after regular files, matching extract_archive().
-        for relative, link_target in links:
+        for relative, link_target, _ in links:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(link_target)

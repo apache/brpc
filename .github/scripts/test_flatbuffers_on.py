@@ -301,6 +301,7 @@ class GateTest(unittest.TestCase):
             ("dangling", "missing.txt"),
             ("directory", "subdir"),
             ("chained", "next.md"),
+            ("excluded_target", "ignored.txt"),
         )
         for case, link_target in cases:
             with self.subTest(case=case):
@@ -308,6 +309,7 @@ class GateTest(unittest.TestCase):
                 source = case_root / "source"
                 source.mkdir(parents=True)
                 (source / "AGENTS.md").write_text("agent guide")
+                (source / "ignored.txt").write_text("excluded from git ls-files")
                 (source / "subdir").mkdir()
                 (source / "next.md").symlink_to("AGENTS.md")
                 bad_link = source / "bad_link"
