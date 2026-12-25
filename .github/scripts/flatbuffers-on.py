@@ -302,7 +302,8 @@ class Runner:
                 last_error = ValueError("Dependency checksum mismatch: " + str(archive))
             except RuntimeError as error:
                 last_error = error
-            tmp.unlink(missing_ok=True)
+            finally:
+                tmp.unlink(missing_ok=True)
             if attempt < DOWNLOAD_MAX_ATTEMPTS and DOWNLOAD_RETRY_DELAY > 0:
                 time.sleep(DOWNLOAD_RETRY_DELAY)
         raise last_error

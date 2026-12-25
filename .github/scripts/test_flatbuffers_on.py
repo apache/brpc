@@ -325,6 +325,23 @@ class GateTest(unittest.TestCase):
         self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
         self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
 
+    def test_download_cleans_temp_file_on_keyboard_interrupt(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+
+        def fake_step(name, command, timeout=240):
+            out = Path(command[command.index("--output") + 1])
+            out.write_bytes(b"partial")
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(runner, "step", side_effect=fake_step):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.download("pkg", "1.0", "0" * 64)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
     def test_source_directory_link_cannot_escape_checkout(self):
         runner = self.runner()
         outside = self.root / "outside"
