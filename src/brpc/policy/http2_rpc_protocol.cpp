@@ -1516,6 +1516,21 @@ void H2StreamContext::SetState(H2StreamState state) {
 }
 #endif
 
+// The minimal validation of RFC 9113 section 8.2.1. Not checked here: uppercase
+// names, which HPacker already converted to lowercase, and whitespace around
+// the value.
+static bool IsValidHeaderField(const HPacker::Header& field) {
+    // Only a pseudo-header has a colon in its name, and only as first character.
+    size_t i = (field.name[0] == ':' ? 1 : 0);
+    for (; i < field.name.size(); ++i) {
+        const uint8_t c = field.name[i];
+        if (c <= 0x20 || c >= 0x7f || c == ':') {
+            return false;
+        }
+    }
+    return field.value.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+
 int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
     HPacker& hpacker = _conn_ctx->hpacker();
     HttpHeader& h = header();
@@ -1547,6 +1562,14 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
             // memory on fields nobody is going to read. A peer that keeps
             // piling them up still runs into max_header_list_size above, which
             // escalates to a connection error as it has to.
+            continue;
+        }
+        // The value is not logged, it may be a credential.
+        if (!IsValidHeaderField(pair)) {
+            LOG(ERROR) << "Invalid character in name or value of header=`"
+                       << butil::ToPrintable(pair.name)
+                       << "', stream_id=" << _stream_id;
+            _rejected_error = H2_PROTOCOL_ERROR;
             continue;
         }
         if (_in_trailer_section) {
@@ -1602,8 +1625,8 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_PROTOCOL_ERROR;
                     } else if (h.uri().SetH2Path(pair.value) != 0) {
-                        // Including path/query/fragment. Fails on a CR/LF
-                        // in the value or too many query parameters.
+                        // Including path/query/fragment. Fails on too many
+                        // query parameters, CR/LF was already refused above.
                         LOG(ERROR) << h.uri().status().error_cstr()
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_ENHANCE_YOUR_CALM;

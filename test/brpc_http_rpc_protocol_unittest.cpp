@@ -3293,6 +3293,92 @@ TEST_F(HttpTest, h2_malformed_pseudo_header_resets_stream_only) {
     ASSERT_EQ("1", *value);
 }
 
+// RFC 9113 section 8.2.1: a field name must not contain 0x00-0x20, 0x7f-0xff
+// or a colon that does not start a pseudo-header, and a field value must not
+// contain NUL, LF or CR. A message with such a field is malformed, whichever
+// side receives it.
+TEST_F(HttpTest, h2_field_with_prohibited_character_resets_stream) {
+    const std::pair<std::string, std::string> malformed[] = {
+        { "x-a", "1\r2" },
+        { "x-a", "1\n2" },
+        { "x-a", std::string("1\0" "2", 3) },
+        { "content-type", "text/plain\r\nx-b: 1" },
+        { std::string("x\0a", 3), "1" },
+        { "x\x1f" "a", "1" },
+        { "x a", "1" },
+        { "x:a", "1" },
+        { "x\x7f" "a", "1" },
+        { "x\x80" "a", "1" },
+        { "x\xff" "a", "1" },
+        { ":authority", "127.0.0.1\r\nx-b: 1" },
+        { ":path", std::string("/a\0b", 4) },
+        { ":path", "/a\r\nx-b: 1" },
+    };
+    for (brpc::Socket* sock : { _socket.get(), _h2_client_sock.get() }) {
+        brpc::policy::H2Context* ctx =
+            new brpc::policy::H2Context(sock, nullptr);
+        ASSERT_EQ(0, ctx->Init());
+        sock->initialize_parsing_context(&ctx);
+        const std::string side = ctx->is_server_side() ? "server " : "client ";
+
+        int stream_id = 1;
+        for (const auto& bad : malformed) {
+            const std::string desc = side +
+                butil::ToPrintableString(bad.first) + '=' +
+                butil::ToPrintableString(bad.second);
+            // The bad field and the one after it both enter the dynamic table.
+            brpc::policy::H2StreamContext sctx(false);
+            sctx.Init(ctx, stream_id);
+            butil::IOBuf payload;
+            AppendLiteralHeader(&payload, bad.first, bad.second, 0x40);
+            AppendLiteralHeader(&payload, "after-the-bad-one", "1", 0x40);
+            brpc::policy::H2ParseResult res =
+                ConsumeHeadersBlock(&sctx, payload, stream_id);
+            ASSERT_FALSE(res.is_ok()) << desc;
+            ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error())
+                << desc << ": " << brpc::H2ErrorToString(res.error());
+            ASSERT_EQ(stream_id, res.stream_id()) << desc;
+            stream_id += 2;
+
+            // Index 62 is the newest dynamic entry, the good field.
+            brpc::policy::H2StreamContext sctx2(false);
+            sctx2.Init(ctx, stream_id);
+            const uint8_t good_field[] = { 0x80 | 62 };
+            payload.clear();
+            payload.append(good_field, sizeof(good_field));
+            res = ConsumeHeadersBlock(&sctx2, payload, stream_id);
+            ASSERT_TRUE(res.is_ok()) << desc;
+            ASSERT_TRUE(sctx2.header().GetHeader("after-the-bad-one") != nullptr)
+                << desc;
+            stream_id += 2;
+
+            // Index 63 is the bad field, which is refused again.
+            brpc::policy::H2StreamContext sctx3(false);
+            sctx3.Init(ctx, stream_id);
+            const uint8_t bad_field[] = { 0x80 | 63 };
+            payload.clear();
+            payload.append(bad_field, sizeof(bad_field));
+            res = ConsumeHeadersBlock(&sctx3, payload, stream_id);
+            ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error()) << desc;
+            ASSERT_EQ(stream_id, res.stream_id()) << desc;
+            stream_id += 2;
+        }
+
+        // Everything else is still accepted: the visible ASCII characters next
+        // to the prohibited ranges in a name, HTAB and obs-text in a value.
+        brpc::policy::H2StreamContext sctx(false);
+        sctx.Init(ctx, stream_id);
+        butil::IOBuf payload;
+        AppendLiteralHeader(&payload, "x!~", "a\tb \xe4\xbd\xa0");
+        brpc::policy::H2ParseResult res =
+            ConsumeHeadersBlock(&sctx, payload, stream_id);
+        ASSERT_TRUE(res.is_ok()) << side << brpc::H2ErrorToString(res.error());
+        const std::string* value = sctx.header().GetHeader("x!~");
+        ASSERT_TRUE(value != nullptr);
+        ASSERT_EQ("a\tb \xe4\xbd\xa0", *value);
+    }
+}
+
 TEST_F(HttpTest, h2_oversized_single_headers_block_rejected) {
     // A single HEADERS frame whose decoded header list exceeds
     // max_header_list_size must be rejected at the block boundary (before
