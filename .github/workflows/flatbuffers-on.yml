@@ -74,6 +74,8 @@ on:
       - '.github/actions/setup-build-cache/**'
       - '.github/scripts/*flatbuffers*'
       - '.github/workflows/flatbuffers-on.yml'
+  schedule:
+    - cron: '23 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -85,6 +87,7 @@ concurrency:
 
 jobs:
   build-test:
+    if: github.event_name != 'schedule' || github.repository == 'apache/brpc'
     name: FB ON (${{ matrix.os }}, ${{ matrix.system }}, ${{ matrix.compiler }}${{ matrix.protobuf && format(', {0}', matrix.protobuf) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
