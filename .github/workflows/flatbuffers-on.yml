@@ -17,6 +17,8 @@ on:
       - 'src/brpc/protocol.*'
       - 'src/brpc/details/*_private_accessor.h'
       - 'src/butil/config.h.in'
+      - 'src/butil/iobuf.*'
+      - 'src/butil/iobuf_inl.h'
       - 'src/butil/single_iobuf.*'
       - 'test/*flatbuffers*'
       - 'test/flatbuffers_codegen/**'
@@ -53,6 +55,8 @@ on:
       - 'src/brpc/protocol.*'
       - 'src/brpc/details/*_private_accessor.h'
       - 'src/butil/config.h.in'
+      - 'src/butil/iobuf.*'
+      - 'src/butil/iobuf_inl.h'
       - 'src/butil/single_iobuf.*'
       - 'test/*flatbuffers*'
       - 'test/flatbuffers_codegen/**'
@@ -100,13 +104,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          last_sha=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/flatbuffers-on.yml/runs?branch=master&exclude_pull_requests=true&status=success&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // ""' || true)
+          passed_run_id=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/flatbuffers-on.yml/runs?head_sha=${GITHUB_SHA}&branch=master&status=success&per_page=20" | \
+            jq -r --arg repo "$GITHUB_REPOSITORY" --arg run_id "$GITHUB_RUN_ID" \
+              '[.workflow_runs[] | select(
+                (.id | tostring) != $run_id and
+                (.event == "push" or .event == "schedule" or .event == "workflow_dispatch") and
+                .head_repository.full_name == $repo
+              )][0].id // ""' || true)
           echo "Current master SHA: $GITHUB_SHA"
-          echo "Last successful FlatBuffers ON SHA: ${last_sha:-<none>}"
-          if [[ -n "$last_sha" && "$last_sha" == "$GITHUB_SHA" ]]; then
-            echo "No new commits on master since last successful run; skipping."
+          echo "Prior successful FlatBuffers ON run for SHA: ${passed_run_id:-<none>}"
+          if [[ -n "$passed_run_id" ]]; then
+            echo "master HEAD already passed FlatBuffers ON (run $passed_run_id); skipping."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=true" >> "$GITHUB_OUTPUT"
