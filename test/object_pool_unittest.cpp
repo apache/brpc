@@ -17,7 +17,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -650,9 +653,17 @@ TEST_F(ObjectPoolIdleTest, age_budget_and_tls) {
         EXPECT_LE(free[0]->push_us, free[1]->push_us);
         EXPECT_LE(free[1]->push_us, free[2]->push_us);
         free[0]->push_us -= 2000000;
+        // Keep the younger chunks ineligible regardless of scheduling delays.
+        free[1]->push_us = free[2]->push_us = INT64_MAX;
     }
     EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(1000000, 1, process));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(1000000, 64, process));
+    {
+        BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+        auto free = chunks(pool->_free_chunks);
+        ASSERT_EQ(2u, free.size());
+        free[0]->push_us = free[1]->push_us = butil::monotonic_time_us();
+    }
     // Whole chunks may overshoot the budget by fewer than FREE_CHUNK_NITEM.
     EXPECT_EQ(8u, butil::process_idle_objects<IdleObject>(0, 5, process));
     EXPECT_EQ(0u, butil::process_idle_objects<IdleObject>(0, 64, process));
@@ -745,54 +756,65 @@ TEST_F(ObjectPoolIdleTest, honors_item_budget_across_many_chunks) {
 }
 
 TEST_F(ObjectPoolIdleTest, out_of_order_process_keeps_cold_chunks_ordered) {
-    fill(9);  // Two global chunks and one TLS object.
+    ASSERT_NO_FATAL_FAILURE(fill(9));  // Two global chunks and one TLS object.
     IdlePool* pool = IdlePool::singleton();
-    int64_t old_push_us = 0;
+    std::set<IdleObject*> older;
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         auto free = chunks(pool->_free_chunks);
         ASSERT_EQ(2u, free.size());
-        old_push_us = free[1]->push_us - 1000000;
-        free[0]->push_us = old_push_us;
+        free[0]->push_us = free[1]->push_us - 1;
+        ASSERT_EQ(4u, free[0]->nfree);
+        older.insert(free[0]->ptrs, free[0]->ptrs + free[0]->nfree);
     }
-    std::atomic<bool> first_in_callback(false);
-    std::atomic<bool> second_done(false);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool first_in_callback = false;
+    bool second_done = false;
+    const auto timeout = std::chrono::seconds(5);
     auto first = [&](IdleObject* obj) noexcept {
-        first_in_callback = true;
-        while (!second_done.load()) {
-            std::this_thread::yield();
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!first_in_callback) {
+            first_in_callback = true;
+            cv.notify_one();
+            EXPECT_TRUE(cv.wait_for(lock, timeout, [&] { return second_done; }))
+                << "second batch did not finish";
         }
         obj->processed = true;
     };
     std::thread processor([&] {
         EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, first));
     });
-    while (!first_in_callback.load()) {
-        std::this_thread::yield();
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = cv.wait_for(lock, timeout, [&] { return first_in_callback; });
     }
-    auto second = [](IdleObject* obj) noexcept { obj->processed = true; };
-    EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, second));
-    second_done = true;
+    if (entered) {
+        auto second = [](IdleObject* obj) noexcept { obj->processed = true; };
+        EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, second));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        second_done = true;
+    }
+    cv.notify_one();
     processor.join();
+    ASSERT_TRUE(entered) << "first batch did not enter its callback";
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         auto cold = chunks(pool->_cold_chunks);
         ASSERT_EQ(2u, cold.size());
-        EXPECT_LE(cold[0]->push_us, cold[1]->push_us);
+        EXPECT_LT(cold[0]->push_us, cold[1]->push_us);
     }
-    // Reclaiming only the older chunk must not stop at the newer one.
-    int64_t idle_us =
-        butil::monotonic_time_us() - (old_push_us + 500000);
-    ASSERT_GT(idle_us, 0);
-    size_t calls = 0;
-    auto reclaim = [&calls](IdleObject* obj) noexcept {
+    // Both chunks are eligible. A one-chunk budget must select the older four.
+    auto reclaim = [&older](IdleObject* obj) noexcept {
         EXPECT_FALSE(obj->in_use.load());
-        ++calls;
+        EXPECT_EQ(1u, older.erase(obj));
         return true;
     };
-    EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
-                      idle_us, 64, reclaim));
-    EXPECT_EQ(4u, calls);
+    EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(0, 4, reclaim));
+    EXPECT_TRUE(older.empty());
     check_availability();
 }
 
@@ -1020,36 +1042,34 @@ TEST_F(ObjectPoolIdleTest, concurrent_borrow_return_and_process) {
 }
 
 TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
-    fill(13);  // Three global chunks and one TLS object.
+    std::vector<IdleObject*> original;
+    ASSERT_NO_FATAL_FAILURE(fill(13, &original));  // Three global chunks and one TLS object.
     IdlePool* pool = IdlePool::singleton();
-    int64_t now = butil::monotonic_time_us();
+    std::set<IdleObject*> reclaimed;
+    auto reclaim = [&reclaimed](IdleObject* obj) noexcept {
+        EXPECT_FALSE(obj->in_use.load());
+        EXPECT_FALSE(obj->processed);
+        obj->processed = true;
+        EXPECT_TRUE(reclaimed.insert(obj).second);
+        return true;
+    };
+    // Check ineligibility independently of the order and budget checks below.
+    ASSERT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(INT64_MAX, 64, reclaim));
+    const int64_t idle_us = 1000000;
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         auto free = chunks(pool->_free_chunks);
         ASSERT_EQ(3u, free.size());
-        free[0]->push_us = now - 3000000;
-        free[1]->push_us = now - 2000000;
-        free[2]->push_us = now - 1000000;
+        const int64_t latest = butil::monotonic_time_us() - idle_us;
+        free[0]->push_us = latest - 2;
+        free[1]->push_us = latest - 1;
+        free[2]->push_us = latest;
     }
-    size_t calls = 0;
-    auto reclaim = [&calls](IdleObject* obj) noexcept {
-        EXPECT_FALSE(obj->in_use.load());
-        EXPECT_FALSE(obj->processed);
-        obj->processed = true;
-        ++calls;
-        return true;
-    };
-    // No chunk is old enough.
-    EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(
-                      5000000, 64, reclaim));
-    // Budget smaller than a chunk still takes one whole chunk, oldest first.
-    EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(1000000, 1, reclaim));
-    EXPECT_EQ(4u, calls);
-    // The remaining two chunks are not old enough for a 2.5s timeout.
-    EXPECT_EQ(0u, butil::reclaim_idle_objects<IdleObject>(2500000, 64, reclaim));
-    // Both remaining chunks fit in the budget.
-    EXPECT_EQ(8u, butil::reclaim_idle_objects<IdleObject>(1000000, 64, reclaim));
-    EXPECT_EQ(12u, calls);
+    // All chunks are eligible. A one-item budget takes the entire oldest chunk.
+    ASSERT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(idle_us, 1, reclaim));
+    EXPECT_EQ(std::set<IdleObject*>(original.begin(), original.begin() + 4), reclaimed);
+    EXPECT_EQ(8u, butil::reclaim_idle_objects<IdleObject>(idle_us, 64, reclaim));
+    EXPECT_EQ(std::set<IdleObject*>(original.begin(), original.end() - 1), reclaimed);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         EXPECT_TRUE(pool->_free_chunks.empty());
@@ -1060,40 +1080,34 @@ TEST_F(ObjectPoolIdleTest, reclaim_respects_idle_time_budget_and_oldest_first) {
 }
 
 TEST_F(ObjectPoolIdleTest, reclaim_orders_free_and_cold_chunks_together) {
-    fill(13);  // Three global chunks and one TLS object.
+    std::vector<IdleObject*> original;
+    ASSERT_NO_FATAL_FAILURE(fill(13, &original));  // Three global chunks and one TLS object.
     IdlePool* pool = IdlePool::singleton();
-    size_t processed_calls = 0;
-    auto process = [&processed_calls](IdleObject* obj) noexcept {
+    auto process = [](IdleObject* obj) noexcept {
         EXPECT_FALSE(obj->in_use.load());
         EXPECT_FALSE(obj->processed);
         obj->processed = true;
-        ++processed_calls;
     };
     // Move the oldest free chunk to the cold list.
-    EXPECT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, process));
-    ASSERT_EQ(4u, processed_calls);
-    int64_t now = butil::monotonic_time_us();
+    ASSERT_EQ(4u, butil::process_idle_objects<IdleObject>(0, 4, process));
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         auto cold = chunks(pool->_cold_chunks);
         auto free = chunks(pool->_free_chunks);
         ASSERT_EQ(1u, cold.size());
         ASSERT_EQ(2u, free.size());
-        cold[0]->push_us = now - 3000000;
-        free[0]->push_us = now - 2000000;
-        free[1]->push_us = now - 1000000;
+        cold[0]->push_us = free[0]->push_us - 1;
     }
-    std::vector<IdleObject*> reclaimed;
+    std::set<IdleObject*> reclaimed;
     auto reclaim = [&reclaimed](IdleObject* obj) noexcept {
         EXPECT_FALSE(obj->in_use.load());
         EXPECT_EQ(reclaimed.size() < 4, obj->processed);
-        reclaimed.push_back(obj);
+        EXPECT_TRUE(reclaimed.insert(obj).second);
         return true;
     };
-    // The cold chunk is older than every free chunk and is taken first.
-    EXPECT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(
-                      2500000, 64, reclaim));
-    ASSERT_EQ(4u, reclaimed.size());
+    // Both lists are eligible. A one-chunk budget must select the older cold objects.
+    ASSERT_EQ(4u, butil::reclaim_idle_objects<IdleObject>(0, 4, reclaim));
+    EXPECT_EQ(std::set<IdleObject*>(original.begin(), original.begin() + 4), reclaimed);
     {
         BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
         EXPECT_TRUE(pool->_cold_chunks.empty());

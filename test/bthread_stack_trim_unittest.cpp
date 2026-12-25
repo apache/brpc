@@ -32,6 +32,7 @@
 #include "bthread/stack.h"
 #include "bthread/task_group.h"
 #include "butil/build_config.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/threading/platform_thread.h"
 #include "bvar/variable.h"
 
@@ -274,21 +275,24 @@ TEST_F(StackTrimTest, trim_and_rebuild_all_stack_types) {
         }
         // Rebuilding only touches the existing mapping, including its guard.
         std::vector<bthread::ContextualStack*> reused;
-        for (int i = 0; i < 80; ++i) {
+        reused.reserve(stacks.size());
+        BRPC_SCOPE_EXIT {
+            for (auto* s : reused) { bthread::return_stack(s); }
+            flush_stacks(type);
+            trim_all();
+        };
+        for (size_t i = 0; i < stacks.size(); ++i) {
             auto* s = bthread::get_stack(type, bthread::TaskGroup::task_runner);
             ASSERT_NE(nullptr, s);
+            reused.push_back(s);
             EXPECT_NE(nullptr, s->context);
             EXPECT_GT(s->storage.guardsize, 0u);
             EXPECT_EQ(type, s->stacktype);
             auto found = std::find(stacks.begin(), stacks.end(), s);
             ASSERT_NE(stacks.end(), found);
             EXPECT_EQ(storage[found - stacks.begin()].bottom, s->storage.bottom);
-            reused.push_back(s);
         }
         EXPECT_EQ(before, counter("bthread_stack_count"));
-        for (auto* s : reused) { bthread::return_stack(s); }
-        flush_stacks(type);
-        trim_all();
     }
 }
 
@@ -1048,39 +1052,42 @@ TEST_F(StackTrimTest, reject_nonpositive_batch_size) {
     EXPECT_EQ(before, after);
 }
 
-size_t mapping_count() {
-    FILE* file = fopen("/proc/self/maps", "r");
-    if (file == nullptr) {
-        ADD_FAILURE() << "Cannot read /proc/self/maps: " << strerror(errno);
-        return 0;
+void check_stack_mapping(const bthread::StackStorage& storage, bool mapped) {
+    CHECK(storage.bottom != nullptr);
+    CHECK_GT(storage.stacksize, 0u);
+    CHECK_GT(storage.guardsize, 0u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(storage.bottom);
+    const size_t page_size = getpagesize();
+    // A single mincore call on the whole range would also return ENOMEM for
+    // a partial unmap. Probe every page, including the guard, without touching it.
+    for (uintptr_t addr = end - storage.stacksize - storage.guardsize;
+         addr < end; addr += page_size) {
+        unsigned char residency;
+        void* page = reinterpret_cast<void*>(addr);
+        const int error = mincore(page, page_size, &residency) == 0 ? 0 : errno;
+        CHECK_EQ(mapped ? 0 : ENOMEM, error) << "mincore at " << page;
     }
-    size_t lines = 0;
-    char line[512];
-    while (fgets(line, sizeof(line), file) != nullptr) {
-        ++lines;
-    }
-    fclose(file);
-    return lines;
 }
 
 TEST_F(StackTrimDeathTest, reclaim_reduces_vma_count) {
     ASSERT_EXIT({
         clean_cached_stacks();
-        size_t baseline = mapping_count();
         auto stacks = cache_stacks(80);
         CHECK_EQ(80u, stacks.size());
-        // Each guarded stack owns a writable VMA and a guard VMA.
-        size_t mapped = mapping_count();
-        CHECK_GE(mapped, baseline + 80);
+        std::vector<bthread::StackStorage> original;
+        for (auto* s : stacks) {
+            check_stack_mapping(s->storage, true);
+            original.push_back(s->storage);
+        }
         while (bthread::internal::reclaim_idle_stacks_for_test(0) != 0) {}
-        size_t reclaimed = mapping_count();
-        CHECK_LE(reclaimed + 2, mapped);
-        CHECK_LE(reclaimed, baseline + 2);
-        // Remapping brings the VMAs back.
+        for (const auto& storage : original) {
+            check_stack_mapping(storage, false);
+        }
+        // A reused wrapper may receive a different address.
         auto* s = bthread::get_stack(bthread::STACK_TYPE_NORMAL,
                                      bthread::TaskGroup::task_runner);
-        CHECK(s != nullptr && s->storage.bottom != nullptr);
-        CHECK_GE(mapping_count(), baseline + 1);
+        CHECK(s != nullptr);
+        check_stack_mapping(s->storage, true);
         bthread::return_stack(s);
         flush_stacks();
         trim_all();
@@ -1095,17 +1102,23 @@ TEST_F(StackTrimDeathTest, reclaim_respects_idle_timeout) {
         CHECK_EQ(80u, stacks.size());
         int64_t before = counter("bthread_stack_count");
         int64_t evicted_before = counter("bthread_stack_evicted_count");
-        // Freshly cached stacks are not older than a large timeout.
-        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(
-                         int64_t(3600) * 1000000));
+        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(INT64_MAX));
         CHECK_EQ(before, counter("bthread_stack_count"));
         CHECK_EQ(evicted_before, counter("bthread_stack_evicted_count"));
         for (auto* s : stacks) { CHECK(s->storage.bottom != nullptr); }
-        sleep_ms(300);
-        CHECK_EQ(0u, bthread::internal::reclaim_idle_stacks_for_test(1000000));
+        // Age the cached chunks without depending on when this thread wakes up.
+        const int64_t idle_us = 1000000;
+        auto* pool = butil::ObjectPool<NormalFactory::Wrapper>::singleton();
+        {
+            BAIDU_SCOPED_LOCK(pool->_free_chunks_mutex);
+            for (auto* node = pool->_free_chunks.head();
+                 node != pool->_free_chunks.end(); node = node->next()) {
+                node->value()->push_us -= idle_us;
+            }
+        }
         size_t n = 0;
         while (size_t batch =
-                   bthread::internal::reclaim_idle_stacks_for_test(200000)) {
+                   bthread::internal::reclaim_idle_stacks_for_test(idle_us)) {
             n += batch;
         }
         CHECK_EQ(80u, n);
@@ -1315,11 +1328,17 @@ TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
     // Worker threads keep up to one chunk each in TLS, which cache_max never
     // evicts.
     const int64_t tls_allowance = 9 * FLAGS_tc_stack_normal;
-    for (int round = 0; round < 4; ++round) {
-        ASSERT_TRUE(run_burst(512));
-        int64_t deadline = butil::monotonic_time_us() + 3000000;
-        while (untrimmed_global_stacks<bthread::NormalStackClass>() != 0 &&
-               butil::monotonic_time_us() < deadline) {
+    const int rounds = 4;
+    int round = 0;
+    for (; round < rounds; ++round) {
+        if (!run_burst(512)) {
+            break;
+        }
+        // An evictor may have detached a batch but not yet unmapped its stacks.
+        const int64_t deadline = butil::monotonic_time_us() + 3000000;
+        while (butil::monotonic_time_us() < deadline &&
+               (untrimmed_global_stacks<bthread::NormalStackClass>() != 0 ||
+                counter("bthread_stack_count") > base + tls_allowance)) {
             bthread::internal::enforce_cache_max_for_test();
             sleep_ms(1);
         }
@@ -1330,10 +1349,12 @@ TEST_F(StackTrimTest, cache_max_concurrent_with_active_bursts) {
     }
     stop = true;
     evictor.join();
-    EXPECT_GT(counter("bthread_stack_evicted_count"), evicted_before);
+    const int64_t evicted_after = counter("bthread_stack_evicted_count");
     set_trim_flag("bthread_stack_cache_max", 0);
     flush_stacks();
     trim_all();
+    ASSERT_EQ(rounds, round) << "run_burst(512) failed at round=" << round;
+    EXPECT_GT(evicted_after, evicted_before);
 }
 
 TEST_F(StackTrimDeathTest, concurrent_reclaimers_release_each_stack_once) {

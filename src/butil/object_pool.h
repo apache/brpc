@@ -112,6 +112,8 @@ template <typename T> inline int return_object(T* ptr) {
 // and similar cached objects do not shadow usable objects in the global pool.
 // T must derive from ObjectPoolReclaimable<T>. No allocation or destruction
 // is required. pred must be noexcept and must not modify the objects.
+// The caller's thread-local cache is compacted in place. pred must not yield
+// or suspend the calling bthread, or directly or indirectly reenter ObjectPool<T>.
 template <typename T, typename Pred>
 inline void retire_local_objects(T* ptr, Pred& pred) {
     ObjectPool<T>::singleton()->retire_local_objects(ptr, pred);
