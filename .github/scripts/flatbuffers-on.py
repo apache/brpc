@@ -390,13 +390,44 @@ class Runner:
         destination = self.work / "source"
         destination.mkdir()
         count = 0
+        copied = set()
+        links = []
         for name in set(listing.read_bytes().split(b"\0")):
             if not name:
                 continue
             relative = Path(os.fsdecode(name))
             path = self.source / relative
-            if (relative.is_absolute() or ".." in relative.parts or path.is_symlink() or
-                    self.source not in path.resolve().parents):
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts or
+                    any((self.source / parent).is_symlink()
+                        for parent in relative.parents if parent != Path("."))):
+                raise ValueError("Unsafe checkout path: " + str(relative))
+            if path.is_symlink():
+                link_target = os.readlink(path)
+                target_path = Path(link_target)
+                if not link_target or target_path.is_absolute():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                parts = list(relative.parent.parts)
+                for part in target_path.parts:
+                    if part == "..":
+                        if not parts:
+                            raise ValueError("Escaping checkout symlink: " + str(relative))
+                        parts.pop()
+                    elif part != ".":
+                        parts.append(part)
+                        if (self.source / Path(*parts)).is_symlink():
+                            raise ValueError("Escaping or chained checkout symlink: " + str(relative))
+                if not parts:
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                try:
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError) as error:
+                    raise ValueError("Unresolvable checkout symlink: " + str(relative)) from error
+                if self.source not in resolved.parents or not resolved.is_file():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                links.append((relative, link_target, resolved.relative_to(self.source)))
+                continue
+            resolved = path.resolve()
+            if self.source not in resolved.parents:
                 raise ValueError("Unsafe checkout path: " + str(relative))
             if not path.exists():
                 continue
@@ -405,6 +436,16 @@ class Runner:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+            copied.add(resolved.relative_to(self.source))
+            count += 1
+        for relative, _, target_relative in links:
+            if target_relative not in copied:
+                raise ValueError("Checkout symlink target is not in copy set: " + str(relative))
+        # Create symlinks only after regular files, matching extract_archive().
+        for relative, link_target, _ in links:
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(link_target)
             count += 1
         if not count:
             raise ValueError("The source must be a nonempty Git checkout")
