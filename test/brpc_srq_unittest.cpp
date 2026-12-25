@@ -34,14 +34,15 @@
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
+#include "brpc_rdma_test_flags.h"
 #include "rdma_test_helper.h"
 
 DECLARE_int32(task_group_ntags);
+DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 namespace brpc {
 DECLARE_bool(usercode_in_pthread);
 DECLARE_bool(log_idle_connection_close);
-DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 namespace rdma {
 DECLARE_bool(rdma_trace_verbose);
@@ -1086,6 +1087,8 @@ butil::atomic<unsigned> g_completion_fault_hits{0};
 // per-connection SQ capacity.
 butil::atomic<ibv_cq*> g_paused_tx_cq{nullptr};
 butil::atomic<bool> g_tx_poll_paused{false};
+butil::atomic<ibv_cq*> g_coalesce_rx_cq{nullptr};
+butil::atomic<int> g_coalesce_rx_min{0};
 SrqPostPause::~SrqPostPause() {
     auto* self = this;
     g_send_post_pause.compare_exchange_strong(self, nullptr);
@@ -1209,6 +1212,21 @@ int ObservedSrqPoll(ibv_cq* cq, int count, ibv_wc* wc) {
         observation->polls_before_refill.fetch_add(1, butil::memory_order_relaxed);
     }
     int n = g_real_srq_poll(cq, count, wc);
+    int min_batch = g_coalesce_rx_min.load(butil::memory_order_acquire);
+    if (n > 0 && min_batch > 1 &&
+        cq == g_coalesce_rx_cq.load(butil::memory_order_acquire) &&
+        g_coalesce_rx_min.compare_exchange_strong(min_batch, 0)) {
+        const int target = std::min(count, min_batch);
+        const int64_t deadline_us = butil::cpuwide_time_us() + 500 * 1000;
+        while (n < target && butil::cpuwide_time_us() < deadline_us) {
+            int more = g_real_srq_poll(cq, target - n, wc + n);
+            if (more > 0) {
+                n += more;
+            } else {
+                usleep(50);
+            }
+        }
+    }
     if (observe_rx && n > 0) {
         observation->refill_pending = true;
         observation->received_batches.fetch_add(1, butil::memory_order_relaxed);
@@ -1270,6 +1288,8 @@ protected:
         g_completion_fault_hits.store(0);
         g_paused_tx_cq.store(nullptr);
         g_tx_poll_paused.store(false);
+        g_coalesce_rx_cq.store(nullptr);
+        g_coalesce_rx_min.store(0);
         g_real_srq_send = rdma::IbvPostSrqSend;
         g_real_srq_recv = rdma::IbvPostSrqRecv;
         g_real_srq_poll = rdma::IbvPollSrqCq;
@@ -1284,6 +1304,8 @@ protected:
             g_send_post_fault.after.store(-1);
             g_recv_post_fault.after.store(-1);
             g_paused_tx_cq.store(nullptr);
+            g_coalesce_rx_cq.store(nullptr);
+            g_coalesce_rx_min.store(0);
             g_completion_fault_qpn.store(0);
         }
         RdmaSrqPoolTest::TearDown();
@@ -1416,6 +1438,24 @@ protected:
             retained = cntl.response_attachment();
             ASSERT_NE(0u, rdma::SrqReceivePool::RegionId(retained.fetch1()));
         }
+        auto peer = WaitForServerSocket(channel._server_id);
+        ASSERT_NE(nullptr, peer);
+        auto server_conn = SrqConnectionOf(peer);
+        ASSERT_TRUE(server_conn);
+        peer.reset();
+        ASSERT_TRUE(WaitUntil([&] {
+            return SrqCounter(connection, "rdma_srq_tx_outstanding") == 0 &&
+                   SrqCounter(server_conn, "rdma_srq_tx_outstanding") == 0 &&
+                   SrqCounter(server_conn, "rdma_srq_posted") == 32;
+        }));
+        {
+            rdma::SrqConnection::PostLock lock(server_conn.get());
+            g_coalesce_rx_cq.store(server_conn->qp()->recv_cq,
+                                   butil::memory_order_release);
+        }
+        // Software providers such as Soft-RoCE can wake the RX CQ thread after
+        // 1-2 packets; coalesce one burst >= 6 CQEs so Refill() posts > 5 WRs.
+        g_coalesce_rx_min.store(6, butil::memory_order_release);
         g_recv_post_fault.Arm(5, unknown);
         ASSERT_EQ(0, SendEchoRpcs(channel, 1, 256 * 1024));
         CheckFault(g_recv_post_fault, 5);
@@ -3097,8 +3137,13 @@ TEST_F(RdmaSrqResourceTest, failed_destruction_retains_memory_until_retry) {
 #endif  // BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {
+#if BRPC_WITH_RDMA
+    brpc::rdma_test::ParseRdmaTestFlags(argc, argv);
+#endif
     testing::InitGoogleTest(&argc, argv);
+#if !BRPC_WITH_RDMA
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+#endif
 #if BRPC_WITH_RDMA
     rdma::FLAGS_rdma_trace_verbose = true;
     rdma::FLAGS_rdma_memory_pool_max_regions = 2;

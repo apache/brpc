@@ -503,3 +503,181 @@ jobs:
                    --define with_bthread_tracer=true \
                    --define with_babylon_counter=true \
                    //test/...
+
+  rdma-unittest:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - name: Record kernel log timestamp
+      run: echo "KERNEL_LOG_SINCE=$(date '+%Y-%m-%d %H:%M:%S')" >> "${GITHUB_ENV}"
+    - uses: ./.github/actions/setup-build-cache
+      with:
+        kind: bazel
+    - name: Configure core dumps and install gdb
+      run: |
+        ulimit -c unlimited -S
+        sudo bash -c "echo 'core.%e.%p' > /proc/sys/kernel/core_pattern"
+        APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        sudo apt-get "${APT_OPTS[@]}" update
+        sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends gdb
+    - uses: ./.github/actions/install-soft-RoCE
+      with:
+        rxe-device: rxe_0
+    - name: Build RDMA unit tests
+      run: |
+        bazel build --config=test \
+                    --config=rdma \
+                    --define=BRPC_WITH_FLATBUFFERS=true \
+                    //test:brpc_rdma_unittest \
+                    //test:brpc_rdma_handshake_unittest \
+                    //test:brpc_rdma_handshake_v3_unittest \
+                    //test:brpc_rdma_handshake_retry_unittest \
+                    //test:brpc_rdma_rpc_unittest \
+                    //test:brpc_srq_unittest \
+                    //test:brpc_flatbuffers_rdma_unittest
+    - name: Run RDMA unit tests over Soft-RoCE
+      run: |
+        set -euo pipefail
+        unset GTEST_FILTER GTEST_SHARD_INDEX GTEST_TOTAL_SHARDS GTEST_REPEAT
+        sudo prlimit --pid "$$" --memlock=unlimited:unlimited --nofile=65536:65536
+        ulimit -c unlimited
+        echo "memlock_soft=$(ulimit -Sl), memlock_hard=$(ulimit -Hl), nofile_soft=$(ulimit -Sn), nofile_hard=$(ulimit -Hn)"
+
+        XML_DIR="${RUNNER_TEMP:-/tmp}/rdma-test-xml"
+        mkdir -p "${XML_DIR}"
+
+        COMMON_FLAGS=(
+          --rdma_device=rxe_0
+          --rdma_prepared_qp_cnt=16
+          --rdma_memory_pool_tls_cache_num=16
+        )
+        LIGHT_POOL_FLAGS=(
+          --rdma_memory_pool_initial_size_mb=256
+          --rdma_memory_pool_increase_size_mb=256
+        )
+        RPC_POOL_FLAGS=(
+          --rdma_memory_pool_initial_size_mb=1024
+          --rdma_memory_pool_increase_size_mb=1024
+        )
+
+        run_suite() {
+          local label="$1"
+          local require_no_skip="$2"
+          local required_cases="$3"
+          local bin="$4"
+          shift 4
+          local xml="${XML_DIR}/${label}.xml"
+          local marker="${XML_DIR}/${label}.start"
+          local start_ts="${SECONDS}"
+          local rc=0
+          echo "=== Running ${label} (${bin}) ==="
+          rm -f "${xml}"
+          touch "${marker}"
+          timeout --kill-after=30s 600s "./bazel-bin/test/${bin}" "$@" "--gtest_output=xml:${xml}" || rc=$?
+          if (( rc != 0 )); then
+            while IFS= read -r -d '' core_file; do
+              timeout --kill-after=5s 60s gdb -nx -batch \
+                -c "${core_file}" "./bazel-bin/test/${bin}" \
+                -ex "set pagination 0" -ex "bt" -ex "thread apply all bt" || true
+              rm -f "${core_file}" || true
+            done < <(find . -maxdepth 1 -type f -name 'core.*' -newer "${marker}" -print0)
+            echo "ERROR: ${label} (${bin}) exited with status ${rc} after $((SECONDS - start_ts))s" >&2
+            return "${rc}"
+          fi
+          python3 - "${label}" "${xml}" "${require_no_skip}" "${required_cases}" "$((SECONDS - start_ts))" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        label, xml_path = sys.argv[1], sys.argv[2]
+        require_no_skip = sys.argv[3] == "1"
+        required = {x for x in sys.argv[4].split(",") if x}
+        elapsed = sys.argv[5]
+
+        root = ET.parse(xml_path).getroot()
+        for node in root.iter():
+            if node.tag in ("testsuites", "testsuite"):
+                for attr in ("failures", "errors", "disabled"):
+                    if int(node.get(attr, "0")) != 0:
+                        raise SystemExit(f"{label}: XML {attr}={node.get(attr)}")
+                if require_no_skip and int(node.get("skipped", "0")) != 0:
+                    raise SystemExit(f"{label}: XML skipped={node.get('skipped')}")
+
+        cases = list(root.iter("testcase"))
+        if not cases:
+            raise SystemExit(f"{label}: no test cases recorded in {xml_path}")
+
+        executed = set()
+        skipped = []
+        failed = []
+        notrun = []
+        for c in cases:
+            full_name = ".".join(filter(None, (c.get("classname"), c.get("name"))))
+            if c.find("failure") is not None or c.find("error") is not None:
+                failed.append(full_name)
+            elif c.find("skipped") is not None or c.get("result") == "skipped":
+                skipped.append(full_name)
+            elif c.get("status") != "run" or c.get("result") != "completed":
+                notrun.append(full_name)
+            else:
+                executed.add(full_name)
+
+        if failed:
+            raise SystemExit(f"{label}: failed cases: {failed}")
+        if notrun:
+            raise SystemExit(f"{label}: unexecuted/disabled cases: {notrun}")
+        if not executed:
+            raise SystemExit(f"{label}: zero test cases actually executed")
+        if require_no_skip and skipped:
+            raise SystemExit(f"{label}: hardware RDMA cases unexpectedly skipped: {skipped}")
+        missing_required = sorted(required - executed)
+        if missing_required:
+            raise SystemExit(f"{label}: required hardware cases did not execute: {missing_required}")
+        print(f"{label}: executed={len(executed)}, skipped={len(skipped)}, elapsed={elapsed}s")
+        PY
+        }
+
+        run_suite rdma_core 0 "RdmaTest.stale_cq_callback_does_not_poll_new_generation" \
+          brpc_rdma_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake 0 "RdmaTest.client_hello_msg_invalid_magic_str" \
+          brpc_rdma_handshake_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_v3 0 "RdmaTest.v3_server_accepts_client_hello_with_ece,RdmaTest.v3_server_reply_has_negotiated_mtu" \
+          brpc_rdma_handshake_v3_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_retry 0 \
+          "RdmaHandshakeRetryTest.server_srq_qp_failure_completes_rpc_over_private_rq,RdmaHandshakeRetryTest.server_declines_srq_before_creating_an_srq_qp" \
+          brpc_rdma_handshake_retry_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_retry_polling 1 \
+          "RdmaHandshakeRetryTest.polling_sends_private_hello_when_client_prefers_srq" \
+          brpc_rdma_handshake_retry_unittest --rdma_test_enable=true \
+          --rdma_use_polling=true --rdma_poller_yield=true \
+          --gtest_filter=RdmaHandshakeRetryTest.polling_sends_private_hello_when_client_prefers_srq \
+          "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_srq 1 \
+          "RdmaSrqPoolTest.retries_worker_creation_with_cached_device_capabilities,RdmaSrqPoolTest.zero_copy_attachment_outlives_worker" \
+          brpc_srq_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_private_rq 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=false --rdma_accept_srq=true --rdma_use_polling=false \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_srq 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=true --rdma_accept_srq=true --rdma_use_polling=false \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_polling 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=false --rdma_accept_srq=true --rdma_use_polling=true --rdma_poller_yield=true \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_flatbuffers 1 "FlatBuffersRdmaTest.HardwareRdmaRoundTrips" \
+          brpc_flatbuffers_rdma_unittest "${COMMON_FLAGS[@]}" \
+          --rdma_memory_pool_initial_size_mb=128 --rdma_memory_pool_increase_size_mb=128
+    - name: Show Soft-RoCE diagnostics and kernel log
+      if: always()
+      run: |
+        rdma link || true
+        rdma res show || true
+        rdma statistic show || true
+        if [ -n "${KERNEL_LOG_SINCE:-}" ]; then
+          sudo journalctl -k --since "${KERNEL_LOG_SINCE}" --no-pager || sudo dmesg | tail -n 200 || true
+        else
+          sudo dmesg | tail -n 200 || true
+        fi
