@@ -1747,6 +1747,16 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
         // lock-free, but the duration is so short(1~2 instructions,
         // depending on compiler) that the spin rarely occurs in practice
         // (I've not seen any spin in highly contended tests).
+        // Requests with a raw buffer and no pipelined count need no ordered
+        // Setup(), account their bytes now so that is_overcrowded() sees
+        // them while the previous write is still in flight. Otherwise a
+        // tight loop of writes to a peer that does not read could queue
+        // arbitrary bytes before IsWriteComplete() runs Setup() on them.
+        if (req->user_message() == DUMMY_USER_MESSAGE &&
+            req->pipelined_count() == 0 &&
+            req->get_auth_flags() == 0) {
+            req->Setup(this);
+        }
         req->next.store(prev_head, butil::memory_order_release);
         return 0;
     }
