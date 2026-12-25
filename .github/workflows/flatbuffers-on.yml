@@ -75,19 +75,52 @@ on:
       - '.github/scripts/*flatbuffers*'
       - '.github/workflows/flatbuffers-on.yml'
   schedule:
-    - cron: '23 3 * * *'
+    # 03:23 CST (UTC+8), off-peak minute to avoid Actions cron spikes.
+    - cron: '23 19 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  check-schedule:
+    if: github.event_name == 'schedule' && github.repository == 'apache/brpc'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check whether master changed since last successful run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last_sha=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/flatbuffers-on.yml/runs?branch=master&exclude_pull_requests=true&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""' || true)
+          echo "Current master SHA: $GITHUB_SHA"
+          echo "Last successful FlatBuffers ON SHA: ${last_sha:-<none>}"
+          if [[ -n "$last_sha" && "$last_sha" == "$GITHUB_SHA" ]]; then
+            echo "No new commits on master since last successful run; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-test:
-    if: github.event_name != 'schedule' || github.repository == 'apache/brpc'
+    needs: check-schedule
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name != 'schedule' ||
+        (github.repository == 'apache/brpc' &&
+         needs.check-schedule.result == 'success' &&
+         needs.check-schedule.outputs.should_run == 'true')
+      ) }}
     name: FB ON (${{ matrix.os }}, ${{ matrix.system }}, ${{ matrix.compiler }}${{ matrix.protobuf && format(', {0}', matrix.protobuf) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
