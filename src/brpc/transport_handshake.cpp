@@ -197,10 +197,9 @@ StepResult HandshakeSession::RunClientAttempt(
     // let an errno left by earlier work override this handshake's result.
     errno = 0;
 
-    transport->OnProtocolSelected(protocol);
     set_protocol_version(protocol->ProtocolVersion());
     set_phase(PREPARING);
-    StepResult result = transport->PrepareResources();
+    StepResult result = transport->PrepareResources(*protocol);
     if (result == STEP_FALLBACK) {
         return STEP_FALLBACK;
     }
@@ -253,7 +252,7 @@ StepResult HandshakeSession::RunClientAttempt(
 
     if (enabled) {
         set_phase(NEGOTIATING);
-        result = transport->NegotiateResources();
+        result = transport->NegotiateResources(*protocol);
         if (result != STEP_OK && result != STEP_FALLBACK) {
             return STEP_ERROR;
         }
@@ -305,13 +304,12 @@ StepResult HandshakeSession::RunServer(
             return FinishWithFailure(this, transport);
         }
         CHECK(selected != nullptr);
-        transport->OnProtocolSelected(selected);
         if (result == STEP_OK) {
             set_phase(PREPARING);
-            result = transport->PrepareResources();
+            result = transport->PrepareResources(*selected);
             if (result == STEP_OK) {
                 set_phase(NEGOTIATING);
-                result = transport->NegotiateResources();
+                result = transport->NegotiateResources(*selected);
             }
         }
         if (result == STEP_FALLBACK) {

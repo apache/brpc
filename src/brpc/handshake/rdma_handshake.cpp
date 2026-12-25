@@ -396,13 +396,9 @@ namespace {
 class RdmaClientHandshakeTransport : public HandshakeTransport {
 public:
     explicit RdmaClientHandshakeTransport(RdmaTransport* transport)
-        : _endpoint(transport->GetRdmaEp()), _protocol(nullptr) {}
+        : _endpoint(transport->GetRdmaEp()) {}
 
-    void OnProtocolSelected(HandshakeProtocol* protocol) override {
-        _protocol = static_cast<rdma::RdmaHandshakeProtocol*>(protocol);
-    }
-
-    StepResult PrepareResources() override {
+    StepResult PrepareResources(HandshakeProtocol&) override {
         if (!_retried && rdma::FLAGS_rdma_connect_srq &&
             rdma::IsSrqAvailable()) {
             const StepResult result = PrepareQueue(rdma::RdmaQueueMode::SHARED_RQ);
@@ -417,9 +413,10 @@ public:
 
     void UsePrivateQueue() { _retried = true; }
     bool shared_rq() const { return _shared_rq; }
-    StepResult NegotiateResources() override {
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override {
+        const auto& wire = static_cast<rdma::RdmaHandshakeProtocol&>(protocol);
         return _endpoint->NegotiateUpgradeResources(
-                   _protocol->remote(), false) == 0
+                   wire.remote(), false) == 0
             ? STEP_OK : STEP_FALLBACK;
     }
 
@@ -439,7 +436,6 @@ private:
     }
 
     rdma::RdmaEndpoint* _endpoint;
-    rdma::RdmaHandshakeProtocol* _protocol;
     bool _retried = false;
     bool _shared_rq = false;
 };
@@ -480,7 +476,7 @@ int RunRdmaClientHandshake(Transport* high_speed, Socket*,
                participant.shared_rq() && (hello.accepted || v3.peer_declined())) {
         // Keep the acknowledged TCP connection if private RQ setup fails.
         participant.UsePrivateQueue();
-        result = participant.PrepareResources();
+        result = participant.PrepareResources(v3);
         if (result == STEP_OK) {
             if (ep->ReconnectForHandshake() == 0) {
                 return session.RunClient(session.socket_io(), &v3, &participant)
@@ -528,14 +524,11 @@ class RdmaServerHandshakeTransport : public HandshakeTransport {
 public:
     RdmaServerHandshakeTransport(
         RdmaTransport* transport, Socket* socket)
-        : _endpoint(transport->GetRdmaEp()), _socket(socket), _protocol(nullptr) {}
+        : _endpoint(transport->GetRdmaEp()), _socket(socket) {}
 
-    void OnProtocolSelected(HandshakeProtocol* protocol) override {
-        _protocol = static_cast<rdma::RdmaHandshakeProtocol*>(protocol);
-    }
-
-    StepResult PrepareResources() override {
-        const bool use_srq = _protocol->remote().srq_protocol == 1;
+    StepResult PrepareResources(HandshakeProtocol& protocol) override {
+        const auto& wire = static_cast<rdma::RdmaHandshakeProtocol&>(protocol);
+        const bool use_srq = wire.remote().srq_protocol == 1;
         if (use_srq &&
             (!rdma::FLAGS_rdma_accept_srq || !rdma::IsSrqAvailable())) {
             return STEP_FALLBACK;
@@ -550,9 +543,10 @@ public:
         return STEP_FALLBACK;
     }
 
-    StepResult NegotiateResources() override {
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override {
+        const auto& wire = static_cast<rdma::RdmaHandshakeProtocol&>(protocol);
         if (_endpoint->NegotiateUpgradeResources(
-                _protocol->remote(), true) == 0) {
+                wire.remote(), true) == 0) {
             return STEP_OK;
         }
         PLOG(WARNING) << "Fail to negotiate rdma resources, fallback to tcp:"
@@ -566,7 +560,6 @@ public:
 private:
     rdma::RdmaEndpoint* _endpoint;
     Socket* _socket;
-    rdma::RdmaHandshakeProtocol* _protocol;
 };
 #endif
 

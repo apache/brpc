@@ -2369,6 +2369,16 @@ protected:
         format = protocol.local_format();
     }
 
+    void CompleteUpgrade() {
+        ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
+            &local, name.c_str(), server_hello.len, format));
+        uint32_t ack = butil::HostToNet32(1);
+        ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
+        ASSERT_TRUE(WaitForUBCondition([&] {
+            return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
+        }));
+    }
+
     void WhilePassiveCloseIsPaused(const std::function<void()>& action) {
         using namespace brpc::ubring;
         auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
@@ -2509,17 +2519,10 @@ TEST_F(UBShmServerTest, tcp_rpc_prevents_subsequent_upgrade) {
 
 TEST_F(UBShmHandshakeTest, passive_close_recycles_owning_socket_and_ring) {
     using namespace brpc::ubring;
-    const int delay = FLAGS_ub_flying_io_timeout_s;
+    GFLAGS_NAMESPACE::FlagSaver saved_flags;
     FLAGS_ub_flying_io_timeout_s = 1;
-    BRPC_SCOPE_EXIT { FLAGS_ub_flying_io_timeout_s = delay; };
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("passive_close_", 6));
-    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
-        &local, name.c_str(), server_hello.len, format));
-    uint32_t ack = butil::HostToNet32(1);
-    ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
-    ASSERT_TRUE(WaitForUBCondition([&] {
-        return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
-    }));
+    ASSERT_NO_FATAL_FAILURE(CompleteUpgrade());
 
     auto* ep = brpc::UBShmTransport::Get(server_socket.get())->GetUBShmEp();
     ASSERT_EQ(UBRING_OK, UBRing::UbrPassiveClearTrx(ep->_ub_ring.load()->_trx));
@@ -2533,13 +2536,7 @@ TEST_F(UBShmHandshakeTest, old_passive_close_cannot_fail_revived_socket) {
     GFLAGS_NAMESPACE::FlagSaver saved_flags;
     FLAGS_ub_flying_io_timeout_s = 1;
     ASSERT_NO_FATAL_FAILURE(PrepareUntilAck("revived_owner_", 6));
-    ASSERT_EQ(0, client_transport->GetUBShmEp()->MapRemoteShm(
-        &local, name.c_str(), server_hello.len, format));
-    uint32_t ack = butil::HostToNet32(1);
-    ASSERT_TRUE(TransferUBTestBytes(peer, &ack, sizeof(ack), true));
-    ASSERT_TRUE(WaitForUBCondition([&] {
-        return adapter->handshake_phase() == brpc::handshake::ESTABLISHED;
-    }));
+    ASSERT_NO_FATAL_FAILURE(CompleteUpgrade());
 
     butil::fd_guard replacement_peer;
     ASSERT_NO_FATAL_FAILURE(WhilePassiveCloseIsPaused([&] {
@@ -2832,14 +2829,18 @@ struct UbsCleanupState {
     bool shm_exists = true;
     int allocations = 0;
     int map_error = 0;
-    uint8_t* mappings[2] = {};
-    int map_count = 0;
+    std::vector<std::vector<uint8_t>> mappings;
     int fault_stage = -1;
     std::atomic<bool> block_unmap{false};
     std::atomic<bool> in_unmap{false};
     std::atomic<bool> finalized_during_unmap{false};
     bthread::CountdownEvent entered;
     bthread::CountdownEvent resume;
+
+    void* NextMapping(size_t len) {
+        mappings.emplace_back(len);
+        return mappings.back().data();
+    }
 };
 UbsCleanupState* ubs_cleanup = nullptr;
 }
@@ -2933,6 +2934,13 @@ protected:
         shm.len = 4 * 1024 * 1024;
         strcpy(shm.name, remote ? "ubs_remote" : "ubs_local");
         return shm;
+    }
+    void UseMappedBuffers() {
+        brpc::ubring::ubsmem_shmem_map = [](
+            void*, size_t len, int, int, const char*, off_t, void** address) {
+            *address = ubs_cleanup->NextMapping(len);
+            return 0;
+        };
     }
     void RetryCleanup(int unmaps, int deallocates) {
         brpc::ubring::UbsShmCallback(list);
@@ -3304,14 +3312,11 @@ TEST_F(UbsCleanupTest, failed_server_initialization_retains_rejected_cleanup) {
     rlimit limit{};
     ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &limit));
     BRPC_SCOPE_EXIT { setrlimit(RLIMIT_NOFILE, &limit); };
-    std::vector<uint8_t> remote_bytes(4 * 1024 * 1024);
-    std::vector<uint8_t> local_bytes(4 * 1024 * 1024);
-    state.mappings[0] = remote_bytes.data();
-    state.mappings[1] = local_bytes.data();
     state.shm_exists = false;
-    ubsmem_shmem_map = [](void*, size_t, int, int, const char*, off_t, void** address) {
-        *address = ubs_cleanup->mappings[ubs_cleanup->map_count++];
-        if (ubs_cleanup->map_count == 2) {
+    ubsmem_shmem_map = [](
+        void*, size_t len, int, int, const char*, off_t, void** address) {
+        *address = ubs_cleanup->NextMapping(len);
+        if (ubs_cleanup->mappings.size() == 2) {
             brpc::ubring::g_shm_list = nullptr;
         }
         return 0;
@@ -3439,10 +3444,6 @@ TEST_F(UbsUnlinkTest, failed_unlink_retains_name_cleanup_for_retry) {
 
 TEST_F(UbsCleanupTest, device_faults_during_server_construction_abort_the_upgrade) {
     using namespace brpc::ubring;
-    std::vector<uint8_t> remote_bytes(4 * 1024 * 1024);
-    std::vector<uint8_t> local_bytes(4 * 1024 * 1024);
-    state.mappings[0] = remote_bytes.data();
-    state.mappings[1] = local_bytes.data();
     state.unmap_error.store(0);
     ubsmem_shmem_allocate = [](const char*, const char*, size_t, mode_t, uint64_t) {
         ubs_cleanup->shm_exists = true;
@@ -3455,10 +3456,11 @@ TEST_F(UbsCleanupTest, device_faults_during_server_construction_abort_the_upgrad
         }
         return 0;
     };
-    ubsmem_shmem_map = [](void*, size_t, int, int, const char* name, off_t, void** address) {
+    ubsmem_shmem_map = [](
+        void*, size_t len, int, int, const char* name, off_t, void** address) {
         auto& state = *ubs_cleanup;
-        const int stage = state.map_count++;
-        *address = state.mappings[stage];
+        const int stage = state.mappings.size();
+        *address = state.NextMapping(len);
         if ((stage == 0 && state.fault_stage == 0) ||
             (stage == 1 && state.fault_stage == 2)) {
             std::thread event([name] {
@@ -3472,7 +3474,7 @@ TEST_F(UbsCleanupTest, device_faults_during_server_construction_abort_the_upgrad
     for (int stage = 0; stage != 3; ++stage) {
         SCOPED_TRACE(stage);
         state.fault_stage = stage;
-        state.map_count = 0;
+        state.mappings.clear();
         state.unmaps.store(0);
         state.deallocates.store(0);
         UBRing ring;
@@ -3504,14 +3506,9 @@ TEST_F(UbsCleanupTest, fault_on_reused_name_reaches_the_open_transaction) {
 
 TEST_F(UbsCleanupTest, device_fault_before_client_negotiation_prevents_activation) {
     using namespace brpc::ubring;
-    std::vector<uint8_t> bytes(4 * 1024 * 1024);
-    state.mappings[0] = bytes.data();
     state.shm_exists = false;
     state.unmap_error.store(0);
-    ubsmem_shmem_map = [](void*, size_t, int, int, const char*, off_t, void** address) {
-        *address = ubs_cleanup->mappings[0];
-        return 0;
-    };
+    UseMappedBuffers();
     UBRing ring;
     SHM local = Mapping();
     ASSERT_EQ(0, ring.UbrAllocateLocalShm(&local, "client_fault"));
@@ -3527,16 +3524,9 @@ TEST_F(UbsCleanupTest, device_fault_before_client_negotiation_prevents_activatio
 
 TEST_F(UbsCleanupTest, device_fault_after_initialization_cleans_mapping_without_peer_name) {
     using namespace brpc::ubring;
-    std::vector<uint8_t> remote_bytes(4 * 1024 * 1024);
-    std::vector<uint8_t> local_bytes(4 * 1024 * 1024);
-    state.mappings[0] = remote_bytes.data();
-    state.mappings[1] = local_bytes.data();
     state.shm_exists = false;
     state.unmap_error.store(0);
-    ubsmem_shmem_map = [](void*, size_t, int, int, const char*, off_t, void** address) {
-        *address = ubs_cleanup->mappings[ubs_cleanup->map_count++];
-        return 0;
-    };
+    UseMappedBuffers();
     UBRing ring;
     SHM remote = Mapping(true);
     SHM local = Mapping();

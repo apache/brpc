@@ -104,9 +104,8 @@ class HandshakeTransport {
 public:
     virtual ~HandshakeTransport() = default;
 
-    virtual void OnProtocolSelected(HandshakeProtocol*) {}
-    virtual StepResult PrepareResources() = 0;
-    virtual StepResult NegotiateResources() = 0;
+    virtual StepResult PrepareResources(HandshakeProtocol&) = 0;
+    virtual StepResult NegotiateResources(HandshakeProtocol&) = 0;
     // Commit local resources before the client sends a positive ACK or the
     // server accepts one. Return false with errno set if the resources failed.
     virtual bool CommitResources() { return true; }

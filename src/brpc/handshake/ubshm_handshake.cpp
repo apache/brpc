@@ -320,7 +320,7 @@ public:
         : _endpoint(transport->GetUBShmEp()), _local_shm(local_shm),
           _shm_name(shm_name), _protocol(protocol) {}
 
-    StepResult PrepareResources() override {
+    StepResult PrepareResources(HandshakeProtocol&) override {
         if (_endpoint->AllocateClientResources(
                 _local_shm, _shm_name) != 0) {
             return STEP_FALLBACK;
@@ -329,7 +329,7 @@ public:
         return STEP_OK;
     }
 
-    StepResult NegotiateResources() override {
+    StepResult NegotiateResources(HandshakeProtocol&) override {
         return _endpoint->MapRemoteShm(
                    _local_shm, _shm_name, _protocol->remote().len,
                    _protocol->local_format()) == 0
@@ -401,13 +401,10 @@ public:
         Socket* socket)
         : _endpoint(transport->GetUBShmEp()), _protocol(protocol), _socket(socket) {}
 
-    void OnProtocolSelected(HandshakeProtocol*) override {
+    StepResult PrepareResources(HandshakeProtocol&) override {
         LOG_IF(INFO, ubring::FLAGS_ub_trace_verbose)
             << "server receive handshake message : "
             << _protocol->remote().toString();
-    }
-
-    StepResult PrepareResources() override {
         if (!ubring::IsUBAvailable()) {
             return STEP_FALLBACK;
         }
@@ -446,7 +443,9 @@ public:
         return STEP_OK;
     }
 
-    StepResult NegotiateResources() override { return STEP_OK; }
+    StepResult NegotiateResources(HandshakeProtocol&) override {
+        return STEP_OK;
+    }
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
     void OnEstablished() override {
         _endpoint->SetNegotiatedDataFormat(_protocol->local_format());

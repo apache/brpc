@@ -28,9 +28,7 @@
 #include <string>
 
 #include "bthread/bthread.h"
-#include "bthread/butex.h"
 #include "bthread/countdown_event.h"
-#include "bthread/unstable.h"
 #include "butil/fd_guard.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/sys_byteorder.h"
@@ -165,8 +163,10 @@ public:
 
 class TestHandshakeTransport : public HandshakeTransport {
 public:
-    StepResult PrepareResources() override { return STEP_OK; }
-    StepResult NegotiateResources() override { return STEP_OK; }
+    StepResult PrepareResources(HandshakeProtocol&) override { return STEP_OK; }
+    StepResult NegotiateResources(HandshakeProtocol&) override {
+        return STEP_OK;
+    }
     void OnEstablished() override { high_speed_active = true; }
     void ResetResources() override { ++resets; }
 
@@ -332,7 +332,9 @@ TEST(TransportHandshakeTest, adapter_retains_context_for_fragmented_extension) {
 
 TEST(TransportHandshakeTest, server_releases_resources_before_decline_ack) {
     class DecliningTransport : public TestHandshakeTransport {
-        StepResult NegotiateResources() override { return STEP_FALLBACK; }
+        StepResult NegotiateResources(HandshakeProtocol&) override {
+            return STEP_FALLBACK;
+        }
     } transport;
     TestHandshakeIO io;
     TestHandshakeProtocol protocol;
@@ -399,20 +401,6 @@ static std::string MakeUBShmHello() {
     return frame;
 }
 
-TEST(TransportHandshakeTest, socket_io_initializes_read_butex_on_first_read) {
-    HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init());
-    SocketHandshakeIO io(pair.socket.get());
-    io.NotifyReadable();
-    EXPECT_EQ(nullptr, io._read_butex.load(butil::memory_order_relaxed));
-
-    ASSERT_EQ(1, write(pair.peer_fd, "x", 1));
-    char byte;
-    ASSERT_EQ(0, io.ReadExact(&byte, 1));
-    EXPECT_EQ('x', byte);
-    EXPECT_NE(nullptr, io._read_butex.load(butil::memory_order_relaxed));
-}
-
 TEST(TransportHandshakeTest, socket_failure_unblocks_handshake_io) {
     for (bool writing : {false, true}) {
         SCOPED_TRACE(writing);
@@ -436,14 +424,16 @@ TEST(TransportHandshakeTest, socket_failure_unblocks_handshake_io) {
         struct Operation {
             SocketHandshakeIO& io;
             bool writing;
+            bthread::CountdownEvent started;
             bthread::CountdownEvent completed;
             int result = 0;
             int error = 0;
-        } op{io, writing, {}};
+        } op{io, writing, {}, {}};
         bthread_t tid;
         auto run = [](void* arg) -> void* {
             auto* op = static_cast<Operation*>(arg);
             char byte = 0;
+            op->started.signal();
             op->result = op->writing ? op->io.WriteAll(&byte, 1)
                                      : op->io.ReadExact(&byte, 1);
             op->error = errno;
@@ -452,27 +442,16 @@ TEST(TransportHandshakeTest, socket_failure_unblocks_handshake_io) {
         };
         ASSERT_EQ(0, bthread_start_background(&tid, nullptr, run, &op));
 
-        // Wait until the operation actually blocks before cancelling it.
-        bool waiting = false;
-        const int64_t deadline = butil::gettimeofday_us() + 1000000;
-        while (butil::gettimeofday_us() < deadline) {
-            auto* butex = writing ? socket->_epollout_butex :
-                io._read_butex.load(butil::memory_order_acquire);
-            if (butex && bthread::butex_wake(butex, true) > 0) {
-                waiting = true;
-                break;
-            }
-            bthread_usleep(1000);
-        }
+        EXPECT_EQ(0, op.started.timed_wait(butil::milliseconds_from_now(1000)));
+        EXPECT_EQ(ETIMEDOUT,
+                  op.completed.timed_wait(butil::milliseconds_from_now(10)));
         EXPECT_EQ(0, socket->SetFailed(EFAILEDSOCKET, "cancel handshake I/O"));
-        bthread_flush();
         const int rc = op.completed.timed_wait(butil::milliseconds_from_now(1000));
         if (rc != 0) {
             shutdown(socket->fd(), SHUT_RDWR);
             io.NotifyReadable();
         }
         ASSERT_EQ(0, bthread_join(tid, nullptr));
-        EXPECT_TRUE(waiting);
         EXPECT_EQ(0, rc);
         EXPECT_EQ(-1, op.result);
         EXPECT_EQ(EFAILEDSOCKET, op.error);
