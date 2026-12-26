@@ -20,6 +20,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <unistd.h>
+#include "butil/file_util.h"
+#include "butil/files/scoped_temp_dir.h"
 #include "butil/thread_local.h"
 #include "bvar/passive_status.h"
 #include "bvar/reducer.h"
@@ -52,6 +54,12 @@ TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
 #endif
     ASSERT_EXIT({
         alarm(15);
+        // Keep the directory alive through the exit handlers below.
+        static butil::ScopedTempDir dir;
+        if (!dir.CreateUniqueTempDir()) {
+            std::_Exit(5);
+        }
+        static const auto file = dir.path().Append("probe.data");
         bvar::PassiveStatus<std::string> status("shutdown_probe", block_dump, nullptr);
         // Exit handlers run in reverse order: release the callback, stop the
         // dumper, then verify thread exit before the flags are destroyed.
@@ -61,10 +69,15 @@ TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
                     (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
                     std::_Exit(2);
                 }
+                std::string contents;
+                if (!butil::ReadFileToString(file, &contents) ||
+                    contents.find("shutdown_probe") == std::string::npos) {
+                    std::_Exit(6);
+                }
             }) != 0) {
             std::_Exit(3);
         }
-        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_file", "/dev/null");
+        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_file", file.value().c_str());
         GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_include", "shutdown_probe");
         GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_interval", "60");
         GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump", "true");
