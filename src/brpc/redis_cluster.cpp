@@ -121,6 +121,17 @@ static std::string EndpointHost(const std::string& endpoint) {
     return ep.substr(0, p);
 }
 
+static std::string FormatEndpoint(const std::string& host, int64_t port) {
+    std::ostringstream oss;
+    if (!host.empty() && host[0] != '[' && host.find(':') != std::string::npos) {
+        oss << '[' << host << ']';
+    } else {
+        oss << host;
+    }
+    oss << ':' << port;
+    return oss.str();
+}
+
 static bool EncodeReply(const RedisReply& reply, butil::IOBuf* out) {
     butil::IOBufAppender appender;
     // RedisReply::SerializeTo does not support REDIS_REPLY_NIL directly.
@@ -827,9 +838,7 @@ bool RedisClusterChannel::FetchAndParseClusterSlots(
             continue;
         }
 
-        std::ostringstream oss;
-        oss << host << ":" << port;
-        const std::string master_endpoint = oss.str();
+        const std::string master_endpoint = FormatEndpoint(host, port);
         discovered_endpoints->push_back(master_endpoint);
 
         start = std::max<int64_t>(start, 0);
@@ -1143,9 +1152,7 @@ bool RedisClusterChannel::ParseRedisNodeAddress(const std::string& token,
         return false;
     }
 
-    std::ostringstream oss;
-    oss << host << ':' << port;
-    *endpoint = oss.str();
+    *endpoint = FormatEndpoint(host, port);
     return true;
 }
 
