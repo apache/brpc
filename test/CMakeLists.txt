@@ -387,12 +387,73 @@ if(BUILD_FUZZ_TESTS)
         list(APPEND FUZZ_TARGETS fuzz_thrift)
     endif()
 
+    add_library(brpc_fuzz_gperftools INTERFACE)
+    target_link_libraries(brpc_fuzz_gperftools INTERFACE ${GPERFTOOLS_LIBRARIES})
+    # Some static gperftools builds use libunwind for stack traces. A bare
+    # library name may also resolve to a static library, depending on the linker.
+    set(_fuzz_may_need_unwind FALSE)
+    set(_fuzz_unwind_hints "")
+    foreach(_fuzz_gperftools_lib IN LISTS GPERFTOOLS_LIBRARIES)
+        if(_fuzz_gperftools_lib MATCHES "\\.a$")
+            get_filename_component(_fuzz_archive_dir "${_fuzz_gperftools_lib}" DIRECTORY)
+            list(APPEND _fuzz_unwind_hints "${_fuzz_archive_dir}")
+            set(_fuzz_may_need_unwind TRUE)
+        elseif(_fuzz_gperftools_lib MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$")
+            set(_fuzz_may_need_unwind TRUE)
+        endif()
+    endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _fuzz_may_need_unwind)
+        find_library(GPERFTOOLS_UNWIND_LIBRARY NAMES unwind HINTS ${_fuzz_unwind_hints})
+        if(GPERFTOOLS_UNWIND_LIBRARY)
+            target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                ${GPERFTOOLS_UNWIND_LIBRARY})
+        endif()
+        if(GPERFTOOLS_UNWIND_LIBRARY MATCHES "\\.a$")
+            # Static libunwind can require compression libraries for ELF
+            # parsing. Keep the selected archive and append Libs.private.
+            find_package(PkgConfig QUIET)
+            if(PKG_CONFIG_FOUND)
+                # FindPkgConfig caches successful lookups even when the search
+                # path or the selected archive changes between configurations.
+                unset(FUZZ_UNWIND_FOUND CACHE)
+                pkg_check_modules(FUZZ_UNWIND QUIET libunwind)
+            endif()
+            # A manually selected archive can come from a different prefix
+            # than the libunwind.pc on the pkg-config search path.
+            get_filename_component(_unwind_archive "${GPERFTOOLS_UNWIND_LIBRARY}" REALPATH)
+            get_filename_component(_pc_archive "${FUZZ_UNWIND_LIBDIR}/libunwind.a" REALPATH)
+            if(PKG_CONFIG_FOUND AND FUZZ_UNWIND_FOUND AND
+               _unwind_archive STREQUAL _pc_archive)
+                list(REMOVE_ITEM FUZZ_UNWIND_STATIC_LDFLAGS "-lunwind")
+                target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                    ${FUZZ_UNWIND_STATIC_LDFLAGS})
+            else()
+                # No matching metadata. Check for the optional compression libraries.
+                foreach(_lib IN ITEMS lzma z)
+                    find_library(FUZZ_UNWIND_${_lib}_LIBRARY NAMES ${_lib})
+                    if(FUZZ_UNWIND_${_lib}_LIBRARY)
+                        target_link_libraries(brpc_fuzz_gperftools INTERFACE
+                            ${FUZZ_UNWIND_${_lib}_LIBRARY})
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endif()
 
+    option(BRPC_FUZZ_USE_LEGACY_RPATH
+        "Use transitive legacy RPATH for packaged fuzz targets" OFF)
     foreach(target ${FUZZ_TARGETS})
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
-        target_link_libraries(${target} PRIVATE brpc-static-debug ${LIB_FUZZING_ENGINE})
-        set_target_properties(${target} PROPERTIES
-            BUILD_WITH_INSTALL_RPATH TRUE
-            INSTALL_RPATH "$ORIGIN/lib")
+        target_link_libraries(${target} PRIVATE brpc-static-debug
+            brpc_fuzz_gperftools ${LIB_FUZZING_ENGINE})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BRPC_FUZZ_USE_LEGACY_RPATH)
+            # Support copying a fuzzer alongside lib/ without losing build paths.
+            set_property(TARGET ${target} PROPERTY BUILD_WITH_INSTALL_RPATH FALSE)
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN/lib")
+        endif()
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BRPC_FUZZ_USE_LEGACY_RPATH)
+        include(fuzzing/FuzzPackaging.cmake)
+        brpc_install_fuzzers(${FUZZ_TARGETS})
+    endif()
 endif()
