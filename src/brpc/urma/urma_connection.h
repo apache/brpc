@@ -70,12 +70,13 @@ struct UrmaConnectionDescription {
     UrmaSegmentDescription segment;
 };
 
-// Backends deliver continuous ordered bytes using an already pinned Socket.
+// Backends deliver continuous ordered bytes serially per connection using an
+// already pinned Socket.
 struct UrmaConnectionCallbacks {
-    // Deliver ordered bytes and parse them into InputMessenger. When last_msg
-    // is nullptr (dedicated backend), the endpoint keeps an internal
-    // InputMessageClosure scoped outside its dispatch lock; when non-null
-    // (future pooled backend), the trailing message is returned for deferred
+    // Deliver ordered bytes serially per connection and parse them into
+    // InputMessenger. When last_msg is nullptr (dedicated backend), the
+    // endpoint uses a local InputMessageClosure; when non-null (future
+    // pooled backend), the trailing message is returned for deferred
     // dispatch.
     bool (*on_deliver)(SocketUniquePtr& socket,
                        const UrmaConnection* source,
@@ -119,14 +120,13 @@ protected:
     // individual backend implementations do not require direct Socket friends.
     // @adopt_user is invoked only after Socket creation and addressing succeed,
     // transferring ownership unconditionally to the carrier's BeforeRecycle hook.
-    // When @fd >= 0, attaches @fd to the carrier; pass @own_fd=false when the
-    // URMA provider owns @fd so Socket recycling never closes it.
+    // When @fd >= 0, attaches @fd to the carrier without taking ownership so
+    // Socket recycling never closes a URMA-owned JFCE fd.
     static int AttachCqCarrier(const SocketOptions& options,
                                int fd,
-                               bool own_fd,
                                std::function<SocketUser*()> adopt_user,
                                SocketId* out_sid);
-    static void DetachCqCarrier(SocketId* sid, bool close_fd);
+    static void DetachCqCarrier(SocketId* sid);
     static void WakeSocketEpollOut(Socket* socket);
 };
 

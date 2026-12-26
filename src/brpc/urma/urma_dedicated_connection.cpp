@@ -26,7 +26,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <gflags/gflags.h>
@@ -150,6 +149,7 @@ struct BAIDU_CACHELINE_ALIGNMENT UrmaPollerGroup {
 
 struct UrmaDedicatedProviderState
     : public std::enable_shared_from_this<UrmaDedicatedProviderState> {
+    // Protects prepared_resources.
     bthread::Mutex mutex;
     // Serializes Initialize()/Prepare(), polling-mode lifecycle, and Shutdown().
     // Never held across per-connection CreateConnection() hardware init.
@@ -160,9 +160,8 @@ struct UrmaDedicatedProviderState
     butil::atomic<bool> initialized{false};
     butil::atomic<bool> stopping{false};
     UrmaDedicatedResources* prepared_resources = nullptr;
-    int prepared_resource_count = 0;
+    butil::atomic<int> prepared_resource_count{0};
     std::vector<UrmaPollerGroup> poller_groups;
-    std::unordered_map<UrmaConnection*, std::weak_ptr<UrmaConnection>> connections;
 
     ~UrmaDedicatedProviderState();
 };
@@ -526,10 +525,6 @@ UrmaDedicatedConnection::UrmaDedicatedConnection(
 }
 
 UrmaDedicatedConnection::~UrmaDedicatedConnection() {
-    {
-        BAIDU_SCOPED_LOCK(_provider_state->mutex);
-        _provider_state->connections.erase(this);
-    }
     Close();
     if (_resources) {
         _resources->owner_state = _provider_state;
@@ -560,7 +555,9 @@ int UrmaDedicatedConnection::AllocateResources() {
     }
 
     // Try the prepared pool first (sized sq/rq match).
-    if (_sq_size <= static_cast<uint16_t>(FLAGS_urma_sq_size) &&
+    if (_provider_state->prepared_resource_count.load(
+            butil::memory_order_acquire) > 0 &&
+        _sq_size <= static_cast<uint16_t>(FLAGS_urma_sq_size) &&
         _rq_size <= static_cast<uint16_t>(FLAGS_urma_rq_size)) {
         BAIDU_SCOPED_LOCK(_provider_state->mutex);
         if (!_provider_state->stopping.load(butil::memory_order_acquire) &&
@@ -568,7 +565,8 @@ int UrmaDedicatedConnection::AllocateResources() {
             _resources = _provider_state->prepared_resources;
             _provider_state->prepared_resources = _resources->next;
             _resources->next = nullptr;
-            --_provider_state->prepared_resource_count;
+            _provider_state->prepared_resource_count.fetch_sub(
+                1, butil::memory_order_release);
         }
     }
     if (!_resources) {
@@ -636,7 +634,7 @@ int UrmaDedicatedConnection::EnableReceive() {
     auto self = shared_from_this();
     const int attach_fd = FLAGS_urma_use_polling ? -1 : _resources->jfce->fd;
     if (AttachCqCarrier(
-            options, attach_fd, /*own_fd=*/false,
+            options, attach_fd,
             [self]() -> SocketUser* {
                 auto* carrier = new Carrier;
                 carrier->connection = self;
@@ -872,19 +870,16 @@ ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from,
     if (ndata == 0) {
         return 0;
     }
-    if (!from) {
-        errno = EINVAL;
-        return -1;
-    }
-    bool has_data = false;
-    for (size_t i = 0; i < ndata; ++i) {
-        if (!from[i]) {
-            errno = EINVAL;
-            return -1;
+    CHECK(from != nullptr);
+    size_t current = 0;
+    while (current < ndata) {
+        DCHECK(from[current] != nullptr);
+        if (!from[current]->empty()) {
+            break;
         }
-        has_data = has_data || !from[i]->empty();
+        ++current;
     }
-    if (!has_data) {
+    if (current == ndata) {
         return 0;
     }
     if (!_peer_imported.load(butil::memory_order_acquire) ||
@@ -899,10 +894,6 @@ ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from,
 
     urma_sge_t* sglist =
         static_cast<urma_sge_t*>(alloca(sizeof(urma_sge_t) * max_sge));
-    if (!sglist) {
-        errno = ENOMEM;
-        return -1;
-    }
 
     // At most one input slice per SGE. Used only to restore the current,
     // unsubmitted WR after a gather/close/provider failure.
@@ -914,7 +905,6 @@ ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from,
         alloca(sizeof(InputSlice) * max_sge));
     size_t nconsumed = 0;
 
-    size_t current = 0;
     ssize_t total_len = 0;
     auto failed = [&](int error, bool report_error,
                       bool mark_send_failed) -> ssize_t {
@@ -949,7 +939,11 @@ ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from,
             errno = EPIPE;
             return total_len;
         }
-        while (current < ndata && from[current]->empty()) {
+        while (current < ndata) {
+            DCHECK(from[current] != nullptr);
+            if (!from[current]->empty()) {
+                break;
+            }
             ++current;
         }
         if (current == ndata) {
@@ -973,6 +967,7 @@ ssize_t UrmaDedicatedConnection::CutFromIOBufList(butil::IOBuf** from,
         while (sge_index < static_cast<size_t>(max_sge) && this_len < max_len &&
                current < ndata) {
             butil::IOBuf* input = from[current];
+            DCHECK(input != nullptr);
             if (input->empty()) {
                 ++current;
                 continue;
@@ -1146,7 +1141,7 @@ void UrmaDedicatedConnection::FinishClose() {
     if (FLAGS_urma_use_polling) {
         PollerRemoveCqSid();
     }
-    DetachCqCarrier(&_cq_sid, /*close_fd=*/false);
+    DetachCqCarrier(&_cq_sid);
     // A SEND/ACK that already observed the open state may finish posting after
     // this point. Actual teardown waits for its Send/CQ/callback handle to exit.
 }
@@ -1911,7 +1906,7 @@ int UrmaDedicatedConnectionProvider::Prepare() {
         }
         _state->poller_groups = std::vector<UrmaPollerGroup>(ntags);
     }
-    if (_state->prepared_resource_count > 0) {
+    if (_state->prepared_resource_count.load(butil::memory_order_relaxed) > 0) {
         return 0;
     }
     urma_context_t* ctx = GetUrmaContext();
@@ -1935,7 +1930,7 @@ int UrmaDedicatedConnectionProvider::Prepare() {
         }
         resources->next = _state->prepared_resources;
         _state->prepared_resources = resources;
-        ++_state->prepared_resource_count;
+        _state->prepared_resource_count.fetch_add(1, butil::memory_order_release);
     }
     return 0;
 }
@@ -1975,33 +1970,19 @@ int UrmaDedicatedConnectionProvider::CreateConnection(
         errno = EINVAL;
         return -1;
     }
-    UrmaConnectionHandle previous;
     auto connection =
         std::make_shared<UrmaDedicatedConnection>(options, _state);
-    {
-        BAIDU_SCOPED_LOCK(_state->mutex);
-        if (!_state->initialized.load(butil::memory_order_acquire) ||
-            _state->stopping.load(butil::memory_order_acquire)) {
-            errno = ESHUTDOWN;
-            return -1;
-        }
-        _state->connections.emplace(connection.get(), connection);
-    }
     if (connection->Initialize() != 0) {
         if (_state->stopping.load(butil::memory_order_acquire)) {
             errno = ESHUTDOWN;
         }
         return -1;
     }
-    {
-        BAIDU_SCOPED_LOCK(_state->mutex);
-        if (_state->stopping.load(butil::memory_order_acquire)) {
-            errno = ESHUTDOWN;
-            return -1;
-        }
-        previous.swap(*out);
-        *out = connection;
+    if (_state->stopping.load(butil::memory_order_acquire)) {
+        errno = ESHUTDOWN;
+        return -1;
     }
+    *out = std::move(connection);
     return 0;
 }
 
@@ -2011,20 +1992,7 @@ bool UrmaDedicatedConnectionProvider::Shutdown() {
         return false;
     }
     BAIDU_SCOPED_LOCK(_state->poller_mutex);
-    std::vector<UrmaConnectionHandle> live;
-    {
-        BAIDU_SCOPED_LOCK(_state->mutex);
-        _state->stopping.store(true, butil::memory_order_release);
-        for (auto& kv : _state->connections) {
-            if (auto connection = kv.second.lock()) {
-                live.push_back(std::move(connection));
-            }
-        }
-    }
-    for (auto& connection : live) {
-        connection->Close();
-    }
-    live.clear();
+    _state->stopping.store(true, butil::memory_order_release);
     for (size_t tag = 0; tag < _state->poller_groups.size(); ++tag) {
         ReleasePollingModeLocked(static_cast<bthread_tag_t>(tag));
     }
@@ -2032,16 +2000,20 @@ bool UrmaDedicatedConnectionProvider::Shutdown() {
         return false;
     }
     bool all_released = true;
-    UrmaDedicatedResources** prev = &_state->prepared_resources;
-    while (*prev) {
-        UrmaDedicatedResources* resources = *prev;
-        if (resources->Release()) {
-            *prev = resources->next;
-            delete resources;
-            --_state->prepared_resource_count;
-        } else {
-            all_released = false;
-            prev = &resources->next;
+    {
+        BAIDU_SCOPED_LOCK(_state->mutex);
+        UrmaDedicatedResources** prev = &_state->prepared_resources;
+        while (*prev) {
+            UrmaDedicatedResources* resources = *prev;
+            if (resources->Release()) {
+                *prev = resources->next;
+                delete resources;
+                _state->prepared_resource_count.fetch_sub(
+                    1, butil::memory_order_release);
+            } else {
+                all_released = false;
+                prev = &resources->next;
+            }
         }
     }
     auto* retry_queue = DedicatedResourceRetryQueue::Instance();

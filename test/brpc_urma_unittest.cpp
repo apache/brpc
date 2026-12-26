@@ -1399,11 +1399,13 @@ TEST_F(UrmaConnectionTest, failed_hardware_delete_is_retained_until_shutdown_ret
     ASSERT_NE(nullptr, fail_delete_status);
     // Cover both retryable busy codes (URMA_EAGAIN and EBUSY): handles stay
     // queued while busy, and Shutdown() drains them once deletion succeeds.
+    // Release all connections before Shutdown() per provider contract.
     fail_delete_status(100, static_cast<int>(URMA_EAGAIN));
     b.reset();
-    EXPECT_FALSE(provider->Shutdown());
     fail_delete_status(100, EBUSY);
     a.reset();
+    EXPECT_FALSE(provider->Shutdown());
+    fail_delete_status(100, static_cast<int>(URMA_EAGAIN));
     EXPECT_FALSE(provider->Shutdown());
     fail_delete_status(0, EBUSY);
     EXPECT_TRUE(provider->Shutdown());
@@ -2027,8 +2029,6 @@ TEST_F(UrmaConnectionTest, urma_failed_state_isolates_writers_from_tcp_fallback)
                   endpoint->_state.load(butil::memory_order_acquire));
         EXPECT_EQ(static_cast<int>(Socket::PROGRESS_INIT),
                   socket->_nevent.load());
-        EXPECT_FALSE(endpoint->AdvanceHandshakeState(
-            urma::UrmaEndpoint::C_HELLO_WAIT));
         EXPECT_FALSE(endpoint->CompleteHandshake(transport));
 
         butil::IOBuf single;

@@ -99,7 +99,9 @@ public:
     static bool GlobalRelease();
 
     // ---- Per-connection lifecycle ----
-    // Reset the endpoint back to UNINIT for reuse.
+    // Reset the endpoint back to UNINIT for reuse. The caller must have
+    // exclusive access to this Socket generation after in-flight Socket
+    // references drain.
     void Reset();
 
     // ---- Data path (called by UrmaTransport) ----
@@ -189,9 +191,11 @@ private:
     // Translate ParsedHello into UrmaConnectionDescription and import peer.
     int ImportPeer(const ParsedHello& peer);
 
-    // Accept ordered bytes from the current established URMA connection and
-    // parse them into _input_processor. Uses a local InputMessageClosure when
-    // last_msg is nullptr, or populates *last_msg for deferred dispatch.
+    // Accept ordered bytes serially per connection from the current
+    // established URMA connection and parse them into _input_processor.
+    // Caller retains the owning Socket and serializes receive delivery.
+    // Uses a local InputMessageClosure when last_msg is nullptr, or populates
+    // *last_msg for deferred dispatch.
     bool Deliver(SocketUniquePtr& socket,
                  const UrmaConnection* source,
                  butil::IOBuf data,
@@ -214,7 +218,6 @@ private:
     UrmaConnectionHandle PinConnection() const;
 
     inline void TryReadOnTcp();
-    bool AdvanceHandshakeState(State next);
     bool CompleteHandshake(UrmaTransport* transport);
     void RecordFailedErrorOnConnect(int error);
     int FailedError() const {
@@ -239,11 +242,9 @@ private:
     // Handshake state.
     butil::atomic<State> _state{UNINIT};
     int _handshake_version{0};  // 0 = unnegotiated; 2 = v2; 3 = v3
-    // Lock order: _dispatch_mutex -> _connection_mutex.
-    // _connection_mutex is a leaf lock protecting handshake/failure state
-    // transitions and _connection mutation; never hold it across
+    // Leaf lock protecting terminal state transitions (ESTABLISHED /
+    // FALLBACK_TCP / FAILED) and _connection mutation; never hold it across
     // ProcessNewMessage, Close, SetFailed, or provider calls.
-    mutable butil::Mutex _dispatch_mutex;
     mutable butil::Mutex _connection_mutex;
 
     // Owned connection handle. Stored during handshake before URMA_ON is

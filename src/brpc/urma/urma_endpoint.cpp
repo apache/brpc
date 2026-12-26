@@ -73,20 +73,11 @@ UrmaEndpoint::~UrmaEndpoint() {
 
 void UrmaEndpoint::Reset() {
     DeallocateResources();
-    // Destroy any retired resources outside all endpoint locks.
-    UrmaConnectionHandle retired_connection;
-    {
-        BAIDU_SCOPED_LOCK(_dispatch_mutex);
-        {
-            BAIDU_SCOPED_LOCK(_connection_mutex);
-            retired_connection.swap(_connection);
-            _failed_error.store(0, butil::memory_order_release);
-            _state.store(UNINIT, butil::memory_order_release);
-        }
-        _handshake_version = 0;
-        _input_processor.Reset();
-        _read_butex->store(0, butil::memory_order_relaxed);
-    }
+    _failed_error.store(0, butil::memory_order_release);
+    _state.store(UNINIT, butil::memory_order_release);
+    _handshake_version = 0;
+    _input_processor.Reset();
+    _read_butex->store(0, butil::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -285,6 +276,7 @@ int UrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) {
 // ============================================================================
 
 int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
+    CHECK(!_connection);
     UrmaConnectionOptions options;
     options.socket_id = _socket->id();
     options.role = role;
@@ -295,18 +287,6 @@ int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
         errno = ENODEV;
         return -1;
     }
-    {
-        BAIDU_SCOPED_LOCK(_connection_mutex);
-        const State state = _state.load(butil::memory_order_relaxed);
-        if (state == FAILED || state == FALLBACK_TCP) {
-            errno = ECANCELED;
-            return -1;
-        }
-        if (_connection) {
-            errno = EALREADY;
-            return -1;
-        }
-    }
     UrmaConnectionHandle connection;
     if (provider->CreateConnection(options, &connection) != 0) {
         return -1;
@@ -315,19 +295,9 @@ int UrmaEndpoint::AllocateResources(UrmaConnectionRole role) {
         errno = EIO;
         return -1;
     }
-    bool accepted = false;
     {
         BAIDU_SCOPED_LOCK(_connection_mutex);
-        const State state = _state.load(butil::memory_order_relaxed);
-        if (state != FAILED && state != FALLBACK_TCP && !_connection) {
-            _connection.swap(connection);
-            accepted = true;
-        }
-    }
-    if (!accepted) {
-        connection->Close();
-        errno = ECANCELED;
-        return -1;
+        _connection.swap(connection);
     }
     return 0;
 }
@@ -410,10 +380,6 @@ bool UrmaEndpoint::Deliver(SocketUniquePtr& socket,
                            const UrmaConnection* source,
                            butil::IOBuf data,
                            InputMessageClosure* last_msg) {
-    // Declare local_last_msg outside _dispatch_mutex so its destructor runs
-    // the trailing RPC message after releasing _dispatch_mutex.
-    InputMessageClosure local_last_msg;
-    BAIDU_SCOPED_LOCK(_dispatch_mutex);
     if (!source ||
         _state.load(butil::memory_order_acquire) != ESTABLISHED ||
         socket->Failed() ||
@@ -432,6 +398,7 @@ bool UrmaEndpoint::Deliver(SocketUniquePtr& socket,
     _input_processor.read_buf().append(data.movable());
     const int64_t now = butil::cpuwide_time_us();
     const int64_t base_realtime = butil::gettimeofday_us() - now;
+    InputMessageClosure local_last_msg;
     _input_processor.ProcessNewMessage(
         static_cast<ssize_t>(bytes), false, now, base_realtime,
         last_msg ? last_msg : &local_last_msg);
@@ -462,8 +429,6 @@ void UrmaEndpoint::OnConnectionError(
     UrmaConnectionHandle closing;
     const int effective_error = error ? error : EIO;
     if (ep && expected_connection) {
-        // Lock only _connection_mutex (never _dispatch_mutex) so an error
-        // reported synchronously from an inline RPC handler cannot deadlock.
         BAIDU_SCOPED_LOCK(ep->_connection_mutex);
         const State state = ep->_state.load(butil::memory_order_relaxed);
         if (state != FALLBACK_TCP && state != FAILED &&
@@ -593,22 +558,6 @@ void UrmaEndpoint::RecordFailedErrorOnConnect(int error) {
     }
 }
 
-bool UrmaEndpoint::AdvanceHandshakeState(State next) {
-    int failed_error = 0;
-    {
-        BAIDU_SCOPED_LOCK(_connection_mutex);
-        const State cur = _state.load(butil::memory_order_relaxed);
-        if (cur == FAILED || cur == FALLBACK_TCP) {
-            failed_error = _failed_error.load(butil::memory_order_acquire);
-        } else {
-            _state.store(next, butil::memory_order_release);
-            return true;
-        }
-    }
-    RecordFailedErrorOnConnect(failed_error);
-    return false;
-}
-
 bool UrmaEndpoint::CompleteHandshake(UrmaTransport* transport) {
     int failed_error = 0;
     {
@@ -705,16 +654,12 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(C_ALLOC_RES)) {
-        return nullptr;
-    }
+    ep->_state.store(C_ALLOC_RES, butil::memory_order_release);
     if (ep->AllocateResources(UrmaConnectionRole::CLIENT) < 0) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(C_HELLO_SEND)) {
-        return nullptr;
-    }
+    ep->_state.store(C_HELLO_SEND, butil::memory_order_release);
     std::unique_ptr<UrmaHandshake> hs(CreateClientHandshake(ep));
     ep->_handshake_version = hs->ProtocolVersion();
     if (hs->SendLocalHello() < 0) {
@@ -722,9 +667,7 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FailHandshake(tp, saved_errno, "send client hello");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(C_HELLO_WAIT)) {
-        return nullptr;
-    }
+    ep->_state.store(C_HELLO_WAIT, butil::memory_order_release);
     ParsedHello remote;
     bool negotiated = false;
     if (hs->ReceiveAndParseRemoteHello(&remote, &negotiated) < 0) {
@@ -736,17 +679,13 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(C_IMPORT_PEER)) {
-        return nullptr;
-    }
+    ep->_state.store(C_IMPORT_PEER, butil::memory_order_release);
     if (ep->ImportPeer(remote) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "import server resources");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(C_ACK_SEND)) {
-        return nullptr;
-    }
+    ep->_state.store(C_ACK_SEND, butil::memory_order_release);
     uint32_t flags = HELLO_ACK_URMA_OK;
     uint32_t flags_be = butil::HostToNet32(flags);
     if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
@@ -770,9 +709,7 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
     SocketUniquePtr s(ep->_socket);
     auto* tp = static_cast<UrmaTransport*>(s->_transport.get());
     UrmaConnect::RunGuard guard(static_cast<UrmaConnect*>(s->_app_connect.get()));
-    if (!ep->AdvanceHandshakeState(S_HELLO_WAIT)) {
-        return nullptr;
-    }
+    ep->_state.store(S_HELLO_WAIT, butil::memory_order_release);
     uint8_t magic[v2_wire::MAGIC_STR_LEN];
     if (ep->ReadFromFd(magic, v2_wire::MAGIC_STR_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
@@ -798,33 +735,25 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         ep->FailHandshake(tp, EPROTO, "invalid client hello");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(S_ALLOC_RES)) {
-        return nullptr;
-    }
+    ep->_state.store(S_ALLOC_RES, butil::memory_order_release);
     if (ep->AllocateResources(UrmaConnectionRole::SERVER) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "allocate server resources");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(S_IMPORT_PEER)) {
-        return nullptr;
-    }
+    ep->_state.store(S_IMPORT_PEER, butil::memory_order_release);
     if (ep->ImportPeer(remote) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "import client resources");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(S_HELLO_SEND)) {
-        return nullptr;
-    }
+    ep->_state.store(S_HELLO_SEND, butil::memory_order_release);
     if (hs->SendLocalHello() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "send server hello");
         return nullptr;
     }
-    if (!ep->AdvanceHandshakeState(S_ACK_WAIT)) {
-        return nullptr;
-    }
+    ep->_state.store(S_ACK_WAIT, butil::memory_order_release);
     uint32_t flags_be = 0;
     if (ep->ReadFromFd(&flags_be, HELLO_ACK_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
