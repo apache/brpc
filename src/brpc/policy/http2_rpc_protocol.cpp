@@ -18,8 +18,10 @@
 
 #include "brpc/policy/http2_rpc_protocol.h"
 #include "brpc/details/controller_private_accessor.h"
+#include "brpc/reloadable_flags.h"
 #include "brpc/server.h"
 #include "butil/base64.h"
+#include "butil/time.h"
 #include "brpc/log.h"
 
 namespace brpc {
@@ -67,6 +69,28 @@ DEFINE_bool(h2_ack_ignore_eovercrowded, false,
             "GOAWAY, WINDOW_UPDATE) bypass -socket_max_unwritten_bytes. "
             "Dangerous: a peer flooding PING frames while withholding TCP "
             "reads then grows this process's memory without bound.");
+
+DEFINE_uint32(h2_max_continuation_frames, 128,
+              "Maximum number of CONTINUATION frames allowed in a single "
+              "HTTP/2 header block (raise alongside max_header_list_size if "
+              "large header blocks are split across small frames). 0 means "
+              "unlimited.");
+DEFINE_uint32(h2_max_settings_per_frame, 64,
+              "Maximum number of parameter entries allowed in a single "
+              "HTTP/2 SETTINGS frame. 0 means unlimited.");
+DEFINE_uint32(h2_max_control_frames_per_sec, 100,
+              "Sustained rate of flood-prone HTTP/2 control/empty frames "
+              "(PING, SETTINGS, empty DATA, repeated non-END_STREAM HEADERS) "
+              "allowed per connection. 0 means unlimited.");
+DEFINE_uint32(h2_max_control_frames_burst, 200,
+              "Burst capacity of flood-prone HTTP/2 control/empty frames "
+              "(PING, SETTINGS, empty DATA, repeated non-END_STREAM HEADERS) "
+              "allowed per connection. 0 means unlimited.");
+
+BRPC_VALIDATE_GFLAG(h2_max_continuation_frames, PassValidate);
+BRPC_VALIDATE_GFLAG(h2_max_settings_per_frame, PassValidate);
+BRPC_VALIDATE_GFLAG(h2_max_control_frames_per_sec, PassValidate);
+BRPC_VALIDATE_GFLAG(h2_max_control_frames_burst, PassValidate);
 
 static bool CheckStreamWindowSize(const char*, int32_t val) {
     return val >= 0;
@@ -351,6 +375,10 @@ H2Context::H2Context(Socket* socket, const Server* server)
     , _last_sent_stream_id(1)
     , _goaway_stream_id(-1)
     , _expect_continuation_stream_id(0)
+    , _header_block_continuations(0)
+    , _header_block_wire_bytes(0)
+    , _control_frame_tokens(-1)
+    , _control_frame_last_us(0)
     , _remote_settings_received(false)
     , _client_preface_pending(false)
     , _volatile_pending_stream_size(0)
@@ -595,6 +623,57 @@ ParseResult H2Context::ConsumeFrameHead(
     return MakeMessage(nullptr);
 }
 
+bool H2Context::HeaderBlockWireTooLarge() const {
+    const uint32_t max_list = _unack_local_settings.max_header_list_size;
+    if (max_list == std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    // Even under worst-case 30-bit HPACK Huffman encoding (3.75 bytes/byte),
+    // any block whose decoded size fits in max_list stays within
+    // 4 * max_list + 64 wire bytes. Bounding cumulative wire bytes stops
+    // dynamic table size update (0x20) floods that drain the fragment buffer
+    // without adding decoded headers.
+    return _header_block_wire_bytes >
+        static_cast<uint64_t>(max_list) * 4 + 64;
+}
+
+bool H2Context::ConsumeControlFrameToken() {
+    const int64_t burst = FLAGS_h2_max_control_frames_burst;
+    const int64_t rate = FLAGS_h2_max_control_frames_per_sec;
+    if (burst == 0 || rate == 0) {
+        return true;
+    }
+    const int64_t kMicrosPerSec = 1000000LL;
+    const int64_t now_us = butil::monotonic_time_us();
+    const int64_t max_units = burst * kMicrosPerSec;
+    if (_control_frame_tokens < 0) {
+        _control_frame_tokens = max_units;
+        _control_frame_last_us = now_us;
+    } else {
+        if (_control_frame_tokens > max_units) {
+            _control_frame_tokens = max_units;
+        }
+        const int64_t elapsed_us = now_us - _control_frame_last_us;
+        if (elapsed_us > 0) {
+            const int64_t deficit = max_units - _control_frame_tokens;
+            if (elapsed_us >= deficit / rate + 1) {
+                _control_frame_tokens = max_units;
+            } else {
+                _control_frame_tokens += elapsed_us * rate;
+                if (_control_frame_tokens > max_units) {
+                    _control_frame_tokens = max_units;
+                }
+            }
+            _control_frame_last_us = now_us;
+        }
+    }
+    if (_control_frame_tokens < kMicrosPerSec) {
+        return false;
+    }
+    _control_frame_tokens -= kMicrosPerSec;
+    return true;
+}
+
 H2ParseResult H2Context::CheckHeaderBlockContinuity(
     const H2FrameHead& frame_head) {
     if (_expect_continuation_stream_id != 0) {
@@ -786,11 +865,21 @@ H2ParseResult H2Context::OnHeaders(
         sctx = sctx_holder.get();
         if (sctx == nullptr) {
             if (is_client_side()) {
+                if (!ConsumeControlFrameToken()) {
+                    LOG_EVERY_SECOND(WARNING)
+                        << "HTTP/2 unknown-stream HEADERS flood on "
+                        << *_socket;
+                    return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+                }
                 RPC_VLOG << "Fail to find stream_id=" << frame_head.stream_id;
                 // Ignore the message without closing the socket.
                 H2StreamContext tmp_sctx(false);
                 tmp_sctx.Init(this, frame_head.stream_id);
-                tmp_sctx.OnHeaders(it, frame_head, frag_size, pad_length);
+                const H2ParseResult res =
+                    tmp_sctx.OnHeaders(it, frame_head, frag_size, pad_length);
+                if (!res.is_ok() && res.stream_id() == 0) {
+                    return res;
+                }
                 return MakeH2Message(nullptr);
             } else {
                 LOG(ERROR) << "Fail to find stream_id=" << frame_head.stream_id;
@@ -831,12 +920,46 @@ H2ParseResult H2StreamContext::OnHeaders(
     // counter; it stays cumulative across the CONTINUATION frames that finish
     // this same block.
     _decoded_header_list_size = 0;
+    _conn_ctx->_header_block_continuations = 0;
+    _conn_ctx->_header_block_wire_bytes = frag_size;
+    if (_conn_ctx->HeaderBlockWireTooLarge()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "Header block wire size=" << _conn_ctx->_header_block_wire_bytes
+            << " exceeds limit for max_header_list_size="
+            << _conn_ctx->_unack_local_settings.max_header_list_size
+            << ", stream_id=" << frame_head.stream_id;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
     _allowed_pseudo_headers = ReceivablePseudoHeaders(_conn_ctx);
     // Responses keep merging their trailers, the client reads grpc-status
-    // and grpc-message from there.
+    // and grpc-message from there. On the server side, RFC 9113 section 8.1
+    // requires a trailer HEADERS block to carry END_STREAM; rejecting repeated
+    // non-END_STREAM HEADERS and charging the flood budget prevents a peer
+    // from looping header blocks indefinitely on one open stream.
+    const bool is_repeat_headers = _header_section_received;
+    _header_section_received = true;
     if (_conn_ctx->is_server_side()) {
-        _in_trailer_section = _header_section_received;
-        _header_section_received = true;
+        _in_trailer_section = is_repeat_headers;
+        if (is_repeat_headers && !(frame_head.flags & H2_FLAGS_END_STREAM)) {
+            if (!_conn_ctx->ConsumeControlFrameToken()) {
+                LOG_EVERY_SECOND(WARNING)
+                    << "HTTP/2 repeated non-END_STREAM HEADERS flood on "
+                    << *_conn_ctx->_socket;
+                return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+            }
+            if (_rejected_error == H2_NO_ERROR) {
+                LOG(ERROR) << "Trailer HEADERS missing END_STREAM, stream_id="
+                           << frame_head.stream_id;
+                _rejected_error = H2_PROTOCOL_ERROR;
+            }
+        }
+    } else if (is_repeat_headers && !(frame_head.flags & H2_FLAGS_END_STREAM)) {
+        if (!_conn_ctx->ConsumeControlFrameToken()) {
+            LOG_EVERY_SECOND(WARNING)
+                << "HTTP/2 repeated non-END_STREAM HEADERS flood on "
+                << *_conn_ctx->_socket;
+            return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+        }
     }
     butil::IOBufBytesIterator it2(it, frag_size);
     if (ConsumeHeaders(it2) < 0) {
@@ -895,7 +1018,10 @@ H2ParseResult H2Context::OnContinuation(
             // Ignore the message without closing the socket.
             H2StreamContext tmp_sctx(false);
             tmp_sctx.Init(this, frame_head.stream_id);
-            tmp_sctx.OnContinuation(it, frame_head);
+            const H2ParseResult res = tmp_sctx.OnContinuation(it, frame_head);
+            if (!res.is_ok() && res.stream_id() == 0) {
+                return res;
+            }
             return MakeH2Message(nullptr);
         } else {
             LOG(ERROR) << "Fail to find stream_id=" << frame_head.stream_id;
@@ -907,6 +1033,26 @@ H2ParseResult H2Context::OnContinuation(
 
 H2ParseResult H2StreamContext::OnContinuation(
     butil::IOBufBytesIterator& it, const H2FrameHead& frame_head) {
+    const uint32_t max_cont = FLAGS_h2_max_continuation_frames;
+    if (max_cont > 0 && _conn_ctx->_header_block_continuations >= max_cont) {
+        LOG_EVERY_SECOND(WARNING)
+            << "Too many CONTINUATION frames, max=" << max_cont
+            << ", stream_id=" << frame_head.stream_id;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
+    if (_conn_ctx->_header_block_continuations <
+        std::numeric_limits<uint32_t>::max()) {
+        ++_conn_ctx->_header_block_continuations;
+    }
+    _conn_ctx->_header_block_wire_bytes += frame_head.payload_size;
+    if (_conn_ctx->HeaderBlockWireTooLarge()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "Header block wire size=" << _conn_ctx->_header_block_wire_bytes
+            << " exceeds limit for max_header_list_size="
+            << _conn_ctx->_unack_local_settings.max_header_list_size
+            << ", stream_id=" << frame_head.stream_id;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
     if (_rejected_error == H2_NO_ERROR) {
         _parsed_length += FRAME_HEAD_SIZE + frame_head.payload_size;
     }
@@ -965,9 +1111,22 @@ H2ParseResult H2Context::OnData(
         return MakeH2Error(H2_FRAME_SIZE_ERROR);
     }
     frag_size -= pad_length;
+    if (frag_size == 0 && !(frame_head.flags & H2_FLAGS_END_STREAM) &&
+        !ConsumeControlFrameToken()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "HTTP/2 empty DATA frame flood on " << *_socket;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
     butil::intrusive_ptr<H2StreamContext> sctx =
         FindOpenStream(frame_head.stream_id);
     if (sctx == nullptr) {
+        if (frag_size == 0 && (frame_head.flags & H2_FLAGS_END_STREAM) &&
+            !ConsumeControlFrameToken()) {
+            LOG_EVERY_SECOND(WARNING)
+                << "HTTP/2 empty DATA frame flood on closed/unknown stream on "
+                << *_socket;
+            return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+        }
         // If a DATA frame is received whose stream is not in "open" or "half-closed (local)" state,
         // the recipient MUST respond with a stream error (Section 5.4.2) of type STREAM_CLOSED.
         // Ignore the message without closing the socket.
@@ -1147,8 +1306,28 @@ H2ParseResult H2Context::OnSettings(
                        << " for settings-ACK";
             return MakeH2Error(H2_PROTOCOL_ERROR);
         }
+        if (!ConsumeControlFrameToken()) {
+            LOG_EVERY_SECOND(WARNING)
+                << "HTTP/2 control frame flood (SETTINGS ACK) on " << *_socket;
+            return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+        }
         _local_settings = _unack_local_settings;
         return MakeH2Message(nullptr);
+    }
+    if (!ConsumeControlFrameToken()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "HTTP/2 control frame flood (SETTINGS) on " << *_socket;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
+    const uint32_t max_settings = FLAGS_h2_max_settings_per_frame;
+    if (max_settings > 0 &&
+        frame_head.payload_size % 6 == 0 &&
+        frame_head.payload_size / 6 > max_settings) {
+        LOG_EVERY_SECOND(WARNING)
+            << "Too many SETTINGS parameters=" << frame_head.payload_size / 6
+            << " max=" << max_settings
+            << " on " << *_socket;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
     }
     int64_t window_diff = 0;
     {
@@ -1209,7 +1388,13 @@ H2ParseResult H2Context::OnPing(
         LOG(ERROR) << "Invalid stream_id=" << frame_head.stream_id;
         return MakeH2Error(H2_PROTOCOL_ERROR);
     }
+    if (!ConsumeControlFrameToken()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "HTTP/2 control frame flood (PING) on " << *_socket;
+        return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+    }
     if (frame_head.flags & H2_FLAGS_ACK) {
+        it.forward(8);
         return MakeH2Message(nullptr);
     }
     

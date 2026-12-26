@@ -434,6 +434,8 @@ friend void InitFrameHandlers();
     // header block is open, only a CONTINUATION of the same stream may follow,
     // and a CONTINUATION outside a header block is never valid.
     H2ParseResult CheckHeaderBlockContinuity(const H2FrameHead&);
+    bool HeaderBlockWireTooLarge() const;
+    bool ConsumeControlFrameToken();
 
     H2ParseResult OnData(butil::IOBufBytesIterator&, const H2FrameHead&);
     H2ParseResult OnHeaders(butil::IOBufBytesIterator&, const H2FrameHead&);
@@ -481,6 +483,13 @@ friend void InitFrameHandlers();
     // Stream whose header block has been started but not ended by
     // END_HEADERS, 0 when no header block is open.
     int _expect_continuation_stream_id;
+    uint32_t _header_block_continuations;
+    uint64_t _header_block_wire_bytes;
+    // Token bucket (1e6 micro-tokens per frame) for flood-prone control/empty
+    // frames (PING, SETTINGS, empty DATA, repeated non-END_STREAM HEADERS).
+    // < 0 = uninitialized.
+    int64_t _control_frame_tokens;
+    int64_t _control_frame_last_us;
     H2Settings _remote_settings;
     bool _remote_settings_received;
     bool _client_preface_pending;
