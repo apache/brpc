@@ -1161,6 +1161,8 @@ void PackRpcRequest(butil::IOBuf* req_buf,
         }
         Stream* s = ptr.get();
         s->FillSettings(stream_settings);
+        // The first request stream carries the RPC response on the wire.
+        s->SetRpcCallId({correlation_id});
         for (size_t i = 1; i < request_stream_ids.size(); ++i) {
             stream_settings->mutable_extra_stream_ids()->Add(request_stream_ids[i]);
         }
