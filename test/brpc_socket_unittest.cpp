@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>  // F_GETFD
+#include <algorithm>
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
@@ -32,6 +33,7 @@
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/fd_utility.h"
+#include "butil/posix/eintr_wrapper.h"
 #include "butil/debug/leak_annotations.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/files/scoped_temp_dir.h"
@@ -70,6 +72,7 @@ DECLARE_int32(socket_keepalive_interval_s);
 DECLARE_int32(socket_keepalive_count);
 DECLARE_int32(socket_recv_buffer_size);
 DECLARE_int32(socket_send_buffer_size);
+DECLARE_int64(socket_max_unwritten_bytes);
 DECLARE_int32(socket_tcp_user_timeout_ms);
 }
 
@@ -2599,6 +2602,150 @@ TEST_F(SocketTest, notify_on_success) {
     ASSERT_EQ(REP, success_count);
     ASSERT_EQ((brpc::Socket*)nullptr, global_sock);
     close(fds[0]);
+}
+
+TEST_F(SocketTest, write_after_shutdown) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+    brpc::Socket::WriteOptions opt;
+    opt.shutdown_write = true;
+    butil::IOBuf data;
+    data.append("end");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    ASSERT_TRUE(socket->IsWriteShutdown());
+
+    data.append("late");
+    EXPECT_EQ(-1, socket->Write(&data));
+    EXPECT_EQ(brpc::ESHUTDOWNWRITE, errno);
+    EXPECT_FALSE(socket->Failed());
+}
+
+TEST_F(SocketTest, write_shutdown_resets_on_revival) {
+    brpc::SocketOptions options;
+    butil::fd_guard listener;
+    ASSERT_NO_FATAL_FAILURE(ListenOnFreePort(&options.remote_side, &listener));
+    options.connect_on_create = true;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+    brpc::Socket::WriteOptions opt;
+    opt.shutdown_write = true;
+    butil::IOBuf data;
+    data.append("end");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    ASSERT_TRUE(socket->IsWriteShutdown());
+
+    // Drive the health check reset and revival without starting a timer.
+    ASSERT_EQ(0, socket->SetFailed());
+    socket->_is_hc_related_ref_held = true;
+    ASSERT_EQ(0, socket->WaitAndReset(1));
+    socket->_is_hc_related_ref_held = false;
+    socket->Revive(1);
+    EXPECT_FALSE(socket->IsWriteShutdown());
+
+    WaitData result;
+    opt.shutdown_write = false;
+    opt.notify_on_success = true;
+    ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &result, OnWaitIdReset));
+    data.append("again");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    ASSERT_EQ(0, bthread_id_join(opt.id_wait));
+    EXPECT_EQ(0, result.error_code);
+}
+
+TEST_F(SocketTest, blocked_shutdown_write_with_queued_followers) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_socket_max_unwritten_bytes = 12;
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    ASSERT_EQ(0, butil::make_non_blocking(peer));
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+    // Block the writer so KeepWrite must discover shutdown in the queue.
+    char buf[4096] = {};
+    size_t padding = 0;
+    ssize_t n;
+    while ((n = HANDLE_EINTR(write(socket->fd(), buf, sizeof(buf)))) > 0) {
+        padding += n;
+    }
+    ASSERT_EQ(EAGAIN, errno);
+    butil::IOBuf data;
+    data.push_back('s');
+    ASSERT_EQ(0, socket->Write(&data));
+    brpc::Socket::WriteOptions opt;
+    opt.shutdown_write = true;
+    opt.pipelined_count = 1;
+    data.append("end");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+
+    // Make KeepWrite prepare the shutdown request in a separate pass.
+    const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+    while (socket->_unwritten_bytes.load(butil::memory_order_relaxed) != 4) {
+        ASSERT_LT(butil::cpuwide_time_us(), deadline);
+        bthread_usleep(1000);
+    }
+
+    WaitData first;
+    WaitData last;
+    opt.shutdown_write = false;
+    opt.notify_on_success = true;
+    opt.pipelined_count = 2;
+    ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &first, OnWaitIdReset));
+    data.append("late");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &last, OnWaitIdReset));
+    brpc::SocketMessagePtr<MyMessage> msg(new MyMessage("last", 4));
+    ASSERT_EQ(0, socket->Write(msg, &opt));
+
+    // Even the unsendable writes count towards backpressure until shutdown.
+    for (int i = 0; i < 500 && !socket->is_overcrowded(); ++i) {
+        bthread_usleep(10000);
+    }
+    EXPECT_EQ(12, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    data.append("more");
+    EXPECT_EQ(-1, socket->Write(&data));
+    EXPECT_EQ(brpc::EOVERCROWDED, errno);
+
+    // Drain just the padding, leaving the actual writes for verification.
+    while (padding > 0) {
+        n = HANDLE_EINTR(read(peer, buf, std::min(padding, sizeof(buf))));
+        ASSERT_GT(n, 0);
+        padding -= n;
+    }
+    ASSERT_EQ(0, bthread_id_join(opt.id_wait));
+    EXPECT_EQ(brpc::ESHUTDOWNWRITE, first.error_code);
+    EXPECT_EQ(brpc::ESHUTDOWNWRITE, last.error_code);
+    EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    std::string received;
+    while ((n = HANDLE_EINTR(read(peer, buf, sizeof(buf)))) > 0) {
+        received.append(buf, n);
+    }
+    EXPECT_EQ("send", received);
+    brpc::PipelinedInfo pi;
+    ASSERT_TRUE(socket->PopPipelinedInfo(&pi));
+    EXPECT_EQ(1u, pi.count);
+    EXPECT_FALSE(socket->PopPipelinedInfo(&pi));
+    EXPECT_TRUE(socket->IsWriteShutdown());
+    EXPECT_FALSE(socket->Failed());
 }
 
 struct ShutdownWriterArg {

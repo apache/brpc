@@ -376,8 +376,9 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
         return false;
     }
 
-    // Register pipelined_count and user_message
-    void Setup(Socket* s);
+    // Serialize and account for queued writes even after shutdown, when
+    // no response is expected and pipelined info must be skipped.
+    void Setup(Socket* s, bool after_shutdown);
     
 private:
     // Socket pointer and some control bits.
@@ -386,7 +387,7 @@ private:
     PackedPtr<SocketMessage> _pc_and_udmsg;
 };
 
-void Socket::WriteRequest::Setup(Socket* s) {
+void Socket::WriteRequest::Setup(Socket* s, bool after_shutdown) {
     SocketMessage* msg = user_message();
     if (msg) {
         clear_user_message();
@@ -402,7 +403,7 @@ void Socket::WriteRequest::Setup(Socket* s) {
         s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
     }
     const uint32_t pc = pipelined_count();
-    if (pc) {
+    if (pc && !after_shutdown) {
         // For positional correspondence between responses and requests,
         // which is common in cache servers: memcache, redis...
         // The struct will be popped when reading a message from the socket.
@@ -798,7 +799,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _tcp_user_timeout_ms = options.tcp_user_timeout_ms;
     _http_request_method = HTTP_METHOD_GET;
     CHECK(nullptr == _write_head.load(butil::memory_order_relaxed));
-    _is_write_shutdown = false;
+    _is_write_shutdown.store(false, butil::memory_order_relaxed);
     // EndPoint::port is a type tag for IPv6/UDS, not a network port.
     // Normalize only IP ports and leave Unix-domain addresses intact.
     if (!butil::is_endpoint_extended(_bind_local_side)) {
@@ -1064,6 +1065,7 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     _last_readtime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _last_writetime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _logoff_flag.store(false, butil::memory_order_relaxed);
+    _is_write_shutdown.store(false, butil::memory_order_relaxed);
     {
         BAIDU_SCOPED_LOCK(_pipeline_mutex);
         if (_pipeline_q) {
@@ -1246,13 +1248,6 @@ bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
 
     // Link old list with new list.
     old_head->next.store(tail, butil::memory_order_relaxed);
-    // Call Setup() from oldest to newest, notice that the calling sequence
-    // matters for protocols using pipelined_count, this is why we don't
-    // call Setup in above loop which is from newest to oldest.
-    for (WriteRequest* q = tail; q;
-         q = q->next.load(butil::memory_order_relaxed)) {
-        q->Setup(this);
-    }
     if (new_tail) {
         *new_tail = new_head;
     }
@@ -1532,7 +1527,7 @@ void Socket::AfterAppConnected(int err, void* data) {
             sp->num_continuous_connect_timeouts.store(0, butil::memory_order_relaxed);
         }
         // requests are not setup yet. check the comment on Setup() in Write()
-        req->Setup(s);
+        req->Setup(s, false);
         bthread_t th;
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         bthread_attr_set_name(&attr, "KeepWrite");
@@ -1763,10 +1758,11 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     req->next.store(nullptr, butil::memory_order_relaxed);
 
     // Fast fail when write has been shutdown.
-    if (_is_write_shutdown) {
+    if (IsWriteShutdown()) {
+        saved_errno = ESHUTDOWNWRITE;
         goto FAIL_TO_WRITE;
     }
-    _is_write_shutdown = req->need_shutdown_write();
+    _is_write_shutdown.store(req->need_shutdown_write(), butil::memory_order_relaxed);
     
     // Connect to remote_side() if not.
     ret = ConnectIfNot(opt.abstime, req);
@@ -1783,7 +1779,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // NOTE: Setup() MUST be called after Connect which may call app_connect,
     // which is assumed to run before any SocketMessage.AppendAndDestroySelf()
     // in some protocols(namely RTMP).
-    req->Setup(this);
+    req->Setup(this, false);
     
     if (opt.write_in_background || ssl_state() != SSL_OFF) {
         // Writing into SSL may block the current bthread, always write
@@ -1847,6 +1843,8 @@ void* Socket::KeepWrite(void* void_arg) {
     // returning directly otherwise _write_head is permantly non-nullptr which
     // makes later Write() abnormal.
     WriteRequest* cur_tail = nullptr;
+    // The first request is already set up. StartWrite may have linked more.
+    WriteRequest* first_unprepared = req->next.load(butil::memory_order_relaxed);
     do {
         // req was written, skip it.
         bool need_shutdown = false;
@@ -1862,6 +1860,15 @@ void* Socket::KeepWrite(void* void_arg) {
             break;
         }
 
+        // Set up newly linked requests in FIFO order. The shutdown request
+        // itself can still have a response, but later requests cannot.
+        for (WriteRequest* q = first_unprepared; q != nullptr;
+             q = q->next.load(butil::memory_order_relaxed)) {
+            q->Setup(s.get(), s->IsWriteShutdown());
+            if (q->need_shutdown_write()) {
+                s->_is_write_shutdown.store(true, butil::memory_order_relaxed);
+            }
+        }
         const ssize_t nw = s->DoWrite(req);
         if (nw < 0) {
             if (errno != EAGAIN && errno != EOVERCROWDED) {
@@ -1915,11 +1922,13 @@ void* Socket::KeepWrite(void* void_arg) {
         }
         // Return when there's no more WriteRequests and req is completely
         // written.
+        WriteRequest* const old_tail = cur_tail;
         if (s->IsWriteComplete(cur_tail, (req == cur_tail), &cur_tail)) {
             CHECK_EQ(cur_tail, req);
             s->ReturnSuccessfulWriteRequest(req);
             return nullptr;
         }
+        first_unprepared = old_tail->next.load(butil::memory_order_relaxed);
     } while (1);
 
     // Error occurred, release all requests until no new requests.
@@ -1935,8 +1944,6 @@ ssize_t Socket::DoWrite(WriteRequest* req) {
          p = p->next.load(butil::memory_order_relaxed)) {
         data_list[ndata++] = &p->data;
         if (p->need_shutdown_write()) {
-            // Write WriteRequest until shutdown write.
-            _is_write_shutdown = true;
             break;
         }
     }
@@ -2503,7 +2510,7 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
         os << "\n}";
     }
 
-    os << "\nis_wirte_shutdown=" << ptr->_is_write_shutdown;
+    os << "\nis_wirte_shutdown=" << ptr->IsWriteShutdown();
 
     {
         int keepalive = 0;
