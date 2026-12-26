@@ -349,7 +349,7 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
     auto *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     auto *data_msg = (UbrMsgFormat *)_trx->ubr_tx.remote_data_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
+    uint32_t tail = __atomic_load_n(&data_status_msg->tail, __ATOMIC_ACQUIRE);
     uint32_t remain_chunk_num =
         (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt(buf_len);
@@ -370,11 +370,20 @@ int UBRing::UbrTrxSend(const void *buf, uint32_t buf_len)
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->io_id = _trx->ubr_tx.out_io_id;
     while (remain_buf_len > 0) {
         is_last_pkt = (uint8_t)(remain_buf_len <= UBR_MSG_PAYLOAD_LEN);
-        msg->header[UBR_MSG_FLAG_INDEX] = is_last_pkt ? UBR_MSG_CHUNK_EOF : UBR_MSG_CHUNK_EXIST;
+        uint8_t flag = is_last_pkt ? UBR_MSG_CHUNK_EOF : UBR_MSG_CHUNK_EXIST;
         msg->header[UBR_MSG_LEN_INDEX] = is_last_pkt ? (uint8_t)remain_buf_len : UBR_MSG_PAYLOAD_LEN;
         msg->header[UBR_MSG_CUR_INDEX] = 0;
         memcpy(msg->payload.inner, (const uint8_t *)buf + total_send_len, msg->header[UBR_MSG_LEN_INDEX]);
+#ifdef LS64
+        msg->header[UBR_MSG_FLAG_INDEX] = flag;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
+#else
+        msg->header[UBR_MSG_FLAG_INDEX] = UBR_MSG_CHUNK_NONE;
+        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
+        __atomic_store_n(&data_msg[_trx->ubr_tx.write_pos].header[UBR_MSG_FLAG_INDEX],
+                         flag, __ATOMIC_RELEASE);
+#endif
         _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % cap;
         total_send_len += msg->header[UBR_MSG_LEN_INDEX];
         remain_buf_len -= msg->header[UBR_MSG_LEN_INDEX];
@@ -394,7 +403,7 @@ int UBRing::UbrTrxRecv(void *buf, uint32_t buf_len)
     }
     UbrMsgFormat *data_msg = (UbrMsgFormat *)_trx->ubr_rx.local_data_q.addr;
     uint32_t read_pos_end = _trx->ubr_rx.read_pos;
-    uint8_t flag = data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX];
+    uint8_t flag = __atomic_load_n(&data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX], __ATOMIC_ACQUIRE);
     if (flag == UBR_MSG_CHUNK_NONE) {
         return UBRING_RETRY;
     }
@@ -425,7 +434,7 @@ int UBRing::UbrTrxRecvBlockMode(uint8_t *dest, uint32_t buf_len)
             return UBRING_ERR;
         }
         UbrMsgFormat *current_chunk = &data_msg[ubr_rx->read_pos];
-        uint8_t flag = current_chunk->header[UBR_MSG_FLAG_INDEX];
+        uint8_t flag = __atomic_load_n(&current_chunk->header[UBR_MSG_FLAG_INDEX], __ATOMIC_ACQUIRE);
         if (flag == UBR_MSG_CHUNK_NONE) {
             if (total_copied > 0) {
                 break;
@@ -452,7 +461,7 @@ int UBRing::UbrTrxRecvBlockMode(uint8_t *dest, uint32_t buf_len)
         remaining_len -= copy_len;
         current_chunk->header[UBR_MSG_CUR_INDEX] += (uint8_t)copy_len;
         if (LIKELY(current_chunk->header[UBR_MSG_CUR_INDEX] == chunk_msg_len)) {
-            current_chunk->header[UBR_MSG_FLAG_INDEX] = UBR_MSG_CHUNK_NONE;
+            __atomic_store_n(&current_chunk->header[UBR_MSG_FLAG_INDEX], UBR_MSG_CHUNK_NONE, __ATOMIC_RELEASE);
             UpdateDataQTail(_trx);
             ubr_rx->read_pos = (ubr_rx->read_pos + 1) % ubr_rx->capacity;
         }
@@ -583,8 +592,8 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
     ((UbrEventQMsg *)_trx->ubr_tx.remote_rx_event_q.addr)->io_id = _trx->ubr_tx.out_io_id;
     while (buf_len > 0) {
         is_last_pkt = (uint8_t)(buf_len <= UBR_MSG_PAYLOAD_LEN);
+        uint8_t flag = is_last_pkt ? UBR_MSG_CHUNK_EOF : UBR_MSG_CHUNK_EXIST;
         cur_pkt_len = is_last_pkt ? (uint8_t)buf_len : UBR_MSG_PAYLOAD_LEN;
-        msg->header[UBR_MSG_FLAG_INDEX] = is_last_pkt ? UBR_MSG_CHUNK_EOF : UBR_MSG_CHUNK_EXIST;
         msg->header[UBR_MSG_LEN_INDEX] = cur_pkt_len;
         msg->header[UBR_MSG_CUR_INDEX] = 0;
         pkt_remain_n = cur_pkt_len;
@@ -602,7 +611,16 @@ ssize_t UBRing::UbrTrxWritev(const struct iovec *iov, int iovcnt)
             }
         }
 
+#ifdef LS64
+        msg->header[UBR_MSG_FLAG_INDEX] = flag;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
+#else
+        msg->header[UBR_MSG_FLAG_INDEX] = UBR_MSG_CHUNK_NONE;
+        Copy64Byte((int8_t *)&data_msg[_trx->ubr_tx.write_pos], (int8_t *)msg);
+        __atomic_store_n(&data_msg[_trx->ubr_tx.write_pos].header[UBR_MSG_FLAG_INDEX],
+                         flag, __ATOMIC_RELEASE);
+#endif
         _trx->ubr_tx.write_pos = (_trx->ubr_tx.write_pos + 1) % _trx->ubr_tx.capacity;
         total_send_len += (ssize_t)cur_pkt_len;
         buf_len -= (int)cur_pkt_len;
@@ -625,7 +643,7 @@ ssize_t UBRing::UbrTrxReadv(const struct iovec *iov, int iovcnt)
     }
     UbrMsgFormat *data_msg = (UbrMsgFormat *)_trx->ubr_rx.local_data_q.addr;
     uint32_t read_pos_end = _trx->ubr_rx.read_pos;
-    uint8_t flag = data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX];
+    uint8_t flag = __atomic_load_n(&data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX], __ATOMIC_ACQUIRE);
     if (flag == UBR_MSG_CHUNK_NONE) {
         errno = EAGAIN;
         return -1;
@@ -695,7 +713,7 @@ RETURN_CODE UBRing::IsUbrTrxReadable(uint32_t ep_event)
     }
 
     UbrMsgFormat *data_msg = (UbrMsgFormat *)_trx->ubr_rx.local_data_q.addr;
-    uint8_t flag = data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX];
+    uint8_t flag = __atomic_load_n(&data_msg[read_pos_end].header[UBR_MSG_FLAG_INDEX], __ATOMIC_ACQUIRE);
     if (flag == UBR_MSG_CHUNK_NONE) {
         return MPA_MUXER_NOT_READY;
     }
@@ -737,7 +755,7 @@ RETURN_CODE UBRing::IsUbrTrxWriteable(uint32_t ep_event)
 
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
+    uint32_t tail = __atomic_load_n(&data_status_msg->tail, __ATOMIC_ACQUIRE);
     uint32_t remain_chunk_num =
         (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
     if (remain_chunk_num == 0) {
@@ -1308,7 +1326,7 @@ RETURN_CODE UBRing::WritevHasEnoughSpace(size_t buf_len)
 {
     UbrDataStatusQMsg *data_status_msg = (UbrDataStatusQMsg *)_trx->ubr_tx.local_data_status_q.addr;
     uint32_t cap = _trx->ubr_tx.capacity;
-    uint32_t tail = data_status_msg->tail;
+    uint32_t tail = __atomic_load_n(&data_status_msg->tail, __ATOMIC_ACQUIRE);
     uint32_t remain_chunk_num =
         (_trx->ubr_tx.write_pos > tail) ? (tail + cap - _trx->ubr_tx.write_pos) : (tail - _trx->ubr_tx.write_pos);
     uint32_t need_msg_chunk_num = CalcUbrMsgChunkCnt((uint32_t)buf_len);
@@ -1398,7 +1416,7 @@ ssize_t UBRing::StartReadv(UbrTrx *trx, const struct iovec *iov, int iovcnt, siz
             return UBRING_ERR;
         }
         UbrMsgFormat *current_chunk = &data_msg[trx->ubr_rx.read_pos];
-        uint8_t flag = current_chunk->header[UBR_MSG_FLAG_INDEX];
+        uint8_t flag = __atomic_load_n(&current_chunk->header[UBR_MSG_FLAG_INDEX], __ATOMIC_ACQUIRE);
         if (flag == UBR_MSG_CHUNK_NONE) {
             if (total_recv_len > 0) {
                 break;
@@ -1435,7 +1453,7 @@ ssize_t UBRing::StartReadv(UbrTrx *trx, const struct iovec *iov, int iovcnt, siz
         }
         current_chunk->header[UBR_MSG_CUR_INDEX] = cur_index;
         if (current_chunk->header[UBR_MSG_CUR_INDEX] == chunk_msg_len) {
-            current_chunk->header[UBR_MSG_FLAG_INDEX] = UBR_MSG_CHUNK_NONE;
+            __atomic_store_n(&current_chunk->header[UBR_MSG_FLAG_INDEX], UBR_MSG_CHUNK_NONE, __ATOMIC_RELEASE);
             UpdateDataQTail(trx);
             trx->ubr_rx.read_pos = (trx->ubr_rx.read_pos + 1) % trx->ubr_rx.capacity;
         }
