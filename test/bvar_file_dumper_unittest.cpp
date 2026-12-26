@@ -17,10 +17,68 @@
 
 // Date: 2015/08/27 17:12:38
 
+#include <atomic>
+#include <cstdlib>
+#include <unistd.h>
+#include "butil/thread_local.h"
+#include "bvar/passive_status.h"
 #include "bvar/reducer.h"
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
-#include <stdlib.h>
+
+namespace {
+
+std::atomic<bool> dump_entered{false};
+std::atomic<bool> release_dump{false};
+std::atomic<bool> dumper_exited{false};
+
+void block_dump(std::ostream& os, void*) {
+    if (butil::thread_atexit([] { dumper_exited = true; }) != 0) {
+        std::_Exit(1);
+    }
+    dump_entered = true;
+    while (!release_dump) {
+        usleep(1000);
+    }
+    os << 1;
+}
+
+TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
+    // Re-exec with a fresh dumping_thread_once even if another test enabled it.
+#ifdef GTEST_FLAG_SET
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+#endif
+    ASSERT_EXIT({
+        alarm(15);
+        bvar::PassiveStatus<std::string> status("shutdown_probe", block_dump, nullptr);
+        // Exit handlers run in reverse order: release the callback, stop the
+        // dumper, then verify thread exit before the flags are destroyed.
+        if (std::atexit([] {
+                if (!dumper_exited) {
+                    const char msg[] = "Dumper still running at teardown\n";
+                    (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+                    std::_Exit(2);
+                }
+            }) != 0) {
+            std::_Exit(3);
+        }
+        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_file", "/dev/null");
+        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_include", "shutdown_probe");
+        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump_interval", "60");
+        GFLAGS_NAMESPACE::SetCommandLineOption("bvar_dump", "true");
+        while (!dump_entered) {
+            usleep(1000);
+        }
+        if (std::atexit([] { release_dump = true; }) != 0) {
+            std::_Exit(4);
+        }
+        std::exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+}  // namespace
 
 class FileDumperTest : public testing::Test {
 protected:
