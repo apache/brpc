@@ -279,8 +279,12 @@ int UrmaHandshakeServerV2::SendLocalHello() {
     v2_wire::HelloMessage m;
     _ep->FillLocalHelloV2(&m);
     auto* tp = static_cast<UrmaTransport*>(_ep->_socket->_transport.get());
-    if (tp->_urma_state.load(butil::memory_order_acquire) ==
-        UrmaTransport::URMA_OFF) {
+    const auto urma_state = tp->_urma_state.load(butil::memory_order_acquire);
+    if (urma_state == UrmaTransport::URMA_FAILED) {
+        errno = _ep->FailedError();
+        return -1;
+    }
+    if (urma_state == UrmaTransport::URMA_OFF) {
         // Tell the client we are not URMA-capable: zero the version fields so
         // the client's version check fails and it falls back to TCP.
         m.hello_ver = 0;
