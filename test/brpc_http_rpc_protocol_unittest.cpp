@@ -3396,6 +3396,41 @@ TEST_F(HttpTest, h2_misplaced_pseudo_header_resets_stream) {
     ASSERT_TRUE(sctx.header().GetHeader("grpc-status") != nullptr);
 }
 
+// ConsumeHeaders() can be called right after Init(), without OnHeaders().
+TEST_F(HttpTest, h2_consume_pseudo_headers_after_init) {
+    brpc::policy::H2Context* server_ctx =
+        new brpc::policy::H2Context(_socket.get(), nullptr);
+    ASSERT_EQ(0, server_ctx->Init());
+    _socket->initialize_parsing_context(&server_ctx);
+    brpc::policy::H2StreamContext request(false);
+    request.Init(server_ctx, 1);
+    butil::IOBuf request_buf;
+    AppendLiteralHeader(&request_buf, ":method", "POST");
+    AppendLiteralHeader(&request_buf, ":path", "/a");
+    AppendLiteralHeader(&request_buf, "x-a", "1");
+    butil::IOBufBytesIterator request_it(request_buf);
+    ASSERT_EQ(0, request.ConsumeHeaders(request_it));
+    EXPECT_EQ(brpc::H2_NO_ERROR, request._rejected_error);
+    EXPECT_EQ(brpc::HTTP_METHOD_POST, request.header().method());
+    EXPECT_EQ("/a", request.header().uri().path());
+    EXPECT_TRUE(request.header().GetHeader("x-a") != nullptr);
+
+    brpc::policy::H2Context* client_ctx =
+        new brpc::policy::H2Context(_h2_client_sock.get(), nullptr);
+    ASSERT_EQ(0, client_ctx->Init());
+    _h2_client_sock->initialize_parsing_context(&client_ctx);
+    brpc::policy::H2StreamContext response(false);
+    response.Init(client_ctx, 1);
+    butil::IOBuf response_buf;
+    AppendLiteralHeader(&response_buf, ":status", "404");
+    AppendLiteralHeader(&response_buf, "x-a", "1");
+    butil::IOBufBytesIterator response_it(response_buf);
+    ASSERT_EQ(0, response.ConsumeHeaders(response_it));
+    EXPECT_EQ(brpc::H2_NO_ERROR, response._rejected_error);
+    EXPECT_EQ(404, response.header().status_code());
+    EXPECT_TRUE(response.header().GetHeader("x-a") != nullptr);
+}
+
 // RFC 9113 section 8.2.1: a field name must not contain 0x00-0x20, 0x7f-0xff
 // or a colon that does not start a pseudo-header, and a field value must not
 // contain NUL, LF or CR. A message with such a field is malformed, whichever

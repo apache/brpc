@@ -806,6 +806,16 @@ bool H2StreamContext::HeaderFragmentTooLarge() const {
         _conn_ctx->_unack_local_settings.max_header_list_size;
 }
 
+// The pseudo-headers that a header block received on this connection may
+// contain, as a mask of H2_PSEUDO_*.
+static uint8_t ReceivablePseudoHeaders(const H2Context* ctx) {
+    if (ctx->is_server_side()) {
+        return H2_PSEUDO_METHOD | H2_PSEUDO_SCHEME |
+               H2_PSEUDO_AUTHORITY | H2_PSEUDO_PATH;
+    }
+    return H2_PSEUDO_STATUS;
+}
+
 H2ParseResult H2StreamContext::OnHeaders(
     butil::IOBufBytesIterator& it, const H2FrameHead& frame_head,
     uint32_t frag_size, uint8_t pad_length) {
@@ -821,15 +831,12 @@ H2ParseResult H2StreamContext::OnHeaders(
     // counter; it stays cumulative across the CONTINUATION frames that finish
     // this same block.
     _decoded_header_list_size = 0;
+    _allowed_pseudo_headers = ReceivablePseudoHeaders(_conn_ctx);
     // Responses keep merging their trailers, the client reads grpc-status
     // and grpc-message from there.
     if (_conn_ctx->is_server_side()) {
         _in_trailer_section = _header_section_received;
         _header_section_received = true;
-        _allowed_pseudo_headers = H2_PSEUDO_METHOD | H2_PSEUDO_SCHEME |
-                                  H2_PSEUDO_AUTHORITY | H2_PSEUDO_PATH;
-    } else {
-        _allowed_pseudo_headers = H2_PSEUDO_STATUS;
     }
     butil::IOBufBytesIterator it2(it, frag_size);
     if (ConsumeHeaders(it2) < 0) {
@@ -1510,6 +1517,7 @@ int H2StreamContext::OnSocketFailed(bthread_id_t id, void* data, int error_code)
 void H2StreamContext::Init(H2Context* conn_ctx, int stream_id) {
     _conn_ctx = conn_ctx;
     _stream_id = stream_id;
+    _allowed_pseudo_headers = ReceivablePseudoHeaders(conn_ctx);
     _remote_window_left.store(conn_ctx->remote_settings().stream_window_size,
                               butil::memory_order_relaxed);
 }
