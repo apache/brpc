@@ -18,6 +18,8 @@
 // Date: 2014/09/22 19:04:47
 
 #include <pthread.h>
+#include <unistd.h>
+#include <cstdlib>
 #include <set>                                   // std::set
 #include <fstream>                               // std::ifstream
 #include <sstream>                               // std::ostringstream
@@ -848,9 +850,26 @@ private:
 };
 
 static pthread_once_t dumping_thread_once = PTHREAD_ONCE_INIT;
-static bool created_dumping_thread = false;
+static pthread_t dumping_thread_id;
+static pid_t dumping_thread_pid = 0;
 static pthread_mutex_t dump_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dump_cond = PTHREAD_COND_INITIALIZER;
+static bool stop_dumping = false;  // Protected by dump_mutex.
+
+#ifdef UNIT_TEST
+static bool dumping_thread_waiting = false;
+
+bool dumping_thread_stop_requested_for_test() {
+    BAIDU_SCOPED_LOCK(dump_mutex);
+    return stop_dumping;
+}
+
+bool dumping_thread_waiting_for_test() {
+    // The waiter releases dump_mutex as part of pthread_cond_timedwait.
+    BAIDU_SCOPED_LOCK(dump_mutex);
+    return dumping_thread_waiting;
+}
+#endif
 
 #if !defined(BVAR_NOT_LINK_DEFAULT_VARIABLES)
 // Expose bvar-releated gflags so that they're collected by noah.
@@ -867,6 +886,13 @@ static void* dumping_thread(void*) {
     std::string last_filename;
     std::string mbvar_last_filename;
     while (1) {
+        {
+            // Also cover shutdown during the short post-wakeup delay.
+            BAIDU_SCOPED_LOCK(dump_mutex);
+            if (stop_dumping) {
+                return nullptr;
+            }
+        }
         // We can't access string flags directly because it's thread-unsafe.
         std::string filename;
         DumpOptions options;
@@ -984,29 +1010,56 @@ static void* dumping_thread(void*) {
             cond_sleep_ms = 10000;
         }
         timespec deadline = butil::milliseconds_from_now(cond_sleep_ms);
-        pthread_mutex_lock(&dump_mutex);
-        pthread_cond_timedwait(&dump_cond, &dump_mutex, &deadline);
-        pthread_mutex_unlock(&dump_mutex);
+        {
+            BAIDU_SCOPED_LOCK(dump_mutex);
+            // Shutdown may have started while a dump callback was running.
+            if (stop_dumping) {
+                return nullptr;
+            }
+#ifdef UNIT_TEST
+            dumping_thread_waiting = true;
+#endif
+            pthread_cond_timedwait(&dump_cond, &dump_mutex, &deadline);
+#ifdef UNIT_TEST
+            dumping_thread_waiting = false;
+#endif
+            if (stop_dumping) {
+                return nullptr;
+            }
+        }
         usleep(post_sleep_ms * 1000);
     }
 }
 
+static void stop_dumping_thread() {
+    // A forked child inherits the exit handler but not the parent's worker.
+    if (dumping_thread_pid != getpid() ||
+        pthread_equal(pthread_self(), dumping_thread_id)) {
+        return;
+    }
+    {
+        BAIDU_SCOPED_LOCK(dump_mutex);
+        stop_dumping = true;
+        pthread_cond_signal(&dump_cond);
+    }
+    CHECK_EQ(0, pthread_join(dumping_thread_id, nullptr));
+}
+
 static void launch_dumping_thread() {
-    pthread_t thread_id;
-    int rc = pthread_create(&thread_id, nullptr, dumping_thread, nullptr);
+    int rc = pthread_create(&dumping_thread_id, nullptr, dumping_thread, nullptr);
     if (rc != 0) {
         LOG(FATAL) << "Fail to launch dumping thread: " << berror(rc);
         return;
     }
-    // Detach the thread because no one would join it.
-    CHECK_EQ(0, pthread_detach(thread_id));
-    created_dumping_thread = true;
+    dumping_thread_pid = getpid();
+    // Drain callbacks before the string flags read by dumping_thread are freed.
+    CHECK_EQ(0, std::atexit(stop_dumping_thread));
 }
 
 // Start dumping_thread for only once.
 static bool enable_dumping_thread() {
     pthread_once(&dumping_thread_once, launch_dumping_thread);
-    return created_dumping_thread; 
+    return dumping_thread_pid == getpid();
 }
 
 static bool validate_bvar_dump(const char*, bool enabled) {
