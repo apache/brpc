@@ -43,7 +43,8 @@ AdaptiveMaxConcurrency::AdaptiveMaxConcurrency(int max_concurrency)
 
 AdaptiveMaxConcurrency::AdaptiveMaxConcurrency(
     const TimeoutConcurrencyConf& value)
-    : _value("timeout"), _max_concurrency(-1), _timeout_conf(value) {}
+    : _value("timeout"), _max_concurrency(-1), _has_timeout_conf(true)
+    , _timeout_conf(value) {}
 
 inline bool CompareStringPieceWithoutCase(
     const butil::StringPiece& s1, const char* s2) {
@@ -72,6 +73,8 @@ void AdaptiveMaxConcurrency::operator=(const butil::StringPiece& value) {
     } else {
         value.CopyToString(&_value);
         _max_concurrency = -1;
+        _has_timeout_conf = false;
+        _timeout_conf = {};
     }
     if (_cl) {
         _cl->ResetMaxConcurrency(*this);
@@ -79,6 +82,8 @@ void AdaptiveMaxConcurrency::operator=(const butil::StringPiece& value) {
 }
 
 void AdaptiveMaxConcurrency::operator=(int max_concurrency) {
+    _has_timeout_conf = false;
+    _timeout_conf = {};
     if (max_concurrency <= 0) {
         _value = UNLIMITED();
         _max_concurrency = 0;
@@ -94,6 +99,7 @@ void AdaptiveMaxConcurrency::operator=(int max_concurrency) {
 void AdaptiveMaxConcurrency::operator=(const TimeoutConcurrencyConf& value) {
     _value = "timeout";
     _max_concurrency = -1;
+    _has_timeout_conf = true;
     _timeout_conf = value;
     if (_cl) {
         _cl->ResetMaxConcurrency(*this);
