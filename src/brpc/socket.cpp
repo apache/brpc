@@ -2282,7 +2282,7 @@ int Socket::OnInputEvent(void* user_data, uint32_t events,
         // (Added into epoll by `WaitConnected')
         return 0;
     }
-    if (s->fd() < 0) {
+    if (s->_fd.load(butil::memory_order_acquire) < 0) {
         // The event is stale: the fd that it was reported on has been closed
         // by `WaitAndReset` after the event dispatcher fetched the event but
         // before the event was dispatched to here. `Address` succeeds again
@@ -2310,7 +2310,7 @@ int Socket::OnInputEvent(void* user_data, uint32_t events,
 
         bthread_attr_t attr = thread_attr;
         attr.keytable_pool = p->_keytable_pool;
-        attr.tag = bthread_self_tag();
+        attr.tag = p->_io_event.bthread_tag();
         // Only event dispatcher thread has flag BTHREAD_GLOBAL_PRIORITY
         attr.flags = attr.flags & (~BTHREAD_GLOBAL_PRIORITY);
         p->_transport->ProcessEvent(attr);
