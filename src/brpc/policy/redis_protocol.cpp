@@ -187,11 +187,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
         // The peer may pipeline commands without reading the replies. Close
         // the connection once the unwritten replies exceed the limit rather
         // than replying an error to every command, which would still grow the
-        // socket queue without bound. Commands of an open transaction or batch
-        // depend on each other, don't stop in the middle.
-        auto overcrowded = [ctx, server, socket]() {
-            return !ctx->transaction_handler && ctx->batched_size == 0 &&
-                !server->options().ignore_eovercrowded &&
+        // socket queue without bound. Closing also aborts an open transaction
+        // or batch, so it is safe at any point.
+        auto overcrowded = [server, socket]() {
+            return !server->options().ignore_eovercrowded &&
                 socket->is_overcrowded();
         };
         auto reject_if_overcrowded = [&]() {
@@ -221,8 +220,7 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
             // to make them count as unwritten bytes of the socket.
             if (appender.buf().size() >= REDIS_REPLY_FLUSH_SIZE) {
                 WriteRedisReplies(socket, &appender);
-                if (!ctx->transaction_handler && ctx->batched_size == 0 &&
-                    !ReleaseProcessedCommands(ctx, &current_args)) {
+                if (!ReleaseProcessedCommands(ctx, &current_args)) {
                     return MakeParseError(PARSE_ERROR_NO_RESOURCE);
                 }
             }
