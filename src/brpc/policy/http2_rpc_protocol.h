@@ -315,7 +315,7 @@ friend class H2Context;
     // against the local max_header_list_size in ConsumeHeaders().
     uint64_t _decoded_header_list_size;
     // Set when this message must be refused although the connection itself is
-    // still healthy: it is malformed (invalid or unknown pseudo-header, RFC
+    // still healthy: it is malformed (invalid character or pseudo-header, RFC
     // 9113 section 8.1.1 mandates a stream error of type PROTOCOL_ERROR) or it
     // violates a local limit (too many headers, too many query parameters in
     // :path). Only the stream is reset so that the other streams keep working,
