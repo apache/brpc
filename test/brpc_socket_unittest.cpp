@@ -306,6 +306,93 @@ private:
     butil::Status _status;
 };
 
+// Keep the ID alive through write cleanup so duplicate errors are observable.
+static int RecordWriteError(bthread_id_t id, void* data, int error_code) {
+    static_cast<std::vector<int>*>(data)->push_back(error_code);
+    return bthread_id_unlock(id);
+}
+
+TEST_F(SocketTest, synchronous_write_failure_with_id_wait) {
+    // The fake fd bypasses connect and fails the first writev with EBADF.
+    {
+        brpc::SocketOptions options;
+        options.fd = brpc::Socket::STREAM_FAKE_FD;
+        brpc::SocketId id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+        WaitData result;
+        brpc::Socket::WriteOptions opt;
+        ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &result, OnWaitIdReset));
+        butil::IOBuf data;
+        data.append("write");
+        EXPECT_EQ(0, socket->Write(&data, &opt));
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(EBADF, result.error_code);
+        EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    }
+
+    // A write after shutdown also reports its error through id_wait.
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+    brpc::Socket::WriteOptions opt;
+    opt.shutdown_write = true;
+    butil::IOBuf data;
+    data.append("end");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    ASSERT_TRUE(socket->IsWriteShutdown());
+
+    std::vector<int> errors;
+    opt.shutdown_write = false;
+    ASSERT_EQ(0, bthread_id_create(&opt.id_wait, &errors, RecordWriteError));
+    data.append("late");
+    EXPECT_EQ(0, socket->Write(&data, &opt));
+    EXPECT_EQ(std::vector<int>{brpc::ESHUTDOWNWRITE}, errors);
+    EXPECT_EQ(0, bthread_id_lock(opt.id_wait, nullptr));
+    EXPECT_EQ(0, bthread_id_unlock_and_destroy(opt.id_wait));
+}
+
+TEST_F(SocketTest, failed_user_message_notifies_id_wait_once) {
+    for (bool notify_on_success : {false, true}) {
+        SCOPED_TRACE(notify_on_success);
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard peer(fds[0]);
+        brpc::SocketOptions options;
+        options.fd = fds[1];
+        brpc::SocketId id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+        std::vector<int> errors;
+        brpc::Socket::WriteOptions opt;
+        opt.notify_on_success = notify_on_success;
+        ASSERT_EQ(0, bthread_id_create(&opt.id_wait, &errors, RecordWriteError));
+        brpc::SocketMessagePtr<MyErrorMessage> bad(
+            new MyErrorMessage(butil::Status(EINVAL, "Invalid input")));
+        EXPECT_EQ(0, socket->Write(bad, &opt));
+        EXPECT_EQ(std::vector<int>{EINVAL}, errors);
+        EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+
+        // The failed message must not be registered for later socket failure.
+        ASSERT_EQ(0, socket->SetFailed(ECONNRESET, "Connection reset"));
+        EXPECT_EQ(std::vector<int>{EINVAL}, errors);
+        EXPECT_EQ(0, bthread_id_lock(opt.id_wait, nullptr));
+        EXPECT_EQ(0, bthread_id_unlock_and_destroy(opt.id_wait));
+    }
+}
+
 TEST_F(SocketTest, single_threaded_write) {
     int fds[2];
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));

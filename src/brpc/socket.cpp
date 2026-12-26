@@ -26,6 +26,7 @@
 #include <mesalink/openssl/x509.h>
 #endif
 #include <netinet/tcp.h>                         // getsockopt
+#include <utility>                               // std::exchange
 #include <gflags/gflags.h>
 #include "bthread/unstable.h"                    // bthread_timer_del
 #include "butil/fd_utility.h"                     // make_non_blocking
@@ -395,7 +396,8 @@ void Socket::WriteRequest::Setup(Socket* s) {
             if (!st.ok()) {
                 // Abandon the request.
                 data.clear();
-                bthread_id_error2(id_wait, st.error_code(), st.error_cstr());
+                const bthread_id_t id = std::exchange(id_wait, INVALID_BTHREAD_ID);
+                bthread_id_error2(id, st.error_code(), st.error_cstr());
                 return;
             }
         }
@@ -1828,10 +1830,11 @@ KEEPWRITE_IN_BACKGROUND:
     return 0;
 
 FAIL_TO_WRITE:
-    // `SetFailed' before `ReturnFailedWriteRequest' (which will calls
-    // `on_reset' callback inside the id object) so that we immediately
-    // know this socket has failed inside the `on_reset' callback
     ReleaseAllFailedWriteRequests(req);
+    // Releasing the request already reports its failure to id_wait.
+    if (opt.id_wait != INVALID_BTHREAD_ID) {
+        return 0;
+    }
     errno = saved_errno;
     return -1;
 }
