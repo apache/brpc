@@ -84,6 +84,8 @@ BAIDU_REGISTER_ERRNO(brpc::ESHUTDOWNWRITE, "Shutdown write of socket");
 BAIDU_REGISTER_ERRNO(brpc::ERDMA, "RDMA verbs error");
 BAIDU_REGISTER_ERRNO(brpc::ERDMAMEM, "Memory not registered for RDMA");
 #endif
+BAIDU_REGISTER_ERRNO(brpc::EREADALLOC, "Failed to allocate one-sided READ request attachment");
+BAIDU_REGISTER_ERRNO(brpc::EREADRESPALLOC, "Failed to allocate one-sided READ response attachment");
 
 DECLARE_bool(log_as_json);
 
@@ -1530,16 +1532,23 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
     wopt.write_in_background = write_to_socket_in_background();
     int rc;
     size_t packet_size = 0;
-    if (user_packet_guard) {
-        if (_span) {
+    if (user_packet_guard != nullptr) {
+        if (_span != nullptr) {
             packet_size = user_packet_guard->EstimatedByteSize();
         }
         rc = _current_call.sending_sock->Write(user_packet_guard, &wopt);
     } else {
-        packet_size = packet.size();
+        if (_span != nullptr) {
+            packet_size = packet.size();
+        }
+        // Only baidu_std and fb_rpc append request_attachment verbatim as the
+        // frame suffix and support one-sided READ reception.
+        if (_request_protocol == PROTOCOL_BAIDU_STD || _request_protocol == PROTOCOL_FLATBUFFERS_RPC) {
+            wopt.set_read_bulk_size(_request_attachment.size());
+        }
         rc = _current_call.sending_sock->Write(&packet, &wopt);
     }
-    if (_span) {
+    if (_span != nullptr) {
         if (_current_call.nretry == 0) {
             _span->set_sent_us(butil::cpuwide_time_us());
             _span->set_request_size(packet_size);

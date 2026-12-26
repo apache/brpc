@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include "gperftools_helper.h"
 #include "bthread/countdown_event.h"
 #include "butil/atomicops.h"
@@ -37,6 +38,7 @@
 #include "brpc/global.h"
 #include "brpc/policy/http_rpc_protocol.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
+#include "brpc/policy/rpc_message.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
     brpc::DestroyingPtr<brpc::InputMessageBase> a(msg_base);
@@ -119,6 +121,43 @@ TEST_F(MessengerTest, authentication_failure_rejects_subsequent_messages) {
         EXPECT_EQ(-1, brpc::Socket::Address(id, &lookup));
     }
 }
+
+#if BRPC_WITH_RDMA || BRPC_WITH_URMA
+TEST_F(MessengerTest, rpc_message_consumes_read_completion_once) {
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->ReleaseAdditionalReference();
+
+    // Exercise the transport-independent completion without a device or a QP.
+    for (int error : {ENOBUFS, 0}) {
+        brpc::DestroyingPtr<brpc::policy::RpcMessage> msg(brpc::policy::RpcMessage::Get());
+        ASSERT_NE(nullptr, msg.get());
+        EXPECT_EQ(0u, msg->read_bulk_size);
+        EXPECT_EQ(0, msg->read_allocation_error);
+        EXPECT_FALSE(msg->read_handle.valid());
+        msg->payload.append("body");
+        msg->read_bulk_size = 4;
+        auto completion = std::make_shared<brpc::ReadCompletion>();
+        ASSERT_TRUE(completion->Init());
+        msg->read_handle = brpc::ReadReceiveHandle(completion);
+        completion->allocation_error = error;
+        if (error == 0) {
+            completion->target.append("bulk");
+        }
+        completion->Signal(brpc::ReadCompletion::SLOT_READY);
+        std::weak_ptr<brpc::ReadCompletion> observer = completion;
+        completion.reset();
+        ASSERT_TRUE(msg->WaitForRead(socket.get()));
+        EXPECT_TRUE(observer.expired());
+        EXPECT_FALSE(msg->read_handle.valid());
+        ASSERT_TRUE(msg->WaitForRead(socket.get()));
+        EXPECT_EQ(error, msg->read_allocation_error);
+        EXPECT_EQ(error == 0 ? "bodybulk" : "body", msg->payload.to_string());
+    }
+}
+#endif
 
 TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
     brpc::GlobalInitializeOrDie();

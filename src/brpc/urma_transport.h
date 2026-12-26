@@ -33,13 +33,13 @@ namespace brpc {
 // the per-connection urma::UrmaEndpoint. Negotiation runs over the TCP fd and
 // resolves _urma_state to URMA_ON or URMA_OFF.
 class UrmaTransport : public Transport {
-    friend class TransportFactory;
-    friend class urma::UrmaEndpoint;
-    friend class urma::UrmaConnect;
-    friend class urma::UrmaHandshakeServerV2;
-    friend class urma::UrmaHandshakeClientV2;
-    friend class urma::UrmaHandshakeServerV3;
-    friend class urma::UrmaHandshakeClientV3;
+friend class TransportFactory;
+friend class urma::UrmaEndpoint;
+friend class urma::UrmaConnect;
+friend class urma::UrmaHandshakeServerV2;
+friend class urma::UrmaHandshakeClientV2;
+friend class urma::UrmaHandshakeServerV3;
+friend class urma::UrmaHandshakeClientV3;
 
 public:
     void Init(Socket* socket, const SocketOptions& options) override;

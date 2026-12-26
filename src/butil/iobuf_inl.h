@@ -334,6 +334,33 @@ inline size_t IOBufCutter::cutn(std::string* out, size_t n) {
 }
 
 /////////////// IOBufAppender /////////////////
+inline IOBufAppender::IOBufAppender(BlockAllocator allocator)
+    : IOBufAppender() {
+    _allocator = std::move(allocator);
+}
+
+inline IOBufAppender::IOBufAppender(IOBufAppender&& other) noexcept
+    : IOBufAppender() {
+    swap(other);
+}
+
+inline IOBufAppender& IOBufAppender::operator=(IOBufAppender&& other) noexcept {
+    if (this != &other) {
+        IOBufAppender tmp(std::move(other));
+        swap(tmp);
+    }
+    return *this;
+}
+
+inline void IOBufAppender::swap(IOBufAppender& other) noexcept {
+    std::swap(_data, other._data);
+    std::swap(_data_end, other._data_end);
+    _buf.swap(other._buf);
+    std::swap(_zc_stream._cur_block, other._zc_stream._cur_block);
+    std::swap(_zc_stream._byte_count, other._zc_stream._byte_count);
+    std::swap(_allocator, other._allocator);
+}
+
 inline int IOBufAppender::append(const void* src, size_t n) {
     do {
         const size_t size = (char*)_data_end - (char*)_data;
@@ -389,6 +416,20 @@ inline int IOBufAppender::push_back(char c) {
 }
 
 inline int IOBufAppender::add_block() {
+    if (_allocator) {
+        IOBuf block;
+        if (_allocator(&block) && !block.empty()) {
+            DCHECK_EQ(1u, block.backing_block_num());
+            const StringPiece bytes = block.backing_block(0);
+            _data = const_cast<char*>(bytes.data());
+            _data_end = static_cast<char*>(_data) + bytes.size();
+            _buf.append(block.movable());
+            return 0;
+        }
+        // Prior custom blocks are already full (_data == _data_end), so
+        // switching to _zc_stream will never BackUp() into a custom block.
+        _allocator = nullptr;
+    }
     int size = 0;
     if (_zc_stream.Next(&_data, &size)) {
         _data_end = (char*)_data + size;
@@ -402,7 +443,11 @@ inline int IOBufAppender::add_block() {
 inline void IOBufAppender::shrink() {
     const size_t size = (char*)_data_end - (char*)_data;
     if (size != 0) {
-        _zc_stream.BackUp(size);
+        if (_allocator) {
+            _buf.pop_back(size);
+        } else {
+            _zc_stream.BackUp(size);
+        }
         _data = nullptr;
         _data_end = nullptr;
     }

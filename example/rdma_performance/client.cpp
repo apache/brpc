@@ -17,11 +17,14 @@
 
 #include <stdlib.h>
 #include <unistd.h>
+#include <memory>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/atomicops.h"
 #include "butil/fast_rand.h"
 #include "butil/logging.h"
+#include "brpc/rdma/memory_allocator.h"
+#include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/server.h"
 #include "brpc/channel.h"
@@ -37,6 +40,8 @@ DEFINE_int32(queue_depth, 1, "How many requests can be pending in the queue");
 DEFINE_int32(expected_qps, 0, "The expected QPS");
 DEFINE_int32(max_thread_num, 16, "The max number of threads are used");
 DEFINE_int32(attachment_size, -1, "Attachment size is used (in Bytes)");
+DEFINE_uint32(read_block_size, 0, "Request source block size in bytes with --rdma_enable_read. "
+              "Zero keeps the ordinary IOBuf layout");
 DEFINE_bool(echo_attachment, false, "Select whether attachment should be echo");
 DEFINE_string(connection_type, "single", "Connection type of the channel");
 DEFINE_string(protocol, "baidu_std", "Protocol type.");
@@ -76,31 +81,41 @@ static void* GenerateToken(void* arg) {
 
 class PerformanceTest {
 public:
-    PerformanceTest(int attachment_size, bool echo_attachment)
-        : _addr(nullptr)
-        , _channel(nullptr)
+    explicit PerformanceTest(bool echo_attachment)
+        : _channel(nullptr)
         , _start_time(0)
         , _iterations(0)
         , _stop(false)
-    {
-        if (attachment_size > 0) {
-            _addr = malloc(attachment_size);
-            butil::fast_rand_bytes(_addr, attachment_size);
-            _attachment.append(_addr, attachment_size);
-        }
-        _echo_attachment = echo_attachment;
-    }
+        , _echo_attachment(echo_attachment) {}
 
     ~PerformanceTest() {
-        if (_addr) {
-            free(_addr);
-        }
         delete _channel;
     }
 
     inline bool IsStop() { return _stop; }
 
-    int Init() {
+    int Init(size_t attachment_size) {
+        bool enable_read = FLAGS_use_rdma && brpc::rdma::FLAGS_rdma_enable_read;
+        if (attachment_size > 0) {
+            std::unique_ptr<void, decltype(&free)> data(malloc(attachment_size), free);
+            if (!data) {
+                LOG(ERROR) << "Failed to allocate " << attachment_size << " request bytes";
+                return -1;
+            }
+            butil::fast_rand_bytes(data.get(), attachment_size);
+            if (enable_read && FLAGS_read_block_size != 0 &&
+                attachment_size >= brpc::rdma::FLAGS_rdma_read_min_size) {
+                auto out = brpc::rdma::MakeReadSourceAppender(FLAGS_read_block_size);
+                if (out.append(data.get(), attachment_size) != 0) {
+                    LOG(ERROR) << "Failed to build READ request attachment";
+                    return -1;
+                }
+                out.move_to(_attachment);
+            } else if (_attachment.append(data.get(), attachment_size) != 0) {
+                LOG(ERROR) << "Failed to build request attachment";
+                return -1;
+            }
+        }
         brpc::ChannelOptions options;
         options.socket_mode = FLAGS_use_rdma? brpc::SOCKET_MODE_RDMA : brpc::SOCKET_MODE_TCP;
         options.protocol = FLAGS_protocol;
@@ -117,10 +132,18 @@ public:
         test::PerfTestResponse response;
         test::PerfTestRequest request;
         request.set_echo_attachment(_echo_attachment);
+        // Warm up both directions and check the echo outside the timed loop.
+        if (enable_read) {
+            cntl.request_attachment().append(_attachment);
+        }
         test::PerfTestService_Stub stub(_channel);
         stub.Test(&cntl, &request, &response, nullptr);
         if (cntl.Failed()) {
             LOG(ERROR) << "RPC call failed: " << cntl.ErrorText();
+            return -1;
+        }
+        if (enable_read && _echo_attachment && !cntl.response_attachment().equals(_attachment)) {
+            LOG(ERROR) << "Echo attachment differs from the request";
             return -1;
         }
         return 0;
@@ -203,7 +226,6 @@ public:
     }
 
 private:
-    void* _addr;
     brpc::Channel* _channel;
     uint64_t _start_time;
     uint32_t _iterations;
@@ -229,8 +251,8 @@ void Test(int thread_num, int attachment_size) {
     g_total_cnt.store(0, butil::memory_order_relaxed);
     std::vector<PerformanceTest*> tests;
     for (int k = 0; k < thread_num; ++k) {
-        PerformanceTest* t = new PerformanceTest(attachment_size, FLAGS_echo_attachment);
-        if (t->Init() < 0) {
+        PerformanceTest* t = new PerformanceTest(FLAGS_echo_attachment);
+        if (t->Init(attachment_size) < 0) {
             exit(1);
         }
         tests.push_back(t);

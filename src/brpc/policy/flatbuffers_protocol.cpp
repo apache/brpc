@@ -18,10 +18,10 @@
 #include "brpc/policy/flatbuffers_protocol.h"
 
 #if BRPC_WITH_FLATBUFFERS
-#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include "butil/errno.h"
 #include "butil/logging.h"
 #include "butil/macros.h"
 #include "butil/raw_pack.h"
@@ -31,7 +31,7 @@
 #include "brpc/flatbuffers/message.h"
 #include "brpc/flatbuffers/service.h"
 #include "brpc/policy/flatbuffers_rpc_meta_generated.h"
-#include "brpc/policy/most_common_message.h"
+#include "brpc/policy/rpc_message.h"
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/details/server_private_accessor.h"
 #include "brpc/details/usercode_backup_pool.h"
@@ -41,8 +41,6 @@ extern "C" void bthread_assign_data(void* data);
 namespace brpc {
 namespace policy {
 namespace {
-
-const size_t kHeaderSize = 12;
 
 // The 12-byte header is "FRPC", body_size and meta_size, both in network byte
 // order and packed with butil::RawPacker into alignas(4) buffers. The body
@@ -71,7 +69,7 @@ public:
         }
     }
 
-    static const size_t kSize = 128;
+    static const size_t kSize{128};
 
 private:
     alignas(8) uint8_t _buf[kSize];
@@ -89,10 +87,15 @@ struct MetaBuilder {
     DISALLOW_COPY_AND_ASSIGN(MetaBuilder);
 };
 
-// Copies the metadata out of `meta' into memory aligned for the table,
-// verifies it and returns the root table, or nullptr if it is malformed.
+// Copies `message.meta' into table-aligned storage, verifies the root table
+// and any one-sided READ bulk boundary, and fails `socket' on error.
 class MetaReader {
 public:
+    template <typename T>
+    const T* ReadFrameMeta(const RpcMessage& message,
+                           Socket* socket, int error_code);
+
+private:
     template <typename T>
     const T* Read(const butil::IOBuf& meta) {
         const size_t size = meta.size();
@@ -111,7 +114,6 @@ public:
         return ::flatbuffers::GetRoot<T>(data);
     }
 
-private:
     uint64_t _small[16];
     std::unique_ptr<uint64_t[]> _large;
 };
@@ -121,15 +123,14 @@ bool ValidSizes(size_t message_size, size_t attachment_size, size_t meta_size) {
     return message_size <= limit && attachment_size <= limit &&
            meta_size <= limit && message_size <= limit - meta_size &&
            attachment_size <= limit - meta_size - message_size &&
-           meta_size + message_size + attachment_size <=
-               static_cast<size_t>(FLAGS_max_body_size);
+           meta_size + message_size + attachment_size <= FLAGS_max_body_size;
 }
 
 // Appends the FRPC header and the metadata table in `meta' to `out'.
 int AppendHeaderAndMeta(const MetaBuilder& meta, size_t payload_size,
                         butil::IOBuf* out) {
     const size_t meta_size = meta.fbb.GetSize();
-    alignas(4) char header[kHeaderSize];
+    alignas(4) char header[RpcHeader::SIZE];
     memcpy(header, "FRPC", 4);
     butil::RawPacker(header + 4)
         .pack32(static_cast<uint32_t>(meta_size + payload_size))
@@ -140,8 +141,8 @@ int AppendHeaderAndMeta(const MetaBuilder& meta, size_t payload_size,
     return out->append(meta.fbb.GetBufferPointer(), meta_size);
 }
 
-void BuildResponseMeta(MetaBuilder* meta, int error_code, size_t message_size,
-                       size_t attachment_size, uint64_t correlation_id) {
+void BuildResponseMeta(int error_code, size_t message_size, size_t attachment_size,
+                       uint64_t correlation_id, MetaBuilder* meta) {
     meta->fbb.Clear();
     meta->fbb.Finish(frpc::CreateResponseMeta(
         meta->fbb, error_code, static_cast<uint32_t>(message_size),
@@ -162,11 +163,36 @@ bool SerializePayload(const flatbuffers::Message& message, butil::IOBuf* out) {
 }
 
 bool ValidPayloadSizes(uint32_t message_size, uint32_t attachment_size,
-                       size_t payload_size) {
+                       const RpcMessage& message) {
     const uint32_t limit = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    // While a READ is still pending—or after its target allocation was refused—
+    // `message.payload' holds only the inline FlatBuffers message.
+    const uint32_t local_attachment_size =
+        message.read_handle.valid() || message.read_allocation_error != 0 ? 0 : attachment_size;
     return message_size <= limit && attachment_size <= limit &&
-           attachment_size <= payload_size &&
-           message_size == payload_size - attachment_size;
+           local_attachment_size <= message.payload.size() &&
+           message_size == message.payload.size() - local_attachment_size;
+}
+
+// Meta arrives in the SEND prefix, so the FRPC and READ bulk boundaries
+// can be checked before waiting for the READ completion.
+template <typename T>
+const T* MetaReader::ReadFrameMeta(const RpcMessage& message,
+                                   Socket* socket, int error_code) {
+    const T* meta = Read<T>(message.meta);
+    if (message.read_bulk_size != 0 &&
+        (meta == nullptr || meta->attachment_size() != message.read_bulk_size ||
+         !ValidPayloadSizes(meta->message_size(), meta->attachment_size(), message))) {
+        if (socket != nullptr) {
+            socket->SetFailed(EPROTO, "Invalid FlatBuffers metadata or bulk boundary in READ frame");
+        }
+        return nullptr;
+    }
+    if (meta == nullptr && socket != nullptr) {
+        socket->SetFailed(error_code, "Invalid FlatBuffers %s metadata",
+                          error_code == EREQUEST ? "request" : "response");
+    }
+    return meta;
 }
 
 // One closure owns the request, response, controller and concurrency accounting
@@ -207,8 +233,7 @@ public:
         }
         MetaBuilder meta;
         if (!cntl->Failed()) {
-            BuildResponseMeta(&meta, 0, payload.size(), attachment_size,
-                              correlation_id);
+            BuildResponseMeta(0, payload.size(), attachment_size, correlation_id, &meta);
             if (!ValidSizes(payload.size(), attachment_size, meta.fbb.GetSize())) {
                 cntl->SetFailed(ERESPONSE, "FlatBuffers response is too large");
             }
@@ -216,7 +241,7 @@ public:
         if (cntl->Failed()) {
             payload.clear();
             attachment_size = 0;
-            BuildResponseMeta(&meta, cntl->ErrorCode(), 0, 0, correlation_id);
+            BuildResponseMeta(cntl->ErrorCode(), 0, 0, correlation_id, &meta);
         }
 
         butil::IOBuf wire;
@@ -225,11 +250,12 @@ public:
             return;
         }
         wire.append(payload);
-        if (attachment_size) {
+        if (attachment_size != 0) {
             wire.append(cntl->response_attachment());
         }
         Socket::WriteOptions options;
         options.ignore_eovercrowded = true;
+        options.set_read_bulk_size(attachment_size);
         if (socket->Write(&wire, &options) != 0) {
             cntl->SetFailed(errno, "Fail to write FlatBuffers response");
         }
@@ -256,34 +282,36 @@ private:
 
 }  // namespace
 
-ParseResult ParseFlatBuffersMessage(butil::IOBuf* source, Socket*, bool,
-                                   const void*) {
-    alignas(4) char header[kHeaderSize] = {};
-    const size_t n = source->copy_to(header, sizeof(header));
-    if (memcmp(header, "FRPC", std::min(n, size_t(4))) != 0) {
-        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+ParseResult ParseFlatBuffersMessage(butil::IOBuf* source, Socket*, bool, const void*) {
+    uint32_t words[RpcHeader::SIZE / sizeof(uint32_t)];
+    size_t n = source->copy_to(words, sizeof(words));
+    RpcHeader header;
+    int rc = DecodeRpcHeader(words, n, PROTOCOL_FLATBUFFERS_RPC, &header);
+    if (rc != 0) {
+        return MakeParseError(rc == EAGAIN ? PARSE_ERROR_NOT_ENOUGH_DATA : PARSE_ERROR_TRY_OTHERS);
     }
-    if (n < sizeof(header)) {
-        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-    }
-    uint32_t body_size = 0;
-    uint32_t meta_size = 0;
-    butil::RawUnpacker(header + 4).unpack32(body_size).unpack32(meta_size);
+
+    uint32_t body_size = header.body_size;
+    uint32_t meta_size = header.meta_size;
     if (body_size > static_cast<uint64_t>(FLAGS_max_body_size)) {
         return MakeParseError(PARSE_ERROR_TOO_BIG_DATA);
     }
+
     if (meta_size > body_size) {
         return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG,
                               "FRPC metadata exceeds frame body");
     }
-    if (source->size() - kHeaderSize < body_size) {
+
+    if (source->size() - RpcHeader::SIZE < body_size) {
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
-    MostCommonMessage* message = MostCommonMessage::Get();
-    if (!message) {
+
+    RpcMessage* message = RpcMessage::Get();
+    if (message == nullptr) {
         return MakeParseError(PARSE_ERROR_NO_RESOURCE);
     }
-    source->pop_front(kHeaderSize);
+
+    source->pop_front(RpcHeader::SIZE);
     source->cutn(&message->meta, meta_size);
     source->cutn(&message->payload, body_size - meta_size);
     return MakeMessage(message);
@@ -297,18 +325,23 @@ bool VerifyFlatBuffersRequest(const InputMessageBase* message) {
 }
 
 void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
-    DestroyingPtr<MostCommonMessage> message(
-        static_cast<MostCommonMessage*>(message_base));
-    SocketUniquePtr socket_guard(message->ReleaseSocket());
-    Socket* socket = socket_guard.get();
+    DestroyingPtr<RpcMessage> message(
+        static_cast<RpcMessage*>(message_base));
+    Socket* socket = message->socket();
     const Server* server = static_cast<const Server*>(message->arg());
     ScopedNonServiceError non_service_error(server);
     MetaReader reader;
-    const frpc::RequestMeta* meta = reader.Read<frpc::RequestMeta>(message->meta);
+    const frpc::RequestMeta* meta =
+        reader.ReadFrameMeta<frpc::RequestMeta>(*message, socket, EREQUEST);
     if (meta == nullptr) {
-        socket->SetFailed(EREQUEST, "Invalid FlatBuffers request metadata");
         return;
     }
+    if (!message->WaitForRead(socket)) {
+        // Transport disconnect mid-READ behaves like an incomplete TCP read, not a server error.
+        non_service_error.release();
+        return;
+    }
+    SocketUniquePtr socket_guard(message->ReleaseSocket());
     const uint32_t service_id = meta->service_id();
     const uint32_t method_id = meta->method_id();
     const uint32_t message_size = meta->message_size();
@@ -330,12 +363,12 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
         .set_request_protocol(PROTOCOL_FLATBUFFERS_RPC)
         .set_begin_time_us(message->received_us())
         .move_in_server_receiving_sock(socket_guard);
-    if (server->thread_local_options().thread_local_data_factory) {
+    if (server->thread_local_options().thread_local_data_factory != nullptr) {
         bthread_assign_data((void*)&server->thread_local_options());
     }
 
     do {
-        if (server->options().auth) {
+        if (server->options().auth != nullptr) {
             cntl->SetFailed(ERPCAUTH, "FRPC does not support authentication");
             break;
         }
@@ -346,6 +379,14 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
             cntl->SetFailed(ELOGOFF, "Server is stopping");
             break;
         }
+        if (message_size == 0 || !ValidPayloadSizes(message_size, attachment_size, *message)) {
+            cntl->SetFailed(EREQUEST, "Invalid FlatBuffers request sizes");
+            break;
+        }
+        if (message->read_allocation_error != 0) {
+            message->FailReadRequest(cntl);
+            break;
+        }
         if (!server_accessor.AddConcurrency(cntl)) {
             cntl->SetFailed(ELIMIT, "Reached server's max_concurrency");
             break;
@@ -354,18 +395,13 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
             cntl->SetFailed(ELIMIT, "Too many user code tasks");
             break;
         }
-        if (!message_size || !ValidPayloadSizes(message_size, attachment_size,
-                                                message->payload.size())) {
-            cntl->SetFailed(EREQUEST, "Invalid FlatBuffers request sizes");
-            break;
-        }
         if (method_id > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
             cntl->SetFailed(ENOMETHOD, "Invalid FlatBuffers method ID");
             break;
         }
         const Server::MethodProperty* property =
             server_accessor.FindFlatBuffersMethodPropertyByIndex(service_id, method_id);
-        if (!property) {
+        if (property == nullptr) {
             cntl->SetFailed(ENOMETHOD, "Unknown FlatBuffers service=%u method=%u",
                             service_id, method_id);
             break;
@@ -379,7 +415,7 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
             break;
         }
         non_service_error.release();
-        if (property->status) {
+        if (property->status != nullptr) {
             call->status = property->status;
             if (!call->status->OnRequested(nullptr, cntl)) {
                 cntl->SetFailed(ELIMIT, "Reached method's max_concurrency");
@@ -408,14 +444,13 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
 }
 
 void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
-    DestroyingPtr<MostCommonMessage> message(
-        static_cast<MostCommonMessage*>(message_base));
+    DestroyingPtr<RpcMessage> message(
+        static_cast<RpcMessage*>(message_base));
     MetaReader reader;
-    const frpc::ResponseMeta* meta = reader.Read<frpc::ResponseMeta>(message->meta);
-    if (meta == nullptr) {
-        if (message->socket()) {
-            message->socket()->SetFailed(ERESPONSE, "Invalid FlatBuffers response metadata");
-        }
+    const frpc::ResponseMeta* meta =
+        reader.ReadFrameMeta<frpc::ResponseMeta>(*message, message->socket(), ERESPONSE);
+    // Timeouts and backup requests can finish the RPC while the READ is pending.
+    if (meta == nullptr || !message->WaitForRead(message->socket())) {
         return;
     }
     const int32_t error_code = meta->error_code();
@@ -430,7 +465,7 @@ void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
     // A live correlation id alone does not prove that this response belongs
     // to the attempt: it must also arrive on the socket the attempt used.
     const SocketId response_socket_id =
-        message->socket() ? message->socket()->id() : INVALID_SOCKET_ID;
+        message->socket() != nullptr ? message->socket()->id() : INVALID_SOCKET_ID;
     if (cntl == nullptr || !ControllerPrivateAccessor(cntl)
             .does_response_match_request_socket(correlation_id, response_socket_id)) {
         LOG(WARNING) << "correlation_id=" << correlation_id.value
@@ -444,25 +479,29 @@ void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
     const int saved_error = cntl->ErrorCode();
     cntl->set_rpc_received_us(message->received_us());
     do {
-        if (!ValidPayloadSizes(message_size, attachment_size, message->payload.size())) {
+        if (!ValidPayloadSizes(message_size, attachment_size, *message)) {
             cntl->SetFailed(ERESPONSE, "Invalid FlatBuffers response sizes");
             break;
         }
-        if (error_code) {
-            if (message_size || attachment_size) {
+        if (error_code != 0) {
+            if (message_size != 0 || attachment_size != 0) {
                 cntl->SetFailed(ERESPONSE, "FlatBuffers error response has a payload");
                 break;
             }
             cntl->SetFailed(error_code, "FlatBuffers server error");
             break;
         }
-        if (!message_size) {
+        if (message_size == 0) {
             cntl->SetFailed(ERESPONSE, "Empty FlatBuffers response");
+            break;
+        }
+        if (message->read_allocation_error != 0) {
+            message->FailReadResponse(cntl);
             break;
         }
         butil::IOBuf payload;
         message->payload.cutn(&payload, message_size);
-        if (cntl->response()) {
+        if (cntl->response() != nullptr) {
             if (cntl->response()->GetDescriptor() != flatbuffers::Message::descriptor()) {
                 cntl->SetFailed(ERESPONSE, "Response is not a FlatBuffers Message");
                 break;
@@ -482,7 +521,7 @@ void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
 
 void SerializeFlatBuffersRequest(butil::IOBuf* buf, Controller* cntl,
                                  const google::protobuf::Message* request) {
-    if (!request || request->GetDescriptor() != flatbuffers::Message::descriptor()) {
+    if (request == nullptr || request->GetDescriptor() != flatbuffers::Message::descriptor()) {
         cntl->SetFailed(EREQUEST, "Request is not a FlatBuffers Message");
         return;
     }
@@ -502,11 +541,11 @@ void PackFlatBuffersRequest(butil::IOBuf* buf, SocketMessage**,
                             Controller* cntl, const butil::IOBuf& request,
                             const Authenticator* auth) {
     const flatbuffers::MethodDescriptor* fb_method = cntl->flatbuffers_method();
-    if (method || !fb_method || fb_method->index() < 0) {
+    if (method != nullptr || fb_method == nullptr || fb_method->index() < 0) {
         cntl->SetFailed(ENOMETHOD, "Use Channel::FBCallMethod with a FlatBuffers method");
         return;
     }
-    if (auth) {
+    if (auth != nullptr) {
         cntl->SetFailed(EREQUEST, "FRPC does not support authentication");
         return;
     }
@@ -517,7 +556,7 @@ void PackFlatBuffersRequest(butil::IOBuf* buf, SocketMessage**,
         static_cast<uint32_t>(fb_method->index()),
         static_cast<uint32_t>(request.size()),
         static_cast<uint32_t>(attachment_size), correlation_id));
-    if (!request.size() ||
+    if (request.empty() ||
         !ValidSizes(request.size(), attachment_size, meta.fbb.GetSize())) {
         cntl->SetFailed(EREQUEST, "Invalid FlatBuffers request size");
         return;
@@ -533,7 +572,7 @@ void PackFlatBuffersRequest(butil::IOBuf* buf, SocketMessage**,
 const std::string& GetFlatBuffersMethodName(
     const google::protobuf::MethodDescriptor*, const Controller* cntl) {
     static const std::string empty;
-    return cntl->flatbuffers_method() ? cntl->flatbuffers_method()->full_name() : empty;
+    return cntl->flatbuffers_method() != nullptr ? cntl->flatbuffers_method()->full_name() : empty;
 }
 
 }  // namespace policy

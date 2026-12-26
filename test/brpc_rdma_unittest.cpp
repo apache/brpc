@@ -38,7 +38,8 @@ extern decltype(&bthread_start_background) g_start_rdma_poller_for_test;
 extern std::function<void()> g_before_rdma_poller_start_for_test;
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 extern int (*IbvDeregMr)(ibv_mr*);
-void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations);
+butil::FlatMap<void*, ibv_mr*>* SetUserMrsForTest(
+        butil::FlatMap<void*, ibv_mr*>* registrations);
 int SetRdmaMaxSgeForTest(int max_sge);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 extern uint32_t InlineDataToRequest(uint32_t vendor_id, uint32_t size,
@@ -1106,29 +1107,69 @@ static const uint32_t INTEL = 0x8086;
 static const uint32_t ALIBABA = 0x1ded;
 static const uint32_t OTHER = 0xffffff;  // e.g. rxe
 
-TEST(RdmaConnectionTest, initialize_rc_qp_disables_remote_access) {
+TEST(RdmaConnectionTest, initialize_rc_qp_only_allows_negotiated_read) {
     auto modify_qp = rdma::IbvModifyQp;
     BUTIL_SCOPE_EXIT {
         rdma::IbvModifyQp = modify_qp;
     };
-    bool called = false;
     rdma::IbvModifyQp = [](ibv_qp* qp, ibv_qp_attr* attr,
                            ibv_qp_attr_mask mask) -> int {
-        *static_cast<bool*>(qp->qp_context) = true;
         EXPECT_EQ(IBV_QPS_INIT, attr->qp_state);
         EXPECT_EQ(IBV_QP_STATE | IBV_QP_PKEY_INDEX |
                   IBV_QP_PORT | IBV_QP_ACCESS_FLAGS,
                   static_cast<int>(mask));
-        EXPECT_EQ(0, attr->qp_access_flags);
+        *static_cast<int*>(qp->qp_context) = attr->qp_access_flags;
         return 0;
     };
-    rdma::ParsedHello peer{};
-    ibv_qp qp{};
-    qp.qp_context = &called;
-    bool use_ece = false;
-    EXPECT_EQ(0, rdma::InitializeRcQp(&qp, peer, &use_ece));
-    EXPECT_TRUE(called);
-    EXPECT_TRUE(use_ece);
+    for (bool enable_read : {false, true}) {
+        rdma::ParsedHello peer{};
+        ibv_qp qp{};
+        int access_flags = -1;
+        qp.qp_context = &access_flags;
+        bool use_ece = false;
+        EXPECT_EQ(0, rdma::InitializeRcQp(&qp, peer, enable_read, &use_ece));
+        EXPECT_EQ(enable_read ? IBV_ACCESS_REMOTE_READ : 0, access_flags);
+        EXPECT_TRUE(use_ece);
+    }
+}
+
+TEST(RdmaConnectionTest, connect_rc_qp_applies_read_depth_in_both_directions) {
+    auto modify_qp = rdma::IbvModifyQp;
+    auto& caps = const_cast<rdma::RdmaReadCapabilities&>(rdma::GetRdmaReadCapabilities());
+    const uint32_t saved_depth = caps.responder_depth;
+    BUTIL_SCOPE_EXIT {
+        rdma::IbvModifyQp = modify_qp;
+        caps.responder_depth = saved_depth;
+    };
+    // Use distinct depths to catch swapping the advertised and negotiated limits.
+    caps.responder_depth = 8;
+    struct Depths {
+        int responder = -1;
+        int initiator = -1;
+    };
+    rdma::IbvModifyQp = [](ibv_qp* qp, ibv_qp_attr* attr,
+                           ibv_qp_attr_mask mask) -> int {
+        auto* depths = static_cast<Depths*>(qp->qp_context);
+        if (attr->qp_state == IBV_QPS_RTR) {
+            EXPECT_NE(0, mask & IBV_QP_MAX_DEST_RD_ATOMIC);
+            depths->responder = attr->max_dest_rd_atomic;
+        } else {
+            EXPECT_EQ(IBV_QPS_RTS, attr->qp_state);
+            EXPECT_NE(0, mask & IBV_QP_MAX_QP_RD_ATOMIC);
+            depths->initiator = attr->max_rd_atomic;
+        }
+        return 0;
+    };
+    for (int read_depth : {0, 3}) {
+        rdma::ParsedHello peer{};
+        ibv_qp qp{};
+        Depths depths;
+        qp.qp_context = &depths;
+        EXPECT_EQ(rdma::QpActivationStage::RTS,
+                  rdma::ConnectRcQp(&qp, peer, false, 0, 0, read_depth));
+        EXPECT_EQ(read_depth == 0 ? 0 : 8, depths.responder);
+        EXPECT_EQ(read_depth, depths.initiator);
+    }
 }
 
 TEST(RdmaMtuTest, connection_activation_applies_negotiated_mtu) {
@@ -1168,7 +1209,7 @@ TEST(RdmaMtuTest, connection_activation_applies_negotiated_mtu) {
         ibv_qp qp{};
         qp.qp_context = &applied;
         EXPECT_EQ(rdma::QpActivationStage::RTS,
-                  rdma::ConnectRcQp(&qp, peer, test_case.server, 0, 0));
+                  rdma::ConnectRcQp(&qp, peer, test_case.server, 0, 0, 0));
         EXPECT_EQ(test_case.expected, static_cast<uint32_t>(applied));
     }
 }

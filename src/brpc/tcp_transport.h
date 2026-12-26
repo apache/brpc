@@ -23,7 +23,7 @@
 
 namespace brpc {
 class TcpTransport : public Transport {
-    friend class TransportFactory;
+friend class TransportFactory;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;

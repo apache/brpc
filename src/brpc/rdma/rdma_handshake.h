@@ -63,6 +63,13 @@ struct ParsedHello {
     //   - on the client side: the server's negotiated MTU
     //     (= min(local_active_mtu, client_mtu)).
     butil::optional<uint32_t> path_mtu;
+    // Peer's responder READ depth; nonzero only when fields 13-16 form a
+    // complete, supported dedicated-RQ READ capability.
+    uint32_t read_depth{0};
+    uint32_t read_min_size{0};
+    // Largest READ bulk payload the peer accepts; 0 disables outbound READs to it.
+    uint32_t read_max_size{0};
+    uint32_t max_read_segments{0};
 };
 
 // Result of reading/parsing a peer's hello (see ReceiveAndParseRemoteHello).
@@ -107,9 +114,9 @@ struct HelloMessage {
 class RdmaHandshake {
 public:
     RdmaHandshake(RdmaEndpoint* ep, int version) : _ep(ep), _version(version) {}
-    virtual ~RdmaHandshake() = default;
-
     DISALLOW_COPY_AND_ASSIGN(RdmaHandshake);
+
+    virtual ~RdmaHandshake() = default;
 
     // Wire-level protocol version (2 for "RDMA", 3 for "RDM3").
     int ProtocolVersion() const { return _version; }
@@ -120,9 +127,10 @@ public:
     // For a server in fallback state, implementations MUST still
     // produce a sendable message. Each version uses its own wire
     // convention to signal "I am falling back" to the peer:
-    //   - v2: zero hello_ver/impl_ver so the peer's HelloNegotiationValid
+    //   - v2: zero hello_ver/impl_ver so the peer's ValidHelloMessage
     //         rejects it.
-    //   - v3: all required fields zero, including the 16-byte GID.
+    //   - v3: declined=true with all required fields zeroed (including the
+    //         16-byte GID) for compatibility with older clients.
     virtual int SendLocalHello() = 0;
 
     // Read and parse the peer's hello into *remote.

@@ -2826,4 +2826,43 @@ TEST_F(IOBufTest, as_stream_nlohmann_json_large_array) {
     ASSERT_EQ(4999 * 4999, parsed[4999]["sq"]);
 }
 #endif // HAS_NLOHMANN_JSON
+
+TEST_F(IOBufTest, appender_block_allocator_and_move) {
+    char backing[2][4]{};
+    int attempts = 0;
+    int released = 0;
+    butil::IOBufAppender appender([&](butil::IOBuf* block) {
+        if (attempts++ >= 2) {
+            return false;
+        }
+        char* buf = backing[attempts - 1];
+        return block->append_user_data(buf, 4, [&](void*) { ++released; }) == 0;
+    });
+    ASSERT_EQ(0, appender.append("abc"));
+
+    // Move preserves buffered bytes, remaining space in the open block, and allocator.
+    butil::IOBufAppender moved(std::move(appender));
+    ASSERT_EQ(0, appender.append("x"));
+    EXPECT_EQ("x", appender.buf().to_string());
+
+    ASSERT_EQ(0, moved.append("def"));
+    EXPECT_EQ(2, attempts);
+    EXPECT_EQ("abcdef", moved.buf().to_string());
+    ASSERT_EQ(2u, moved.buf().backing_block_num());
+    EXPECT_EQ(4u, moved.buf().backing_block(0).size());
+    EXPECT_EQ(2u, moved.buf().backing_block(1).size());
+
+    // A miss falls back to ordinary blocks and clears the allocator for later writes.
+    ASSERT_EQ(0, moved.append("ghi"));
+    EXPECT_EQ(3, attempts);
+    EXPECT_EQ("abcdefghi", moved.buf().to_string());
+    ASSERT_EQ(0, moved.append("jk"));
+    EXPECT_EQ(3, attempts);
+    butil::IOBuf out;
+    moved.move_to(out);
+    EXPECT_EQ("abcdefghijk", out.to_string());
+    EXPECT_EQ(0, released);
+    out.clear();
+    EXPECT_EQ(2, released);
+}
 } // namespace
