@@ -11,14 +11,18 @@ FlatBuffers fork. The official `flatc --cpp` remains responsible for table types
 
 ## Build and generate
 
-The tool needs a C++11 compiler, CMake, and official FlatBuffers **25.2.10**
-headers/library. Use the matching `flatc` with default `--cpp` generation;
-options that change C++ naming, such as `--scoped-enums`, are not modeled by
-this generator. To build only the generator:
+The tool needs CMake, a C++11 or newer compiler and official FlatBuffers
+**2.0.0 or later**. On startup, `brpc_flatc` checks that its compile-time
+headers match the linked `libflatbuffers` version. Run `brpc_flatc --version`
+to print that version. Use the matching official `flatc` with default `--cpp`
+generation. To build just the generator and generate the example bindings,
+run these commands from the bRPC source tree.
 
 ```sh
 cmake -S tools/flatbuffers -B /tmp/brpc-codegen-build -DBUILD_TESTING=OFF
 cmake --build /tmp/brpc-codegen-build -j2
+/tmp/brpc-codegen-build/brpc_flatc --version
+flatc --version
 mkdir -p /tmp/brpc-generated
 flatc --cpp -o /tmp/brpc-generated test/flatbuffers_codegen/echo.fbs
 /tmp/brpc-codegen-build/brpc_flatc -o /tmp/brpc-generated test/flatbuffers_codegen/echo.fbs
@@ -26,9 +30,11 @@ flatc --cpp -o /tmp/brpc-generated test/flatbuffers_codegen/echo.fbs
 
 For a non-default installation, add `-DCMAKE_PREFIX_PATH=/path/to/flatbuffers`
 and/or explicit `FLATBUFFERS_INCLUDE_DIR` and `FLATBUFFERS_LIBRARY` values.
-Run official `flatc` from that matching installation, not an unrelated binary
-found earlier on `PATH`. The runtime alone does not link `libflatbuffers`, but
-this generator needs it.
+Use the same installation to build the runtime and applications. CMake checks
+`FLATC_EXECUTABLE` against the version in `flatbuffers/base.h` when building
+the FlatBuffers-enabled runtime or configuring the generator tests. The runtime
+build uses `flatc` to generate FRPC metadata. Only the service generator links
+`libflatbuffers`.
 
 The output directory must already exist. The command line is:
 
@@ -88,14 +94,16 @@ defaults to borrowed; `Service::STUB_OWNS_CHANNEL` transfers ownership to the st
 
 This intentionally bounded generator supports unary table RPCs, multiple
 services/methods, namespaces, included request/response tables, and absent
-optional strings. Streaming and C++ keyword names in service/type/namespace
-positions are rejected rather than silently misgenerated. Method names that
-collide with generated service APIs are also rejected. Services cannot be named
+optional strings. It rejects streaming and C++ keywords in service, method,
+request/response type and namespace names, including `module`, `import` and
+`synchronized`. It also rejects method names that collide with generated
+service APIs. Services cannot be named
 `Stub`, `descriptor`, `GetDescriptor`, or `FBCallMethod`, because these names
 are also members of the generated service class. Generated service and stub
-class names must be distinct from other services, schema types, table builder
-classes, unscoped enum values, union traits, table creation functions, and
-namespace prefixes, including those in imported schemas. C++ reserved
+class names must be distinct from other services, schema types and namespace
+prefixes, including those in imported schemas. The generator does not predict
+the C++ helpers emitted by each `flatc` release. Compile the outputs together
+to catch collisions with table builders, enum values or root helpers. C++ reserved
 identifiers are rejected in the scopes where they are reserved. A service name
 ending in `_` is also rejected because its `_Stub` suffix would produce `__`.
 Global service names also cannot shadow
@@ -133,16 +141,10 @@ included together must still define distinct fully-qualified C++ services.
 
 ## Using another FlatBuffers version
 
-The runtime uses FlatBuffers builder internals that may change between upstream
-releases, so the source accepts only 25.2.10. To use another version, build it
-into a private prefix, update the version checks, and run the full
-verification against that prefix. The steps below use 23.5.26 and were tested
-on macOS ARM64 (AppleClang 15) and Ubuntu 22.04 (GCC 11.4, Clang 14). They
-cover CMake only; the 23.5.26 Bazel files load `@aspect_rules_js` and `@npm`,
-which bRPC does not configure.
-
-Build FlatBuffers. `CMAKE_INSTALL_LIBDIR=lib` keeps the library where
-`verify.sh` looks for it:
+To verify a different release, install it in a private prefix. The example
+below uses 23.5.26. Set `CMAKE_INSTALL_LIBDIR=lib` so `verify.sh` can find
+`lib/libflatbuffers.a`. Bazel uses the separate 25.2.10 archive declared in
+`MODULE.bazel` and `WORKSPACE`.
 
 ```sh
 git clone --depth 1 --branch v23.5.26 https://github.com/google/flatbuffers.git /tmp/flatbuffers-23.5.26
@@ -153,42 +155,16 @@ cmake -S /tmp/flatbuffers-23.5.26 -B /tmp/flatbuffers-23.5.26/build \
 cmake --build /tmp/flatbuffers-23.5.26/build --target install -j4
 ```
 
-In the bRPC source tree, update the version checks in
-`src/brpc/flatbuffers/message.h`, `tools/flatbuffers/brpc_flatc.cpp` and
-`test/flatbuffers_codegen/CMakeLists.txt`:
-
-```sh
-perl -pi -e 's/25\.2\.10/23.5.26/g;
-  s/(FLATBUFFERS_VERSION_MAJOR != )25\b/${1}23/;
-  s/(FLATBUFFERS_VERSION_MINOR != )2\b/${1}5/;
-  s/(FLATBUFFERS_VERSION_REVISION != )10\b/${1}26/' \
-  src/brpc/flatbuffers/message.h tools/flatbuffers/brpc_flatc.cpp \
-  test/flatbuffers_codegen/CMakeLists.txt
-git diff --stat
-```
-
-The diff should touch 13 lines in these three files. If it does not, the source
-has changed since this example was written; review the remaining version
-checks by hand.
-
-Regenerate the FRPC metadata header with the new `flatc`; `verify.sh` fails
-if it is stale:
-
-```sh
-bash tools/flatbuffers/gen_rpc_meta.sh /tmp/flatbuffers-23.5.26-install/bin/flatc
-```
-
-Then run the verification with the new prefix:
+From the bRPC source tree, run verification with the new prefix and a fresh
+build directory. The build generates the FRPC metadata header automatically.
 
 ```sh
 FLATBUFFERS_PREFIX=/tmp/flatbuffers-23.5.26-install \
   bash tools/flatbuffers/verify.sh /tmp/brpc-fb23-verify
 ```
 
-Without `FLATBUFFERS_PREFIX`, the script downloads 25.2.10, which the updated
-checks reject. Test your own schemas as well. Other versions may need more than
-new version numbers, for example changes for Builder internals or the
-generator's naming rules.
+After switching versions, regenerate application bindings and rebuild the
+application against the same FlatBuffers installation.
 
 ## Pre-submit verification
 
@@ -210,17 +186,21 @@ is needed. It builds and runs `brpc_flatbuffers_unittest`, rejecting zero-case,
 disabled, or skipped runs, then builds the generator and runs both codegen
 acceptance and runtime tests. Missing tests or failures stop the script.
 `FLATBUFFERS_PREFIX` may reuse an existing matching installation.
+The default `CODEGEN_RUNTIME=ON` includes the core and runtime tests.
 `CODEGEN_RUNTIME=OFF` only builds the generator and runs compile-only acceptance;
 it skips GTest, the core bRPC build/unit tests, and runtime tests, even when reusing
 a build directory.
 
-Hosted Linux and macOS CI runs the full `FlatBuffers ON` workflow
-(`.github/workflows/flatbuffers-on.yml`) through `.github/scripts/flatbuffers-on.py`,
-which uses GTest 1.14.0 and additionally runs `brpc_flatbuffers_protocol_unittest`,
-ON/OFF layout probes, Make/Bazel checks, and the `example/benchmark_fb` smoke test.
-To reproduce the full CI gate locally or investigate CI failures, follow the ON
-runner instructions in [docs/en/flatbuffers.md](../../docs/en/flatbuffers.md)
-([中文](../../docs/cn/flatbuffers.md)).
+The [FlatBuffers ON workflow](../../.github/workflows/flatbuffers-on.yml)
+tests 2.0.0, 23.5.26 and 25.2.10 on Ubuntu with CMake and GCC. On macOS it
+tests 25.2.10 with both `protobuf@29` and `protobuf@21`. CI uses GTest 1.14.0
+and also runs `brpc_flatbuffers_protocol_unittest`, ON/OFF layout probes,
+Make/Bazel checks and the `example/benchmark_fb` smoke test.
+The [runner](../../.github/scripts/flatbuffers-on.py) saves commands, logs,
+XML reports and `summary.json` under `evidence/` in the work directory.
+For local runs with `--flatbuffers-version` or `--flatbuffers-prefix`, see the
+[ON gate instructions](../../docs/en/flatbuffers.md#additional-tests-and-the-on-gate)
+([中文](../../docs/cn/flatbuffers.md#库单测与-on-gate)).
 
 For generator changes, add both rejected and accepted schemas, compile the
 actual output of both generators, and demonstrate that a new regression fails
@@ -246,7 +226,8 @@ cmake --build /tmp/brpc-codegen-build -j2
 
 The build compiles the generated service against the real bRPC headers. CTest
 rejects missing/duplicate/negative/overflow/string IDs, streaming RPCs, C++20
-keywords, and service/stub names that collide with generated C++ types.
+keywords, and service/stub names that collide with schema types, namespace
+prefixes or other service/stub names.
 Test-only fault injection covers staging, backup, publication, and rollback
 failures; concurrent publishers must also leave a consistent pair. The suite
 then compiles the generated service and self-contained header for C++17-or-newer

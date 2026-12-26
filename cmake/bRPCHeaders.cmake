@@ -22,6 +22,8 @@ function(brpc_install_module_headers)
         "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp")
     list(FILTER headers EXCLUDE REGEX "\\.pb\\.h$")
+    # Make generates this header in the source tree.
+    list(REMOVE_ITEM headers "${include_root}/brpc/policy/flatbuffers_rpc_meta_generated.h")
     # Make/Bazel may leave a configuration header that belongs to another build.
     list(REMOVE_ITEM headers "${include_root}/butil/config.h")
     brpc_install_headers(${include_root} ${headers})

@@ -34,10 +34,8 @@
 #include <unistd.h>
 #include <flatbuffers/idl.h>
 
-#if FLATBUFFERS_VERSION_MAJOR != 25 || FLATBUFFERS_VERSION_MINOR != 2 || \
-    FLATBUFFERS_VERSION_REVISION != 10
-#error "brpc_flatc requires FlatBuffers 25.2.10 headers and library"
-#endif
+static_assert(FLATBUFFERS_VERSION_MAJOR >= 2,
+              "brpc_flatc requires FlatBuffers 2.0 or later");
 
 namespace {
 
@@ -104,7 +102,8 @@ std::string GuardComponent(const std::string& value) {
 
 bool IsCppIdentifier(const std::string& name) {
     static const std::set<std::string> keywords = {
-        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand",
+        "alignas", "alignof", "and", "and_eq", "asm", "atomic_cancel",
+        "atomic_commit", "atomic_noexcept", "auto", "bitand",
         "bitor", "bool", "break", "case", "catch", "char", "char8_t",
         "char16_t", "char32_t", "class", "compl", "concept", "const",
         "const_cast", "consteval", "constexpr", "constinit", "continue",
@@ -112,37 +111,17 @@ bool IsCppIdentifier(const std::string& name) {
         "delete", "do",
         "double", "dynamic_cast", "else", "enum", "explicit", "export",
         "extern", "false", "float", "for", "friend", "goto", "if",
-        "inline", "int", "long", "mutable", "namespace", "new",
+        "import", "inline", "int", "long", "module", "mutable",
+        "namespace", "new",
         "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
         "private", "protected", "public", "register", "reinterpret_cast",
         "requires", "return", "short", "signed", "sizeof", "static",
-        "static_assert", "static_cast", "struct", "switch", "template",
-        "this", "thread_local", "throw", "true", "try", "typedef",
+        "static_assert", "static_cast", "struct", "switch", "synchronized",
+        "template", "this", "thread_local", "throw", "true", "try", "typedef",
         "typeid", "typename", "union", "unsigned", "using", "virtual",
         "void", "volatile", "wchar_t", "while", "xor", "xor_eq"
     };
     return !name.empty() && keywords.count(name) == 0;
-}
-
-std::string FlatcName(const std::string& name) {
-    // flatc 25.2.10 escapes a different set than the C++20 rejection list.
-    static const std::set<std::string> extra = {
-        "atomic_cancel", "atomic_commit", "atomic_noexcept", "import",
-        "module", "synchronized"
-    };
-    const bool newer_keyword = name == "char8_t" || name == "consteval" ||
-                               name == "constinit";
-    return ((!IsCppIdentifier(name) && !newer_keyword) || extra.count(name))
-        ? name + "_" : name;
-}
-
-std::string FlatcNamespace(const flatbuffers::Definition& definition) {
-    const std::string ns = JoinNamespace(definition, "::");
-    return ns.empty() ? "::" : "::" + ns + "::";
-}
-
-std::string FlatcQualifiedType(const flatbuffers::Definition& definition) {
-    return FlatcNamespace(definition) + FlatcName(definition.name);
 }
 
 bool IsReservedIdentifier(const std::string& name, bool global) {
@@ -199,52 +178,11 @@ bool ParseId(const flatbuffers::Value& value, int32_t* id) {
     return true;
 }
 
-void CollectRootNames(const flatbuffers::Parser& parser,
-                      std::set<std::string>* names) {
-    if (!parser.root_struct_def_) {
-        return;
-    }
-    const auto& root = *parser.root_struct_def_;
-    const std::string ns = FlatcNamespace(root);
-    const std::string name = FlatcName(root.name);
-    names->insert(ns + "Get" + name);
-    names->insert(ns + "GetSizePrefixed" + name);
-    names->insert(ns + "Verify" + name + "Buffer");
-    names->insert(ns + "VerifySizePrefixed" + name + "Buffer");
-    names->insert(ns + "Finish" + name + "Buffer");
-    names->insert(ns + "FinishSizePrefixed" + name + "Buffer");
-    if (!parser.file_identifier_.empty()) {
-        names->insert(ns + name + "Identifier");
-        names->insert(ns + name + "BufferHasIdentifier");
-        names->insert(ns + "SizePrefixed" + name + "BufferHasIdentifier");
-    }
-    if (!parser.file_extension_.empty()) {
-        names->insert(ns + name + "Extension");
-    }
-}
-
 bool CollectServices(const flatbuffers::Parser& parser,
-                     const std::string& input, const char** include_paths,
                      std::vector<Service>* services, std::string* error) {
     std::set<std::string> generated_class_names = {
         "::brpc", "::butil", "::flatbuffers", "::google", "::std"
     };
-    CollectRootNames(parser, &generated_class_names);
-    // The parser resets root_type after each include; flatc emits those helpers
-    // when each imported schema is generated separately.
-    for (const auto& file : parser.GetIncludedFilesRecursive(input)) {
-        if (file == input) {
-            continue;
-        }
-        std::string schema;
-        flatbuffers::Parser included;
-        if (!flatbuffers::LoadFile(file.c_str(), false, &schema) ||
-            !included.Parse(schema.c_str(), include_paths, file.c_str())) {
-            *error = "cannot inspect imported root_type: " + file;
-            return false;
-        }
-        CollectRootNames(included, &generated_class_names);
-    }
     // Reserve every namespace prefix, including those from imported schemas.
     for (const auto* ns : parser.namespaces_) {
         std::string prefix;
@@ -258,55 +196,6 @@ bool CollectServices(const flatbuffers::Parser& parser,
             const std::string service_name = Qualified(*definition);
             generated_class_names.insert(service_name);
             generated_class_names.insert(service_name + "_Stub");
-        }
-    }
-    for (const auto* definition : parser.structs_.vec) {
-        const std::string ns = FlatcNamespace(*definition);
-        const std::string name = FlatcName(definition->name);
-        const std::string type_name = ns + name;
-        generated_class_names.insert(type_name);
-        if (!definition->fixed) {
-            generated_class_names.insert(type_name + "Builder");
-            generated_class_names.insert(ns + "Create" + name);
-            for (const auto* field : definition->fields.vec) {
-                if (!field->deprecated &&
-                    (flatbuffers::IsString(field->value.type) ||
-                     flatbuffers::IsVector(field->value.type))) {
-                    generated_class_names.insert(
-                        ns + "Create" + name + "Direct");
-                    break;
-                }
-            }
-        }
-    }
-    // Match the default flatc --cpp API, including non-type declarations.
-    for (const auto* definition : parser.enums_.vec) {
-        const std::string ns = FlatcNamespace(*definition);
-        const std::string name = FlatcName(definition->name);
-        const std::string enum_name = ns + name;
-        generated_class_names.insert(enum_name);
-        for (const auto* value : definition->Vals()) {
-            generated_class_names.insert(enum_name + "_" + FlatcName(value->name));
-        }
-        if (definition->attributes.Lookup("bit_flags")) {
-            generated_class_names.insert(enum_name + "_NONE");
-            generated_class_names.insert(enum_name + "_ANY");
-        } else {
-            generated_class_names.insert(enum_name + "_MIN");
-            generated_class_names.insert(enum_name + "_MAX");
-        }
-        generated_class_names.insert(ns + "EnumValues" + name);
-        generated_class_names.insert(ns + "EnumName" + name);
-        if (definition->Distance() / definition->size() < 5) {
-            generated_class_names.insert(ns + "EnumNames" + name);
-        }
-        if (definition->is_union) {
-            if (!definition->uses_multiple_type_instances) {
-                generated_class_names.insert(enum_name + "Traits");
-            }
-            generated_class_names.insert(ns + "Verify" + name);
-            generated_class_names.insert(
-                ns + "Verify" + name + "Vector");
         }
     }
     for (const auto* definition : parser.services_.vec) {
@@ -330,11 +219,16 @@ bool CollectServices(const flatbuffers::Parser& parser,
             *error = "generated stub uses reserved C++ identifier: " + stub_name;
             return false;
         }
-        if (!generated_class_names.insert(service_name).second) {
+        // Check actual schema types without predicting flatc's C++ helpers.
+        const std::string schema_name =
+            definition->defined_namespace->GetFullyQualifiedName(definition->name);
+        if (parser.types_.Lookup(schema_name) ||
+            !generated_class_names.insert(service_name).second) {
             *error = "generated service class name collides: " + service_name;
             return false;
         }
-        if (!generated_class_names.insert(stub_name).second) {
+        if (parser.types_.Lookup(schema_name + "_Stub") ||
+            !generated_class_names.insert(stub_name).second) {
             *error = "generated service class name collides: " + stub_name;
             return false;
         }
@@ -529,7 +423,7 @@ void GenerateSource(const Service& service, std::ostream& out) {
     for (size_t i = 0; i < definition.calls.vec.size(); ++i) {
         const auto& call = *definition.calls.vec[i];
         out << "    case " << service.ids[i] << ":\n"
-            << "        if (!request->Verify<" << FlatcQualifiedType(*call.request)
+            << "        if (!request->Verify<" << Qualified(*call.request)
             << ">()) {\n"
             << "            fail(\"invalid "
             << call.request->name << " request\");\n"
@@ -787,12 +681,18 @@ void Usage(std::ostream& out) {
 }
 
 int Run(int argc, char** argv) {
-    if (std::string(flatbuffers::FLATBUFFERS_VERSION()) != "25.2.10") {
-        std::cerr << "brpc_flatc: requires FlatBuffers 25.2.10 library\n";
+    const std::string header_version =
+        FLATBUFFERS_STRING(FLATBUFFERS_VERSION_MAJOR) "."
+        FLATBUFFERS_STRING(FLATBUFFERS_VERSION_MINOR) "."
+        FLATBUFFERS_STRING(FLATBUFFERS_VERSION_REVISION);
+    const char* library_version = flatbuffers::FLATBUFFERS_VERSION();
+    if (header_version != library_version) {
+        std::cerr << "brpc_flatc: FlatBuffers headers " << header_version
+                  << " do not match libflatbuffers " << library_version << '\n';
         return 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--version") {
-        std::cout << "brpc_flatc (FlatBuffers 25.2.10)\n";
+        std::cout << "brpc_flatc (FlatBuffers " << library_version << ")\n";
         return 0;
     }
     std::string input;
@@ -864,7 +764,7 @@ int Run(int argc, char** argv) {
     }
     std::vector<Service> services;
     std::string error;
-    if (!CollectServices(parser, input, include_paths.data(), &services, &error)) {
+    if (!CollectServices(parser, &services, &error)) {
         std::cerr << "brpc_flatc: " << error << '\n';
         return 1;
     }

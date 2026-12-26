@@ -33,13 +33,9 @@ find_program(FLATC_EXECUTABLE flatc)
 if(NOT FLATC_EXECUTABLE)
     message(FATAL_ERROR "Codegen tests need the official flatc executable")
 endif()
-execute_process(COMMAND "${FLATC_EXECUTABLE}" --version
-    OUTPUT_VARIABLE CODEGEN_FLATC_VERSION RESULT_VARIABLE CODEGEN_FLATC_RESULT
-    OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT CODEGEN_FLATC_RESULT EQUAL 0 OR
-   NOT CODEGEN_FLATC_VERSION STREQUAL "flatc version 25.2.10")
-    message(FATAL_ERROR "Codegen tests require official flatc 25.2.10: ${CODEGEN_FLATC_VERSION}")
-endif()
+get_filename_component(BRPC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${BRPC_SOURCE_DIR}/cmake/CheckFlatBuffers.cmake")
+check_flatbuffers_version()
 find_path(CODEGEN_GFLAGS_INCLUDE_DIR gflags/gflags_declare.h)
 if(NOT CODEGEN_GFLAGS_INCLUDE_DIR)
     message(FATAL_ERROR "Codegen tests need gflags development headers")
@@ -74,8 +70,6 @@ if(APPLE)
             " -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
 endif()
-message(STATUS "Codegen flatc: ${FLATC_EXECUTABLE} (${CODEGEN_FLATC_VERSION})")
-get_filename_component(BRPC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GENERATED_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/include/butil")
 # Keep test-only configuration in this build tree, never in the repository.
@@ -109,7 +103,7 @@ add_custom_command(
     COMMAND "${FLATC_EXECUTABLE}" --cpp -o "${GENERATED_DIR}"
             "${CMAKE_CURRENT_SOURCE_DIR}/echo.fbs"
     COMMAND brpc_flatc -o "${GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/echo.fbs"
-    DEPENDS brpc_flatc "${CMAKE_CURRENT_SOURCE_DIR}/echo.fbs"
+    DEPENDS brpc_flatc "${FLATC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/echo.fbs"
     VERBATIM)
 add_library(brpc_codegen_compile OBJECT "${GENERATED_DIR}/echo.brpc.fb.cpp")
 target_include_directories(brpc_codegen_compile PRIVATE ${CODEGEN_INCLUDE_DIRS})
@@ -140,6 +134,8 @@ if(BRPC_CODEGEN_BRPC_LIBRARY)
     find_library(CODEGEN_GFLAGS_LIBRARY gflags)
     find_library(CODEGEN_LEVELDB_LIBRARY leveldb)
     add_executable(brpc_codegen_runtime runtime.cpp $<TARGET_OBJECTS:brpc_codegen_compile>)
+    # Keep protobuf::libprotobuf from moving the selected headers after FlatBuffers.
+    set_property(TARGET brpc_codegen_runtime PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
     target_include_directories(brpc_codegen_runtime PRIVATE ${CODEGEN_INCLUDE_DIRS})
     target_compile_features(brpc_codegen_runtime PRIVATE cxx_std_${CODEGEN_CXX_STANDARD})
     target_link_libraries(brpc_codegen_runtime PRIVATE

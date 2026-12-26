@@ -150,7 +150,7 @@ http_archive(
     urls = ["https://github.com/google/crc32c/archive/1.1.2.tar.gz"],
 )
 
-# Optional FlatBuffers support uses runtime_cc; keep this version in sync with MODULE.bazel.
+# Use the same archive for flatc and runtime_cc. Keep it in sync with MODULE.bazel.
 http_archive(
     name = "com_github_google_flatbuffers",
     integrity = "sha256-ucLfSXB8V6SPwJI9UrjHO+ty1nX51EsiEeRWm+QKdCE=",

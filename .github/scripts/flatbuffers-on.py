@@ -34,9 +34,13 @@ import tarfile
 import time
 import xml.etree.ElementTree as ET
 
-# Keep the FlatBuffers pin synchronized with MODULE.bazel and WORKSPACE.
+# Keep the default download synchronized with MODULE.bazel and WORKSPACE.
 FLATBUFFERS_VERSION = "25.2.10"
-FLATBUFFERS_SHA256 = "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421"
+FLATBUFFERS_RELEASES = {
+    "2.0.0": "9ddb9031798f4f8754d00fca2f1a68ecf9d0f83dfac7239af1311e4fd9a565c4",
+    "23.5.26": "1cce06b17cddd896b6d73cc047e36a254fb8df4d7ea18a46acf16c4c0cd3f3f3",
+    "25.2.10": "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421",
+}
 GTEST_VERSION = "1.14.0"
 GTEST_SHA256 = "8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7"
 TESTS = ("brpc_flatbuffers_unittest", "brpc_flatbuffers_protocol_unittest")
@@ -309,18 +313,24 @@ class Runner:
         raise last_error
 
     def prepare_dependencies(self):
+        expected = self.args.flatbuffers_version
         if self.args.flatbuffers_prefix:
             self.fb = self.args.flatbuffers_prefix.resolve(strict=True)
         else:
-            source = self.download("flatbuffers", FLATBUFFERS_VERSION, FLATBUFFERS_SHA256)
+            expected = expected or FLATBUFFERS_VERSION
+            source = self.download("flatbuffers", expected, FLATBUFFERS_RELEASES[expected])
             self.fb = self.work / "dependencies"
             build = self.work / "flatbuffers-build"
-            self.step("flatbuffers-configure", ["cmake", "-S", source, "-B", build,
+            configure = ["cmake", "-S", source, "-B", build, "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
                 "-DCMAKE_INSTALL_LIBDIR=lib", "-DCMAKE_INSTALL_PREFIX=" + str(self.fb),
                 "-DFLATBUFFERS_BUILD_TESTS=OFF", "-DFLATBUFFERS_BUILD_FLATC=ON",
                 "-DFLATBUFFERS_BUILD_FLATLIB=ON", "-DFLATBUFFERS_BUILD_SHAREDLIB=OFF",
-                "-DFLATBUFFERS_INSTALL=ON", "-DFLATBUFFERS_LIBCXX_WITH_CLANG=OFF"])
+                "-DFLATBUFFERS_INSTALL=ON", "-DFLATBUFFERS_LIBCXX_WITH_CLANG=OFF"]
+            if expected == "2.0.0":
+                # This flag is appended after the release's own -Werror.
+                configure.append("-DFLATBUFFERS_CXX_FLAGS=-Wno-error")
+            self.step("flatbuffers-configure", configure)
             self.step("flatbuffers-build", ["cmake", "--build", build, "--parallel", self.args.jobs])
             self.step("flatbuffers-install", ["cmake", "--install", build])
         self.flatc = self.fb / "bin/flatc"
@@ -328,11 +338,13 @@ class Runner:
         base = (self.fb / "include/flatbuffers/base.h").read_text()
         numbers = [re.search(r"#define\s+FLATBUFFERS_VERSION_" + part + r"\s+(\d+)", base)
                    for part in ("MAJOR", "MINOR", "REVISION")]
-        if (version != "flatc version " + FLATBUFFERS_VERSION or
-                not all(numbers) or ".".join(match.group(1) for match in numbers) != FLATBUFFERS_VERSION):
-            raise ValueError("Use matching pinned FlatBuffers headers and compiler")
-        self.step("rpc-meta-header", ["bash", self.source / "tools/flatbuffers/gen_rpc_meta.sh",
-                                      "--check", self.flatc], timeout=60)
+        if not all(numbers) or int(numbers[0].group(1)) < 2:
+            raise ValueError("FlatBuffers 2.0 or later is required")
+        headers = ".".join(match.group(1) for match in numbers)
+        if version != "flatc version " + headers:
+            raise ValueError(f"FlatBuffers headers {headers} do not match {version}")
+        if expected and headers != expected:
+            raise ValueError(f"Expected FlatBuffers {expected}, found {headers}")
         self.fb_library = self.fb / "lib/libflatbuffers.a"
         if not self.fb_library.is_file():
             raise ValueError("The generator needs " + str(self.fb_library))
@@ -391,7 +403,7 @@ class Runner:
             "-DBUILD_SHARED_LIBS=ON",
             "-DDOWNLOAD_GTEST=OFF", "-DBRPC_SYSTEM_GTEST_SOURCE_DIR=" + str(self.gtest),
             "-DFLATBUFFERS_INCLUDE_DIR=" + str(self.fb / "include"),
-            "-DFLATBUFFERS_FLATC_EXECUTABLE=" + str(self.flatc)])
+            "-DFLATC_EXECUTABLE=" + str(self.flatc)])
         self.step("build", ["cmake", "--build", build, "--target", *TESTS, "brpc-shared",
                             *LAYOUT_PROBES, "--parallel", self.args.jobs])
         self.step("install", ["cmake", "--install", build])
@@ -543,6 +555,8 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--flatbuffers-prefix", type=Path)
+    parser.add_argument("--flatbuffers-version", choices=FLATBUFFERS_RELEASES,
+                        help=f"Version to download (default {FLATBUFFERS_VERSION}) or require in the prefix")
     parser.add_argument("--gtest-source", type=Path)
     parser.add_argument("--archive-cache-dir", type=Path)
     parser.add_argument("--dependency-prefix", type=Path, action="append", default=[])
@@ -550,6 +564,8 @@ def main():
     parser.add_argument("--with-google-crc32c", action="store_true",
                         help="Enable Google CRC32C for the CMake build")
     args = parser.parse_args()
+    if args.build_system == "bazel" and (args.flatbuffers_prefix or args.flatbuffers_version):
+        parser.error("Bazel does not support --flatbuffers-prefix or --flatbuffers-version")
     if args.with_google_crc32c and args.build_system != "cmake":
         parser.error("--with-google-crc32c requires --build-system cmake")
     if not 1 <= args.jobs <= 16:
