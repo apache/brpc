@@ -464,11 +464,13 @@ TEST_F(RdmaRpcTest, server_stop_during_rpc) {
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         if (i == 0) StopServer();
-        int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == ELOGOFF ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+    }
+    for (int i = 0; i < RPC_NUM; ++i) {
+        const int error = cntl[i].ErrorCode();
+        // Only requests still in flight at StopServer() can race socket failure.
+        ASSERT_TRUE(error == 0 || error == EEOF || error == ELOGOFF ||
+                    (i > 0 && error == EFAILEDSOCKET) || error == EHOSTDOWN)
+            << "req[" << i << "]: " << error << " " << cntl[i].ErrorText();
     }
 }
 
@@ -504,11 +506,12 @@ TEST_F(RdmaRpcTest, server_close_during_rpc) {
 
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
-        int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == EFAILEDSOCKET ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+    }
+    for (int i = 0; i < RPC_NUM; ++i) {
+        const int error = cntl[i].ErrorCode();
+        ASSERT_TRUE(error == 0 || error == EEOF || error == EFAILEDSOCKET ||
+                    error == EHOSTDOWN)
+            << "req[" << i << "]: " << error << " " << cntl[i].ErrorText();
     }
 
     StopServer();
