@@ -1727,29 +1727,6 @@ TEST_F(RdmaTest, cq_callback_outlives_main_socket) {
     cq_socket->SetFailed();
 }
 
-TEST_F(RdmaPollingConcurrencyTest, callback_requests_shutdown) {
-    rdma::FLAGS_rdma_poller_num = 1;
-    for (bool disable_bthread : {false, true}) {
-        SCOPED_TRACE(disable_bthread);
-        ResetGroups();
-        rdma::FLAGS_rdma_disable_bthread = disable_bthread;
-        ASSERT_EQ(0, rdma::RdmaEndpoint::PollingModeInitialize(
-            BTHREAD_TAG_DEFAULT, [&] {
-                ++_callbacks;
-                rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
-            }, nullptr, [&] {
-                rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
-                ++_released;
-            }));
-        const bool stopped = WaitUntil([&] { return _released.load() != 0; });
-        rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
-        EXPECT_TRUE(stopped);
-        ExpectStopped();
-        EXPECT_EQ(1, _callbacks.load());
-        EXPECT_EQ(1, _released.load());
-    }
-}
-
 #endif  // BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {

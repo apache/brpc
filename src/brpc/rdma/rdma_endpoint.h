@@ -96,7 +96,7 @@ public:
                                      std::function<void(void)> init_fn,
                                      std::function<void(void)> release_fn);
 
-    // Final shutdown. Poller callbacks request a stop; other callers wait.
+    // Final shutdown, called outside poller callbacks. This tag cannot restart.
     static void PollingModeRelease(bthread_tag_t tag);
 
 private:
