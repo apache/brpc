@@ -462,6 +462,7 @@ int RqConnection::SendImm(uint32_t imm) {
         // We use other way to guarantee the Send Queue is not full.
         // So we just consider this error as an unrecoverable error.
         LOG(WARNING) << "Fail to ibv_post_send: " << berror(err) << " " << oss.str();
+        errno = err;
         return -1;
     }
 
@@ -473,14 +474,12 @@ int RqConnection::SendImm(uint32_t imm) {
 }
 
 ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
-    bool zero_copy = FLAGS_rdma_recv_zerocopy;
     switch (wc.opcode) {
     case IBV_WC_SEND: {  // send completion
         if (wc.wr_id == 0) {
             _sq_imm_window_size += 1;
             // If there are any unacknowledged recvs, send an ack.
-            SendAck(0);
-            return 0;
+            return SendAck(0);
         }
         // Update SQ window.
         uint16_t wnd_to_update = wc.wr_id;
@@ -504,18 +503,26 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
         return 0;
     }
     case IBV_WC_RECV: {  // recv completion
-        // Please note that only the first wc.byte_len bytes is valid
+        if (wc.byte_len > g_rdma_recv_block_size) {
+            errno = EPROTO;
+            return -1;
+        }
+        // A pure ACK leaves the posted buffer untouched. Reuse it in place.
+        const bool zero_copy = wc.byte_len > 0 && FLAGS_rdma_recv_zerocopy &&
+            wc.byte_len >= static_cast<uint32_t>(FLAGS_rdma_zerocopy_min_size);
         if (wc.byte_len > 0) {
-            if (wc.byte_len < (uint32_t)FLAGS_rdma_zerocopy_min_size) {
-                zero_copy = false;
-            }
             CHECK(_receiving_enabled);
             butil::IOBuf& read_buf = _received;
             if (zero_copy) {
                 _rbuf[_rq_received].cutn(&read_buf, wc.byte_len);
             } else {
-                // Copy data when the receive data is really small
-                read_buf.append(_rbuf_data[_rq_received], wc.byte_len);
+                const size_t before = read_buf.size();
+                if (read_buf.append(_rbuf_data[_rq_received], wc.byte_len) != 0) {
+                    // append may have filled a partial block before allocation failed.
+                    read_buf.pop_back(read_buf.size() - before);
+                    errno = ENOMEM;
+                    return -1;
+                }
             }
         }
         if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
@@ -530,8 +537,8 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
         if (PostRecv(1, zero_copy) < 0) {
             return -1;
         }
-        if (wc.byte_len > 0) {
-            SendAck(1);
+        if (wc.byte_len > 0 && SendAck(1) != 0) {
+            return -1;
         }
         return wc.byte_len;
     }
@@ -562,6 +569,7 @@ int RqConnection::DoPostRecv(void* block, size_t block_size) {
     int err = ibv_post_recv(_resource->qp, &wr, &bad);
     if (err != 0) {
         LOG(WARNING) << "Fail to ibv_post_recv: " << berror(err);
+        errno = err;
         return -1;
     }
     return 0;
@@ -1038,7 +1046,7 @@ void RqConnection::PollCq(Socket* m) {
                               << wc[i].status << "): " << s->description();
                 s->SetFailed(ERDMA, "RDMA completion error(%d) from %s: %s",
                              wc[i].status, s->description().c_str(), berror(ERDMA));
-                continue;
+                return;
             }
 
             ssize_t nr = c->HandleCompletion(wc[i]);
@@ -1047,6 +1055,7 @@ void RqConnection::PollCq(Socket* m) {
                 PLOG(WARNING) << "Fail to handle RDMA completion: " << s->description();
                 s->SetFailed(saved_errno, "Fail to handle rdma completion from %s: %s",
                              s->description().c_str(), berror(saved_errno));
+                return;
             } else if (nr > 0) {
                 bytes += nr;
             }

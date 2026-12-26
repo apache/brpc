@@ -31,6 +31,8 @@ extern SocketVarsCollector* g_vars;
 
 namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
+DECLARE_int32(rdma_zerocopy_min_size);
+DECLARE_int32(rdma_cqe_poll_once);
 DECLARE_bool(rdma_poller_yield);
 DECLARE_bool(rdma_memory_pool_user_specified_memory);
 void DestroyBlockPool();
@@ -777,7 +779,6 @@ protected:
         _connection->_rbuf_data.resize(128, nullptr);
 
         // Exercise the real completion handlers without an RDMA device.
-        // ACK-only completions do not read buffers; only reposting is stubbed.
         _context.ops.post_recv = PostRecv;
         _qp.context = &_context;
         _resource.qp = &_qp;
@@ -834,6 +835,173 @@ protected:
     bool _saved_skip_rdma_init = false;
     bool _saved_recv_zerocopy = false;
 };
+
+class RdmaReceiveTest : public RdmaWritableTest {
+protected:
+    void SetUp() override {
+        RdmaWritableTest::SetUp();
+        if (FLAGS_rdma_test_enable) {
+            GTEST_SKIP() << "Mock registration requires the software RDMA environment";
+        }
+        GFLAGS_NAMESPACE::FlagSaver flags;
+        rdma::FLAGS_rdma_memory_pool_user_specified_memory = true;
+        auto register_region = [](void*, size_t, rdma::RdmaAccess, rdma::MemoryRegistration* keys) {
+            *keys = {17, 0};
+            return true;
+        };
+        _pool_initialized = rdma::InitBlockPool(register_region, rdma::RdmaAccess::LOCAL_ONLY);
+        ASSERT_TRUE(_pool_initialized);
+        void* block = nullptr;
+        ASSERT_EQ(0, posix_memalign(&block, 4096, 2 * 1024 * 1024));
+        ASSERT_EQ(block, rdma::UserExtendBlockPool(block, 2, 0));
+        memcpy(block, "data", 4);
+        _connection->_receiving_enabled = true;
+        _connection->_rbuf_data[0] = block;
+        ASSERT_EQ(0, _connection->_rbuf[0].append_user_data(
+            block, rdma::g_rdma_recv_block_size, [](void*) {}));
+    }
+
+    void TearDown() override {
+        RdmaWritableTest::TearDown();
+        if (_pool_initialized) {
+            rdma::DestroyBlockPool();
+        }
+    }
+
+    void CheckFailedReceiveBatch(ibv_wc last, int expected_error);
+
+    bool _pool_initialized = false;
+};
+
+TEST_F(RdmaReceiveTest, pure_ack_reposts_untouched_buffer_without_allocation) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_recv_zerocopy = true;
+    rdma::FLAGS_rdma_zerocopy_min_size = 0;
+    void* block = _connection->_rbuf_data[0];
+    ibv_sge posted{};
+    _qp.qp_context = &posted;
+    _context.ops.post_recv = [](ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr**) {
+        *static_cast<ibv_sge*>(qp->qp_context) = *wr->sg_list;
+        return 0;
+    };
+    auto allocate = butil::iobuf::blockmem_allocate;
+    BUTIL_SCOPE_EXIT { butil::iobuf::blockmem_allocate = allocate; };
+    butil::iobuf::blockmem_allocate = [](size_t) -> void* {
+        ADD_FAILURE() << "A pure ACK must not allocate a replacement block";
+        return nullptr;
+    };
+    ASSERT_EQ(0, CompleteAck(3));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(block), posted.addr);
+    EXPECT_EQ(rdma::g_rdma_recv_block_size, posted.length);
+    EXPECT_EQ(17u, posted.lkey);
+    EXPECT_EQ(block, _connection->_rbuf_data[0]);
+    EXPECT_EQ(rdma::g_rdma_recv_block_size, _connection->_rbuf[0].size());
+    EXPECT_EQ(3, _connection->_remote_rq_window_size.load());
+    EXPECT_EQ(1, _connection->_rq_received);
+    EXPECT_TRUE(_connection->_received.empty());
+}
+
+TEST_F(RdmaReceiveTest, failed_copy_and_oversized_receive_leave_input_intact) {
+    ibv_wc wc{};
+    wc.opcode = IBV_WC_RECV;
+    wc.byte_len = rdma::g_rdma_recv_block_size + 1;
+    ASSERT_EQ(-1, _connection->HandleCompletion(wc));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_EQ(0, _connection->_rq_received);
+    EXPECT_TRUE(_connection->_received.empty());
+
+    // Leave one byte in the TLS block so append copies a prefix before failing.
+    butil::iobuf::remove_tls_block_chain();
+    auto& received = _connection->_received;
+    ASSERT_EQ(0, received.append("prior"));
+    const auto* ref = butil::IOBufPrivateAccessor::block_ref(received, 0);
+    butil::IOBuf filler;
+    ASSERT_EQ(0, filler.resize(ref->block->left_space() - 1));
+    auto allocate = butil::iobuf::blockmem_allocate;
+    BUTIL_SCOPE_EXIT { butil::iobuf::blockmem_allocate = allocate; };
+    butil::iobuf::blockmem_allocate = [](size_t) -> void* { return nullptr; };
+    wc.byte_len = 4;
+    ASSERT_EQ(-1, _connection->HandleCompletion(wc));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(0, _connection->_rq_received);
+    EXPECT_EQ("prior", received.to_string());
+}
+
+TEST_F(RdmaReceiveTest, completion_propagates_repost_and_ack_errors) {
+    _context.ops.post_recv = [](ibv_qp*, ibv_recv_wr*, ibv_recv_wr**) { return EIO; };
+    errno = 0;
+    EXPECT_EQ(-1, _connection->DoPostRecv(_connection->_rbuf_data[0],
+                                         rdma::g_rdma_recv_block_size));
+    EXPECT_EQ(EIO, errno);
+    _context.ops.post_recv = PostRecv;
+    _context.ops.post_send = [](ibv_qp*, ibv_send_wr*, ibv_send_wr**) { return ENOSPC; };
+    _connection->_remote_window_capacity = 8;
+    _connection->_new_rq_wrs.store(5);
+    // Completing a pure ACK frees the slot for another pending ACK.
+    EXPECT_EQ(-1, CompleteSend(0));
+    EXPECT_EQ(ENOSPC, errno);
+
+    _connection->_new_rq_wrs.store(5);
+    ibv_wc wc{};
+    wc.opcode = IBV_WC_RECV;
+    wc.byte_len = 4;
+    errno = 0;
+    EXPECT_EQ(-1, _connection->HandleCompletion(wc));
+    EXPECT_EQ(ENOSPC, errno);
+    EXPECT_EQ(1, _connection->_rq_received);
+}
+
+void RdmaReceiveTest::CheckFailedReceiveBatch(ibv_wc last, int expected_error) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::FLAGS_rdma_cqe_poll_once = 2;
+    SocketId cq_id;
+    ASSERT_EQ(0, Socket::Create(SocketOptions(), &cq_id));
+    SocketUniquePtr cq_socket;
+    ASSERT_EQ(0, Socket::Address(cq_id, &cq_socket));
+    cq_socket->set_user(new rdma::RqConnection::CqContext(_connection));
+    _connection->_cq_sid = cq_id;
+    ibv_cq cq{};
+    cq.context = &_context;
+    cq.cq_context = &last;
+    _resource.polling_cq = &cq;
+    InputMessenger messenger;
+    _socket->set_user(&messenger);
+    BUTIL_SCOPE_EXIT {
+        _socket->set_user(nullptr);
+        _resource.polling_cq = nullptr;
+        cq_socket->SetFailed();
+    };
+    _context.ops.poll_cq = [](ibv_cq* cq, int, ibv_wc* wc) {
+        wc[0] = {};
+        wc[0].opcode = IBV_WC_RECV;
+        wc[0].byte_len = 4;
+        wc[1] = *static_cast<ibv_wc*>(cq->cq_context);
+        return 2;
+    };
+
+    rdma::RqConnection::PollCq(cq_socket.get());
+    ASSERT_TRUE(_socket->Failed());
+    EXPECT_EQ(expected_error, _socket->non_zero_error_code());
+    EXPECT_EQ(1, _connection->_rq_received);
+    // Deliver would move the first completion into the parser's read buffer.
+    EXPECT_EQ("data", _connection->_received.to_string());
+    EXPECT_TRUE(_ep->_input_processor.read_buf().empty());
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_does_not_deliver_a_failed_receive_batch) {
+    ibv_wc last{};
+    last.opcode = IBV_WC_RECV;
+    last.byte_len = rdma::g_rdma_recv_block_size + 1;
+    CheckFailedReceiveBatch(last, EPROTO);
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_does_not_deliver_a_flushed_receive_batch) {
+    ibv_wc last{};
+    last.opcode = IBV_WC_RECV;
+    last.status = IBV_WC_WR_FLUSH_ERR;
+    CheckFailedReceiveBatch(last, ERDMA);
+}
 
 TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) {
     if (FLAGS_rdma_test_enable) {
