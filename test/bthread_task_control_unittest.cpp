@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -32,6 +33,7 @@
 #include "bthread/unstable.h"
 #include "butil/build_config.h"
 #include "butil/memory/scope_guard.h"
+#include "butil/resource_pool.h"
 #include "butil/scoped_lock.h"
 #include "butil/time.h"
 #include "bvar/variable.h"
@@ -42,6 +44,7 @@ DECLARE_string(cpu_set);
 
 namespace bthread {
 DECLARE_bool(enable_bthread_priority_queue);
+DECLARE_bool(show_bthread_creation_in_vars);
 DECLARE_int32(bthread_concurrency);
 DECLARE_int32(bthread_concurrency_by_tag);
 DECLARE_int32(bthread_current_tag);
@@ -348,12 +351,16 @@ TEST(TaskControlTest, remote_submission_validates_tags) {
 std::vector<pthread_t> created_workers;
 int fail_create_at = 0;
 int concurrency_at_failure = 0;
+std::function<void()> before_create_failure;
 
 int record_worker_create(pthread_t* tid, const pthread_attr_t* attr,
                          void* (*fn)(void*), void* arg) noexcept {
     static int attempts = 0;
     if (++attempts == fail_create_at) {
         concurrency_at_failure = bthread_getconcurrency();
+        if (before_create_failure) {
+            before_create_failure();
+        }
         return EAGAIN;
     }
     int rc = pthread_create(tid, attr, fn, arg);
@@ -377,6 +384,63 @@ TEST(TaskControlTest, pthread_create_failure_during_init) {
         EXPECT_EQ(1, control.normal_concurrency(1));
         EXPECT_EQ(0, control.reserved_concurrency());
     });
+}
+
+void check_init_rollback(bool explicit_stop) {
+    FLAGS_task_group_ntags = 2;
+    bthread::g_worker_pthread_create = record_worker_create;
+    fail_create_at = 3;
+    auto control = std::make_unique<bthread::TaskControl>();
+    std::vector<bthread_t> main_tids;
+    before_create_failure = [&] {
+        ASSERT_TRUE(wait_until([&] {
+            return control->tag_ngroup(0).load() == 1 &&
+                   control->tag_ngroup(1).load() == 1;
+        }));
+        for (int tag : {0, 1}) {
+            auto tid = control->tag_group(tag)[0]->main_tid();
+            ASSERT_NE(nullptr, TaskGroup::address_meta(tid)->stack);
+            main_tids.push_back(tid);
+        }
+    };
+    ASSERT_EQ(-1, control->init(5));
+    before_create_failure = nullptr;
+    ASSERT_EQ(2u, main_tids.size());
+    if (explicit_stop) {
+        control->stop_and_join();
+        EXPECT_TRUE(control->_workers.empty());
+        for (int tag : {0, 1}) {
+            EXPECT_EQ(0u, control->tag_ngroup(tag).load());
+            EXPECT_EQ(nullptr, control->tag_group(tag)[0]);
+        }
+    } else {
+        control.reset();
+    }
+
+    // Main tasks keep their version. Check both stack release and reuse of
+    // the two slots returned to this thread's resource pool.
+    for (auto tid : main_tids) {
+        EXPECT_EQ(nullptr, TaskGroup::address_meta(tid)->stack);
+    }
+    butil::ResourceId<bthread::TaskMeta> slots[2];
+    for (auto& slot : slots) {
+        ASSERT_NE(nullptr, butil::get_resource(&slot));
+    }
+    for (auto tid : main_tids) {
+        auto slot = bthread::get_slot(tid);
+        EXPECT_TRUE(slot == slots[0] || slot == slots[1]);
+    }
+    for (auto slot : slots) {
+        EXPECT_EQ(0, butil::return_resource(slot));
+    }
+}
+
+TEST(TaskControlTest, failed_init_reclaims_groups_on_stop_then_destruction) {
+    run_isolated([] { check_init_rollback(true); });
+}
+
+TEST(TaskControlTest, failed_init_reclaims_groups_on_destruction) {
+    run_isolated([] { check_init_rollback(false); });
 }
 
 TEST(TaskControlTest, first_pthread_create_failure_blocks_reinitialization) {
@@ -480,6 +544,34 @@ TEST(TaskControlTest, getconcurrency_after_worker_creation_failure) {
     });
 }
 #endif
+
+TEST(TaskControlTest, pending_time_survives_until_workers_exit) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 1;
+        bthread::FLAGS_show_bthread_creation_in_vars = true;
+        auto creation_count = [] {
+            return bvar::Variable::describe_exposed("bthread_creation_count");
+        };
+        {
+            bthread::TaskControl control;
+            ASSERT_EQ(0, control.init(1));
+            auto run = [](void*) -> void* {
+                auto* group = bthread::tls_task_group();
+                // Read the original sample while the destructor is joining us.
+                EXPECT_TRUE(wait_until([&] {
+                    return group->_pl->get_state().stopped();
+                }));
+                EXPECT_EQ(1, group->control()->exposed_pending_time().count());
+                return nullptr;
+            };
+            bthread_t tid;
+            ASSERT_EQ(0, control.choose_one_group(0)->start_background<true>(
+                             &tid, &BTHREAD_ATTR_PTHREAD, run, nullptr));
+            ASSERT_TRUE(wait_until([&] { return creation_count() == "1"; }));
+        }
+        EXPECT_EQ("", creation_count());
+    });
+}
 
 TEST(TaskControlTest, counters_cross_int32_max) {
     run_isolated([] {
