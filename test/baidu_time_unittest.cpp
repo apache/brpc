@@ -125,6 +125,33 @@ TEST(BaiduTimeTest, cost_of_timer) {
     }
 }
 
+TEST(BaiduTimeTest, nanoseconds_to_timespec) {
+    const timespec before_epoch = butil::nanoseconds_to_timespec(-1);
+    ASSERT_EQ(-1, before_epoch.tv_sec);
+    ASSERT_EQ(999999999L, before_epoch.tv_nsec);
+
+    const timespec us = butil::microseconds_to_timespec(-1);
+    ASSERT_EQ(-1, us.tv_sec);
+    ASSERT_EQ(999999000L, us.tv_nsec);
+
+    const int64_t values[] = {-1000000001L, -1000000000L, 0, 1, 1000000001L};
+    for (int64_t ns : values) {
+        const timespec ts = butil::nanoseconds_to_timespec(ns);
+        ASSERT_GE(ts.tv_nsec, 0);
+        ASSERT_LT(ts.tv_nsec, 1000000000L);
+        ASSERT_EQ(ns, butil::timespec_to_nanoseconds(ts));
+    }
+
+    if (sizeof(time_t) >= sizeof(int64_t)) {
+        const timespec earliest = butil::nanoseconds_to_timespec(INT64_MIN);
+        ASSERT_EQ(-9223372037LL, earliest.tv_sec);
+        ASSERT_EQ(145224192L, earliest.tv_nsec);
+        ASSERT_EQ(INT64_MIN, butil::timespec_to_nanoseconds(earliest));
+        const timespec latest = butil::nanoseconds_to_timespec(INT64_MAX);
+        ASSERT_EQ(INT64_MAX, butil::timespec_to_nanoseconds(latest));
+    }
+}
+
 TEST(BaiduTimeTest, timespec) {
     timespec ts1 = { 0, -1 };
     butil::timespec_normalize(&ts1);
