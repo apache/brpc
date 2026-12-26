@@ -249,6 +249,7 @@ void ProcessMongoRequest(InputMessageBase* msg_base) {
     }
 
     SendMongoResponse* mongo_done = new SendMongoResponse(server);
+    mongo_done->res.mutable_header()->set_response_to(header.request_id);
     // set_mongo_session_data() stores the pointer into a
     // butil::intrusive_ptr, which takes its own reference. The controller
     // therefore keeps the context alive after this message is destroyed.
@@ -295,7 +296,8 @@ void ProcessMongoRequest(InputMessageBase* msg_base) {
             mongo_done->cntl.SetFailed(ENOMETHOD, "Fail to find default_method");
             break;
         }
-        if (RejectNonBuiltinAccessFromInternalPort(&mongo_done->cntl, *server, mp)) {
+        if (RejectBuiltinAccess(&mongo_done->cntl, *server, mp) ||
+            RejectNonBuiltinAccessFromInternalPort(&mongo_done->cntl, *server, mp)) {
             break;
         }
         // Switch to service-specific error.
@@ -325,7 +327,6 @@ void ProcessMongoRequest(InputMessageBase* msg_base) {
         mongo_done->req.mutable_header()->set_response_to(header.response_to);
         mongo_done->req.mutable_header()->set_op_code(
                 static_cast<MongoOp>(header.op_code));
-        mongo_done->res.mutable_header()->set_response_to(header.request_id);
         mongo_done->received_us = msg->received_us();
 
         google::protobuf::Service* svc = mp->service;

@@ -2733,6 +2733,52 @@ void CallEchoByHttp(const butil::EndPoint& ep, brpc::Controller* cntl) {
     chan.CallMethod(nullptr, cntl, &req, &res, nullptr);
 }
 
+TEST_F(ServerTest, internal_port_is_ignored_without_builtin_services) {
+    EchoServiceImpl echo_svc;
+    ConnectionLimitPingHandler ping_handler;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    butil::EndPoint ep;
+    ASSERT_EQ(0, str2endpoint("127.0.0.1:0", &ep));
+    brpc::ServerOptions opt;
+    opt.has_builtin_services = false;
+    opt.redis_service = new brpc::RedisService;
+    opt.redis_service->AddCommandHandler("ping", &ping_handler);
+    for (int i = 0; i < 10; ++i) {
+        ep.port = PickUnusedPort();
+        if (ep.port < 0) {
+            continue;
+        }
+        opt.internal_port = ep.port;
+        if (0 == server.Start(ep, &opt)) {
+            break;
+        }
+    }
+    ASSERT_TRUE(server.IsRunning());
+
+    brpc::Controller cntl;
+    CallEchoByPb(ep, brpc::PROTOCOL_BAIDU_STD, &cntl);
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    cntl.Reset();
+    CallEchoByHttp(ep, &cntl);
+    EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+
+    // Redis checks the port while parsing, before RPC dispatch.
+    brpc::ChannelOptions copt;
+    copt.protocol = brpc::PROTOCOL_REDIS;
+    copt.max_retry = 0;
+    brpc::Channel chan;
+    ASSERT_EQ(0, chan.Init(ep, &copt));
+    brpc::RedisRequest req;
+    brpc::RedisResponse res;
+    ASSERT_TRUE(req.AddCommand("ping"));
+    cntl.Reset();
+    chan.CallMethod(nullptr, &cntl, &req, &res, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(1, res.reply_size());
+    ASSERT_STREQ("PONG", res.reply(0).c_str());
+}
+
 TEST_F(ServerTest, ordinary_services_are_not_served_on_internal_port) {
     const struct {
         brpc::ProtocolType protocol;

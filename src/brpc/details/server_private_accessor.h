@@ -117,10 +117,11 @@ inline bool IsBuiltinOrTabbed(const Server::MethodProperty* mp) {
     return nullptr != mp && (mp->is_builtin_service || mp->params.is_tabbed);
 }
 
-// True if `local_side' is ServerOptions.internal_port.
+// True if `local_side' is the enabled internal port.
 inline bool IsInternalPort(const Server& server,
                            const butil::EndPoint& local_side) {
     return server.options().internal_port >= 0 &&
+           server.options().has_builtin_services &&
            local_side.port == server.options().internal_port;
 }
 
