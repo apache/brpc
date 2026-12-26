@@ -14,49 +14,52 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Repository Guidelines
+# Agent Guide for Apache bRPC
 
-## Project Structure & Module Organization
+Consult these canonical repository documents before making changes or opening
+pull requests:
 
-Core C++ code lives in `src/`: `src/brpc`, `src/bthread`,
-`src/butil`, `src/bvar`, `src/json2pb`, and `src/mcpack2pb`. Tests are in
-`test/` and mirror module names. Samples are in `example/`; utilities
-are in `tools/`. Documentation is under `docs/en` and `docs/cn`; packaging and
-bindings live in `package/`, `homebrew-formula/`, `python/`, and `java/`.
+- [CONTRIBUTING.md](CONTRIBUTING.md): coding style, code placement, PR scope
+  and splitting, commit expectations, and `status/*` review workflow labels.
+- [SECURITY.md](SECURITY.md) and [THREAT_MODEL.md](THREAT_MODEL.md): security
+  reporting process and in-scope / out-of-scope threats (consult before
+  reporting vulnerabilities).
+- [.github/pull_request_template.md](.github/pull_request_template.md): PR
+  description template.
+- [.github/skills/pr-workflow/SKILL.md](.github/skills/pr-workflow/SKILL.md):
+  detailed PR review-label handoff rules.
 
-## Build, Test, and Development Commands
+## Build & Test Invariants
 
-- `sh config_brpc.sh --headers=/usr/include --libs=/usr/lib && make`: configure and build with Make.
-- `cmake -B build && cmake --build build -j6`: configure and build with CMake.
-- `cmake -B build -DBUILD_UNIT_TESTS=ON && cmake --build build -j6 && cd build && ctest`: run CMake tests.
-- `cd test && make && sh run_tests.sh`: run the Make-based test suite.
-- `bazel build //:brpc` and `bazel test //test/...`: build or test with Bazel.
-- `cd example/echo_c++ && make && ./echo_server & ./echo_client`: smoke-test an example.
+- **Three build systems:** `Makefile` / `config_brpc.sh`, `CMakeLists.txt`, and
+  `BUILD.bazel` (plus their `test/` counterparts) are all tested in CI across
+  Linux (GCC/Clang) and macOS. When adding, renaming, or removing source or test
+  files, update every affected build definition.
+- **Language baseline:** C++14 minimum (`WITH_FLATBUFFERS` requires C++17).
+- **License headers:** New source, build, and script files must include the
+  Apache-2.0 license header checked by `.github/workflows/license-eyes.yml`
+  (see `.licenserc.yaml`).
+- **Build entry points:** Check `.github/workflows/ci-linux.yml` and
+  `.github/workflows/ci-macos.yml` for platform-specific dependencies and flags.
+  - Make: run `config_brpc.sh` before `make` or `make -C test` (macOS requires
+    GNU `getopt` in `PATH`).
+  - CMake: pass `-DBUILD_UNIT_TESTS=ON` for tests, and `-DDOWNLOAD_GTEST=OFF`
+    in offline environments when system GoogleTest is installed.
+  - Bazel: `bazel build //:brpc` and `bazel test //test:<target>` (or
+    `//test/...`).
 
-## Coding Style & Naming Conventions
+## Testing Notes
 
-Follow Google C++ style with 4-space indentation. Keep feature-specific code in
-the relevant protocol or module, not broad files such as `server.cpp` or
-`channel.cpp`, unless the behavior is general. Use existing names:
-`*_unittest.cpp` or `*_unittest.cc`, module prefixes such as `brpc_`,
-`bthread_`, and `bvar_`, and `.proto` files beside related code.
-
-## Testing Guidelines
-
-New behavior should include unit tests. Run the smallest relevant test first,
-then the broader affected suite. Tests use Google Test and live in `test/`.
-Some integration tests require Redis or MySQL and may skip when absent.
-
-## Commit & Pull Request Guidelines
-
-Recent history uses short imperative subjects such as `Fix bazel compile error
-on macOS`. Keep commits focused, explain behavioral impact when needed, and
-link issues. Pull requests should describe the change, list tests run, note
-platform or dependency assumptions, and pass GitHub Actions.
-
-## Security & Configuration Tips
-
-Read `SECURITY.md` before reporting vulnerabilities. Avoid committing
-build directories, local paths, credentials, or machine-specific configuration.
-Prefer flags such as `--with-glog`, `--with-thrift`, `--with-asan`,
-or the matching CMake/Bazel options.
+- Unit tests use Google Test under `test/`. `bvar_*_unittest.cpp`,
+  `bthread_*_unittest.cpp` (and `bthread_unittest.cpp`), and
+  `brpc_*_unittest.cpp` are discovered by glob; `butil` tests are listed
+  explicitly (`TEST_BUTIL_SOURCES`) in `test/Makefile`, `test/CMakeLists.txt`,
+  and `test/BUILD.bazel`. Prefer `*_unittest.cpp` with an Apache-2.0 header for
+  new tests (`test/*.cc` is excluded in `.licenserc.yaml` for legacy
+  Chromium-derived tests).
+- Run the smallest relevant test target first (for example,
+  `./<test_bin> --gtest_filter=...`,
+  `ctest --test-dir build --output-on-failure -R <regex>`, or
+  `bazel test //test:<target>`), then broaden as needed.
+- Some integration tests require `redis-server` or `mysql` and may skip when
+  absent; RDMA hardware tests require an RDMA-capable host.

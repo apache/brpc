@@ -44,6 +44,9 @@ const statusOf = pr => pr.labels.map(label => label.name)
 const active = pr => pr.state === 'open' && !pr.draft;
 const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
   && a.draft === b.draft && statusOf(a).join() === statusOf(b).join();
+const SCHEDULE_BATCH_LIMIT = 10;
+const SCHEDULE_CLEANUP_LIMIT = 5;
+const SCHEDULE_INTERVAL_MS = 4 * 3600 * 1000;
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -322,56 +325,93 @@ async function resolveWorkflowRunPrs({ github, context }) {
   return [...new Set(prs.map(pr => pr.number))];
 }
 
-async function collect({ github, context, idleDays = 90, now = Date.now() }) {
+async function collect({ github, context, now = Date.now() }) {
   const event = context.payload;
+  // Low-frequency scheduled sweeps only check open ready-to-merge PRs (for
+  // base-branch conflicts or expired confirmation grace) and inactive PRs
+  // carrying workflow labels, hard-capped to avoid scanning the full backlog.
+  if (context.eventName === 'schedule') {
+    const { owner, repo } = context.repo;
+    const closedData = await github.graphql(`
+      query($owner:String!, $repo:String!, $all:[String!]) {
+        repository(owner:$owner, name:$repo) {
+          pullRequests(states:[CLOSED, MERGED], labels:$all, first:${SCHEDULE_CLEANUP_LIMIT},
+            orderBy:{field:UPDATED_AT, direction:DESC}) {
+            nodes { number }
+          }
+        }
+      }`, { owner, repo, all: STATUS });
+    const closed = (closedData?.repository?.pullRequests?.nodes || [])
+      .map(pr => pr.number).sort((a, b) => a - b);
+    // Conflicted PRs may not emit a pull_request workflow when made draft.
+    // Query only enrolled PRs, and share the existing cleanup quota with closed
+    // PRs. Rotate the combined list so neither kind always consumes the quota.
+    const drafts = [];
+    let draftCursor = null;
+    do {
+      const { repository: { pullRequests: page } } = await github.graphql(`
+        query($owner:String!, $repo:String!, $all:[String!], $cursor:String) {
+          repository(owner:$owner,name:$repo) {
+            pullRequests(states:OPEN, labels:$all, first:100, after:$cursor) {
+              nodes { number isDraft }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { owner, repo, all: STATUS, cursor: draftCursor });
+      drafts.push(...page.nodes.filter(pr => pr.isDraft).map(pr => pr.number));
+      draftCursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+    } while (draftCursor);
+    const cleanupCandidates = [...new Set([...closed, ...drafts])].sort((a, b) => a - b);
+    const cleanupStart = cleanupCandidates.length
+      ? (Math.floor(now / SCHEDULE_INTERVAL_MS) * SCHEDULE_CLEANUP_LIMIT) % cleanupCandidates.length : 0;
+    const cleanup = [...cleanupCandidates.slice(cleanupStart), ...cleanupCandidates.slice(0, cleanupStart)]
+      .slice(0, SCHEDULE_CLEANUP_LIMIT);
+    const ready = [];
+    let cursor = null;
+    do {
+      const data = await github.graphql(`
+        query($owner:String!, $repo:String!, $ready:[String!], $cursor:String) {
+          repository(owner:$owner, name:$repo) {
+            pullRequests(states:OPEN, labels:$ready, first:100, after:$cursor,
+              orderBy:{field:UPDATED_AT, direction:DESC}) {
+              nodes { number isDraft }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`, { owner, repo, ready: [READY], cursor });
+      const page = data?.repository?.pullRequests;
+      ready.push(...(page?.nodes || []).filter(pr => !pr.isDraft).map(pr => pr.number));
+      cursor = page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
+    } while (cursor);
+    const uniqueReady = [...new Set(ready)].sort((a, b) => a - b);
+    const openBudget = Math.max(0, SCHEDULE_BATCH_LIMIT - cleanup.length);
+    let readyBatch = uniqueReady;
+    if (uniqueReady.length > openBudget) {
+      // Cleanup volume changes the batch size, never the rotation stride.
+      // The stride cannot exceed the minimum guaranteed ready capacity.
+      const stride = SCHEDULE_BATCH_LIMIT - SCHEDULE_CLEANUP_LIMIT;
+      const start = (Math.floor(now / SCHEDULE_INTERVAL_MS) * stride) % uniqueReady.length;
+      readyBatch = [...uniqueReady.slice(start), ...uniqueReady.slice(0, start)].slice(0, openBudget);
+    }
+    return [...new Set([...cleanup, ...readyBatch])];
+  }
   if (context.eventName === 'issue_comment') {
     return event.issue.pull_request ? [event.issue.number] : [];
   }
   if (context.eventName === 'workflow_run') {
     return resolveWorkflowRunPrs({ github, context });
   }
-  if (event.pull_request) return [event.pull_request.number];
-  const requested = event.inputs?.pr_number;
+  if (SIGNAL_EVENTS.includes(context.eventName) && event.pull_request) {
+    return [event.pull_request.number];
+  }
+  const requested = context.eventName === 'workflow_dispatch' ? event.inputs?.pr_number : null;
   if (requested) {
     const number = numberOf(requested);
     if (!number) throw new Error('pr_number must be a positive integer');
     return [number];
   }
-  const days = Number(idleDays);
-  if (!Number.isSafeInteger(days) || days <= 0) {
-    throw new Error('PR_WORKFLOW_IDLE_DAYS must be a positive integer');
-  }
-  const { owner, repo } = context.repo;
-  const cutoff = now - days * 86400000;
-  const prs = await github.paginate(github.rest.pulls.list,
-    { owner, repo, state: 'open', per_page: 100 });
-  // Query closed/merged PRs directly filtered by workflow labels so cleanup
-  // drains every stale closed PR regardless of how many others closed recently.
-  const closedData = await github.graphql(`
-    query($owner:String!, $repo:String!, $labels:[String!]) {
-      repository(owner:$owner, name:$repo) {
-        pullRequests(states:[CLOSED, MERGED], labels:$labels, first:5,
-          orderBy:{field:UPDATED_AT, direction:DESC}) {
-          nodes { number }
-        }
-      }
-    }`, { owner, repo, labels: STATUS });
-  const closed = (closedData?.repository?.pullRequests?.nodes || [])
-    .map(pr => pr.number).sort((a, b) => a - b);
-  // Keep enrolled PRs even when idle. Events and explicit requests above always
-  // bypass this batch-only filter; an old PR can resume through new activity.
-  const numbers = prs.filter(pr => (pr.labels || []).some(label => STATUS.includes(label.name))
-    || !(Date.parse(pr.updated_at) < cutoff))
-    .map(pr => pr.number).sort((a, b) => a - b);
-  // Bound batch work, rotating through unchanged PRs rather than letting the
-  // same first page monopolize every scan. Events still synchronize their PR.
-  const openBudget = 20 - closed.length;
-  let openBatch = numbers;
-  if (numbers.length > openBudget) {
-    const start = (Math.floor(now / 1800000) * openBudget) % numbers.length;
-    openBatch = [...numbers.slice(start), ...numbers.slice(0, start)].slice(0, openBudget);
-  }
-  return [...new Set([...closed, ...openBatch])];
+  // Full historical backlog scans are disabled in code as well as in workflow YAML.
+  return [];
 }
 
 function createPermissionChecker(github, owner, repo) {
@@ -446,15 +486,20 @@ async function verifySignalDefinition({ github, owner, repo, pr, run, defaultBra
 
 // Read conditions without writing labels: review classification and merge
 // constraints must produce one decision, with unanswered feedback first.
-async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
+async function checkMergeReadiness({ github, owner, repo, number, headSha, baseName }) {
   const { repository: { pullRequest: merge } } = await github.graphql(`
     query($owner:String!, $repo:String!, $number:Int!) {
       repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-        headRefOid reviewDecision mergeStateStatus
+        headRefOid baseRef { name target { oid } } reviewDecision mergeStateStatus
         potentialMergeCommit { oid statusCheckRollup { contexts(first:1) { totalCount } } }
       } }
     }`, { owner, repo, number });
-  if (merge.headRefOid !== headSha) return null;
+  if (merge.headRefOid !== headSha) return { status: 'head-changed' };
+  // PR base SHAs can lag the branch even when REST and GraphQL agree.
+  const baseTip = merge.baseRef?.target?.oid;
+  if (!baseTip || merge.baseRef.name !== baseName) {
+    return { status: 'base-changed' };
+  }
   // GitHub evaluates test-merge checks when that commit has any statuses;
   // otherwise the head is the source of required checks.
   const checkSha = merge.potentialMergeCommit?.statusCheckRollup?.contexts?.totalCount > 0
@@ -474,7 +519,7 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
           } }
         } } }
       }`, { owner, repo, number, sha: checkSha, cursor });
-    if (!data.repository.object) return false;
+    if (!data.repository.object) return { status: 'checked', baseTip, passing: false };
     const checks = data.repository.object.statusCheckRollup?.contexts;
     notPassing ||= checks?.nodes.some(check => check.isRequired &&
       (check.status ? check.status !== 'COMPLETED'
@@ -484,9 +529,9 @@ async function checkMergeReadiness({ github, owner, repo, number, headSha }) {
   } while (cursor);
   // GitHub only reports BEHIND when branch protection or a ruleset requires an
   // up-to-date branch; non-strict out-of-date PRs report CLEAN or UNSTABLE.
-  return !(notPassing
+  return { status: 'checked', baseTip, passing: !(notPassing
     || ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(merge.reviewDecision)
-    || ['BEHIND', 'BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus));
+    || ['BEHIND', 'BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN'].includes(merge.mergeStateStatus)) };
 }
 
 function decideNextStatus({
@@ -518,6 +563,9 @@ async function sync({
   const { owner, repo } = context.repo;
   const args = { owner, repo, issue_number: number };
   const event = context.payload;
+  // Reject already-queued untargeted manual dispatch matrix jobs.
+  if (context.eventName === 'workflow_dispatch'
+      && numberOf(event.inputs?.pr_number) !== number) return;
   const canDecide = createPermissionChecker(github, owner, repo);
   const readPr = async () => (await github.rest.pulls.get({
     owner, repo, pull_number: number,
@@ -571,6 +619,12 @@ async function sync({
   };
 
   const pr = await readPr();
+  // Scheduled sweeps only recheck ready-to-merge PRs, clean up inactive PRs,
+  // and repair unlabeled PRs only after an interrupted bot swap. Skip legacy
+  // non-ready jobs without blocking post-write rechecks; unlabeled jobs are
+  // checked against swap history below.
+  if (context.eventName === 'schedule' && !_expected
+      && active(pr) && statusOf(pr).length && !statusOf(pr).includes(READY)) return;
   if (!active(pr)) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const latest = await readPr();
@@ -651,12 +705,24 @@ async function sync({
     + 'Rerunning this job will not recover activity from that window because the new '
     + 'label timestamp is now the cutoff; inspect the PR manually and adjust its status label if needed.'
   );
-  const setStatus = async next => {
-    if (state === next || !unchanged(pr, await readPr())) return null;
+  const setStatus = async (next, expectedBase = null) => {
+    if (state === next) return null;
+    const beforeRemove = await readPr();
+    if (!unchanged(pr, beforeRemove)) return null;
     if (state && handoff && (await latestLabel(state, true))?.id !== handoff.id) return null;
+    if (expectedBase) {
+      const { repository: { pullRequest: latest } } = await github.graphql(`
+        query($owner:String!, $repo:String!, $number:Int!) {
+          repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+            headRefOid baseRef { name target { oid } }
+          } }
+        }`, { owner, repo, number });
+      if (latest?.headRefOid !== pr.head.sha || latest.baseRef?.name !== pr.base.ref
+          || latest.baseRef?.target?.oid !== expectedBase) return null;
+    }
     for (const name of current) await remove(name);
     // Keep the accepted-head record until the replacement is confirmed. If
-    // addLabels fails without writing, a later scan still needs that evidence
+    // addLabels fails without writing, a targeted retry still needs that evidence
     // to distinguish a superseded review from outstanding author feedback.
     // Do not add a state if a human changed the PR after removal. Label APIs
     // have no compare-and-swap; preserve unrelated labels and recheck afterward.
@@ -674,6 +740,11 @@ async function sync({
       const landed = await readPr();
       if (addError && !statusOf(landed).includes(next)) {
         confirmedUnwritten = true;
+        if (state && active(landed) && !statusOf(landed).length) {
+          (core.warning || core.info)(`PR #${number} lost its status label during handoff. `
+            + `Run PR status label with pr_number=${number} to retry. `
+            + 'Scheduled collection skips unlabeled PRs.');
+        }
         throw addError;
       }
       if (!active(landed)) {
@@ -734,20 +805,36 @@ async function sync({
   let boundary = handoff?.created_at || '';
   let superseded = false;
   let needsMaintainer = false;
+  let failedMergeBase = null;
   if (state === READY) {
     const records = await markerComments(TRACKER);
     const matching = records.find(comment => Number(TRACKER.exec(comment.body.trim())[2]) === handoff?.id);
     const authorized = Boolean(handoff?.actor?.login === BOT && matching)
       || await canDecide(handoff?.actor?.login);
     superseded = !!matching && TRACKER.exec(matching.body.trim())[1] !== pr.head.sha;
-    const pending = !matching && authorized && now - Date.parse(boundary) < 10 * 60 * 1000;
-    needsMaintainer = !authorized || !matching && !pending;
-    if (!superseded && !needsMaintainer) {
-      const passing = await checkMergeReadiness({
-        github, owner, repo, number, headSha: pr.head.sha,
+    // Fail closed immediately on explicit manual reconciliation, once the grace
+    // window expires, or when the PR cannot pass signal-definition verification
+    // (e.g. modified/deleted workflow). Unmodified PRs retain the 10-minute
+    // grace window for an in-flight label swap; the 4-hour scheduled sweep
+    // expires any unconfirmed label whose signal never landed.
+    const pending = !matching && authorized
+      && context.eventName !== 'workflow_dispatch'
+      && now - Date.parse(boundary) < 10 * 60 * 1000
+      && await verifySignalDefinition({
+        github, owner, repo, pr,
+        run: { head_sha: pr.head.sha, created_at: boundary },
+        defaultBranch: event.repository?.default_branch,
       });
-      if (passing === null) return;
-      needsMaintainer = !passing;
+    needsMaintainer = !authorized || (!matching && !pending);
+    if (!superseded && !needsMaintainer) {
+      const readiness = await checkMergeReadiness({
+        github, owner, repo, number, headSha: pr.head.sha, baseName: pr.base.ref,
+      });
+      if (readiness.status === 'head-changed') return;
+      // A base-only change invalidates the merge verdict, not independent
+      // feedback on this same head. Continue reading reviews in that case.
+      needsMaintainer = readiness.status === 'checked' && !readiness.passing;
+      if (needsMaintainer) failedMergeBase = readiness.baseTip;
     }
   } else if (state === PROGRESS) {
     superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
@@ -760,7 +847,7 @@ async function sync({
   if (superseded) boundary = '';
 
   // Every notification is only a wake-up. Durable API timestamps, bounded by
-  // the current handoff, prevent replay and let scheduled scans recover work.
+  // the current handoff, prevent replay without relying on scheduled scans.
   // Edits never change a review's submitted_at or a reply's created_at.
   preReadAt = new Date(now).toISOString();
   const allReviews = await github.paginate(github.rest.pulls.listReviews,
@@ -790,6 +877,9 @@ async function sync({
     : { boundary: null, pendingBotSwap: false };
   const prevNonAuthor = replayed.boundary;
   const pendingBotSwap = !state && replayed.pendingBotSwap;
+  // Old matrices may still include ordinary unlabeled PRs. Only a verified
+  // interrupted bot swap needs unlabeled recovery from a scheduled sync.
+  if (context.eventName === 'schedule' && !state && !pendingBotSwap) return;
   if (pendingBotSwap && [READY, PROGRESS].includes(replayed.source?.label?.name)) {
     const pattern = replayed.source.label.name === READY ? TRACKER : PROGRESS_RECORD;
     const prior = (await markerComments(pattern)).find(comment =>
@@ -898,7 +988,12 @@ async function sync({
   const seenDismissals = next === AUTHOR && _depth < MAX_RECHECK_DEPTH
     ? new Set((await timeline()).filter(item => item.event === 'review_dismissed').map(dismissalKey))
     : null;
-  const written = next ? await setStatus(next) : null;
+  // Only a merge-conditions decision depends on the base snapshot. Expired
+  // confirmation, an old accepted head, and fresh review feedback stay valid
+  // reasons for a handoff even if another PR advances the base in the meantime.
+  const independentReview = fresh.some(review => ['COMMENTED', 'CHANGES_REQUESTED'].includes(review.state));
+  const expectedBase = next === MAINTAINER && !independentReview ? failedMergeBase : null;
+  const written = next ? await setStatus(next, expectedBase) : null;
   if (!written) return;
   if (_depth >= MAX_RECHECK_DEPTH) {
     warnManualRecovery('reached the bounded retry limit', next, written);

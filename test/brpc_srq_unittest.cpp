@@ -34,14 +34,15 @@
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
+#include "brpc_rdma_test_flags.h"
 #include "rdma_test_helper.h"
 
 DECLARE_int32(task_group_ntags);
+DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 namespace brpc {
 DECLARE_bool(usercode_in_pthread);
 DECLARE_bool(log_idle_connection_close);
-DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 namespace rdma {
 DECLARE_bool(rdma_trace_verbose);
@@ -228,8 +229,6 @@ protected:
 // allocating gigabytes or mutating options while a worker is using them.
 class RdmaSrqPoolTest : public RdmaTest {
 protected:
-    RdmaSrqPoolTest() : RdmaTest(8714) {}
-
     void SetUp() override {
         if (!FLAGS_rdma_test_enable) {
             GTEST_SKIP();
@@ -276,7 +275,7 @@ protected:
         options.connection_group = group;
         options.timeout_ms = 15000;
         options.max_retry = 0;
-        ASSERT_EQ(0, channel->Init(g_ep, &options));
+        ASSERT_EQ(0, channel->Init(TestEndpoint(), &options));
         ASSERT_EQ(1, SendEchoRpcs(*channel, 1, 0));
     }
 
@@ -928,17 +927,17 @@ TEST_F(RdmaSrqReceiveTest, queued_data_waits_for_enable_receive) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     ASSERT_TRUE(receiver->EnqueueReceived(header.movable()));
     EXPECT_TRUE(header.empty());
     EXPECT_FALSE(receiver->StartDelivery(false));
     ASSERT_TRUE(WaitUntil([&] {
         return receiver->_delivery_events.load(butil::memory_order_acquire) == 0;
     }));
-    EXPECT_EQ(served, g_echo_served.load(butil::memory_order_relaxed));
+    EXPECT_EQ(served, EchoCount().load(butil::memory_order_relaxed));
     ASSERT_EQ(0, receiver->EnableReceive());
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -984,7 +983,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     butil::IOBuf header, body;
     ASSERT_NO_FATAL_FAILURE(MakeEcho(&header, &body));
     header.append(body);
-    int served = g_echo_served.load(butil::memory_order_relaxed);
+    int served = EchoCount().load(butil::memory_order_relaxed);
     butil::atomic<bool> failed{false};
     std::vector<std::thread> producers;
     // Each node contains a complete message. Concurrent producers must preserve
@@ -1008,7 +1007,7 @@ TEST_F(RdmaSrqReceiveTest, concurrent_enqueue_and_consumer_handoff) {
     }
     EXPECT_FALSE(failed.load(butil::memory_order_relaxed));
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 512 &&
+        return EchoCount().load(butil::memory_order_relaxed) == served + 512 &&
                BufferedBytes(peer.get()) == 0;
     }));
     EXPECT_EQ(0, PeerError(peer.get()));
@@ -1027,7 +1026,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
     ASSERT_TRUE(WaitUntil([&] {
         return BufferedBytes(peer.get()) == static_cast<int64_t>(header.size());
     }));
-    const int served = g_echo_served.load(butil::memory_order_relaxed);
+    const int served = EchoCount().load(butil::memory_order_relaxed);
     size_t expected = header.size();
     for (int i = 0; i < 8; ++i) {
         bthread_usleep(10000);
@@ -1043,7 +1042,7 @@ TEST_F(RdmaSrqReceiveTest, protocol_reassembles_multiple_fragments) {
         ASSERT_EQ(0, SrqCounter(receiver, "rdma_srq_closing"));
     }
     ASSERT_TRUE(WaitUntil([&] {
-        return g_echo_served.load(butil::memory_order_relaxed) == served + 1;
+        return EchoCount().load(butil::memory_order_relaxed) == served + 1;
     }));
     EXPECT_EQ(1, SendEchoRpcs(channel, 1, 8192));
     EXPECT_EQ(sender, Connection(channel));
@@ -1088,6 +1087,8 @@ butil::atomic<unsigned> g_completion_fault_hits{0};
 // per-connection SQ capacity.
 butil::atomic<ibv_cq*> g_paused_tx_cq{nullptr};
 butil::atomic<bool> g_tx_poll_paused{false};
+butil::atomic<ibv_cq*> g_coalesce_rx_cq{nullptr};
+butil::atomic<int> g_coalesce_rx_min{0};
 SrqPostPause::~SrqPostPause() {
     auto* self = this;
     g_send_post_pause.compare_exchange_strong(self, nullptr);
@@ -1211,6 +1212,21 @@ int ObservedSrqPoll(ibv_cq* cq, int count, ibv_wc* wc) {
         observation->polls_before_refill.fetch_add(1, butil::memory_order_relaxed);
     }
     int n = g_real_srq_poll(cq, count, wc);
+    int min_batch = g_coalesce_rx_min.load(butil::memory_order_acquire);
+    if (n > 0 && min_batch > 1 &&
+        cq == g_coalesce_rx_cq.load(butil::memory_order_acquire) &&
+        g_coalesce_rx_min.compare_exchange_strong(min_batch, 0)) {
+        const int target = std::min(count, min_batch);
+        const int64_t deadline_us = butil::cpuwide_time_us() + 500 * 1000;
+        while (n < target && butil::cpuwide_time_us() < deadline_us) {
+            int more = g_real_srq_poll(cq, target - n, wc + n);
+            if (more > 0) {
+                n += more;
+            } else {
+                usleep(50);
+            }
+        }
+    }
     if (observe_rx && n > 0) {
         observation->refill_pending = true;
         observation->received_batches.fetch_add(1, butil::memory_order_relaxed);
@@ -1272,6 +1288,8 @@ protected:
         g_completion_fault_hits.store(0);
         g_paused_tx_cq.store(nullptr);
         g_tx_poll_paused.store(false);
+        g_coalesce_rx_cq.store(nullptr);
+        g_coalesce_rx_min.store(0);
         g_real_srq_send = rdma::IbvPostSrqSend;
         g_real_srq_recv = rdma::IbvPostSrqRecv;
         g_real_srq_poll = rdma::IbvPollSrqCq;
@@ -1286,6 +1304,8 @@ protected:
             g_send_post_fault.after.store(-1);
             g_recv_post_fault.after.store(-1);
             g_paused_tx_cq.store(nullptr);
+            g_coalesce_rx_cq.store(nullptr);
+            g_coalesce_rx_min.store(0);
             g_completion_fault_qpn.store(0);
         }
         RdmaSrqPoolTest::TearDown();
@@ -1418,6 +1438,24 @@ protected:
             retained = cntl.response_attachment();
             ASSERT_NE(0u, rdma::SrqReceivePool::RegionId(retained.fetch1()));
         }
+        auto peer = WaitForServerSocket(channel._server_id);
+        ASSERT_NE(nullptr, peer);
+        auto server_conn = SrqConnectionOf(peer);
+        ASSERT_TRUE(server_conn);
+        peer.reset();
+        ASSERT_TRUE(WaitUntil([&] {
+            return SrqCounter(connection, "rdma_srq_tx_outstanding") == 0 &&
+                   SrqCounter(server_conn, "rdma_srq_tx_outstanding") == 0 &&
+                   SrqCounter(server_conn, "rdma_srq_posted") == 32;
+        }));
+        {
+            rdma::SrqConnection::PostLock lock(server_conn.get());
+            g_coalesce_rx_cq.store(server_conn->qp()->recv_cq,
+                                   butil::memory_order_release);
+        }
+        // Software providers such as Soft-RoCE can wake the RX CQ thread after
+        // 1-2 packets; coalesce one burst >= 6 CQEs so Refill() posts > 5 WRs.
+        g_coalesce_rx_min.store(6, butil::memory_order_release);
         g_recv_post_fault.Arm(5, unknown);
         ASSERT_EQ(0, SendEchoRpcs(channel, 1, 256 * 1024));
         CheckFault(g_recv_post_fault, 5);
@@ -1556,16 +1594,22 @@ TEST_F(RdmaSrqPoolTest, close_coalesces_worker_wakeups) {
             connection->Close(ERDMA);
         }
         ASSERT_TRUE(WaitUntil([&] { return socket->Failed(); }));
+        // Polling under PostLock can force a worker retry and add a Kick.
+        // Wait for retirement before taking the lock to inspect the QP.
+        ASSERT_TRUE(WaitUntil([&] {
+            return !connection->_progress_scheduled.load(butil::memory_order_acquire);
+        }));
         {
             rdma::SrqConnection::PostLock lock(connection.get());
             EXPECT_EQ(nullptr, connection->qp());
         }
-        // Only the external close or async failure publication wakes the
-        // worker. Close progress and its Socket notification share that wakeup.
-        EXPECT_EQ(1u, g_close_kicks.load(butil::memory_order_relaxed));
+        // A late error only notifies the Socket. The initial close above
+        // already woke the worker and completed QP retirement.
+        const unsigned expected_kicks = late_error ? 0u : 1u;
+        EXPECT_EQ(expected_kicks, g_close_kicks.load(butil::memory_order_relaxed));
         EXPECT_FALSE(connection->worker_retired());
         connection->Close(ERDMA);
-        EXPECT_EQ(1u, g_close_kicks.load(butil::memory_order_relaxed));
+        EXPECT_EQ(expected_kicks, g_close_kicks.load(butil::memory_order_relaxed));
         if (from_worker) {
             rdma::StopAllSrqWorkers();
             ASSERT_TRUE(connection->worker_retired());
@@ -1715,10 +1759,10 @@ protected:
             ASSERT_TRUE(WaitUntil([&] {
                 return _pause.reached.load(butil::memory_order_acquire);
             }));
-            // Queue a failure after the event owner's last progress check.
-            // Stop will generate failures for the other connections while
-            // both callers may finish their rounds outside the progress lock.
+            // External failure delivery must not wait for another progress
+            // pass. Stop will generate failures for the other connections.
             _pause.connection->Close(ERDMA);
+            ASSERT_TRUE(WaitUntil([&] { return sockets.front()->Failed(); }));
             std::thread stopper([] { rdma::StopAllSrqWorkers(); });
             auto join = butil::MakeScopeGuard([&] {
                 _pause.resume.store(true, butil::memory_order_release);
@@ -3024,8 +3068,7 @@ TEST_F(RdmaSrqResourceTest, connection_close_failure_retains_worker_until_retry)
         EXPECT_NE(nullptr, connection->qp());
     }
     EXPECT_GT(rdma::SrqReceivePool::RegisteredBytes(), 0u);
-    // The local retirement list is gone, but the QPN table still retains the
-    // connection and DMA references. Explicit Stop can retry.
+    // The destroy task retains the detached QP for an explicit Stop retry.
     g_srq_resource_faults.store(0);
     rdma::StopAllSrqWorkers();
     EXPECT_TRUE(connection->worker_retired());
@@ -3094,8 +3137,13 @@ TEST_F(RdmaSrqResourceTest, failed_destruction_retains_memory_until_retry) {
 #endif  // BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {
+#if BRPC_WITH_RDMA
+    brpc::rdma_test::ParseRdmaTestFlags(argc, argv);
+#endif
     testing::InitGoogleTest(&argc, argv);
+#if !BRPC_WITH_RDMA
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+#endif
 #if BRPC_WITH_RDMA
     rdma::FLAGS_rdma_trace_verbose = true;
     rdma::FLAGS_rdma_memory_pool_max_regions = 2;

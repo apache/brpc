@@ -65,7 +65,13 @@ class GateTest(unittest.TestCase):
 
     def test_successful_report_matches_discovery(self):
         self.report()
-        self.assertEqual(2, gate.verify_gtests(self.xml, self.listing, 2)["executed"])
+        self.assertEqual(2, gate.verify_gtests(self.xml, self.listing)["executed"])
+
+    def test_newly_discovered_case_is_accepted_when_executed(self):
+        self.listing.write_text("Suite.\n  First\n  Second\n  Third\n")
+        self.report(("Third", "First", "Second"))
+        self.assertEqual({"executed": 3, "failed": 0, "skipped": 0},
+                         gate.verify_gtests(self.xml, self.listing))
 
     def test_parameterized_listing(self):
         self.assertEqual({"Typed/0.Works/1"}, gate.list_gtests(
@@ -82,47 +88,64 @@ class GateTest(unittest.TestCase):
 
     def test_empty_or_missing_xml_rejected(self):
         with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
+            gate.verify_gtests(self.xml, self.listing)
         self.report(())
         with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
+            gate.verify_gtests(self.xml, self.listing)
 
-    def test_filtered_and_unexpected_count_rejected(self):
+    def test_filtered_report_identifies_missing_case(self):
         self.report(("First",))
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 1)
-        self.report()
-        # The expected count is exact: both fewer and more cases are rejected.
-        for count in (1, 3):
-            with self.subTest(count=count), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, count)
+        with self.assertRaises(ValueError) as error:
+            gate.verify_gtests(self.xml, self.listing)
+        self.assertIn("discovered=2", str(error.exception))
+        self.assertIn("executed=1", str(error.exception))
+        self.assertIn("missing=Suite.Second", str(error.exception))
+
+    def test_same_count_different_names_rejected(self):
+        self.report(("First", "Third"))
+        with self.assertRaises(ValueError) as error:
+            gate.verify_gtests(self.xml, self.listing)
+        self.assertIn("missing=Suite.Second", str(error.exception))
+        self.assertIn("unexpected=Suite.Third", str(error.exception))
 
     def test_failure_error_skip_disabled_rejected(self):
-        for tag in ("failure", "error", "skipped"):
-            root = self.report()
+        for tag, attribute in (("failure", "failures"), ("error", "errors"), ("skipped", "skipped")):
+            root = self.report(**{attribute: "1"})
             ET.SubElement(next(root.iter("testcase")), tag)
             self.save(root)
-            with self.subTest(tag=tag), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, 2)
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, r"Suite\.First reported " + tag):
+                gate.verify_gtests(self.xml, self.listing)
         for attribute in ("failures", "errors", "disabled", "skipped"):
             self.report(**{attribute: "1"})
             with self.subTest(attribute=attribute), self.assertRaises(ValueError):
-                gate.verify_gtests(self.xml, self.listing, 2)
+                gate.verify_gtests(self.xml, self.listing)
 
     def test_unexecuted_and_duplicate_cases_rejected(self):
         root = self.report()
         next(root.iter("testcase")).set("status", "notrun")
         self.save(root)
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
-        self.report(("First", "First"))
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
+        with self.assertRaisesRegex(ValueError, r"Suite\.First"):
+            gate.verify_gtests(self.xml, self.listing)
+        self.report(("First", "Second", "First"))
+        with self.assertRaisesRegex(ValueError, r"duplicate=Suite\.First"):
+            gate.verify_gtests(self.xml, self.listing)
 
     def test_incorrect_root_count_rejected(self):
         self.report(tests="999")
-        with self.assertRaises(ValueError):
-            gate.verify_gtests(self.xml, self.listing, 2)
+        with self.assertRaisesRegex(ValueError, "tests=999"):
+            gate.verify_gtests(self.xml, self.listing)
+
+    @mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"})
+    def test_actions_annotates_failure_and_preserves_original_message(self):
+        work = self.root / "work"
+        argv = [str(SCRIPT), "--build-system", "cmake", "--work", str(work)]
+        message = "missing=Suite.Second\r\n50% executed"
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            with mock.patch.object(gate.Runner, "run", side_effect=ValueError(message)):
+                self.assertEqual(1, gate.main())
+        self.assertEqual("::error::FlatBuffers ON gate failed: missing=Suite.Second%0D%0A50%25 executed\n",
+                         out.getvalue())
+        self.assertEqual(message.encode() + b"\n", (work / "evidence/failure.txt").read_bytes())
 
     def test_ctest_requires_runtime_and_acceptance(self):
         self.report(("acceptance", "runtime"))
@@ -249,6 +272,73 @@ class GateTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.copy_source()
         self.assertFalse((runner.work / "source/link/file").exists())
+
+    def test_source_internal_relative_file_symlink_is_preserved(self):
+        runner = self.runner()
+        (runner.source / "AGENTS.md").write_text("agent guide")
+        (runner.source / "CLAUDE.md").symlink_to("AGENTS.md")
+        (runner.source / "docs").mkdir()
+        (runner.source / "docs/guide.md").symlink_to("../AGENTS.md")
+        self.listing.write_bytes(b"CLAUDE.md\0docs/guide.md\0AGENTS.md\0")
+        with mock.patch.object(runner, "step", return_value=self.listing):
+            destination = runner.copy_source()
+        self.assertFalse((destination / "AGENTS.md").is_symlink())
+        for rel, target in (("CLAUDE.md", "AGENTS.md"), ("docs/guide.md", "../AGENTS.md")):
+            copied = destination / rel
+            self.assertTrue(copied.is_symlink())
+            self.assertEqual(target, os.readlink(copied))
+            self.assertEqual("agent guide", copied.read_text())
+
+    def test_source_unsafe_file_symlinks_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_file = outside / "secret.txt"
+        outside_file.write_text("must not be copied")
+        cases = (
+            ("absolute", str(outside_file)),
+            ("escaping", "../../outside/secret.txt"),
+            ("reentering", "../source/AGENTS.md"),
+            ("dangling", "missing.txt"),
+            ("directory", "subdir"),
+            ("chained", "next.md"),
+            ("excluded_target", "ignored.txt"),
+        )
+        for case, link_target in cases:
+            with self.subTest(case=case):
+                case_root = self.root / ("case-" + case)
+                source = case_root / "source"
+                source.mkdir(parents=True)
+                (source / "AGENTS.md").write_text("agent guide")
+                (source / "ignored.txt").write_text("excluded from git ls-files")
+                (source / "subdir").mkdir()
+                (source / "next.md").symlink_to("AGENTS.md")
+                bad_link = source / "bad_link"
+                bad_link.symlink_to(link_target, target_is_directory=(case == "directory"))
+                listing = case_root / "list.txt"
+                listing.write_bytes(b"AGENTS.md\0bad_link\0")
+                runner = gate.Runner(argparse.Namespace(
+                    source=source, work=case_root / "work",
+                    build_system="cmake", dependency_prefix=[]))
+                with mock.patch.object(runner, "step", return_value=listing):
+                    with self.assertRaises(ValueError):
+                        runner.copy_source()
+                self.assertFalse(os.path.lexists(runner.work / "source/bad_link"))
+        with self.subTest(case="internal_dir_symlink_ancestor"):
+            case_root = self.root / "case-ancestor"
+            source = case_root / "source"
+            source.mkdir(parents=True)
+            (source / "real_dir").mkdir()
+            (source / "real_dir/file.txt").write_text("data")
+            (source / "dir_link").symlink_to("real_dir", target_is_directory=True)
+            listing = case_root / "list.txt"
+            listing.write_bytes(b"dir_link/file.txt\0")
+            runner = gate.Runner(argparse.Namespace(
+                source=source, work=case_root / "work",
+                build_system="cmake", dependency_prefix=[]))
+            with mock.patch.object(runner, "step", return_value=listing):
+                with self.assertRaises(ValueError):
+                    runner.copy_source()
+            self.assertFalse(os.path.lexists(runner.work / "source/dir_link"))
 
     def test_cmake_uses_explicit_openssl_prefix(self):
         runner = self.runner()

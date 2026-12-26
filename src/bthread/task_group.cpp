@@ -20,7 +20,9 @@
 // Date: Tue Jul 10 17:40:58 CST 2012
 
 #include <sys/types.h>
+#include <limits.h>                         // INT_MAX
 #include <stddef.h>                         // size_t
+#include <algorithm>                        // std::min
 #include <gflags/gflags.h>
 #include "butil/compat.h"                   // OS_MACOSX
 #include "butil/macros.h"                   // ARRAY_SIZE
@@ -247,34 +249,20 @@ int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
 #endif // BUTIL_USE_ASAN
 
 int TaskGroup::init(size_t runqueue_capacity) {
-    if (_rq.init(runqueue_capacity) != 0) {
-        LOG(FATAL) << "Fail to init _rq";
-        return -1;
-    }
-    if (_remote_rq.init(runqueue_capacity / 2) != 0) {
-        LOG(FATAL) << "Fail to init _remote_rq";
-        return -1;
-    }
+    RELEASE_ASSERT(_rq.init(runqueue_capacity) == 0);
+    RELEASE_ASSERT(_remote_rq.init(runqueue_capacity / 2) == 0);
 
 #ifdef BUTIL_USE_ASAN
     void* stack_addr = nullptr;
     size_t stack_size = 0;
-    if (0 != PthreadAttrGetStack(stack_addr, stack_size)) {
-        return -1;
-    }
+    RELEASE_ASSERT(0 == PthreadAttrGetStack(stack_addr, stack_size));
 #endif // BUTIL_USE_ASAN
 
     ContextualStack* stk = get_stack(STACK_TYPE_MAIN, nullptr);
-    if (nullptr == stk) {
-        LOG(FATAL) << "Fail to get main stack container";
-        return -1;
-    }
+    RELEASE_ASSERT(nullptr != stk);
     butil::ResourceId<TaskMeta> slot;
     TaskMeta* m = butil::get_resource<TaskMeta>(&slot);
-    if (nullptr == m) {
-        LOG(FATAL) << "Fail to get TaskMeta";
-        return -1;
-    }
+    RELEASE_ASSERT(nullptr != m);
     m->sleep_failed = false;
     m->stop = false;
     m->interrupted = false;
@@ -499,6 +487,8 @@ int TaskGroup::start_foreground(TaskGroup** pg,
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();
+            // The span callback may suspend and resume on a different worker.
+            *pg = tls_task_group();
         } else {
             m->local_storage.rpcz_parent_span = tls_bls().rpcz_parent_span;
         }
@@ -570,9 +560,14 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     CHECK(m->stack == nullptr);
     m->attr = using_attr;
     m->local_storage = LOCAL_STORAGE_INIT;
+    TaskGroup* g = this;
     if (using_attr.flags & BTHREAD_INHERIT_SPAN) {
         if (g_create_bthread_span) {
             m->local_storage.rpcz_parent_span = g_create_bthread_span();
+            // Follow the caller after migration only for local submissions.
+            if (!REMOTE) {
+                g = tls_task_group();
+            }
         } else {
             m->local_storage.rpcz_parent_span = tls_bls().rpcz_parent_span;
         }
@@ -582,21 +577,21 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     auto* version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
     m->tid = make_tid(static_cast<uint32_t>(
         version->load(butil::memory_order_relaxed)), slot);
-    m->priority_index = _cur_meta->priority_index;
+    m->priority_index = REMOTE ? -1 : g->_cur_meta->priority_index;
     *th = m->tid;
     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
         LOG(INFO) << "Started bthread " << m->tid;
     }
-    m->attr.tag = tag();
-    _control->_nbthreads << 1;
-    _control->tag_nbthreads(tag()) << 1;
+    m->attr.tag = g->tag();
+    g->_control->_nbthreads << 1;
+    g->_control->tag_nbthreads(g->tag()) << 1;
 #ifdef BRPC_BTHREAD_TRACER
-    _control->_task_tracer.set_status(TASK_STATUS_CREATED, m);
+    g->_control->_task_tracer.set_status(TASK_STATUS_CREATED, m);
 #endif // BRPC_BTHREAD_TRACER
     if (REMOTE) {
-        ready_to_run_remote(m, (using_attr.flags & BTHREAD_NOSIGNAL));
+        g->ready_to_run_remote(m, (using_attr.flags & BTHREAD_NOSIGNAL));
     } else {
-        ready_to_run(m, (using_attr.flags & BTHREAD_NOSIGNAL));
+        g->ready_to_run(m, (using_attr.flags & BTHREAD_NOSIGNAL));
     }
     return 0;
 }
@@ -764,7 +759,7 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
     }
 
     ++cur_meta->stat.nswitch;
-    ++ g->_nswitch;
+    add_to_counter(g->_nswitch, 1);
     // Switch to the task
     if (__builtin_expect(next_meta != cur_meta, 1)) {
         g->_cur_meta = next_meta;
@@ -842,8 +837,13 @@ void TaskGroup::destroy_self() {
     }
 }
 
+// Keep the full batch size for statistics and narrow only the wakeup hint.
+static int to_signal_task_count(int64_t count) {
+    return static_cast<int>(std::min<int64_t>(count, INT_MAX));
+}
 
 void TaskGroup::ready_to_run(TaskMeta* meta, bool nosignal) {
+    DCHECK_EQ(this, tls_task_group());
 #ifdef BRPC_BTHREAD_TRACER
     _control->_task_tracer.set_status(TASK_STATUS_READY, meta);
 #endif // BRPC_BTHREAD_TRACER
@@ -851,19 +851,20 @@ void TaskGroup::ready_to_run(TaskMeta* meta, bool nosignal) {
     if (nosignal) {
         ++_num_nosignal;
     } else {
-        const int additional_signal = _num_nosignal;
+        int64_t count = _num_nosignal + 1;
         _num_nosignal = 0;
-        _nsignaled += 1 + additional_signal;
-        _control->signal_task(1 + additional_signal, _tag);
+        add_to_counter(_nsignaled, count);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
 void TaskGroup::flush_nosignal_tasks() {
-    const int val = _num_nosignal;
-    if (val) {
+    DCHECK_EQ(this, tls_task_group());
+    int64_t count = _num_nosignal;
+    if (count) {
         _num_nosignal = 0;
-        _nsignaled += val;
-        _control->signal_task(val, _tag);
+        add_to_counter(_nsignaled, count);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
@@ -883,24 +884,24 @@ void TaskGroup::ready_to_run_remote(TaskMeta* meta, bool nosignal) {
         ++_remote_num_nosignal;
         _remote_rq._mutex.unlock();
     } else {
-        const int additional_signal = _remote_num_nosignal;
+        int64_t count = _remote_num_nosignal + 1;
         _remote_num_nosignal = 0;
-        _remote_nsignaled += 1 + additional_signal;
+        add_to_counter(_remote_nsignaled, count);
         _remote_rq._mutex.unlock();
-        _control->signal_task(1 + additional_signal, _tag);
+        _control->signal_task(to_signal_task_count(count), _tag);
     }
 }
 
 void TaskGroup::flush_nosignal_tasks_remote_locked(butil::Mutex& locked_mutex) {
-    const int val = _remote_num_nosignal;
-    if (!val) {
+    int64_t count = _remote_num_nosignal;
+    if (!count) {
         locked_mutex.unlock();
         return;
     }
     _remote_num_nosignal = 0;
-    _remote_nsignaled += val;
+    add_to_counter(_remote_nsignaled, count);
     locked_mutex.unlock();
-    _control->signal_task(val, _tag);
+    _control->signal_task(to_signal_task_count(count), _tag);
 }
 
 void TaskGroup::ready_to_run_general(TaskMeta* meta, bool nosignal) {
@@ -947,7 +948,7 @@ void TaskGroup::priority_to_run(void* args_in) {
     g->control()->push_ed_priority_queue(
         args.tag, args.meta->priority_index, args.meta->tid);
 
-    ++g->_nsignaled;
+    add_to_counter(g->_nsignaled, 1);
     g->control()->signal_task(1, args.tag);
 }
 
@@ -1111,9 +1112,12 @@ int TaskGroup::interrupt(bthread_t tid, TaskControl* c) {
         if (get_global_timer_thread()->unschedule(sleep_id) == 0) {
             TaskGroup* g = tls_task_group();
             TaskMeta* m = address_meta(tid);
-            if (g) {
+            if (g && g->tag() == m->attr.tag) {
                 g->ready_to_run(m);
             } else {
+                if (!c && g) {
+                    c = g->control();
+                }
                 if (!c) {
                     return EINVAL;
                 }

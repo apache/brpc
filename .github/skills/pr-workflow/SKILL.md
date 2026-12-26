@@ -153,10 +153,12 @@ a label. Other signal titles remain untrusted and are ignored. This check reads
 PR data without executing it; no artifact is used to authenticate a label.
 
 During a label swap, the recording job may run after the job that removes the
-previous label. An authorized readiness application gets up to ten minutes for
-its exact-head record to arrive; an unconfirmed application then returns to
-awaiting maintainer. A recorded old head gets no grace period. Never merge solely
-on an unconfirmed label.
+previous label. An authorized readiness application on a PR with an unmodified
+signal workflow gets up to ten minutes for its exact-head record to arrive; if
+the PR modifies or deletes the signal workflow, explicit manual reconciliation
+runs without a record, or the grace window expires (including on the low-frequency
+scheduled sweep), readiness returns to awaiting maintainer. A recorded old head
+gets no grace period. Never merge solely on an unconfirmed label.
 
 When review-in-progress is applied, the Action records the accepted head and the
 GitHub label-event ID as
@@ -212,27 +214,66 @@ human judgment about which head is being reviewed; the Action does not guess.
   it has checks/statuses, otherwise the head commit. Merge conditions and review
   feedback produce one state decision; unanswered trusted feedback takes priority
   over a generic return to maintainer.
-- Every half hour, and on manual dispatch, a rotating batch of at most 20 PRs
-  (including a label-filtered batch of up to 5 closed or merged PRs that still
-  carry workflow labels) is checked for lifecycle cleanup, missing/conflicting
-  states, stale readiness and activity newer than the current handoff. This
-  recovers missed notifications without replaying older work over an explicit
-  handoff.
-  Unchanged PRs receive no comment. Batch scans skip PRs without workflow labels
-  last updated over 90 days ago. Set the
-  repository Actions variable `PR_WORKFLOW_IDLE_DAYS` to a positive integer to
-  change this threshold. Existing workflow labels, new events and an explicitly
-  requested PR bypass the age filter; age is based on update time, not creation.
+  Before revoking readiness solely because of merge requirements, the receiver
+  rechecks the target branch name and live tip read with the merge verdict.
+  The PR's stored base SHA may lag the branch. A changed tip defers that
+  verdict until a later check. A retargeted PR also invalidates the merge
+  verdict. Independent reviews on the same head, expired confirmations and
+  previously accepted heads remain actionable even when the base changes.
+  A changed head aborts the reconciliation. Head, labels and label-event IDs
+  remain guarded.
+- Full-backlog historical scans are disabled. A low-frequency scheduled sweep
+  runs every four hours (6 runs/day) and only selects open `status/ready-to-merge`
+  PRs (to catch base-branch conflicts or expired confirmation grace windows) and
+  draft/closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
+  run (and 0 sync jobs when none match). Manual dispatch requires a specific PR
+  number, and the trusted script rejects untargeted dispatches and skips legacy
+  queued non-ready scheduled jobs. An unlabeled scheduled sync may recover only
+  an interrupted bot label swap recorded in timeline history; it cannot enroll
+  an unrelated or manually unlabeled PR. Other workflow states rely on
+  event-driven reconciliation or an explicit dispatch for that PR.
+  Ready rotation advances by its minimum guaranteed capacity, independently of
+  cleanup volume, so varying cleanup counts cannot repeatedly skip a group.
+  Draft and closed PRs rotate through a shared cleanup quota of at most 5,
+  leaving at least 5 places for ready PRs. Draft discovery queries only PRs
+  carrying workflow labels; other active enrolled PRs are not selected.
 
 Fork lifecycle, review and thread-reply events use read-only signal workflows and a
 default-branch receiver; no PR code or artifacts run with a write token. Per-PR
-writes are serialized with `queue: max` (up to 100 pending jobs); API-history
-reconciliation also recovers missed activity during batch scans. Services that
+writes are serialized with `queue: max` (up to 100 pending jobs). Services that
 publish reviews using `GITHUB_TOKEN` do not generate downstream events; they
 should perform their authorized handoff for prompt updates rather than waiting
-for a batch scan. Semantic review, AI scheduling,
+for automatic recovery. Semantic review, AI scheduling,
 review-service timeout detection, approval and merging stay with reviewers and
 maintainers, not this Action. There is no per-PR AI triage command or LLM scan.
+
+Runner admission filters ignore upstream push workflows, ordinary issue comments
+and non-author PR conversation comments before starting the collector.
+Thread-reply signals likewise require an author response. Author comments are
+admitted regardless of payload status labels, so replies that race an automatic
+awaiting-author handoff are not suppressed. The trusted script still re-reads
+current API facts before deciding or writing a state.
+
+Event-driven handoffs and the 4-hour targeted ready/inactive sweep share runner
+capacity with build CI, capping scheduled work to at most 6 runs and 66 jobs per
+day (and typically only a few jobs). Before expanding periodic coverage to other
+states, measure actual job runtime and queue delay.
+
+### Recover a missed handoff
+
+Run **PR status label** on the default branch with the affected `pr_number`.
+Check the resulting label against the actual review task and adjust it manually
+if needed. Two cases can wait indefinitely without fresh activity.
+
+- A conflicting push can prevent the activity signal from running. The sweep
+  skips active review-in-progress tasks. If the reviewer has stopped or only
+  reviewed the previous revision, request a fresh review. A targeted run can
+  requeue a recorded old head. If the reviewer is still working on the new
+  revision, keep the task in progress.
+- If removing the old label succeeds and adding its replacement fails, the
+  next scheduled collection cannot discover the unlabeled PR. Rerunning all
+  jobs also repeats collection. Rerun just the failed sync job with its
+  original PR number or use the targeted dispatch above.
 
 After an automatic label write, the receiver checks the resulting head and status
 labels. If a concurrent manual handoff added another state, it removes only its

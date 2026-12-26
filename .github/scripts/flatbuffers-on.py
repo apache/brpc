@@ -19,6 +19,7 @@
 """Run the focused FlatBuffers ON gates; never accept empty or skipped tests."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ FLATBUFFERS_VERSION = "25.2.10"
 FLATBUFFERS_SHA256 = "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421"
 GTEST_VERSION = "1.14.0"
 GTEST_SHA256 = "8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7"
-TESTS = {"brpc_flatbuffers_unittest": 22, "brpc_flatbuffers_protocol_unittest": 43}
+TESTS = ("brpc_flatbuffers_unittest", "brpc_flatbuffers_protocol_unittest")
 LAYOUT_PROBES = ("flatbuffers_layout_probe_on", "flatbuffers_layout_probe_off")
 
 
@@ -63,36 +64,49 @@ def list_gtests(text):
     return names
 
 
+def case_name(case):
+    return ".".join(filter(None, (case.get("classname"), case.get("name"))))
+
+
 def xml_cases(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("Missing or oversized test XML: " + str(path))
     root = ET.parse(path).getroot()
-    for suite in root.iter():
-        if suite.tag in ("testsuites", "testsuite"):
-            for attribute in ("failures", "errors", "disabled", "skipped"):
-                if int(suite.get(attribute, "0")) != 0:
-                    raise ValueError("Nonzero " + attribute + " in " + str(path))
     cases = list(root.iter("testcase"))
     if not cases:
         raise ValueError("Test XML contains no cases: " + str(path))
     for case in cases:
-        if (case.find("failure") is not None or case.find("error") is not None or
-                case.find("skipped") is not None or case.get("status") == "notrun" or
-                case.get("result") in ("skipped", "suppressed")):
-            raise ValueError("Failed or unexecuted case: " + str(case.attrib))
+        for tag in ("failure", "error", "skipped"):
+            if case.find(tag) is not None:
+                raise ValueError(f"{path}: {case_name(case)} reported {tag}")
+        if case.get("status") == "notrun" or case.get("result") in ("skipped", "suppressed"):
+            raise ValueError(f"{path}: {case_name(case)} did not run")
+    for suite in root.iter():
+        if suite.tag in ("testsuites", "testsuite"):
+            for attribute in ("failures", "errors", "disabled", "skipped"):
+                if int(suite.get(attribute, "0")) != 0:
+                    raise ValueError(f"{path}: {attribute}={suite.get(attribute)}")
     return root, cases
 
 
-def verify_gtests(xml, listing, expected_count):
+def verify_gtests(xml, listing):
+    """Require every test listed by this binary to run exactly once."""
     expected = list_gtests(Path(listing).read_text())
     root, cases = xml_cases(xml)
-    actual = [case.get("classname", "") + "." + case.get("name", "") for case in cases]
-    if len(expected) != expected_count or len(actual) != len(set(actual)) or set(actual) != expected:
-        raise ValueError("Executed cases differ from discovery or the expected count: " + str(xml))
-    if int(root.get("tests", "-1")) != len(actual):
-        raise ValueError("Incorrect XML test count: " + str(xml))
-    return {"executed": len(actual), "failed": 0, "skipped": 0}
+    actual = Counter(case_name(case) for case in cases)
+    issues = []
+    for label, names in (("missing", expected - actual.keys()),
+                         ("unexpected", actual.keys() - expected),
+                         ("duplicate", {name for name, count in actual.items() if count > 1})):
+        if names:
+            issues.append(label + "=" + ", ".join(sorted(names)))
+    if root.get("tests") != str(len(cases)):
+        issues.append(f"XML tests={root.get('tests')}")
+    if issues:
+        raise ValueError(f"{xml}: discovered={len(expected)}, executed={len(cases)}, "
+                         + ", ".join(issues))
+    return {"executed": len(cases), "failed": 0, "skipped": 0}
 
 
 def verify_ctest(xml, required):
@@ -322,7 +336,7 @@ class Runner:
         command = (["ctest", "--test-dir", ctest_build, "--no-tests=error", "--output-on-failure",
                     "--timeout", "300", "-R", "^" + name + "$"] if ctest_build else [binary])
         self.step(name, command, timeout=330, env=env)
-        self.results[name] = verify_gtests(xml, listing, TESTS[name])
+        self.results[name] = verify_gtests(xml, listing)
         self.save("running")
 
     def ctest(self, name, build, required):
@@ -376,13 +390,44 @@ class Runner:
         destination = self.work / "source"
         destination.mkdir()
         count = 0
+        copied = set()
+        links = []
         for name in set(listing.read_bytes().split(b"\0")):
             if not name:
                 continue
             relative = Path(os.fsdecode(name))
             path = self.source / relative
-            if (relative.is_absolute() or ".." in relative.parts or path.is_symlink() or
-                    self.source not in path.resolve().parents):
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts or
+                    any((self.source / parent).is_symlink()
+                        for parent in relative.parents if parent != Path("."))):
+                raise ValueError("Unsafe checkout path: " + str(relative))
+            if path.is_symlink():
+                link_target = os.readlink(path)
+                target_path = Path(link_target)
+                if not link_target or target_path.is_absolute():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                parts = list(relative.parent.parts)
+                for part in target_path.parts:
+                    if part == "..":
+                        if not parts:
+                            raise ValueError("Escaping checkout symlink: " + str(relative))
+                        parts.pop()
+                    elif part != ".":
+                        parts.append(part)
+                        if (self.source / Path(*parts)).is_symlink():
+                            raise ValueError("Escaping or chained checkout symlink: " + str(relative))
+                if not parts:
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                try:
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError) as error:
+                    raise ValueError("Unresolvable checkout symlink: " + str(relative)) from error
+                if self.source not in resolved.parents or not resolved.is_file():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                links.append((relative, link_target, resolved.relative_to(self.source)))
+                continue
+            resolved = path.resolve()
+            if self.source not in resolved.parents:
                 raise ValueError("Unsafe checkout path: " + str(relative))
             if not path.exists():
                 continue
@@ -391,6 +436,16 @@ class Runner:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+            copied.add(resolved.relative_to(self.source))
+            count += 1
+        for relative, _, target_relative in links:
+            if target_relative not in copied:
+                raise ValueError("Checkout symlink target is not in copy set: " + str(relative))
+        # Create symlinks only after regular files, matching extract_archive().
+        for relative, link_target, _ in links:
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(link_target)
             count += 1
         if not count:
             raise ValueError("The source must be a nonempty Git checkout")
@@ -431,7 +486,7 @@ class Runner:
                         shutil.copy2(path, self.evidence / (name + "." + filename))
         for name in TESTS:
             listing = self.step(name + "-list", [source / "bazel-bin/test" / name, "--gtest_list_tests"], cwd=source, timeout=30)
-            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing, TESTS[name])
+            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing)
             self.save("running")
 
     def run(self):
@@ -471,7 +526,13 @@ def main():
         if runner:
             runner.save("failed")
             (runner.evidence / "failure.txt").write_text(str(error) + "\n")
-        print("FlatBuffers ON gate failed:", error, file=sys.stderr)
+        message = f"FlatBuffers ON gate failed: {error}"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Show the failure on the run summary without downloading the logs.
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print("::error::" + escaped)
+        else:
+            print(message, file=sys.stderr)
         return 1
     return 0
 

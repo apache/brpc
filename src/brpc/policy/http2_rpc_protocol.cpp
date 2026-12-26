@@ -343,6 +343,7 @@ H2Context::H2Context(Socket* socket, const Server* server)
     , _last_received_stream_id(-1)
     , _last_sent_stream_id(1)
     , _goaway_stream_id(-1)
+    , _expect_continuation_stream_id(0)
     , _remote_settings_received(false)
     , _client_preface_pending(false)
     , _volatile_pending_stream_size(0)
@@ -587,6 +588,25 @@ ParseResult H2Context::ConsumeFrameHead(
     return MakeMessage(nullptr);
 }
 
+H2ParseResult H2Context::CheckHeaderBlockContinuity(
+    const H2FrameHead& frame_head) {
+    if (_expect_continuation_stream_id != 0) {
+        if (frame_head.type != H2_FRAME_CONTINUATION ||
+            frame_head.stream_id != _expect_continuation_stream_id) {
+            LOG(ERROR) << "Expected CONTINUATION of stream_id="
+                       << _expect_continuation_stream_id << ", actually type="
+                       << (int)frame_head.type << " stream_id="
+                       << frame_head.stream_id;
+            return MakeH2Error(H2_PROTOCOL_ERROR);
+        }
+    } else if (frame_head.type == H2_FRAME_CONTINUATION) {
+        LOG(ERROR) << "CONTINUATION of stream_id=" << frame_head.stream_id
+                   << " does not continue any header block";
+        return MakeH2Error(H2_PROTOCOL_ERROR);
+    }
+    return MakeH2Message(nullptr);
+}
+
 ParseResult H2Context::Consume(
     butil::IOBufBytesIterator& it, Socket* socket) {
     if (_conn_state == H2_CONNECTION_UNINITIALIZED) {
@@ -619,12 +639,31 @@ ParseResult H2Context::Consume(
         if (!res.is_ok()) {
             return res;
         }
-        H2Context::FrameHandler handler = FindFrameHandler(frame_head.type);
-        if (handler == nullptr) {
-            LOG(ERROR) << "Invalid frame type=" << (int)frame_head.type;
-            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        // A header block is decoded against the connection-wide HPACK
+        // context, so the frames carrying it have to arrive uninterrupted
+        // (RFC 9113 section 6.10). Without this, a CONTINUATION extends a
+        // header block that END_HEADERS already closed, and blocks of two
+        // streams can be decoded out of order. Section 6.10 requires such
+        // a sequence to be treated as a connection error of type
+        // PROTOCOL_ERROR. Checking before the handler is looked up routes
+        // an unknown frame type inside a header block through that
+        // connection error path, which also attempts the GOAWAY that
+        // section 5.4.1 recommends, instead of the no-handler path below.
+        H2ParseResult h2_res = CheckHeaderBlockContinuity(frame_head);
+        if (h2_res.is_ok()) {
+            if (frame_head.type == H2_FRAME_HEADERS ||
+                frame_head.type == H2_FRAME_CONTINUATION) {
+                _expect_continuation_stream_id =
+                    (frame_head.flags & H2_FLAGS_END_HEADERS)
+                    ? 0 : frame_head.stream_id;
+            }
+            H2Context::FrameHandler handler = FindFrameHandler(frame_head.type);
+            if (handler == nullptr) {
+                LOG(ERROR) << "Invalid frame type=" << (int)frame_head.type;
+                return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+            }
+            h2_res = (this->*handler)(it, frame_head);
         }
-        H2ParseResult h2_res = (this->*handler)(it, frame_head);
         if (h2_res.is_ok()) {
             return MakeMessage(h2_res.message());
         }
@@ -1477,6 +1516,21 @@ void H2StreamContext::SetState(H2StreamState state) {
 }
 #endif
 
+// The minimal validation of RFC 9113 section 8.2.1. Not checked here: uppercase
+// names, which HPacker already converted to lowercase, and whitespace around
+// the value.
+static bool IsValidHeaderField(const HPacker::Header& field) {
+    // Only a pseudo-header has a colon in its name, and only as first character.
+    size_t i = (field.name[0] == ':' ? 1 : 0);
+    for (; i < field.name.size(); ++i) {
+        const uint8_t c = field.name[i];
+        if (c <= 0x20 || c >= 0x7f || c == ':') {
+            return false;
+        }
+    }
+    return field.value.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+
 int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
     HPacker& hpacker = _conn_ctx->hpacker();
     HttpHeader& h = header();
@@ -1508,6 +1562,14 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
             // memory on fields nobody is going to read. A peer that keeps
             // piling them up still runs into max_header_list_size above, which
             // escalates to a connection error as it has to.
+            continue;
+        }
+        // The value is not logged, it may be a credential.
+        if (!IsValidHeaderField(pair)) {
+            LOG(ERROR) << "Invalid character in name or value of header=`"
+                       << butil::ToPrintable(pair.name)
+                       << "', stream_id=" << _stream_id;
+            _rejected_error = H2_PROTOCOL_ERROR;
             continue;
         }
         if (_in_trailer_section) {
@@ -1563,8 +1625,8 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_PROTOCOL_ERROR;
                     } else if (h.uri().SetH2Path(pair.value) != 0) {
-                        // Including path/query/fragment. Fails on a CR/LF
-                        // in the value or too many query parameters.
+                        // Including path/query/fragment. Fails on too many
+                        // query parameters, CR/LF was already refused above.
                         LOG(ERROR) << h.uri().status().error_cstr()
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_ENHANCE_YOUR_CALM;

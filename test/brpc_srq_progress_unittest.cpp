@@ -23,6 +23,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
@@ -36,6 +37,7 @@
 namespace brpc {
 namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
+DECLARE_int32(rdma_srq_inline_size);
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 extern int (*IbvDeregMr)(ibv_mr*);
 extern ibv_qp* (*IbvCreateQp)(ibv_pd*, ibv_qp_init_attr*);
@@ -53,9 +55,10 @@ extern bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>&,
 extern bool AddSrqConnectionForTest(const std::shared_ptr<SrqWorker>&,
                                   const std::shared_ptr<SrqConnection>&, uint32_t);
 extern uint32_t ReserveSrqTxForTest(const std::shared_ptr<SrqWorker>&, uint32_t);
+extern size_t SrqDestroyQueueCapacityForTest();
 extern bool SrqWorkerIdleForTest(const SrqWorker*);
-extern void ScheduleSrqWorkerForTest(const std::shared_ptr<SrqWorker>&,
-                                   std::function<void()>, bool);
+extern bthread_t SrqDestroyWaiterForTest(SrqWorker*);
+extern bool SrqWorkerBrokenForTest(const SrqWorker*);
 extern void WakeSrqWorkerForTest(const std::shared_ptr<SrqWorker>&);
 extern void StopSrqWorkerForTest(const std::shared_ptr<SrqWorker>&);
 }  // namespace rdma
@@ -88,10 +91,14 @@ struct FakeVerbs {
     std::deque<ibv_wc> receives;
     std::deque<Receive> posted;
     bool armed[2]{false, false};
+    bool fail_arm{false};
     unsigned arms[2]{0, 0};
     unsigned polls[2]{0, 0};
     unsigned completions[2]{0, 0};
     uint32_t next_qpn{1};
+    butil::atomic<bool> reject_inline{false};
+    butil::atomic<unsigned> create_calls{0};
+    butil::atomic<unsigned> pause_create_at{0};
     uint32_t receiving_qpn{0};
     uint32_t closing_qpn{0};
     unsigned drain_after{0};
@@ -99,7 +106,18 @@ struct FakeVerbs {
     int short_after{-1};
     std::vector<int> drain_counts;
     std::vector<size_t> drain_depths;
+    unsigned tx_polls_at_recheck{0};
+    unsigned tx_arms_at_recheck{0};
     bool destroyed{false};
+    butil::atomic<uint32_t> paused_destroy_qpn{0};
+    butil::atomic<bool> destroy_entered{false};
+    butil::atomic<bool> block_destroy_pthread{false};
+    std::vector<std::thread::id> tx_poll_threads;
+    butil::atomic<uint32_t> fail_destroy_qpn{0};
+    butil::atomic<unsigned> destroy_failures{0};
+    butil::atomic<unsigned> destroyed_qps{0};
+    butil::atomic<unsigned> destroyed_srqs{0};
+    butil::atomic<unsigned> destroyed_cqs{0};
 
     void ReceiveOne() {
         CHECK(!posted.empty());
@@ -140,6 +158,19 @@ void Deallocate(void* memory) {
 }
 
 ibv_qp* CreateQp(ibv_pd*, ibv_qp_init_attr* attr) {
+    const unsigned call = ++g_verbs->create_calls;
+    if (g_verbs->pause_create_at.load() == call) {
+        while (g_verbs->pause_create_at.load() == call) {
+            usleep(1000);
+        }
+        EXPECT_EQ(0u, g_verbs->destroyed_srqs.load());
+        EXPECT_EQ(0u, g_verbs->destroyed_cqs.load());
+    }
+    if (attr->cap.max_inline_data && g_verbs->reject_inline.exchange(false)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_verbs->mutex);
     auto* qp = new ibv_qp();
     qp->qp_num = g_verbs->next_qpn++;
     qp->send_cq = attr->send_cq;
@@ -149,11 +180,30 @@ ibv_qp* CreateQp(ibv_pd*, ibv_qp_init_attr* attr) {
 }
 
 int DestroyQp(ibv_qp* qp) {
+    // The provider may block without preventing unrelated CQ operations.
+    if (qp->qp_num == g_verbs->paused_destroy_qpn.load()) {
+        g_verbs->destroy_entered.store(true);
+        if (g_verbs->block_destroy_pthread.load()) {
+            // Model a provider call that cannot yield its pthread to another bthread.
+            EXPECT_TRUE(WaitFor([&] { return g_verbs->paused_destroy_qpn.load() != qp->qp_num; }));
+        } else {
+            while (g_verbs->paused_destroy_qpn.load() == qp->qp_num) {
+                bthread_usleep(1000);
+            }
+        }
+        EXPECT_EQ(0u, g_verbs->destroyed_srqs.load());
+        EXPECT_EQ(0u, g_verbs->destroyed_cqs.load());
+    }
+    if (qp->qp_num == g_verbs->fail_destroy_qpn.load()) {
+        ++g_verbs->destroy_failures;
+        return EBUSY;
+    }
     std::lock_guard<std::mutex> lock(g_verbs->mutex);
     if (qp->qp_num == g_verbs->closing_qpn) {
         g_verbs->destroyed = true;
     }
     delete qp;
+    ++g_verbs->destroyed_qps;
     return 0;
 }
 
@@ -168,6 +218,9 @@ int PostReceive(ibv_srq*, ibv_recv_wr* wr, ibv_recv_wr**) {
 
 int Arm(ibv_cq* cq, int) {
     std::lock_guard<std::mutex> lock(g_verbs->mutex);
+    if (g_verbs->fail_arm) {
+        return EIO;
+    }
     int index = cq == &g_verbs->rx ? 1 : 0;
     ++g_verbs->arms[index];
     g_verbs->armed[index] = true;
@@ -179,7 +232,14 @@ int Poll(ibv_cq* cq, int count, ibv_wc* wc) {
     bool receive = cq == &g_verbs->rx;
     int index = receive ? 1 : 0;
     ++g_verbs->polls[index];
+    // The first normal TX poll ends the RX-only retirement drain even if the
+    // provider has not yet finished destroying the detached QP.
+    if (!receive && !g_verbs->drain_counts.empty() && !g_verbs->tx_polls_at_recheck) {
+        g_verbs->tx_polls_at_recheck = g_verbs->polls[0];
+        g_verbs->tx_arms_at_recheck = g_verbs->arms[0];
+    }
     bool draining = receive && g_verbs->closing_qpn != 0 && !g_verbs->destroyed &&
+        !g_verbs->tx_polls_at_recheck &&
         g_verbs->polls[index] > g_verbs->drain_after;
     if (draining) {
         g_verbs->drain_depths.push_back(g_verbs->posted.size());
@@ -205,6 +265,9 @@ int Poll(ibv_cq* cq, int count, ibv_wc* wc) {
         ready.pop_front();
     }
     g_verbs->completions[index] += n;
+    if (!receive && n != 0 && g_verbs->block_destroy_pthread.load()) {
+        g_verbs->tx_poll_threads.push_back(std::this_thread::get_id());
+    }
     if (draining) {
         g_verbs->drain_counts.push_back(n);
     }
@@ -288,8 +351,14 @@ protected:
         rdma::IbvDeregMr = Deregister;
         rdma::IbvCreateQp = CreateQp;
         rdma::IbvDestroyQp = DestroyQp;
-        rdma::IbvDestroyCq = [](ibv_cq*) { return 0; };
-        rdma::IbvDestroySrq = [](ibv_srq*) { return 0; };
+        rdma::IbvDestroyCq = [](ibv_cq*) {
+            ++g_verbs->destroyed_cqs;
+            return 0;
+        };
+        rdma::IbvDestroySrq = [](ibv_srq*) {
+            ++g_verbs->destroyed_srqs;
+            return 0;
+        };
         rdma::IbvPostSrqRecv = PostReceive;
         rdma::IbvPollSrqCq = Poll;
         rdma::IbvReqNotifySrqCq = Arm;
@@ -446,12 +515,17 @@ protected:
             }
             EXPECT_EQ(64u, _verbs.posted.size());
             // Full retirement batches must not cause normal progress to skip
-            // arming. The second normal pass is empty, so this task exits now.
-            EXPECT_EQ(2u, _verbs.polls[0]);
-            EXPECT_EQ(2u, _verbs.arms[0]);
+            // arming before the second normal pass.
+            EXPECT_EQ(2u, _verbs.tx_polls_at_recheck);
+            EXPECT_EQ(2u, _verbs.tx_arms_at_recheck);
         }
         EXPECT_FALSE(_connections[0]->worker_retired());
     }
+
+    void CheckStopDuringCreation(bool reject_inline);
+    void BlockFirstDestroy(size_t connection_count, size_t index = 0);
+    void CloseAndWaitForHandoff(size_t first, size_t end);
+    void CheckDestroyFallbacks(unsigned expected);
 
     GFLAGS_NAMESPACE::FlagSaver _flags;
     FakeVerbs _verbs;
@@ -468,6 +542,93 @@ protected:
     decltype(rdma::IbvPollSrqCq) _poll{nullptr};
     decltype(rdma::IbvReqNotifySrqCq) _arm{nullptr};
 };
+
+TEST_F(RdmaSrqProgressTest, qp_creation_retry_does_not_block_cqs_or_refill) {
+    rdma::FLAGS_rdma_srq_inline_size = 64;
+    _verbs.reject_inline.store(true);
+    const unsigned retry = _verbs.create_calls.load() + 2;
+    _verbs.pause_create_at.store(retry);
+    {
+        std::thread creator([&] { AddConnection(); });
+        BUTIL_SCOPE_EXIT {
+            _verbs.pause_create_at.store(0);
+            creator.join();
+        };
+        // Hold the second create call inside the provider, after it rejected
+        // inline sends. The original QP must keep making progress.
+        ASSERT_TRUE(WaitFor([&] { return _verbs.create_calls.load() == retry; }));
+        EXPECT_FALSE(_verbs.reject_inline.load());
+        ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+        ASSERT_NO_FATAL_FAILURE(Queue(true, 32));
+        ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 32));
+        std::lock_guard<std::mutex> lock(_verbs.mutex);
+        EXPECT_EQ(64u, _verbs.posted.size());
+    }
+    ASSERT_EQ(2u, _connections.size());
+    rdma::SrqConnection::PostLock lock(_connections.back().get());
+    ASSERT_NE(nullptr, _connections.back()->qp());
+    EXPECT_EQ(0u, _connections.back()->_inline_size);
+}
+
+void RdmaSrqProgressTest::CheckStopDuringCreation(bool reject_inline) {
+    SocketOptions options;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    auto connection = std::shared_ptr<rdma::SrqConnection>(
+        new rdma::SrqConnection(_worker, socket.get(), BTHREAD_TAG_DEFAULT));
+    _sockets.push_back(std::move(socket));
+
+    // Run failure callbacks inline so the checks after Stop cover all
+    // notifications, including any sent to the still-negotiating Socket.
+    rdma::SrqStartTaskHookForTest.store(FailTaskStart, butil::memory_order_release);
+    bool added = false;
+    int error = 0;
+    rdma::FLAGS_rdma_srq_inline_size = 64;
+    _verbs.reject_inline.store(reject_inline);
+    const unsigned first = _verbs.create_calls.load() + 1;
+    _verbs.pause_create_at.store(first);
+    {
+        std::thread stopper;
+        std::thread creator([&] {
+            added = rdma::AddSrqConnectionForTest(_worker, connection, 128);
+            error = errno;
+        });
+        BUTIL_SCOPE_EXIT {
+            _verbs.pause_create_at.store(0);
+            creator.join();
+            if (stopper.joinable()) {
+                stopper.join();
+            }
+            rdma::SrqStartTaskHookForTest.store(nullptr, butil::memory_order_release);
+        };
+        ASSERT_TRUE(WaitFor([&] { return _verbs.create_calls.load() == first; }));
+        stopper = std::thread([&] { rdma::StopSrqWorkerForTest(_worker); });
+        ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerBrokenForTest(_worker.get()); }));
+        EXPECT_FALSE(connection->worker_retired());
+        EXPECT_EQ(0u, _verbs.destroyed_srqs.load());
+        EXPECT_EQ(0u, _verbs.destroyed_cqs.load());
+    }
+    EXPECT_FALSE(added);
+    EXPECT_EQ(ERDMA, error);
+    EXPECT_FALSE(_verbs.reject_inline.load());
+    EXPECT_EQ(first, _verbs.create_calls.load());
+    EXPECT_TRUE(connection->worker_retired());
+    EXPECT_EQ(reject_inline ? 1u : 2u, _verbs.destroyed_qps.load());
+    EXPECT_EQ(1u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
+    EXPECT_TRUE(_sockets.front()->Failed());
+    EXPECT_FALSE(_sockets.back()->Failed());
+}
+
+TEST_F(RdmaSrqProgressTest, stop_waits_for_creation_and_cancels_unpublished_qp) {
+    CheckStopDuringCreation(false);
+}
+
+TEST_F(RdmaSrqProgressTest, stop_skips_retry_after_inline_creation_fails) {
+    CheckStopDuringCreation(true);
+}
 
 TEST_F(RdmaSrqProgressTest, full_tx_batch_rearms_before_sleeping) {
     CheckFullBatch(false);
@@ -486,14 +647,26 @@ TEST_F(RdmaSrqProgressTest, retirement_bounds_refill_under_continuous_rx) {
 }
 
 TEST_F(RdmaSrqProgressTest, unlinked_command_does_not_block_cqs_or_refill) {
-    butil::atomic<int> executed{0};
-    int expected = 2;
-    rdma::ScheduleSrqWorkerForTest(_worker, [&] { ++executed; }, false);
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    auto schedule = [&](size_t index, bool wake) {
+        auto& connection = _connections[index];
+        rdma::SrqConnection::PostLock lock(connection.get());
+        connection->ScheduleProgressLocked(wake);
+        EXPECT_TRUE(connection->_progress_scheduled.load(butil::memory_order_acquire));
+    };
+    auto pending = [&] {
+        return std::count_if(_connections.begin(), _connections.end(), [](const auto& connection) {
+            return connection->_progress_scheduled.load(butil::memory_order_acquire);
+        });
+    };
+    schedule(0, false);
     PublishPause pause;
     butil::MPSCQueueEnqueueHookForTest().store(PausePublication, butil::memory_order_release);
     std::thread producer([&] {
+        // Queue() needs the first connection's submit lock to inject CQEs.
         g_publish_pause = &pause;
-        rdma::ScheduleSrqWorkerForTest(_worker, [&] { ++executed; }, true);
+        schedule(1, true);
         g_publish_pause = nullptr;
     });
     BUTIL_SCOPE_EXIT {
@@ -502,32 +675,25 @@ TEST_F(RdmaSrqProgressTest, unlinked_command_does_not_block_cqs_or_refill) {
             producer.join();
         }
         butil::MPSCQueueEnqueueHookForTest().store(nullptr, butil::memory_order_release);
-        // Commands capture stack state. Drain before returning, including a
-        // failed assertion while the producer was paused.
-        EXPECT_TRUE(WaitFor([&] {
-            return executed.load() >= expected && rdma::SrqWorkerIdleForTest(_worker.get());
-        }));
-        rdma::StopSrqWorkerForTest(_worker);
     };
     ASSERT_TRUE(WaitFor([&] { return pause.entered.load(butil::memory_order_acquire); }));
-    rdma::ScheduleSrqWorkerForTest(_worker, [&] { ++executed; }, true);
-    expected = 3;
+    schedule(2, true);
     ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
     ASSERT_NO_FATAL_FAILURE(Queue(true, 32));
     // Subsequent CQ progress and refill must complete before publication is
     // released. This catches both a spin and partial mutation of the queue.
     ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 32));
-    EXPECT_EQ(0, executed.load());
+    EXPECT_EQ(3, pending());
     {
         std::lock_guard<std::mutex> lock(_verbs.mutex);
         EXPECT_EQ(64u, _verbs.posted.size());
     }
     pause.resume.store(true, butil::memory_order_release);
     producer.join();
-    ASSERT_TRUE(WaitFor([&] { return executed.load() == 3; }));
-    rdma::ScheduleSrqWorkerForTest(_worker, [&] { ++executed; }, true);
-    expected = 4;
-    ASSERT_TRUE(WaitFor([&] { return executed.load() == 4; }));
+    auto drained = [&] { return pending() == 0 && rdma::SrqWorkerIdleForTest(_worker.get()); };
+    ASSERT_TRUE(WaitFor(drained));
+    schedule(0, true);
+    ASSERT_TRUE(WaitFor(drained));
 }
 
 TEST_F(RdmaSrqProgressTest, payload_release_and_failure_notify_progress_independently) {
@@ -610,11 +776,16 @@ TEST_F(RdmaSrqProgressTest, stop_drains_commands_while_a_qp_event_is_publishing)
         return connection->qp() == nullptr && rdma::SrqWorkerIdleForTest(_worker.get());
     }));
 
-    // Leave a command holding a connection reference for Stop to collect.
-    auto drained = std::make_shared<butil::atomic<bool>>(false);
-    rdma::ScheduleSrqWorkerForTest(_worker, [drained, connection] {
-        drained->store(connection->worker_retired(), butil::memory_order_release);
-    }, false);
+    // Use a separate connection so the paused event cannot keep it alive.
+    // Stop must drop both the QP table entry and the queued progress reference.
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    std::weak_ptr<rdma::SrqConnection> queued = _connections.back();
+    {
+        rdma::SrqConnection::PostLock lock(_connections.back().get());
+        _connections.back()->ScheduleProgressLocked(false);
+        ASSERT_TRUE(_connections.back()->_progress_scheduled.load(butil::memory_order_acquire));
+    }
+    _connections.pop_back();
 
     // The captured event has no QP left to affect, but its publication can
     // overlap the final drain.
@@ -643,7 +814,8 @@ TEST_F(RdmaSrqProgressTest, stop_drains_commands_while_a_qp_event_is_publishing)
         stopped.store(true, butil::memory_order_release);
     });
     ASSERT_TRUE(WaitFor([&] { return stopped.load(butil::memory_order_acquire); }));
-    ASSERT_TRUE(drained->load(butil::memory_order_acquire));
+    ASSERT_TRUE(connection->worker_retired());
+    ASSERT_TRUE(WaitFor([&] { return queued.expired(); }));
     pause.resume.store(true, butil::memory_order_release);
     producer.join();
     std::weak_ptr<rdma::SrqConnection> connection_ref = connection;
@@ -741,6 +913,276 @@ TEST_F(RdmaSrqProgressTest, delivery_start_failure_consumes_inline) {
         EXPECT_FALSE(_sockets.back()->Failed());
     }
     EXPECT_EQ(2u, g_task_start_failures.load(butil::memory_order_acquire));
+}
+
+TEST_F(RdmaSrqProgressTest, blocked_qp_destroy_allows_progress_but_stop_waits) {
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    _verbs.paused_destroy_qpn.store(_connections[1]->_qpn);
+    std::thread stopper;
+    bool stopped_after_destroy = false;
+    BUTIL_SCOPE_EXIT {
+        _verbs.paused_destroy_qpn.store(0);
+        if (stopper.joinable()) {
+            stopper.join();
+        }
+    };
+    _connections[1]->Close();
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(Queue(true, 32));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 32));
+    {
+        std::lock_guard<std::mutex> lock(_verbs.mutex);
+        EXPECT_EQ(64u, _verbs.posted.size());
+    }
+
+    stopper = std::thread([&] {
+        rdma::StopSrqWorkerForTest(_worker);
+        stopped_after_destroy = _verbs.destroyed_qps.load() == 2;
+    });
+    ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerBrokenForTest(_worker.get()); }));
+    EXPECT_FALSE(_connections[0]->worker_retired());
+    EXPECT_EQ(0u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(0u, _verbs.destroyed_cqs.load());
+    _verbs.paused_destroy_qpn.store(0);
+    stopper.join();
+    EXPECT_TRUE(stopped_after_destroy);
+    EXPECT_TRUE(_connections[0]->worker_retired());
+    EXPECT_EQ(1u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
+    EXPECT_EQ(0u, rdma::SrqLiveConnections());
+}
+
+TEST_F(RdmaSrqProgressTest, waking_destroyer_keeps_cq_owner_on_its_pthread) {
+    // Leave connection 0 live. Finish the warm-up wake before letting the
+    // destroyer park so the next round must wake an existing consumer.
+    BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
+    ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(3, 1));
+    ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerIdleForTest(_worker.get()); }));
+    _verbs.paused_destroy_qpn.store(0);
+    ASSERT_TRUE(WaitFor([&] {
+        return rdma::SrqDestroyWaiterForTest(_worker.get()) != INVALID_BTHREAD;
+    }));
+
+    // Publish close without a kick. The TX event drives both retirement
+    // and two full polls, leaving one completion for the next round.
+    _verbs.destroy_entered.store(false);
+    _verbs.block_destroy_pthread.store(true);
+    _verbs.paused_destroy_qpn.store(_connections[2]->_qpn);
+    {
+        rdma::SrqConnection::PostLock lock(_connections[2].get());
+        _connections[2]->RequestCloseLocked(0);
+        _connections[2]->ScheduleProgressLocked(false);
+    }
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 65));
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(65, 0));
+
+    // A direct handoff blocks the polling pthread. Another worker might
+    // steal the owner and finish the last poll, masking the stall.
+    std::lock_guard<std::mutex> lock(_verbs.mutex);
+    ASSERT_EQ(3u, _verbs.tx_poll_threads.size());
+    EXPECT_EQ(_verbs.tx_poll_threads[1], _verbs.tx_poll_threads[2]);
+}
+
+TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
+    // Finish the first round's notification while the consumer is still
+    // inside verbs. It must wait again before we enqueue the second QP.
+    {
+        BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
+        ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(2));
+        ASSERT_TRUE(WaitFor([&] { return rdma::SrqWorkerIdleForTest(_worker.get()); }));
+    }
+    bthread_t waiter = INVALID_BTHREAD;
+    ASSERT_TRUE(WaitFor([&] {
+        waiter = rdma::SrqDestroyWaiterForTest(_worker.get());
+        return waiter != INVALID_BTHREAD;
+    }));
+
+    // The next round queues a QP for the existing consumer, then fails
+    // before FinishRound can wake it. Shutdown must wake it before joining.
+    {
+        std::lock_guard<std::mutex> lock(_verbs.mutex);
+        _verbs.fail_arm = true;
+    }
+    _connections[1]->Close();
+    if (!WaitFor([&] { return _connections[1]->worker_retired(); })) {
+        // Unblock join so a missing shutdown wake fails instead of hanging TearDown.
+        bthread_interrupt(waiter);
+        FAIL() << "Shutdown did not drain the queued QP";
+    }
+    EXPECT_EQ(2u, _verbs.destroyed_qps.load());
+    EXPECT_EQ(1u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
+}
+
+void RdmaSrqProgressTest::BlockFirstDestroy(size_t connection_count, size_t index) {
+    while (_connections.size() < connection_count) {
+        ASSERT_NO_FATAL_FAILURE(AddConnection());
+    }
+    _verbs.paused_destroy_qpn.store(_connections[index]->_qpn);
+    _connections[index]->Close();
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
+}
+
+void RdmaSrqProgressTest::CloseAndWaitForHandoff(size_t first, size_t end) {
+    for (size_t i = first; i < end; ++i) {
+        _connections[i]->Close();
+    }
+    ASSERT_TRUE(WaitFor([&] {
+        for (size_t i = first; i < end; ++i) {
+            rdma::SrqConnection::PostLock lock(_connections[i].get());
+            if (_connections[i]->_qp != nullptr) {
+                return false;
+            }
+        }
+        return rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+}
+
+void RdmaSrqProgressTest::CheckDestroyFallbacks(unsigned expected) {
+    // Debug omits owner counters if it cannot acquire the progress lock.
+    // Retry only a missing field, then check the first value we observed.
+    const std::string key = "rdma_srq_destroy_fallbacks=";
+    std::string field;
+    ASSERT_TRUE(WaitFor([&] {
+        std::ostringstream debug;
+        _connections.back()->Debug(debug);
+        std::istringstream fields(debug.str());
+        while (std::getline(fields, field)) {
+            if (field.find(key) == 0) {
+                return true;
+            }
+        }
+        return false;
+    })) << "Missing " << key;
+    EXPECT_EQ(key + std::to_string(expected), field);
+}
+
+TEST_F(RdmaSrqProgressTest, full_destroy_queue_retires_excess_qp_inline) {
+    const size_t capacity = rdma::SrqDestroyQueueCapacityForTest();
+    ASSERT_GT(capacity, 0u);
+    // The QP being destroyed counts against the limit alongside queued QPs.
+    BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
+    ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(capacity + 1));
+    ASSERT_NO_FATAL_FAILURE(CloseAndWaitForHandoff(1, capacity));
+    EXPECT_EQ(0u, _verbs.destroyed_qps.load());
+    _connections.back()->Close();
+    ASSERT_TRUE(WaitFor([&] {
+        return _verbs.destroyed_qps.load() == 1 && rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+    EXPECT_EQ(capacity, rdma::SrqLiveConnections());
+    CheckDestroyFallbacks(1);
+    EXPECT_FALSE(rdma::SrqWorkerBrokenForTest(_worker.get()));
+    _verbs.paused_destroy_qpn.store(0);
+    ASSERT_TRUE(WaitFor([] { return rdma::SrqLiveConnections() == 0; }));
+    EXPECT_EQ(capacity + 1, _verbs.destroyed_qps.load());
+}
+
+TEST_F(RdmaSrqProgressTest, completed_destroys_release_capacity_before_batch_finishes) {
+    const size_t capacity = rdma::SrqDestroyQueueCapacityForTest();
+    ASSERT_GT(capacity, 2u);
+    BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
+    ASSERT_NO_FATAL_FAILURE(BlockFirstDestroy(capacity + 2));
+    // Queue the last QP separately so it is the tail of the next batch.
+    ASSERT_NO_FATAL_FAILURE(CloseAndWaitForHandoff(1, capacity - 1));
+    ASSERT_NO_FATAL_FAILURE(CloseAndWaitForHandoff(capacity - 1, capacity));
+    _verbs.destroy_entered.store(false);
+    _verbs.paused_destroy_qpn.store(_connections[capacity - 1]->_qpn);
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroy_entered.load(); }));
+    ASSERT_EQ(capacity - 1, _verbs.destroyed_qps.load());
+    EXPECT_EQ(1, _connections[1].use_count());
+
+    // The first destroy alone frees one slot. The second close needs a slot
+    // returned by the batch whose last destroy is still blocked.
+    ASSERT_NO_FATAL_FAILURE(CloseAndWaitForHandoff(capacity, capacity + 2));
+    EXPECT_EQ(capacity - 1, _verbs.destroyed_qps.load());
+    CheckDestroyFallbacks(0);
+}
+
+TEST_F(RdmaSrqProgressTest, destroy_task_start_failure_retires_qp_inline) {
+    g_task_start_failures.store(0);
+    rdma::SrqStartTaskHookForTest.store(FailTaskStart, butil::memory_order_release);
+    BUTIL_SCOPE_EXIT {
+        rdma::SrqStartTaskHookForTest.store(nullptr, butil::memory_order_release);
+    };
+    // With no delivery or destroy task, the round owns the last reference.
+    // Observe the handoff from the unconsumed receive block's deleter.
+    auto idle_at_release = std::make_shared<butil::atomic<int>>(-1);
+    butil::IOBuf data;
+    std::unique_ptr<void, decltype(&free)> memory(malloc(64), free);
+    ASSERT_NE(nullptr, memory);
+    ASSERT_EQ(0, data.append_user_data(memory.get(), 64,
+        [worker = _worker, idle_at_release](void* ptr) {
+            free(ptr);
+            idle_at_release->store(rdma::SrqWorkerIdleForTest(worker.get()));
+        }));
+    memory.release();
+    ASSERT_TRUE(_connections[0]->EnqueueReceived(data.movable()));
+    {
+        rdma::SrqConnection::PostLock lock(_connections[0].get());
+        _connections[0]->RequestCloseLocked(0);
+        _connections[0]->ScheduleProgressLocked(false);
+    }
+    _connections.clear();
+    rdma::WakeSrqWorkerForTest(_worker);
+    ASSERT_TRUE(WaitFor([&] {
+        return idle_at_release->load() >= 0 && rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+    EXPECT_EQ(0, idle_at_release->load());
+    EXPECT_EQ(0u, rdma::SrqLiveConnections());
+    // The event task and the destroy task both failed to start.
+    EXPECT_GE(g_task_start_failures.load(), 2u);
+    EXPECT_EQ(1u, _verbs.destroyed_qps.load());
+    EXPECT_FALSE(rdma::SrqWorkerBrokenForTest(_worker.get()));
+}
+
+TEST_F(RdmaSrqProgressTest, failed_background_destroy_retains_qp_until_stop_retries) {
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    auto connection = _connections[1];
+    _verbs.fail_destroy_qpn.store(connection->_qpn);
+    BUTIL_SCOPE_EXIT { _verbs.fail_destroy_qpn.store(0); };
+    connection->Close();
+    // Close() leaves its Socket attached even after the QP leaves the worker's
+    // table. A failed destroy must notify both that Socket and its active peer.
+    ASSERT_TRUE(WaitFor([&] { return _sockets[0]->Failed(); }));
+    ASSERT_TRUE(WaitFor([&] { return _sockets[1]->Failed(); }));
+    EXPECT_GT(_verbs.destroy_failures.load(), 0u);
+    EXPECT_FALSE(connection->worker_retired());
+    EXPECT_EQ(0u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(0u, _verbs.destroyed_cqs.load());
+    {
+        rdma::SrqConnection::PostLock lock(connection.get());
+        EXPECT_EQ(nullptr, connection->_qp);
+        ASSERT_NE(nullptr, connection->qp());
+        EXPECT_EQ(connection->_qpn, connection->qp()->qp_num);
+    }
+    _verbs.fail_destroy_qpn.store(0);
+    rdma::StopSrqWorkerForTest(_worker);
+    EXPECT_TRUE(connection->worker_retired());
+    EXPECT_EQ(2u, _verbs.destroyed_qps.load());
+    EXPECT_EQ(1u, _verbs.destroyed_srqs.load());
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
+    EXPECT_EQ(0u, rdma::SrqLiveConnections());
+}
+
+TEST_F(RdmaSrqProgressTest, late_error_for_retired_qp_does_not_close_reused_qpn) {
+    auto old = _connections[0];
+    auto late_error = old->PrepareAsyncEvent(IBV_EVENT_QP_FATAL);
+    old->Close();
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroyed_qps.load() == 1; }));
+    // The provider can recycle the number as soon as destruction completes.
+    _verbs.next_qpn = old->_qpn;
+    _connections.clear();
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    ASSERT_EQ(old->_qpn, _connections[0]->_qpn);
+    late_error();
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(Queue(true, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 1));
+    EXPECT_FALSE(_connections[0]->_closing.load());
+    EXPECT_FALSE(_sockets.back()->Failed());
+    EXPECT_FALSE(rdma::SrqWorkerBrokenForTest(_worker.get()));
 }
 }  // namespace
 #endif  // BRPC_WITH_RDMA

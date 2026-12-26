@@ -115,7 +115,7 @@ public:
     bool OwnsConnection(const RdmaConnection* connection) const;
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
-                InputMessageClosure& last_msg);
+                InputMessageClosure* last_msg);
 
     // Callback when there is new epollin event on TCP fd.
     static void OnNewDataFromTcp(Socket* m);

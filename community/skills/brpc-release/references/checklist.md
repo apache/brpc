@@ -80,14 +80,13 @@ https://id.apache.org 的 `OpenPGP Public Key Primary Fingerprint:` 字段。
 
 ## 版本号文件清单
 
-`bump_version.sh` 覆盖下面全部 7 个文件。手改容易遗漏，应优先使用脚本并执行 `--check` 校验。
+`bump_version.sh` 覆盖下面全部 6 个文件。手改容易遗漏，应优先使用脚本并执行 `--check` 校验。
 
 | 文件 | 形式 |
 |---|---|
 | `RELEASE_VERSION` | 整个文件就是版本号 |
 | `CMakeLists.txt` | `set(BRPC_VERSION 1.18.0)` |
 | `package/rpm/brpc.spec` | `Version:\t1.18.0` |
-| `CLAUDE.md` | `Current version: 1.18.0.` |
 | `MODULE.bazel` | `module(... version = '1.18.0' ...)` |
 | `docs/cn/bazel_support.md` | `bazel_dep(name = "brpc", version = "1.18.0", ...)` |
 | `docs/en/bazel_support.md` | 同上 |

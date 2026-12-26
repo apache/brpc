@@ -460,7 +460,7 @@ IOBuf::IOBuf(const IOBuf& rhs) {
             _sv.refs[1].block->inc_ref();
         }
     } else {
-        _bv.magic = -1;
+        _bv.magic = BIG_VIEW_MAGIC;
         _bv.start = 0;
         _bv.nref = rhs._bv.nref;
         _bv.cap_mask = rhs._bv.cap_mask;
@@ -535,11 +535,12 @@ void IOBuf::_push_or_move_back_ref_to_smallview(const BlockRef& r) {
     new_refs[0] = refs[0];
     new_refs[1] = refs[1];
     new_refs[2] = r;
-    const size_t new_nbytes = refs[0].length + refs[1].length + r.length;
+    const size_t new_nbytes = static_cast<size_t>(refs[0].length) +
+                              refs[1].length + r.length;
     if (!MOVE) {
         r.block->inc_ref();
     }
-    _bv.magic = -1;
+    _bv.magic = BIG_VIEW_MAGIC;
     _bv.start = 0;
     _bv.refs = new_refs;
     _bv.nref = 3;
@@ -1168,6 +1169,11 @@ int IOBuf::append_user_data_with_meta(void* data,
                                       size_t size,
                                       std::function<void(void*)> deleter,
                                       uint64_t meta) {
+    return IOBufPrivateAccessor::append_user_data(this, data, size, std::move(deleter), meta, 0);
+}
+
+int IOBufPrivateAccessor::append_user_data(IOBuf* buf, void* data, size_t size,
+                                           UserDataDeleter deleter, uint64_t meta, uint16_t kind) {
     if (size > 0xFFFFFFFFULL - 100) {
         LOG(FATAL) << "data_size=" << size << " is too large";
         return -1;
@@ -1185,8 +1191,9 @@ int IOBuf::append_user_data_with_meta(void* data,
     }
     IOBuf::Block* b = new (mem) IOBuf::Block((char*)data, size, std::move(deleter));
     b->u.data_meta = meta;
+    b->flags |= (kind << IOBUF_BLOCK_META_SHIFT) & IOBUF_BLOCK_META_MASK;
     const IOBuf::BlockRef r = { 0, b->cap, b };
-    _move_back_ref(r);
+    buf->_move_back_ref(r);
     return 0;
 }
 
@@ -1194,11 +1201,12 @@ uint64_t IOBuf::get_first_data_meta() {
     if (_ref_num() == 0) {
         return 0;
     }
-    IOBuf::BlockRef const& r = _ref_at(0);
-    if (!(r.block->flags & IOBUF_BLOCK_FLAGS_USER_DATA)) {
-        return 0;
+    const Block* b = _ref_at(0).block;
+    if ((b->flags & (IOBUF_BLOCK_FLAGS_USER_DATA | IOBUF_BLOCK_META_MASK)) ==
+        IOBUF_BLOCK_FLAGS_USER_DATA) {
+        return b->u.data_meta;
     }
-    return r.block->u.data_meta;
+    return 0;
 }
 
 int IOBuf::resize(size_t n, char c) {
@@ -1354,6 +1362,9 @@ size_t IOBuf::copy_to(void* d, size_t n, size_t pos) const {
     for (; m != 0 && i < nref; ++i) {
         IOBuf::BlockRef const& r = _ref_at(i);
         const size_t nc = std::min(m, (size_t)r.length - offset);
+        if (nc == 0) {
+            continue;
+        }
         iobuf::cp(d, r.block->data + r.offset + offset, nc);
         offset = 0;
         d = (char*)d + nc;
@@ -1744,45 +1755,52 @@ IOBufCutter::IOBufCutter(butil::IOBuf* buf)
 
 IOBufCutter::~IOBufCutter() {
     if (_block) {
-        if (_data != _data_end) {
-            IOBuf::BlockRef& fr = _buf->_front_ref();
-            CHECK_EQ(fr.block, _block);
-            fr.offset = (uint32_t)((char*)_data - _block->data);
-            fr.length = (uint32_t)((char*)_data_end - (char*)_data);
-        } else {
-            _buf->_pop_front_ref();
-        }
+        CHECK_EQ(_buf->_front_ref().block, _block);
+        _buf->pop_front(_buf->size() - remaining_bytes());
     }
 }
+
+bool IOBufCutter::ensure_readable_ref() {
+    if (_block) {
+        // An append may have extended the cached reference in place.
+        const IOBuf::BlockRef& r = _buf->_front_ref();
+        _data_end = r.block->data + r.offset + r.length;
+        if (_data != _data_end) {
+            return true;
+        }
+    }
+    return load_next_ref();
+}
+
 bool IOBufCutter::load_next_ref() {
     if (_block) {
         _buf->_pop_front_ref();
     }
-    if (!_buf->_ref_num()) {
-        _data = nullptr;
-        _data_end = nullptr;
-        _block = nullptr;
-        return false;
-    } else {
+    while (_buf->_ref_num()) {
         const IOBuf::BlockRef& r = _buf->_front_ref();
+        if (r.length == 0) {
+            _buf->_pop_front_ref();
+            continue;
+        }
         _data = r.block->data + r.offset;
         _data_end = (char*)_data + r.length;
         _block = r.block;
         return true;
     }
+    _data = nullptr;
+    _data_end = nullptr;
+    _block = nullptr;
+    return false;
 }
 
 size_t IOBufCutter::slower_copy_to(void* dst, size_t n) {
+    if (!ensure_readable_ref()) {
+        return 0;
+    }
     size_t size = (char*)_data_end - (char*)_data;
-    if (size == 0) {
-        if (!load_next_ref()) {
-            return 0;
-        }
-        size = (char*)_data_end - (char*)_data;
-        if (n <= size) {
-            memcpy(dst, _data, n);
-            return n;
-        }
+    if (n <= size) {
+        memcpy(dst, _data, n);
+        return n;
     }
     void* const saved_dst = dst;
     memcpy(dst, _data, size);
@@ -1792,6 +1810,9 @@ size_t IOBufCutter::slower_copy_to(void* dst, size_t n) {
     for (size_t i = 1; i < nref; ++i) {
         const IOBuf::BlockRef& r = _buf->_ref_at(i);
         const size_t nc = std::min(n, (size_t)r.length);
+        if (nc == 0) {
+            continue;
+        }
         memcpy(dst, r.block->data + r.offset, nc);
         dst = (char*)dst + nc;
         n -= nc;
@@ -1806,14 +1827,19 @@ size_t IOBufCutter::cutn(butil::IOBuf* out, size_t n) {
     if (n == 0) {
         return 0;
     }
-    const size_t size = (char*)_data_end - (char*)_data;
+    size_t size = (char*)_data_end - (char*)_data;
+    if (n > size && _block) {
+        const IOBuf::BlockRef& front = _buf->_front_ref();
+        _data_end = front.block->data + front.offset + front.length;
+        size = (char*)_data_end - (char*)_data;
+    }
     if (n <= size) {
         const IOBuf::BlockRef r = { (uint32_t)((char*)_data - _block->data),
                                     (uint32_t)n,
                                     _block };
         out->_push_back_ref(r);
         _data = (char*)_data + n;
-        return n; 
+        return n;
     } else if (size != 0) {
         const IOBuf::BlockRef r = { (uint32_t)((char*)_data - _block->data),
                                     (uint32_t)size,
@@ -1839,7 +1865,12 @@ size_t IOBufCutter::cutn(void* out, size_t n) {
     if (n == 0) {
         return 0;
     }
-    const size_t size = (char*)_data_end - (char*)_data;
+    size_t size = (char*)_data_end - (char*)_data;
+    if (n > size && _block) {
+        const IOBuf::BlockRef& front = _buf->_front_ref();
+        _data_end = front.block->data + front.offset + front.length;
+        size = (char*)_data_end - (char*)_data;
+    }
     if (n <= size) {
         memcpy(out, _data, n);
         _data = (char*)_data + n;
