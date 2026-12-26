@@ -3517,6 +3517,83 @@ TEST_F(HttpTest, h2_field_with_prohibited_character_resets_stream) {
     }
 }
 
+// RFC 9113 section 8.2.2: a request with a connection-specific field, or with
+// a TE field other than "trailers", is malformed.
+TEST_F(HttpTest, h2_connection_specific_field_resets_stream) {
+    const std::pair<std::string, std::string> malformed[] = {
+        { "connection", "keep-alive" },
+        { "Connection", "close" },
+        { "keep-alive", "timeout=5" },
+        { "proxy-connection", "keep-alive" },
+        { "transfer-encoding", "chunked" },
+        { "upgrade", "h2c" },
+        { "te", "gzip" },
+        { "te", "trailers, gzip" },
+    };
+    brpc::policy::H2Context* ctx =
+        new brpc::policy::H2Context(_socket.get(), nullptr);
+    ASSERT_EQ(0, ctx->Init());
+    _socket->initialize_parsing_context(&ctx);
+    ASSERT_TRUE(ctx->is_server_side());
+    brpc::policy::H2Context* cli_ctx =
+        new brpc::policy::H2Context(_h2_client_sock.get(), nullptr);
+    ASSERT_EQ(0, cli_ctx->Init());
+    _h2_client_sock->initialize_parsing_context(&cli_ctx);
+    ASSERT_TRUE(cli_ctx->is_client_side());
+
+    int stream_id = 1;
+    for (const auto& bad : malformed) {
+        const std::string desc = bad.first + '=' + bad.second;
+        // The bad field and the one after it both enter the dynamic table.
+        brpc::policy::H2StreamContext sctx(false);
+        sctx.Init(ctx, stream_id);
+        butil::IOBuf payload;
+        AppendLiteralHeader(&payload, bad.first, bad.second, 0x40);
+        AppendLiteralHeader(&payload, "after-the-bad-one", "1", 0x40);
+        brpc::policy::H2ParseResult res =
+            ConsumeHeadersBlock(&sctx, payload, stream_id);
+        ASSERT_FALSE(res.is_ok()) << desc;
+        ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error())
+            << desc << ": " << brpc::H2ErrorToString(res.error());
+        ASSERT_EQ(stream_id, res.stream_id()) << desc;
+
+        // Responses are not held to this rule.
+        brpc::policy::H2StreamContext cli_sctx(false);
+        cli_sctx.Init(cli_ctx, stream_id);
+        res = ConsumeHeadersBlock(&cli_sctx, payload, stream_id);
+        ASSERT_TRUE(res.is_ok())
+            << desc << ": " << brpc::H2ErrorToString(res.error());
+        ASSERT_TRUE(cli_sctx.header().GetHeader(bad.first) != nullptr) << desc;
+        stream_id += 2;
+
+        // Index 62 is the newest dynamic entry, the good field.
+        brpc::policy::H2StreamContext sctx2(false);
+        sctx2.Init(ctx, stream_id);
+        const uint8_t good_field[] = { 0x80 | 62 };
+        butil::IOBuf headers;
+        headers.append(good_field, sizeof(good_field));
+        res = ConsumeHeadersBlock(&sctx2, headers, stream_id);
+        ASSERT_TRUE(res.is_ok()) << desc;
+        ASSERT_TRUE(sctx2.header().GetHeader("after-the-bad-one") != nullptr)
+            << desc;
+        // The trailer section of a request is checked as well.
+        res = ConsumeHeadersBlock(&sctx2, payload, stream_id);
+        ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error()) << desc;
+        ASSERT_EQ(stream_id, res.stream_id()) << desc;
+        stream_id += 2;
+    }
+
+    // The only exception, gRPC clients send it.
+    brpc::policy::H2StreamContext sctx(false);
+    sctx.Init(ctx, stream_id);
+    butil::IOBuf payload;
+    AppendLiteralHeader(&payload, "te", "trailers");
+    brpc::policy::H2ParseResult res =
+        ConsumeHeadersBlock(&sctx, payload, stream_id);
+    ASSERT_TRUE(res.is_ok()) << brpc::H2ErrorToString(res.error());
+    ASSERT_TRUE(sctx.header().GetHeader("te") != nullptr);
+}
+
 TEST_F(HttpTest, h2_oversized_single_headers_block_rejected) {
     // A single HEADERS frame whose decoded header list exceeds
     // max_header_list_size must be rejected at the block boundary (before
