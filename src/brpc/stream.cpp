@@ -32,6 +32,8 @@
 #include "brpc/input_messenger.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "brpc/policy/baidu_rpc_protocol.h"
+#include "brpc/policy/baidu_rpc_meta.pb.h"
+#include "brpc/policy/most_common_message.h"
 #include "brpc/stream_impl.h"
 
 
@@ -990,6 +992,16 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     InputMessageBase* msg = pr.message();
     if (msg == nullptr) {
         FailRpcResponse(ENOMEM, "Message is NULL");
+        return;
+    }
+    // ParseRpcMessage() only validates the envelope. Validate the meta here
+    // so that a malformed meta fails the stream and the RPC instead of being
+    // silently dropped in ProcessRpcResponse().
+    policy::RpcMeta meta;
+    if (!ParsePbFromIOBuf(
+            &meta, static_cast<policy::MostCommonMessage*>(msg)->meta)) {
+        msg->Destroy();
+        FailRpcResponse(EPROTO, "Fail to parse rpc response message");
         return;
     }
     _host_socket->PostponeEOF();
