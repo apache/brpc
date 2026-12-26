@@ -44,6 +44,7 @@ function(brpc_install_fuzzers)
     # Dependency discovery needs the build paths until the install step.
     set_target_properties(${ARGN} PROPERTIES
         BUILD_WITH_INSTALL_RPATH FALSE
+        SKIP_BUILD_RPATH FALSE
         INSTALL_RPATH_USE_LINK_PATH FALSE
         INSTALL_RPATH "${_rpath}")
     foreach(target IN LISTS ARGN)

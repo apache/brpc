@@ -399,15 +399,18 @@ if(BUILD_FUZZ_TESTS)
     # Some static gperftools builds use libunwind for stack traces. A bare
     # library name may also resolve to a static library, depending on the linker.
     set(_fuzz_may_need_unwind FALSE)
+    set(_fuzz_unwind_hints "")
     foreach(_fuzz_gperftools_lib IN LISTS GPERFTOOLS_LIBRARIES)
-        if(_fuzz_gperftools_lib MATCHES "\\.a$" OR
-           _fuzz_gperftools_lib MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$")
+        if(_fuzz_gperftools_lib MATCHES "\\.a$")
+            get_filename_component(_fuzz_archive_dir "${_fuzz_gperftools_lib}" DIRECTORY)
+            list(APPEND _fuzz_unwind_hints "${_fuzz_archive_dir}")
             set(_fuzz_may_need_unwind TRUE)
-            break()
+        elseif(_fuzz_gperftools_lib MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$")
+            set(_fuzz_may_need_unwind TRUE)
         endif()
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _fuzz_may_need_unwind)
-        find_library(GPERFTOOLS_UNWIND_LIBRARY NAMES unwind)
+        find_library(GPERFTOOLS_UNWIND_LIBRARY NAMES unwind HINTS ${_fuzz_unwind_hints})
         if(GPERFTOOLS_UNWIND_LIBRARY)
             target_link_libraries(brpc_fuzz_gperftools INTERFACE
                 ${GPERFTOOLS_UNWIND_LIBRARY})

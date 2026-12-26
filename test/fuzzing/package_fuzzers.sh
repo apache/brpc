@@ -32,9 +32,8 @@ mkdir "$stage/lib"
 inspect_fuzzer() {
     fuzzer=$1
     mode=$2
-    # A reused output directory may already be on LD_LIBRARY_PATH. Check
-    # what the binary's own search paths and the system loader resolve.
-    if dependencies=$(LC_ALL=C env -u LD_LIBRARY_PATH ldd "$fuzzer" 2>&1); then
+    # A reused output directory or a preloaded library can hide dependencies.
+    if dependencies=$(LC_ALL=C env -u LD_LIBRARY_PATH -u LD_PRELOAD ldd "$fuzzer" 2>&1); then
         :
     else
         case "$dependencies" in

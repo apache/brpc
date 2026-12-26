@@ -24,7 +24,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 lib=/usr/lib/$(gcc -print-multiarch)
 export OUT="$work/out"
-unset LD_LIBRARY_PATH
+unset LD_LIBRARY_PATH LD_PRELOAD
 
 build_rtmp() {
     cmake -S . -B "$work/build" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
@@ -65,6 +65,16 @@ echo 'Libs.private: -llzma -lz -Wl,--build-id=0x0123456789abcdef' >> "$work/matc
 PKG_CONFIG_PATH="$work/matching" build_rtmp
 readelf -n "$binary" | grep -F 'Build ID: 0123456789abcdef'
 
+# Find libunwind beside the selected archive even with a system copy installed.
+mkdir -p "$work/static/lib"
+cp "$lib/libtcmalloc_and_profiler.a" "$work/static/lib/"
+cp -a "$lib"/libunwind.so* "$work/static/lib/"
+build_rtmp -UGPERFTOOLS_TCMALLOC_AND_PROFILER -UGPERFTOOLS_UNWIND_LIBRARY \
+    -DGperftools_ROOT_DIR="$work/static"
+grep -Fx "GPERFTOOLS_UNWIND_LIBRARY:FILEPATH=$work/static/lib/libunwind.so" \
+    "$work/build/CMakeCache.txt"
+ldd "$binary" | grep -F "$work/static/lib/libunwind.so"
+
 # Require the loader to select the custom installation over the system copy.
 mkdir -p "$work/prefix/lib"
 cp -a "$lib"/libtcmalloc_and_profiler.so* "$work/prefix/lib/"
@@ -98,6 +108,11 @@ printf 'stale' >> "$OUT/lib/$name"
 printf 'stale' >> "$OUT/lib/${protobuf##*/}"
 LD_LIBRARY_PATH="$OUT/lib" sh test/fuzzing/package_fuzzers.sh "$work/build"
 cmp "$work/prefix/lib/$name" "$OUT/lib/$name"
+cmp "$protobuf" "$OUT/lib/${protobuf##*/}"
+
+# An absolute preload can make ldd omit the SONAME and => for a required library.
+printf 'stale' >> "$OUT/lib/${protobuf##*/}"
+LD_PRELOAD="$protobuf" sh test/fuzzing/package_fuzzers.sh "$work/build"
 cmp "$protobuf" "$OUT/lib/${protobuf##*/}"
 
 # Ignore stale binaries in the default location after changing output paths.
@@ -143,9 +158,9 @@ target_link_libraries(fuzz_custom PRIVATE "${CMAKE_SOURCE_DIR}/prefix/lib/libtcm
 target_link_libraries(fuzz_system PRIVATE tcmalloc_and_profiler)
 brpc_install_fuzzers(fuzz_custom fuzz_system)
 EOF
-# A global install RPATH must not hide the custom library during discovery.
+# Global RPATH defaults must not hide the custom library during discovery.
 cmake -S "$work" -B "$work/conflict" -DFUZZING_DIR="$PWD/test/fuzzing" \
-    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=ON
 cmake --build "$work/conflict"
 if sh test/fuzzing/package_fuzzers.sh "$work/conflict" 2>"$work/error"; then
     echo "Accepted conflicting copies of $name" >&2
