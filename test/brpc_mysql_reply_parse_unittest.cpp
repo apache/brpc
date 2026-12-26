@@ -527,6 +527,26 @@ TEST(MysqlReplyParseTest, AcceptPrepareOk) {
     ASSERT_TRUE(reply.is_prepare_ok());
 }
 
+// A prepare-ok reply with stmt_id == 0 violates the MySQL protocol and
+// would trip CHECK(_header._stmt_id > 0) in PrepareOk::stmt_id().
+TEST(MysqlReplyParseTest, RejectPrepareOkZeroStmtId) {
+    std::string payload;
+    payload.push_back('\x00');                 // OK-like marker
+    payload.append("\x00\x00\x00\x00", 4);  // invalid statement id 0
+    payload.append("\x00\x00", 2);           // column count
+    payload.append("\x00\x00", 2);           // param count
+    payload.push_back('\x00');                 // filler
+    payload.append("\x00\x00", 2);           // warnings
+
+    std::string wire;
+    AppendPacket(&wire, 0, payload);
+
+    brpc::MysqlReply reply;
+    butil::Arena arena;
+    ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG,
+              ParseWire(wire, &reply, &arena, brpc::MYSQL_NEED_PREPARE));
+}
+
 // A truncated prepare-ok header must be rejected instead of reading
 // uninitialized stack bytes as statement id / column / param counts.
 TEST(MysqlReplyParseTest, RejectTruncatedPrepareOk) {
