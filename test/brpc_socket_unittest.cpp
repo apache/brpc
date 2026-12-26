@@ -50,6 +50,7 @@
 #include "brpc/details/server_private_accessor.h"
 #include "brpc/channel.h"
 #include "brpc/controller.h"
+#include "brpc/tcp_transport.h"
 #include "health_check.pb.h"
 #if defined(OS_MACOSX)
 #include <sys/event.h>
@@ -1093,6 +1094,36 @@ TEST_F(SocketTest, health_check) {
 }
 
 static void DoNothingOnEdgeTriggeredEvents(brpc::Socket*) {}
+
+TEST_F(SocketTest, input_event_uses_socket_bthread_tag) {
+    class RecordingTransport : public brpc::TcpTransport {
+    public:
+        void ProcessEvent(bthread_attr_t attr) override {
+            tag = attr.tag;
+            OnEdge(_socket);
+        }
+        bthread_tag_t tag = BTHREAD_TAG_INVALID;
+    };
+
+    // Capture the dispatch attributes without registering an fd or starting
+    // workers for the second tag.
+    brpc::SocketOptions options;
+    options.fd = brpc::Socket::STREAM_FAKE_FD;
+    options.bthread_tag = bthread_self_tag() + 1;
+    options.on_edge_triggered_events = DoNothingOnEdgeTriggeredEvents;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto* transport = new RecordingTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
+    ASSERT_EQ(0, brpc::Socket::OnInputEvent(reinterpret_cast<void*>(id), 0,
+                                            BTHREAD_ATTR_NORMAL));
+    EXPECT_EQ(options.bthread_tag, transport->tag);
+}
 
 // Regression test for https://github.com/apache/brpc/issues/3492
 // `CheckHealth` closes the fd that it probed with, thus a Socket revived by
