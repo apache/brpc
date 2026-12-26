@@ -466,12 +466,6 @@ public:
     // The file descriptor version, used to avoid ABA problem.
     uint64_t fd_version() const { return _fd_version.load(butil::memory_order_relaxed); }
 
-    // Match a live fd, acquiring the version published with the descriptor.
-    bool HasFileDescriptorVersion(uint64_t version) const {
-        return _fd.load(butil::memory_order_acquire) >= 0 &&
-               fd_version() == version;
-    }
-
     // ip/port of the local end of the connection
     butil::EndPoint local_side() const { return _local_side; }
 

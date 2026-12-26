@@ -21,7 +21,6 @@
 #include <functional>
 #include <memory>
 #include <vector>
-#include "bthread/condition_variable.h"
 #include "butil/atomicops.h"
 #include "butil/containers/mpsc_queue.h"
 #include "bthread/mutex.h"
@@ -251,8 +250,6 @@ private:
         bthread::Mutex lifecycle_mutex;
         State state;
         int error;
-        bool joining{false};
-        bthread::ConditionVariable joined;
         // Stops all poller loops in this tag when cleared.
         butil::atomic<bool> running;
         // Separate from running: successful batches must execute all init_fn

@@ -20,9 +20,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <pthread.h>
-#include <string>
-#include <unordered_map>
-#include <vector>
 
 #define PROT_READ 0x1 /* Page can be read.  */
 #define PROT_WRITE 0x2 /* Page can be written.  */
@@ -54,13 +51,14 @@ typedef struct {
 
 typedef struct ShmListNode {
     SHM shm;
-    bool unmap;
-    bool deallocate;
+    struct ShmListNode *next;
+    struct ShmListNode *prev;
 } ShmListNode;
 
 typedef struct {
-    std::unordered_map<std::string, std::vector<ShmListNode*>> tasks;
-    size_t size = 0;
+    ShmListNode* head;
+    ShmListNode* tail;
+    size_t size;
     pthread_mutex_t shm_lock;
 } ShmList;
 }

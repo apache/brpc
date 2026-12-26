@@ -23,7 +23,6 @@
 #include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/socket.h"
 #include "bthread/mutex.h"
-#include "bthread/condition_variable.h"
 #include "brpc/ubshm/ubr_data_format.h"
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/ub_helper.h"
@@ -205,10 +204,8 @@ private:
         bthread::Mutex mutex;
         std::vector<Poller> pollers;
         butil::atomic<bool> running{false};
-        enum StopState { NOT_STOPPING, STOP_REQUESTED, JOINING };
-        StopState stop_state{NOT_STOPPING};
-        bthread::ConditionVariable stopped;
-        void Stop(std::unique_lock<bthread::Mutex>& lock, bool join);
+        bthread::Mutex startup;
+        void Stop();
     };
     static std::vector<PollerGroup> _poller_groups;
 

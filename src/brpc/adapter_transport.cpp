@@ -126,10 +126,6 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
         static_cast<ClientHandshakeTask*>(arg));
     AdapterTransport* adapter = task->adapter;
     Socket* socket = task->socket.get();
-    const bool custom_reader = socket->_on_edge_triggered_events != nullptr;
-    if (custom_reader) {
-        adapter->_custom_reader_pending.store(true, butil::memory_order_release);
-    }
     int error = 0;
     if (socket->Failed()) {
         error = EFAILEDSOCKET;
@@ -139,16 +135,6 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
             adapter->_high_speed_transport.get(), socket, adapter->_handshake);
     } else {
         adapter->FallbackToTcp();
-    }
-    if (custom_reader && error == 0 &&
-        adapter->handshake_phase() == handshake::FALLBACK_TCP) {
-        task->done(socket->Failed() ? EFAILEDSOCKET : 0, task->data);
-        adapter->_custom_reader_pending.store(false, butil::memory_order_release);
-        if (!socket->Failed() &&
-            socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
-            adapter->ProcessTcpEvent();
-        }
-        return nullptr;
     }
     if (error == 0 && !socket->Failed()) {
         // A TCP edge may have arrived while the handshake owned the read.
@@ -177,7 +163,6 @@ void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _default_connect = options.app_connect;
     const bool client = options.fd < 0 ||
         (options.user && options.user == get_client_side_messenger());
-    _tcp_only = client && options.initial_ssl_ctx;
     _on_edge_trigger = options.on_edge_triggered_events;
     if (client && (_on_edge_trigger || options.need_on_edge_trigger)) {
         _on_edge_trigger = OnNewDataFromTcp;
@@ -199,10 +184,6 @@ int AdapterTransport::Reset(int32_t expected_nref) {
     _high_speed_transport->Reset(expected_nref);
     _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
-    _custom_reader_pending.store(false, butil::memory_order_relaxed);
-    if (_tcp_only) {
-        FallbackToTcp();
-    }
     return 0;
 }
 
@@ -213,9 +194,8 @@ std::shared_ptr<AppConnect> AdapterTransport::Connect() {
     if (!custom && !_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
         return internal ? _default_connect : std::make_shared<AdapterConnect>();
     }
-    if (custom || _tcp_only ||
+    if (custom || _socket->_ssl_ctx ||
         (_socket->user() && _socket->user() == get_client_side_messenger())) {
-        _tcp_only = true;
         _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
     }
@@ -331,29 +311,10 @@ void AdapterTransport::ProcessTcpEvent() {
         if (phase != handshake::UNINITIALIZED &&
             phase < handshake::ESTABLISHED) {
             _handshake.NotifyReadable();
-        } else if (phase == handshake::FALLBACK_TCP &&
-                   !_custom_reader_pending.load(butil::memory_order_acquire)) {
+        } else if (phase == handshake::FALLBACK_TCP) {
             const auto read = _tcp_transport.GetOnEdgeTrigger();
             if (read) {
                 read(_socket);
-                return;
-            }
-            // Preserve the pending payload when no reader is configured.
-            // A bare EOF can still complete the socket failure promptly.
-            char byte;
-            const ssize_t nread = recv(_socket->fd(), &byte, 1,
-                                       MSG_PEEK | MSG_DONTWAIT);
-            if (nread == 0) {
-                _socket->SetEOF();
-                return;
-            }
-            if (nread < 0 && errno == EINTR) {
-                continue;
-            }
-            if (nread < 0 && errno != EAGAIN) {
-                const int error = errno;
-                _socket->SetFailed(error, "Fail to read from %s: %s",
-                                   _socket->description().c_str(), berror(error));
                 return;
             }
         } else if (phase == handshake::ESTABLISHED) {

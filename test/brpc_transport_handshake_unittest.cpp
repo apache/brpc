@@ -89,8 +89,9 @@ public:
 
 class TestHandshakeIO : public HandshakeIO {
 public:
+    int read_error = EIO;
     int ReadExact(void*, size_t) override {
-        errno = EIO;
+        errno = read_error;
         return -1;
     }
 
@@ -244,62 +245,6 @@ static bool WaitForInputConsumed(int fd) {
     return false;
 }
 
-#if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-static constexpr SocketMode kUpgradeSocketMode =
-#if BRPC_WITH_RDMA
-    SOCKET_MODE_RDMA;
-#else
-    SOCKET_MODE_UBRING;
-#endif
-
-TEST(TransportHandshakeTest, client_epoll_preserves_handshake_reader) {
-    SocketOptions options;
-    options.socket_mode = kUpgradeSocketMode;
-    options.user = get_or_new_client_side_messenger();
-    static std::atomic<bool> connected{false};
-    connected.store(false);
-    options.on_edge_triggered_events = [](Socket* socket) {
-        int progress = Socket::PROGRESS_INIT;
-        do {
-            char byte;
-            const ssize_t n = recv(socket->fd(), &byte, 1, MSG_DONTWAIT);
-            if (n == 1) {
-                EXPECT_TRUE(connected.load());
-                EXPECT_EQ(FALLBACK_TCP,
-                          AdapterTransport::Get(socket)->handshake_phase());
-                EXPECT_EQ('b', byte);
-                EXPECT_EQ(1, write(socket->fd(), &byte, 1));
-            } else if (n == 0) {
-                EXPECT_TRUE(socket->Failed());
-            } else {
-                EXPECT_EQ(EAGAIN, errno);
-            }
-        } while (socket->MoreReadEvents(&progress));
-    };
-    HandshakeSocketPair pair;
-    ASSERT_NO_FATAL_FAILURE(pair.Init(options));
-    auto* adapter = AdapterTransport::Get(pair.socket.get());
-    auto* session = adapter->handshake_session();
-
-    session->set_phase(HELLO_WAIT);
-    ASSERT_EQ(1, write(pair.peer_fd, "a", 1));
-    char byte = 0;
-    ASSERT_EQ(0, session->socket_io().ReadExact(&byte, 1));
-    EXPECT_EQ('a', byte);
-    ASSERT_FALSE(HandshakeRegistration::Find(kUpgradeSocketMode)->available());
-    ASSERT_EQ(1, write(pair.peer_fd, "b", 1));
-    ASSERT_EQ(0, AdapterTransport::StartClientUpgrade(pair.socket.get(),
-        [](int error, void*) {
-            EXPECT_EQ(0, error);
-            connected.store(true);
-        }, nullptr));
-    // Wait for the reader to check the byte before closing its peer.
-    char reply[1];
-    ASSERT_TRUE(pair.ReadReply(reply));
-    EXPECT_EQ('b', reply[0]);
-}
-
-#endif
 
 TEST(TransportHandshakeTest, registered_protocol_keeps_legacy_name) {
     GlobalInitializeOrDie();
@@ -603,13 +548,18 @@ TEST(TransportHandshakeTest, failed_handshake_preserves_io_error_after_cleanup) 
         }
     } transport;
     TestHandshakeIO io;
-    HandshakeSession session;
     TestHandshakeProtocol protocol;
-
-    EXPECT_EQ(STEP_ERROR, session.RunClient(io, &protocol, &transport));
-    EXPECT_EQ(EIO, errno);
-    EXPECT_EQ(1, transport.resets);
-    EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
+    for (int error : {EIO, 0}) {
+        HandshakeSession session;
+        io.read_error = error;
+        transport.resets = 0;
+        const auto result = session.RunClient(io, &protocol, &transport);
+        const int saved_errno = errno;
+        EXPECT_EQ(STEP_ERROR, result);
+        EXPECT_EQ(error ? error : EPROTO, saved_errno);
+        EXPECT_EQ(1, transport.resets);
+        EXPECT_EQ(FAILED, session.phase(butil::memory_order_acquire));
+    }
 }
 
 TEST(TransportHandshakeTest, probing_preserves_incomplete_and_unrelated_input) {

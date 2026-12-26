@@ -42,13 +42,6 @@ struct itimerspec
 #endif
 namespace brpc {
 namespace ubring {
-struct TimerId {
-    int fd = -1;
-    uint32_t generation = 0;
-
-    explicit operator bool() const { return fd >= 0; }
-};
-
 typedef enum {
     TIMER_CONTEXT_NOT_USING,
     TIMER_CONTEXT_EPOLL_WAITING,
@@ -61,27 +54,20 @@ typedef struct {
     uint32_t fd;
     TimerFdCtxStatus status;
     uint32_t periodical;
-    uint32_t generation;
-    bool canceled;
-#if defined(OS_MACOSX)
-    int64_t pending_interval_ns;
-    void (*on_error)(void*);
-#endif
+    pthread_spinlock_t spin_lock;
 } TimerFdCtx;
 
 RETURN_CODE TimerInit(void);
 void TimerModuleDestroy(void);
+void *UnifiedCallback(void *args);
 void *TimerEpoll(void *args);
-// Publish the timer ID before the callback can run when requested.
-// On macOS, a periodic timer calls on_error if it cannot rearm.
-TimerId TimerStart(const itimerspec* time, void* (*cb)(void*), void* args,
-                   TimerId* registered_timer = nullptr,
-                   void (*on_error)(void*) = nullptr);
+int32_t TimerStart(const itimerspec *time, void *(*cb)(void *), void *args);
 uint32_t GetActiveTimerNum(void);
+void CloseTimerFd(int fd);
 
-// Wait for an active callback before closing its descriptor. Self-cancellation
-// closes the descriptor when the callback returns.
-void DeleteTimerSafe(TimerId timer);
+void DeleteTimerSafe(uint32_t fd);
+void DeleteTimer(uint32_t fd);
+RETURN_CODE TimerFdCtxValidate(uint32_t fd);
 }
 }
 #endif //BRPC_TIMER_MGR_H

@@ -17,7 +17,6 @@
 
 #if BRPC_WITH_UBRING
 
-#include <algorithm>
 #include <errno.h>
 #include <cstdlib>
 #include <new>
@@ -79,7 +78,7 @@ void UBShmEndpoint::Reset() {
 }
 
 bool UBShmEndpoint::CommitUpgrade() {
-    if (!g_skip_ub_init && !_ub_ring.load()->CommitHandshake()) {
+    if (!g_skip_ub_init && _ub_ring.load()->CommitHandshake() != UBRING_OK) {
         errno = ECONNRESET;
         return false;
     }
@@ -203,7 +202,7 @@ int UBShmEndpoint::AllocateClientResources(ubring::SHM* local_trx_shm, const cha
     }
     CHECK(_ub_ring.load(butil::memory_order_relaxed) == nullptr);
     // TODO: Pooling management
-    std::unique_ptr<UBRing> ring(new UBRing(_socket_id, _socket->fd_version()));
+    std::unique_ptr<UBRing> ring(new UBRing());
 
     SocketOptions options;
     options.keytable_pool = _socket->_keytable_pool;
@@ -246,7 +245,7 @@ int UBShmEndpoint::AllocateServerResources(ubring::SHM* remote_trx_shm,
     }
     CHECK(_ub_ring.load(butil::memory_order_relaxed) == nullptr);
     // TODO: Pooling management
-    std::unique_ptr<UBRing> ring(new UBRing(_socket_id, _socket->fd_version()));
+    std::unique_ptr<UBRing> ring(new UBRing());
 
     SocketOptions options;
     options.keytable_pool = _socket->_keytable_pool;
@@ -461,6 +460,7 @@ int UBShmEndpoint::GlobalInitialize() {
         errno = EINVAL;
         return -1;
     }
+    GlobalRelease();
     _poller_groups = std::vector<PollerGroup>(FLAGS_task_group_ntags);
     // Stop polling before the static poller storage is destroyed.
     static const int registered = std::atexit(GlobalRelease);
@@ -489,32 +489,14 @@ UBShmEndpoint::PollerGroup::PollerGroup()
 
 std::vector<UBShmEndpoint::PollerGroup> UBShmEndpoint::_poller_groups;
 
-void UBShmEndpoint::PollerGroup::Stop(std::unique_lock<bthread::Mutex>& lock,
-                                      bool join) {
-    const bool was_running = running.exchange(false, butil::memory_order_relaxed);
-    if (!join) {
-        if (was_running && stop_state == NOT_STOPPING) {
-            stop_state = STOP_REQUESTED;
-        }
-        return;
-    }
-    if (stop_state == JOINING) {
-        stopped.wait(lock, [this] { return stop_state != JOINING; });
-        return;
-    }
-    stop_state = JOINING;
-    lock.unlock();
-    for (const auto& poller : pollers) {
+void UBShmEndpoint::PollerGroup::Stop() {
+    running.store(false, butil::memory_order_relaxed);
+    for (auto& poller : pollers) {
         if (poller.tid != INVALID_BTHREAD) {
             bthread_join(poller.tid, nullptr);
+            poller.tid = INVALID_BTHREAD;
         }
     }
-    lock.lock();
-    for (auto& poller : pollers) {
-        poller.tid = INVALID_BTHREAD;
-    }
-    stop_state = NOT_STOPPING;
-    stopped.notify_all();
 }
 
 int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
@@ -528,14 +510,11 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
     auto& group = _poller_groups[tag];
     auto& pollers = group.pollers;
     auto& running = group.running;
-    std::unique_lock<bthread::Mutex> lock(group.mutex);
-    if (group.stop_state != PollerGroup::NOT_STOPPING) {
-        errno = EBUSY;
-        return -1;
-    }
+    BAIDU_SCOPED_LOCK(group.mutex);
     if (running.load(butil::memory_order_relaxed)) {
         return 0;
     }
+    std::unique_lock<bthread::Mutex> startup(group.startup);
     running.store(true, butil::memory_order_relaxed);
     struct FnArgs {
         Poller* poller;
@@ -545,7 +524,7 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         std::unique_ptr<FnArgs> args(static_cast<FnArgs*>(p));
         auto poller = args->poller;
         {
-            std::unique_lock<bthread::Mutex> lock(args->group->mutex);
+            BAIDU_SCOPED_LOCK(args->group->startup);
             // An incomplete group never starts its user callbacks.
             if (args->group->pollers.back().tid == INVALID_BTHREAD) {
                 return nullptr;
@@ -601,7 +580,8 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
         if (rc != 0) {
             pollers[i].tid = INVALID_BTHREAD;
             delete args;
-            group.Stop(lock, true);
+            startup.unlock();
+            group.Stop();
             LOG(ERROR) << "Fail to start ubring polling bthread: "
                        << berror(rc);
             errno = rc;
@@ -612,27 +592,13 @@ int UBShmEndpoint::PollingModeInitialize(bthread_tag_t tag,
 }
 
 void UBShmEndpoint::PollingModeRelease(bthread_tag_t tag) {
-    // Poller callbacks can stop another group. Only external callers join.
-    const bthread_t self = bthread_self();
-    bool called_from_poller = false;
-    if (self != INVALID_BTHREAD) {
-        for (auto& group : _poller_groups) {
-            BAIDU_SCOPED_LOCK(group.mutex);
-            if (std::any_of(group.pollers.begin(), group.pollers.end(),
-                            [self](const Poller& poller) {
-                                return poller.tid == self;
-                            })) {
-                called_from_poller = true;
-                break;
-            }
-        }
+    if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
+        return;
     }
-
     auto& group = _poller_groups[tag];
-    std::unique_lock<bthread::Mutex> lock(group.mutex);
-    group.Stop(lock, !called_from_poller);
+    BAIDU_SCOPED_LOCK(group.mutex);
+    group.Stop();
 }
-
 
 #ifdef UNIT_TEST
 butil::atomic<PollerHook>& PollerHookForTest() {

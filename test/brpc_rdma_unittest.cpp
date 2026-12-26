@@ -259,8 +259,7 @@ TEST_F(RdmaTest, shared_connector_keeps_handshake_callbacks_separate) {
     SocketOptions options;
     options.socket_mode = SOCKET_MODE_RDMA;
     options.remote_side = TestEndpoint();
-    options.on_edge_triggered_events =
-        AdapterTransport::OnNewDataFromTcp;
+    options.need_on_edge_trigger = true;
     SocketId parent_id;
     ASSERT_EQ(0, Socket::Create(options, &parent_id));
     SocketUniquePtr parent;
@@ -1749,39 +1748,6 @@ TEST_F(RdmaPollingConcurrencyTest, callback_requests_shutdown) {
         EXPECT_EQ(1, _callbacks.load());
         EXPECT_EQ(1, _released.load());
     }
-}
-
-TEST_F(RdmaPollingConcurrencyTest, callback_can_stop_another_tag) {
-    rdma::FLAGS_rdma_poller_num = 1;
-    std::vector<rdma::RqConnection::PollerGroup> groups(2);
-    rdma::RqConnection::_poller_groups.swap(groups);
-    rdma::g_start_rdma_poller_for_test = [](
-        bthread_t* tid, const bthread_attr_t* attr,
-        void* (*fn)(void*), void* arg) {
-        // Only the default bthread tag is installed in this fixture.
-        bthread_attr_t default_attr = *attr;
-        default_attr.tag = BTHREAD_TAG_DEFAULT;
-        return bthread_start_background(tid, &default_attr, fn, arg);
-    };
-
-    bthread::CountdownEvent resume_other;
-    bthread::CountdownEvent released;
-    ASSERT_EQ(0, rdma::RdmaEndpoint::PollingModeInitialize(
-        1, nullptr, [&] { resume_other.wait(); }, nullptr));
-    const int rc = rdma::RdmaEndpoint::PollingModeInitialize(
-        BTHREAD_TAG_DEFAULT, [&] {
-            rdma::RdmaEndpoint::PollingModeRelease(1);
-            rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
-            released.signal();
-        }, nullptr, nullptr);
-    if (rc == 0) {
-        EXPECT_EQ(0, released.timed_wait(butil::seconds_from_now(5)));
-    }
-    resume_other.signal();
-    rdma::RdmaEndpoint::PollingModeRelease(1);
-    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
-    EXPECT_EQ(0, rc);
-    ExpectStopped();
 }
 
 #endif  // BRPC_WITH_RDMA

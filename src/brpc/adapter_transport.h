@@ -89,8 +89,6 @@ private:
     static void OnNewMessagesAfterUpgrade(Socket* socket);
     static void* ProcessClientHandshake(void* arg);
     const handshake::HandshakeRegistration& _registration;
-    butil::atomic<bool> _custom_reader_pending{false};
-    bool _tcp_only = false;
     handshake::HandshakeSession _handshake;
     TcpTransport _tcp_transport;
     std::unique_ptr<Transport> _high_speed_transport;

@@ -33,8 +33,7 @@ extern uint32_t g_sleep_time[UBR_TASK_STEP_NUM];
 
 class UBRing : public butil::IReader {
 public:
-    explicit UBRing(SocketId owner_sid = INVALID_SOCKET_ID,
-                    uint64_t owner_fd_version = 0);
+    UBRing();
     ~UBRing();
     DISALLOW_COPY_AND_ASSIGN(UBRing);
     
@@ -44,13 +43,12 @@ public:
 
     RETURN_CODE UbrTrxMapShm(SHM *local_shm, SHM *remote_shm);
 
-    bool CommitHandshake();
     RETURN_CODE UbrTrxClose();
-    // Release an upgrade that has not reached the established state.
-    RETURN_CODE UbrTrxAbort();
 
     RETURN_CODE UbrAddCloseTimer();
 
+    RETURN_CODE CommitHandshake();
+    void UbrTrxAbort();
     RETURN_CODE UbrAddTimer();
 
     static void *UbrTrxCloseCallback(void *args);
@@ -59,7 +57,7 @@ public:
 
     static void *UbrTrxHBCallback(void *args);
 
-    static RETURN_CODE UbrPassiveClearTrx(UbrTrx* trx);
+    static RETURN_CODE UbrPassiveClearTrx(UbrTrx *trx, int fd, PASSIVE_DISC_TYPE type);
 
     static RETURN_CODE UbrAddAsynClearTimer(UbrTrx *trx);
 
@@ -131,7 +129,7 @@ public:
 
     int UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name);
 
-    RETURN_CODE UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *local_name,
+    RETURN_CODE MapPeerShm(SHM *local_trx_shm, const char *local_name,
                                       uint64_t remote_shm_len,
                                       UbrDataFormat format);
 
@@ -141,7 +139,7 @@ public:
             LOG(ERROR) << "Trx send failed, trx is null.";
             return UBRING_ERR;
         }
-        if (UNLIKELY(trx->ubr_tx.trx_state.load() != UBR_STATE_CONNECTED)) {
+        if (UNLIKELY(trx->ubr_tx.trx_state != UBR_STATE_CONNECTED)) {
             LOG(ERROR) << "Trx send failed, trx is not connected state.";
             return UBRING_ERR;
         }
@@ -160,9 +158,8 @@ public:
             return UBRING_ERR;
         }
 
-        const auto state = trx->ubr_rx.trx_state.load();
-        if (UNLIKELY(state != UBR_STATE_CONNECTED)) {
-            LOG(ERROR) << "Trx recv failed, trx is not connected, state=" << state;
+        if (UNLIKELY(trx->ubr_rx.trx_state != UBR_STATE_CONNECTED)) {
+            LOG(ERROR) << "Trx recv failed, trx is not connected statep=" << trx->ubr_rx.trx_state;
             return UBR_NOT_CONNECTED;
         }
         if (UNLIKELY(buf == nullptr)) {
@@ -178,7 +175,7 @@ public:
 
     static inline RETURN_CODE CheckTrxRecvPreCheck(UbrTrx *trx)
     {
-        if (UNLIKELY(trx->ubr_rx.trx_state.load() != UBR_STATE_CONNECTED)) {
+        if (UNLIKELY(trx->ubr_rx.trx_state != UBR_STATE_CONNECTED)) {
             LOG(ERROR) << "Trx recv failed, trx is not connected state.";
             return UBRING_ERR;
         }
@@ -202,8 +199,7 @@ public:
 
     static inline void UpdateDataQTail(UbrTrx *trx)
     {
-        reinterpret_cast<UbrDataStatusQMsg*>(
-            trx->ubr_rx.remote_data_status_q.addr)->StoreTail(trx->ubr_rx.read_pos);
+        ((UbrDataStatusQMsg *)trx->ubr_rx.remote_data_status_q.addr)->tail = trx->ubr_rx.read_pos;
     }
 
     static RETURN_CODE UbrTrxCallbackCheck(UbrTrx *trx)
@@ -211,9 +207,6 @@ public:
         if (trx == nullptr) {
             LOG(ERROR) << "Trx close callback failed, trx is null.";
             return UBRING_ERR;
-        }
-        if (ATOMIC_LOAD(trx->initializing)) {
-            return UBRING_REENTRY;
         }
         if (UNLIKELY(trx->local_shm.addr == nullptr)) {
             LOG(ERROR) << "Trx close failed, local_shm addr is NULL.";
@@ -231,20 +224,6 @@ public:
     }
 
 private:
-    class ScopedIo {
-    public:
-        explicit ScopedIo(UbrTrx* trx);
-        ~ScopedIo();
-        explicit operator bool() const { return _trx != nullptr; }
-
-    private:
-        DISALLOW_COPY_AND_ASSIGN(ScopedIo);
-        static void Release(UbrTrx* trx);
-        UbrTrx* _trx = nullptr;
-    };
-    static void FinishTrxCleanup(UbrTrx* trx);
-    int RecvLegacy(uint8_t* dest, uint32_t buf_len);
-    ssize_t ReadvLegacy(const iovec* iov, int iovcnt);
     ssize_t UbrIpcV2Writev(const struct iovec* iov, int iovcnt);
     ssize_t UbrIpcV2Readv(const struct iovec* iov, int iovcnt);
     RETURN_CODE IsIpcV2Readable(uint32_t ep_event);
@@ -264,18 +243,11 @@ private:
     RETURN_CODE InitializeClientLocalLegacyFormat();
     void InitializeClientRemoteLegacyFormat();
     void InitializeClientLegacyFormat();
-    RETURN_CODE ActivateClientFormat();
-    RETURN_CODE RegisterShmName(SHM* target, const char* name);
-    void RecordShm(SHM* target, const SHM& source);
-    static RETURN_CODE UnlinkLocalShm(UbrTrx* trx);
-    static RETURN_CODE UbrClearResourceCheck(UbrTrx* trx, UbrCloseType close_type);
-    static RETURN_CODE ClearTrxResource(UbrTrx* trx, UbrCloseType close_type);
-    static void OnTimerError(void* arg);
-    RETURN_CODE ReleaseTrx();
+    void ActivateClientFormat();
+    static RETURN_CODE UbrClearResourceCheck(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type);
+    static RETURN_CODE ClearTrxResource(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type, int op=0);
 
-    const SocketId _owner_sid;
-    const uint64_t _owner_fd_version;
-
+    bool _committed = false;
     UbrTrx* _trx{nullptr};
 };
 }

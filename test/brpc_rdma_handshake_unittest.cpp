@@ -64,8 +64,7 @@ TEST_F(RdmaTest, client_handshake_cancels_failed_socket) {
         SocketOptions options;
         options.socket_mode = SOCKET_MODE_RDMA;
         options.remote_side = TestEndpoint();
-        options.on_edge_triggered_events =
-            AdapterTransport::OnNewDataFromTcp;
+        options.need_on_edge_trigger = true;
         SocketId sid;
         ASSERT_EQ(0, Socket::Create(options, &sid));
         SocketUniquePtr socket;
@@ -514,7 +513,7 @@ TEST_F(RdmaTest, provisional_rq_error_allows_only_tcp_fallback) {
             ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, socket);
             pending->FailFromAsyncEvent();
             EXPECT_FALSE(socket->Failed());
-            EXPECT_TRUE(socket->HasFileDescriptorVersion(fd_version));
+            EXPECT_EQ(fd_version, socket->fd_version());
             ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, false, 125));
         }
         sockfd.reset(-1);
@@ -578,6 +577,7 @@ TEST_F(RdmaTest, client_rechecks_tcp_eof_after_handshake) {
         butil::fd_guard peer(fds[1]);
         SocketOptions options;
         options.socket_mode = SOCKET_MODE_RDMA;
+        options.need_on_edge_trigger = true;
         options.user = get_client_side_messenger();
         options.fd = fds[0];
         SocketId sid;
@@ -586,6 +586,8 @@ TEST_F(RdmaTest, client_rechecks_tcp_eof_after_handshake) {
         ASSERT_EQ(0, Socket::Address(sid, &socket));
         BUTIL_SCOPE_EXIT { socket->SetFailed(); };
 
+        // Deliver the edge manually so epoll cannot race the simulated read.
+        ASSERT_EQ(0, socket->_io_event.RemoveConsumer(socket->fd()));
         const auto reply = enabled ? MakeValidV3Hello() : MakeV3Refusal();
         const std::string packet = MakeV3Packet(reply);
         ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));

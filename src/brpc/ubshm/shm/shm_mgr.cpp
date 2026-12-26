@@ -30,15 +30,14 @@ namespace ubring {
 DEFINE_int32(ub_shm_type, 1, "shm type: 1-ipc; 2-ub_ring");
 static SHM_TYPE g_shm_type;
 
-static bool CheckInputShmParam(SHM *shm, bool unmap = false) {
+static bool CheckInputShmParam(SHM *shm) {
     if (shm == nullptr) {
         LOG(ERROR) << "Input Param shm is NULL.";
         return false;
     }
 
     size_t name_len = strlen(shm->name);
-    // An unlinked mapping still owns its address and length.
-    if ((name_len == 0 && !(unmap && shm->addr)) || name_len > SHM_MAX_NAME_LEN) {
+    if (name_len <= 0 || name_len > SHM_MAX_NAME_LEN) {
         LOG(ERROR) << "Shm name=" << shm->name << ", length=" << shm->len 
                    << ", which is not between 1 and " << SHM_MAX_NAME_LEN;
         return false;
@@ -213,7 +212,7 @@ RETURN_CODE ShmLocalMmap(SHM *shm, int prot) {
 }
 
 RETURN_CODE ShmMunmap(SHM *shm) {
-    if (UNLIKELY(!CheckInputShmParam(shm, /*unmap=*/true))) {
+    if (UNLIKELY(!CheckInputShmParam(shm))) {
         LOG(ERROR) << "Input param shm is invalid.";
         return SHM_ERR_INPUT_INVALID;
     }

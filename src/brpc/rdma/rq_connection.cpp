@@ -16,7 +16,6 @@
 // under the License.
 
 #if BRPC_WITH_RDMA
-#include <algorithm>
 #include <mutex>
 #include <new>
 #include <unordered_set>
@@ -1293,55 +1292,22 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
     if (tag < 0 || static_cast<size_t>(tag) >= _poller_groups.size()) {
         return;
     }
-    const bthread_t self = bthread_self();
-    const bthread_tag_t current_tag = bthread_self_tag();
-    bool called_from_poller = false;
-    if (self != INVALID_BTHREAD && current_tag >= 0 &&
-        static_cast<size_t>(current_tag) < _poller_groups.size()) {
-        auto& current = _poller_groups[current_tag];
-        BAIDU_SCOPED_LOCK(current.lifecycle_mutex);
-        called_from_poller = std::any_of(
-            current.pollers.begin(), current.pollers.end(),
-            [self](const Poller& poller) { return poller.tid == self; });
-    }
-
     auto& group = _poller_groups[tag];
-    std::unique_lock<bthread::Mutex> lock(group.lifecycle_mutex);
-    if (group.state == PollerGroup::FAILED) {
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    // Preserve the original creation error, including after final shutdown.
+    if (group.state == PollerGroup::FAILED ||
+        group.state == PollerGroup::RELEASED) {
         return;
     }
     group.state = PollerGroup::RELEASED;
     group.error = ESHUTDOWN;
     group.running.store(false, butil::memory_order_relaxed);
-
-    // Poller callbacks request shutdown. Callers outside the pollers join.
-    if (called_from_poller) {
-        return;
-    }
-    if (group.joining) {
-        group.joined.wait(lock, [&group] { return !group.joining; });
-        return;
-    }
-    if (std::none_of(group.pollers.begin(), group.pollers.end(),
-                     [](const Poller& poller) {
-                         return poller.tid != INVALID_BTHREAD;
-                     })) {
-        return;
-    }
-
-    group.joining = true;
-    lock.unlock();
-    for (const auto& poller : group.pollers) {
+    for (auto& poller : group.pollers) {
         if (poller.tid != INVALID_BTHREAD) {
             bthread_join(poller.tid, nullptr);
+            poller.tid = INVALID_BTHREAD;
         }
     }
-    lock.lock();
-    for (auto& poller : group.pollers) {
-        poller.tid = INVALID_BTHREAD;
-    }
-    group.joining = false;
-    group.joined.notify_all();
 }
 
 int RqConnection::PollerAddCqSid() {

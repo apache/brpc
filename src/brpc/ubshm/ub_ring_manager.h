@@ -48,7 +48,6 @@ typedef struct TagUbrLinkInfoMgr {
 } UbrLinkInfoMgr;
 
 class UBRingManager {
-friend class UBRing;
 public:
     ~UBRingManager(){
         UbrMgrFini();
@@ -60,13 +59,10 @@ public:
 
     static RETURN_CODE UbrMgrInit();
 
-    // Wait for acquired transactions to finish cleanup before freeing the pool.
-    // A non-waiting caller gets false while any transaction holds a slot.
-    static bool UbrMgrFini(bool wait_for_transactions = true);
+    static void UbrMgrFini();
 
     static RETURN_CODE AcquireUbrTrxFromMgr(UbrTrx **trx);
 
-    // Drop a reference and return the slot after the last owner releases it.
     static RETURN_CODE ReleaseUbrTrxFromMgr(UbrTrx *trx);
 
     static void LinkInfoInit(void);
@@ -78,8 +74,6 @@ public:
 private:
     UBRingManager() {
     }
-
-    static void ScheduleCleanup(UbrTrx* trx, int64_t delay_us);
 
     static UbrMgr g_ubr_mgr;
     static UbrLinkInfoMgr g_link_info_mgr;
