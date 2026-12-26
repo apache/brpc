@@ -269,61 +269,34 @@ TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
     test::EchoRequest req[RPC_NUM];
     test::EchoResponse res[RPC_NUM];
 
-    LOG(INFO) << "send 0 attachment";
-    for (int i = 0; i < RPC_NUM; ++i) {
-        req[i].set_message(__FUNCTION__);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+    butil::IOBuf attachment;
+    for (size_t size : {0u, 4096u, 1048576u}) {
+        LOG(INFO) << "send attachment of size " << size;
+        attachment.resize(size);
+        for (int i = 0; i < RPC_NUM; ++i) {
+            if (size != 0) {
+                cntl[i].Reset();
+            }
+            req[i].set_message(__FUNCTION__);
+            cntl[i].request_attachment().append(attachment);
+            ::test::EchoService::Stub(&channel).Echo(
+                &cntl[i], &req[i], &res[i], DoNothing());
         }
-        ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
-    }
-
-    LOG(INFO) << "send 4KB attachment";
-    butil::IOBuf attach;
-    attach.resize(4096);
-    for (int i = 0; i < RPC_NUM; ++i) {
-        cntl[i].Reset();
-        cntl[i].request_attachment().append(attach);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+        for (int i = 0; i < RPC_NUM; ++i) {
+            bthread_id_join(cntl[i].call_id());
         }
-        ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
-    }
-
-    LOG(INFO) << "send 1MB attachment";
-    attach.resize(1048576);
-    for (int i = 0; i < RPC_NUM; ++i) {
-        cntl[i].Reset();
-        cntl[i].request_attachment().append(attach);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+        for (int i = 0; i < RPC_NUM; ++i) {
+            const int error = cntl[i].ErrorCode();
+            if (error == ERPCTIMEDOUT) {
+                SocketUniquePtr client;
+                ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &client));
+                SocketUniquePtr server = GetSocketFromServer(0);
+                DumpRdmaEndpointInfo(client.get(), server.get());
+            }
+            ASSERT_TRUE(error == 0 || (size == 1048576u && error == EOVERCROWDED))
+                << "attachment size " << size << ", req[" << i << "]: "
+                << cntl[i].ErrorText();
         }
-        ASSERT_TRUE(0 == cntl[i].ErrorCode() ||
-                    EOVERCROWDED == cntl[i].ErrorCode()) << "req[" << i << "] " << berror(cntl[i].ErrorCode());
     }
 
     SocketUniquePtr s;
@@ -825,12 +798,16 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
                     &attachment, base + i, 4096 - i, release, keys, access));
             }
         }
+    }
+    for (size_t i = 0; i < rpc_num; ++i) {
         req[i].set_message(__FUNCTION__);
         google::protobuf::Closure* done = DoNothing();
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
     }
     for (size_t i = 0; i < rpc_num; ++i) {
         bthread_id_join(cntl[i].call_id());
+    }
+    for (size_t i = 0; i < rpc_num; ++i) {
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
         ASSERT_EQ(2 * (4096 - i), cntl[i].response_attachment().size());
         char tmp[8192];
