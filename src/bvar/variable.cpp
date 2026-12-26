@@ -856,6 +856,16 @@ static pthread_mutex_t dump_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dump_cond = PTHREAD_COND_INITIALIZER;
 static bool stop_dumping = false;  // Protected by dump_mutex.
 
+#ifdef UNIT_TEST
+static bool dumping_thread_waiting = false;
+
+bool dumping_thread_waiting_for_test() {
+    // The waiter releases dump_mutex as part of pthread_cond_timedwait.
+    BAIDU_SCOPED_LOCK(dump_mutex);
+    return dumping_thread_waiting;
+}
+#endif
+
 #if !defined(BVAR_NOT_LINK_DEFAULT_VARIABLES)
 // Expose bvar-releated gflags so that they're collected by noah.
 // Maybe useful when debugging process of monitoring.
@@ -1001,7 +1011,13 @@ static void* dumping_thread(void*) {
             if (stop_dumping) {
                 return nullptr;
             }
+#ifdef UNIT_TEST
+            dumping_thread_waiting = true;
+#endif
             pthread_cond_timedwait(&dump_cond, &dump_mutex, &deadline);
+#ifdef UNIT_TEST
+            dumping_thread_waiting = false;
+#endif
             if (stop_dumping) {
                 return nullptr;
             }

@@ -28,6 +28,12 @@
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 
+#ifdef UNIT_TEST
+namespace bvar {
+bool dumping_thread_waiting_for_test();
+}
+#endif
+
 namespace {
 
 std::atomic<bool> dump_entered{false};
@@ -45,7 +51,7 @@ void block_dump(std::ostream& os, void*) {
     os << 1;
 }
 
-TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
+void check_dumper_shutdown(void (*before_exit)()) {
     // Re-exec with a fresh dumping_thread_once even if another test enabled it.
 #ifdef GTEST_FLAG_SET
     GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -61,8 +67,7 @@ TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
         }
         static const auto file = dir.path().Append("probe.data");
         bvar::PassiveStatus<std::string> status("shutdown_probe", block_dump, nullptr);
-        // Exit handlers run in reverse order: release the callback, stop the
-        // dumper, then verify thread exit before the flags are destroyed.
+        // Register first so this runs after the dumper's exit handler.
         if (std::atexit([] {
                 if (!dumper_exited) {
                     const char msg[] = "Dumper still running at teardown\n";
@@ -84,12 +89,32 @@ TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
         while (!dump_entered) {
             usleep(1000);
         }
-        if (std::atexit([] { release_dump = true; }) != 0) {
-            std::_Exit(4);
-        }
+        before_exit();
         std::exit(0);
     }, ::testing::ExitedWithCode(0), "");
 }
+
+TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
+    check_dumper_shutdown([] {
+        // Release the callback just before the dumper's exit handler.
+        if (std::atexit([] { release_dump = true; }) != 0) {
+            std::_Exit(4);
+        }
+    });
+}
+
+#ifdef UNIT_TEST
+TEST(FileDumperDeathTest, wakes_sleeping_dumper_on_exit) {
+    check_dumper_shutdown([] {
+        release_dump = true;
+        // No more flag changes. Shutdown must interrupt the 60s wait
+        // before the 15s alarm fires.
+        while (!bvar::dumping_thread_waiting_for_test()) {
+            usleep(1000);
+        }
+    });
+}
+#endif
 
 }  // namespace
 
