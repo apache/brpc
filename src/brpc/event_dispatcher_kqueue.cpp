@@ -34,11 +34,10 @@ EventDispatcher::EventDispatcher()
     }
     CHECK_EQ(0, butil::make_close_on_exec(_event_dispatcher_fd));
 
-    _wakeup_fds[0] = -1;
-    _wakeup_fds[1] = -1;
     if (pipe(_wakeup_fds) != 0) {
         PLOG(FATAL) << "Fail to create pipe";
-        return;
+        close(_event_dispatcher_fd);
+        _event_dispatcher_fd = -1;
     }
 }
 
@@ -49,71 +48,20 @@ EventDispatcher::~EventDispatcher() {
         close(_event_dispatcher_fd);
         _event_dispatcher_fd = -1;
     }
-    if (_wakeup_fds[0] > 0) {
+    if (_wakeup_fds[0] >= 0) {
         close(_wakeup_fds[0]);
         close(_wakeup_fds[1]);
     }
 }
 
-int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
-    if (_event_dispatcher_fd < 0) {
-        LOG(FATAL) << "kqueue was not created";
-        return -1;
-    }
-    
-    if (_tid != 0) {
-        LOG(FATAL) << "Already started this dispatcher(" << this 
-                   << ") in bthread=" << _tid;
-        return -1;
-    }
-
-    // Set _thread_attr before creating kqueue thread to make sure
-    // everyting seems sane to the thread.
-    if (thread_attr) {
-        _thread_attr = *thread_attr;
-    }
-
-    //_thread_attr is used in StartInputEvent(), assign flag NEVER_QUIT to it will cause new bthread
-    // that created by kevent() never to quit.
-    // Only event dispatcher thread has flag BTHREAD_GLOBAL_PRIORITY.
-    bthread_attr_t kqueue_thread_attr =
-        _thread_attr | BTHREAD_NEVER_QUIT | BTHREAD_GLOBAL_PRIORITY;
-    bthread_attr_set_name(&kqueue_thread_attr, "EventDispatcher::RunThis");
-
-    // Polling thread uses the same attr for consumer threads (NORMAL right
-    // now). Previously, we used small stack (32KB) which may be overflowed
-    // when the older comlog (e.g. 3.1.85) calls com_openlog_r(). Since this
-    // is also a potential issue for consumer threads, using the same attr
-    // should be a reasonable solution.
-    int rc = bthread_start_background(
-        &_tid, &kqueue_thread_attr, RunThis, this);
-    if (rc) {
-        LOG(FATAL) << "Fail to create kqueue thread: " << berror(rc);
-        return -1;
-    }
-    return 0;
-}
-
-bool EventDispatcher::Running() const {
-    return !_stop.load(butil::memory_order_relaxed) &&
-           _event_dispatcher_fd >= 0 && _tid != 0;
-}
-
 void EventDispatcher::Stop() {
-    _stop.store(true, butil::memory_order_relaxed);
+    _stop.store(true, std::memory_order_release);
 
     if (_event_dispatcher_fd >= 0) {
         struct kevent kqueue_event;
         EV_SET(&kqueue_event, _wakeup_fds[1], EVFILT_WRITE, EV_ADD | EV_ENABLE,
                     0, 0, nullptr);
         kevent(_event_dispatcher_fd, &kqueue_event, 1, nullptr, 0, nullptr);
-    }
-}
-
-void EventDispatcher::Join() {
-    if (_tid) {
-        bthread_join(_tid, nullptr);
-        _tid = 0;
     }
 }
 
@@ -186,16 +134,17 @@ int EventDispatcher::RemoveConsumer(int fd) {
     return 0;
 }
 
-void* EventDispatcher::RunThis(void* arg) {
-    ((EventDispatcher*)arg)->Run();
-    return nullptr;
-}
-
 void EventDispatcher::Run() {
-    while (!_stop.load(butil::memory_order_relaxed)) {
+    const timespec no_wait = {0, 0};
+    while (!_stop.load(std::memory_order_acquire)) {
+        if (_use_polling && BAIDU_UNLIKELY(
+                _polling_command.load(std::memory_order_relaxed) != nullptr)) {
+            ProcessPollingCommand();
+        }
         struct kevent e[32];
-        int n = kevent(_event_dispatcher_fd, nullptr, 0, e, ARRAY_SIZE(e), nullptr);
-        if (_stop.load(butil::memory_order_relaxed)) {
+        int n = kevent(_event_dispatcher_fd, nullptr, 0, e, ARRAY_SIZE(e),
+                       _use_polling ? &no_wait : nullptr);
+        if (_stop.load(std::memory_order_acquire)) {
             break;
         }
         if (n < 0) {
@@ -224,7 +173,11 @@ void EventDispatcher::Run() {
                 (*g_edisp_write_lantency) << (butil::cpuwide_time_us() - start_us);
             }
         }
+        if (_use_polling) {
+            RunPollingCallback();
+        }
     }
+    FinishPolling();
 }
 
 } // namespace brpc

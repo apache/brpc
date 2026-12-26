@@ -43,6 +43,9 @@ namespace bthread {
 class TaskGroup;
 struct CumulatedWithTagArgs;
 
+// True while this pthread is running a registered worker startup hook.
+bool IsInWorkerStartHook();
+
 // Control all task groups
 class TaskControl {
 friend class TaskGroup;
