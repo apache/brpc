@@ -23,6 +23,7 @@
 #include <butil/fd_guard.h>
 #include <butil/time.h>
 #include <butil/logging.h>
+#include <butil/memory/scope_guard.h>
 #include <brpc/redis.h>
 #include <brpc/channel.h>
 #include <brpc/policy/redis_authenticator.h>
@@ -35,6 +36,7 @@ namespace brpc {
 DECLARE_int32(idle_timeout_second);
 DECLARE_int32(redis_max_allocation_size);
 DECLARE_int32(redis_max_reply_depth);
+DECLARE_int64(socket_max_unwritten_bytes);
 }
 
 int main(int argc, char* argv[]) {
@@ -2115,6 +2117,197 @@ TEST_F(RedisTest, server_handle_pipeline) {
     ASSERT_EQ(1, rsimpl->_batch_count);
     ASSERT_TRUE(response.reply(7).is_string());
     ASSERT_STREQ(response.reply(7).c_str(), "world");
+}
+
+class BigReplyCommandHandler : public brpc::RedisCommandHandler {
+public:
+    brpc::RedisCommandHandlerResult Run(
+        const std::vector<butil::StringPiece>& args,
+        brpc::RedisReply* output, bool) override {
+        ncalled.fetch_add(1, butil::memory_order_relaxed);
+        // The size is in the reply to tell apart commands mixed up.
+        output->SetString(std::string(
+            strtoul(args[1].as_string().c_str(), nullptr, 10), 'x'));
+        return brpc::REDIS_CMD_HANDLED;
+    }
+
+    butil::atomic<int> ncalled{0};
+};
+
+static std::string MakeBigReplyCommand(size_t size) {
+    const std::string arg = std::to_string(size);
+    return "*2\r\n$3\r\nbig\r\n$" + std::to_string(arg.size()) + "\r\n" +
+        arg + "\r\n";
+}
+
+static bool ReadFully(int fd, std::string* out, size_t size) {
+    out->resize(size);
+    size_t nr = 0;
+    while (nr < size) {
+        const ssize_t rc = read(fd, &(*out)[nr], size - nr);
+        if (rc <= 0) {
+            return false;
+        }
+        nr += rc;
+    }
+    return true;
+}
+
+TEST_F(RedisTest, server_closes_connection_when_overcrowded) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
+    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+    // Pipeline commands without reading the replies. Each command is tiny,
+    // the SIZE bytes of its reply are what make the connection overcrowded.
+    // The server must stop processing and close the connection once the limit
+    // is exceeded, instead of queueing all the replies.
+    const int N = 200;
+    const size_t SIZE = 1024 * 1024;
+    std::string req;
+    for (int i = 0; i < N; ++i) {
+        req += MakeBigReplyCommand(SIZE);
+    }
+    size_t off = 0;
+    while (off < req.size()) {
+        const ssize_t nw = write(fd, req.data() + off, req.size() - off);
+        if (nw <= 0) {
+            break;
+        }
+        off += nw;
+    }
+    usleep(500 * 1000);
+    const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
+    ASSERT_GE(ncalled, 8);
+    ASSERT_LT(ncalled, N / 2);
+
+    // The connection is closed after the replies already sent.
+    char buf[65536];
+    ssize_t nr = 0;
+    while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
+    ASSERT_TRUE(nr == 0 || errno == ECONNRESET);
+    ASSERT_LT(write(fd, req.data(), 1), 1);
+}
+
+TEST_F(RedisTest, server_closes_connection_when_overcrowded_per_read) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
+    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+    // One complete command per read, replies are never read.
+    const int N = 64;
+    const std::string cmd = MakeBigReplyCommand(1024 * 1024);
+    for (int i = 0; i < N; ++i) {
+        if (write(fd, cmd.data(), cmd.size()) != (ssize_t)cmd.size()) {
+            break;
+        }
+        usleep(1000);
+    }
+    usleep(500 * 1000);
+    const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
+    ASSERT_GE(ncalled, 8);
+    ASSERT_LT(ncalled, N / 2);
+    char buf[65536];
+    ssize_t nr = 0;
+    while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
+    ASSERT_TRUE(nr == 0 || errno == ECONNRESET);
+}
+
+TEST_F(RedisTest, server_keeps_args_of_incomplete_command) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+
+    // Each write has the end of a command, a complete one and the beginning
+    // of another one, whose first argument is already parsed.
+    const size_t CUT = strlen("*2\r\n$3\r\nbig\r\n");
+    std::string cmd = MakeBigReplyCommand(1);
+    ASSERT_EQ((ssize_t)CUT, write(fd, cmd.data(), CUT));
+    std::string buf;
+    for (int i = 1; i < 100; i += 2) {
+        usleep(1000);
+        const std::string next = MakeBigReplyCommand(i + 2);
+        const std::string data = cmd.substr(CUT) + MakeBigReplyCommand(i + 1) +
+            next.substr(0, CUT);
+        ASSERT_EQ((ssize_t)data.size(), write(fd, data.data(), data.size()));
+        for (int size = i; size <= i + 1; ++size) {
+            const std::string expected = "$" + std::to_string(size) + "\r\n" +
+                std::string(size, 'x') + "\r\n";
+            ASSERT_TRUE(ReadFully(fd, &buf, expected.size()));
+            ASSERT_EQ(expected, buf);
+        }
+        cmd = next;
+    }
+}
+
+TEST_F(RedisTest, server_parses_command_across_partial_reads) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+
+    // Every read ends inside the command, no read has a complete command.
+    const std::string parts[] = {
+        "*3\r\n$3\r\nbig\r\n", "$5\r\n30000\r\n", "$1\r\n", "a\r\n"
+    };
+    for (const std::string& part : parts) {
+        ASSERT_EQ((ssize_t)part.size(), write(fd, part.data(), part.size()));
+        usleep(1000);
+    }
+    ASSERT_EQ(1, handler.ncalled.load(butil::memory_order_relaxed));
+    std::string buf;
+    const std::string expected = "$30000\r\n" + std::string(30000, 'x') + "\r\n";
+    ASSERT_TRUE(ReadFully(fd, &buf, expected.size()));
+    ASSERT_EQ(expected, buf);
+}
+
+TEST_F(RedisTest, command_parser_moves_args_to_another_arena) {
+    brpc::RedisCommandParser parser;
+    std::vector<butil::StringPiece> args;
+    std::unique_ptr<butil::Arena> arena1(new butil::Arena);
+    butil::Arena arena2;
+    const std::string value(10000, 'v');
+    butil::IOBuf buf;
+    buf.append("*4\r\n$3\r\nSET\r\n$0\r\n\r\n$10000\r\n" + value + "\r\n$2\r\n");
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              parser.Consume(buf, &args, arena1.get()));
+    ASSERT_EQ(3u, parser.ParsedArgsSize());
+    ASSERT_TRUE(parser.MoveParsedArgsTo(&arena2));
+    arena1.reset();
+    buf.append("nx\r\n");
+    ASSERT_EQ(brpc::PARSE_OK, parser.Consume(buf, &args, &arena2));
+    ASSERT_EQ(4u, args.size());
+    ASSERT_EQ("set", args[0]);
+    ASSERT_EQ("", args[1]);
+    ASSERT_EQ(value, args[2]);
+    ASSERT_EQ("nx", args[3]);
 }
 
 TEST_F(RedisTest, memory_allocation_limits) {

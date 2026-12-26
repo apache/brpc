@@ -461,6 +461,29 @@ size_t RedisCommandParser::ParsedArgsSize() {
     return _args.size();
 }
 
+bool RedisCommandParser::MoveParsedArgsTo(butil::Arena* arena) {
+    return CopyRedisArgs(&_args, arena);
+}
+
+bool CopyRedisArgs(std::vector<butil::StringPiece>* args, butil::Arena* arena) {
+    std::vector<butil::StringPiece> copied;
+    copied.reserve(args->size());
+    for (const butil::StringPiece& arg : *args) {
+        // Same layout as in RedisCommandParser: aligned and null-terminated.
+        char* d = static_cast<char*>(arena->allocate((arg.size() / 8 + 1) * 8));
+        if (d == nullptr) {
+            return false;
+        }
+        if (!arg.empty()) {
+            memcpy(d, arg.data(), arg.size());
+        }
+        d[arg.size()] = '\0';
+        copied.emplace_back(d, arg.size());
+    }
+    args->swap(copied);
+    return true;
+}
+
 ParseError RedisCommandParser::Consume(butil::IOBuf& buf,
                                        std::vector<butil::StringPiece>* args,
                                        butil::Arena* arena) {
