@@ -21,6 +21,7 @@
 #include <bthread/execution_queue.h>
 #include <bthread/sys_futex.h>
 #include <bthread/countdown_event.h>
+#include "butil/thread_local.h"
 #include "butil/time.h"
 #include "butil/fast_rand.h"
 #include "gperftools_helper.h"
@@ -102,14 +103,16 @@ int check_execution_handoff(void* meta, bthread::TaskIterator<unsigned>& iter) {
     return 0;
 }
 
+class InlineExecutor : public bthread::Executor {
+public:
+    int submit(void* (*fn)(void*), void* args) override {
+        fn(args);
+        return 0;
+    }
+};
+
 TEST_F(ExecutionQueueTest, idle_owner_handoff) {
-    class InlineExecutor : public bthread::Executor {
-    public:
-        int submit(void* (*fn)(void*), void* args) override {
-            fn(args);
-            return 0;
-        }
-    } executor;
+    InlineExecutor executor;
     // Keep the stop task synchronous too, isolating queue ownership transfer
     // from synchronization in the bthread scheduler.
     bthread::ExecutionQueueOptions options;
@@ -148,6 +151,91 @@ TEST_F(ExecutionQueueTest, idle_owner_handoff) {
     EXPECT_TRUE(succeeded[1]);
     EXPECT_EQ(2 * rounds, state.next);
     EXPECT_EQ(0u, state.mismatches);
+}
+
+TEST_F(ExecutionQueueTest, pthread_join_after_slot_reuse) {
+    // Stop inline so the next start takes the same thread-local pool slot.
+    InlineExecutor executor;
+    bthread::ExecutionQueueOptions options;
+    options.executor = &executor;
+    bthread::ExecutionQueueId<LongIntTask> old_id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &old_id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_stop(old_id));
+
+    options.executor = nullptr;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    EXPECT_EQ(static_cast<uint32_t>(old_id.value),
+              static_cast<uint32_t>(id.value));
+    EXPECT_NE(old_id.value, id.value);
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 1));
+
+    bthread::CountdownEvent joined;
+    std::thread joiner([&] {
+        EXPECT_EQ(0, bthread::execution_queue_join(old_id));
+        joined.signal();
+    });
+    EXPECT_EQ(0, joined.timed_wait(butil::seconds_from_now(2)));
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    joiner.join();
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+    EXPECT_EQ(1, result);
+}
+
+TEST_F(ExecutionQueueTest, pthread_concurrent_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 42));
+    bthread::CountdownEvent ready(2);
+    std::thread joiners[2];
+    for (auto& joiner : joiners) {
+        joiner = std::thread([&] {
+            ready.signal();
+            EXPECT_EQ(0, bthread::execution_queue_join(id));
+            EXPECT_EQ("0", bvar::Variable::describe_exposed(
+                "bthread_execq_active_count"));
+            EXPECT_TRUE(stopped);
+            EXPECT_EQ(42, result);
+        });
+    }
+    ready.wait();
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    for (auto& joiner : joiners) {
+        joiner.join();
+    }
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+}
+
+int check_pthread_stop(void* meta, bthread::TaskIterator<int>& iter) {
+    EXPECT_TRUE(iter.is_queue_stopped());
+#if defined(OS_LINUX)
+    pthread_attr_t attr;
+    EXPECT_EQ(0, pthread_getattr_np(pthread_self(), &attr));
+    int state;
+    EXPECT_EQ(0, pthread_attr_getdetachstate(&attr, &state));
+    EXPECT_EQ(PTHREAD_CREATE_DETACHED, state);
+    pthread_attr_destroy(&attr);
+#endif
+    return butil::thread_atexit([](void* arg) {
+        static_cast<bthread::CountdownEvent*>(arg)->signal();
+    }, meta);
+}
+
+TEST_F(ExecutionQueueTest, pthread_stop_without_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<int> id;
+    bthread::CountdownEvent exited;
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &id, &options, check_pthread_stop, &exited));
+    ASSERT_EQ(0, bthread::execution_queue_stop(id));
+    ASSERT_EQ(0, exited.wait());
 }
 
 class RValue {
