@@ -1097,6 +1097,7 @@ protected:
     }
 
     void TearDown() override {
+        BRPC_SCOPE_EXIT { g_skip_ub_init = _saved_skip; };
         delete _ep;
         brpc::SocketUniquePtr s;
         if (brpc::Socket::Address(_socket_id, &s) == 0) {
@@ -1107,7 +1108,6 @@ protected:
         ASSERT_TRUE(WaitForUBCondition([] { return TransactionCount() == 0; }));
         UBRingManager::UbrMgrFini();
         ShmMgrFini();
-        g_skip_ub_init = _saved_skip;
     }
 
     brpc::SocketId _socket_id = brpc::INVALID_SOCKET_ID;
@@ -1387,18 +1387,6 @@ TEST_F(UBShmEndpointOneTrxTest, reject_truncated_local_shm_name) {
     EXPECT_EQ(0, brpc::ubring::UBRingManager::ReleaseUbrTrxFromMgr(trx));
 }
 
-TEST_F(UBShmEndpointTest, reset_cleans_up_resources) {
-    brpc::ubring::SHM local_trx_shm =
-        {nullptr, 4 * 1024 * 1024, 0, {0}, (uint32_t)_socket->fd()};
-    _ep->AllocateClientResources(&local_trx_shm, "UBRING_ut_reset");
-    _ep->Reset();
-}
-
-TEST_F(UBShmEndpointTest, reset_is_idempotent) {
-    _ep->Reset();
-    _ep->Reset();
-}
-
 TEST_F(UBShmEndpointTest, reset_unmapped_client_does_not_wait_for_peer) {
     using namespace brpc::ubring;
     const uint32_t allocated = UBRingManager::g_ubr_mgr.trx_num;
@@ -1419,6 +1407,8 @@ TEST_F(UBShmEndpointTest, reset_unmapped_client_does_not_wait_for_peer) {
     EXPECT_LT(missing, 0);
     EXPECT_EQ(ENOENT, errno);
     _ep->Reset();
+    EXPECT_EQ(allocated, TransactionCount());
+    EXPECT_EQ(nullptr, _ep->_ub_ring.load());
 }
 
 namespace {

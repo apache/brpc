@@ -34,7 +34,7 @@ std::atomic<uint32_t> g_total_timer_num(0);
 TimerFdCtx *g_timer_fd_ctx_map = nullptr;
 uint32_t g_max_system_fd = 0;
 static pthread_t g_epoll_execute_thread = 0;
-static int32_t g_timer_module_initialized = 0;
+static std::atomic<bool> g_timer_module_initialized{false};
 
 #if defined(OS_MACOSX)
 static int timerfd_create_macosx(int clockid, int flags);
@@ -89,8 +89,12 @@ static RETURN_CODE StartTimeEpoll(void) {
         return UBRING_ERR;
     }
 
+    g_timer_module_initialized.store(true, std::memory_order_release);
     int ret = pthread_create(&g_epoll_execute_thread, nullptr, TimerEpoll, nullptr);
     if (UNLIKELY(ret != 0)) {
+        g_timer_module_initialized.store(false, std::memory_order_release);
+        close(g_epoll_fd);
+        g_epoll_fd = -1;
         LOG(ERROR) << "Failed to create thread err=" << ret;
         return UBRING_ERR;
     }
@@ -134,7 +138,7 @@ static RETURN_CODE TimerCtxMapCompletion(void) {
 }
 
 RETURN_CODE TimerInit(void) {
-    if (g_timer_module_initialized > 0) {
+    if (g_timer_module_initialized.load(std::memory_order_acquire)) {
         return UBRING_OK;
     }
 
@@ -171,7 +175,6 @@ RETURN_CODE TimerInit(void) {
         }
         return UBRING_ERR;
     }
-    g_timer_module_initialized = 1;
     return UBRING_OK;
 }
 
@@ -211,7 +214,7 @@ void *TimerEpoll(void *args) {
 #endif
 
     while (1) {
-        if (g_timer_module_initialized <= 0) {
+        if (!g_timer_module_initialized.load(std::memory_order_acquire)) {
             LOG(ERROR) << "The Timer module is not initialized.";
             break;
         }
@@ -415,7 +418,7 @@ void TimerModuleDestroy(void) {
     close(g_epoll_fd);
     g_epoll_fd = -1;
     g_total_timer_num = 0;
-    g_timer_module_initialized = 0;
+    g_timer_module_initialized.store(false, std::memory_order_release);
     int32_t ret = pthread_join(g_epoll_execute_thread, nullptr);
     if (ret != EOK) {
         LOG(ERROR) << "Failed to join pthread, during destroying timer module. ret=" << ret;

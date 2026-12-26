@@ -188,20 +188,19 @@ void* UBRing::UbrTrxCloseCallback(void* args) {
     if (local_rx_event_q->flag != UBR_STATE_CLOSED || local_tx_event_q->flag == UBR_STATE_CLOSED) {
         return nullptr;
     }
+    int expected = MAX_CLOSE_COUNT;
+    if (!ATOMIC_COMPARE_EXCHANGE_STRONG(trx->close_cnt, expected,
+                                        MAX_CLOSE_COUNT - 1)) {
+        return nullptr;
+    }
     trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
     int fd = (int)trx->local_shm.fd;
     do {
-        if (ATOMIC_LOAD(trx->close_cnt) == 0) {
-            break;
-        }
-        ATOMIC_SUB(trx->close_cnt, 1);
 
         uint64_t start_time = GetCurNanoSeconds();
 
-        if (local_tx_event_q->flag == UBR_STATE_CONNECTED || ATOMIC_LOAD(trx->close_cnt) == 1) {
-            local_tx_event_q->flag = UBR_STATE_CLOSED;
-            trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-        }
+        local_tx_event_q->flag = UBR_STATE_CLOSED;
+        trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
         UbrEventQMsg* remote_rx_event_q = (UbrEventQMsg *)trx->ubr_tx.remote_rx_event_q.addr;
         if (remote_rx_event_q == nullptr) {
             LOG(ERROR) << "Trx close callback failed, " << trx->local_shm.name << " remote_rx_event_q is NULL.";
