@@ -825,6 +825,36 @@ protected:
         ASSERT_NE(before, _socket->_epollout_butex->load(butil::memory_order_acquire));
     }
 
+    void CheckSecondWrFailure(butil::IOBuf* data, int expected_error) {
+        constexpr int kInitialWindow = 2;
+        constexpr size_t kBlockSize = 4;
+        const int old_max_sge = rdma::SetRdmaMaxSgeForTest(2);
+        BUTIL_SCOPE_EXIT { rdma::SetRdmaMaxSgeForTest(old_max_sge); };
+        _connection->_remote_recv_block_size = kBlockSize;
+        _connection->_sq_window_size.store(kInitialWindow);
+        _connection->_remote_rq_window_size.store(kInitialWindow);
+        _qp.qp_context = _connection.get();
+        _context.ops.post_send = [](ibv_qp* qp, ibv_send_wr*, ibv_send_wr**) {
+            auto* conn = static_cast<rdma::RqConnection*>(qp->qp_context);
+            // Both debits must already be visible inside the verbs call.
+            const int expected_credits = kInitialWindow - 1 - conn->_sq_current;
+            EXPECT_EQ(expected_credits, conn->_sq_window_size.load());
+            EXPECT_EQ(expected_credits, conn->_remote_rq_window_size.load());
+            return conn->_sq_current == 0 ? 0 : EAGAIN;
+        };
+        _socket->_unwritten_bytes.store(data->size());
+        ASSERT_EQ(-1, _connection->Send(&data, 1));
+        EXPECT_EQ(expected_error, errno);
+        EXPECT_EQ(1, _connection->_sq_current);
+        EXPECT_EQ(kBlockSize, _connection->_sbuf[0].size());
+        EXPECT_TRUE(_connection->_sbuf[1].empty());
+        EXPECT_EQ(static_cast<int64_t>(data->size()), _socket->_unwritten_bytes.load());
+        _socket->UpdateStatsEverySecond(butil::cpuwide_time_ms());
+        SocketStat stat{};
+        _socket->GetStat(&stat);
+        EXPECT_EQ(kBlockSize, stat.out_size_m);
+    }
+
     SocketUniquePtr _socket;
     rdma::RdmaEndpoint* _ep = nullptr;
     std::shared_ptr<rdma::RqConnection> _connection;
@@ -963,6 +993,91 @@ TEST_F(RdmaWritableTest, signals_final_user_data_send_after_draining_inputs) {
         ASSERT_EQ(0, CompleteSend(posted.back().wr_id));
         EXPECT_EQ(1, *released);
     }
+}
+
+TEST_F(RdmaWritableTest, partial_sge_cut_accounts_for_posted_and_unposted_bytes) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    // Post four bytes, then cut two before the unregistered SGE fails.
+    char bytes[9] = {};
+    butil::IOBuf data;
+    ASSERT_EQ(0, data.append_user_data_with_meta(bytes, 6, [](void*) {}, 17));
+    ASSERT_EQ(0, data.append_user_data(bytes + 6, 3, [](void*) {}));
+    CheckSecondWrFailure(&data, ERDMAMEM);
+    EXPECT_EQ(3u, data.size());
+}
+
+TEST_F(RdmaWritableTest, post_send_eagain_after_a_posted_prefix_is_fatal) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    char bytes[9] = {};
+    butil::IOBuf data;
+    ASSERT_EQ(0, data.append_user_data_with_meta(bytes, sizeof(bytes), [](void*) {}, 17));
+    CheckSecondWrFailure(&data, ERDMA);
+    EXPECT_EQ(1u, data.size());
+}
+
+TEST_F(RdmaWritableTest, consecutive_failures_release_unposted_blocks_only_once) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    const int old_max_sge = rdma::SetRdmaMaxSgeForTest(2);
+    BUTIL_SCOPE_EXIT { rdma::SetRdmaMaxSgeForTest(old_max_sge); };
+    _connection->_remote_recv_block_size = 4;
+    _connection->_sq_window_size.store(2);
+    _connection->_remote_rq_window_size.store(2);
+    _context.ops.post_send = [](ibv_qp*, ibv_send_wr*, ibv_send_wr**) { return EAGAIN; };
+
+    // Call Send() directly to verify it clears the same slot and releases each block once.
+    for (int expected_error : {ERDMA, ERDMAMEM}) {
+        auto block = std::make_shared<char>();
+        std::weak_ptr<char> cut_block = block;
+        char tail = 0;
+        butil::IOBuf data;
+        ASSERT_EQ(0, data.append_user_data_with_meta(
+            block.get(), 1, [block](void*) { errno = EAGAIN; }, 17));
+        block.reset();
+        if (expected_error == ERDMAMEM) {
+            ASSERT_EQ(0, data.append_user_data(&tail, 1, [](void*) {}));
+        }
+        _socket->_unwritten_bytes.fetch_add(data.size());
+        butil::IOBuf* input = &data;
+        ASSERT_EQ(-1, _connection->Send(&input, 1));
+        EXPECT_EQ(expected_error, errno);
+        EXPECT_EQ(0, _connection->_sq_current);
+        EXPECT_TRUE(_connection->_sbuf[0].empty());
+        EXPECT_TRUE(cut_block.expired());
+        EXPECT_EQ(static_cast<int64_t>(data.size()), _socket->_unwritten_bytes.load());
+    }
+}
+
+TEST_F(RdmaWritableTest, failed_socket_rejects_send) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    const int old_max_sge = rdma::SetRdmaMaxSgeForTest(1);
+    BUTIL_SCOPE_EXIT { rdma::SetRdmaMaxSgeForTest(old_max_sge); };
+    _connection->_remote_recv_block_size = 4;
+    _connection->_sq_window_size.store(1);
+    _connection->_remote_rq_window_size.store(1);
+
+    // A writer that passed Socket::Write's initial check still has both credits.
+    ASSERT_EQ(0, _socket->SetFailed(ERDMAMEM, "Previous send failed"));
+    _context.ops.post_send = [](ibv_qp*, ibv_send_wr*, ibv_send_wr**) {
+        ADD_FAILURE() << "Posted a WR after socket failure";
+        return 0;
+    };
+    char byte = 'x';
+    butil::IOBuf data;
+    ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+        &data, &byte, 1, {}, {17, 0}, rdma::RdmaAccess::LOCAL_ONLY));
+    butil::IOBuf* input = &data;
+    errno = 0;
+    ASSERT_EQ(-1, _connection->Send(&input, 1));
+    EXPECT_EQ(ERDMAMEM, errno);
+    EXPECT_EQ(1u, data.size());
 }
 
 TEST_F(RdmaWritableTest, send_completion_with_one_remote_credit) {

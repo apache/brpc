@@ -285,6 +285,13 @@ bool RqConnection::IsWritable() {
 }
 
 ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
+    // An earlier writer may have failed mid-frame after Socket::Write's check.
+    if (_socket->Failed()) {
+        if (_socket->ConductError(INVALID_BTHREAD_ID) >= 0) {
+            errno = EFAILEDSOCKET;
+        }
+        return -1;
+    }
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
         // Just for UT
         errno = EAGAIN;
@@ -299,7 +306,21 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
     CHECK(from != nullptr);
     CHECK(ndata > 0);
 
-    size_t total_len = 0;
+    size_t posted_bytes = 0;
+    // Socket cancels only the bytes still in its write requests on failure.
+    // Account for the posted prefix and cancel the bytes cut into the failed WR.
+    auto settle_failed_send = [this, &posted_bytes](butil::IOBuf* unposted_slot) {
+        if (posted_bytes != 0) {
+            _socket->AddOutputBytes(posted_bytes);
+        }
+        // Release references held by the unposted WR immediately and
+        // leave the slot empty since _sq_current did not advance.
+        const size_t unposted_bytes = unposted_slot->size();
+        if (unposted_bytes != 0) {
+            unposted_slot->clear();
+            _socket->CancelUnwrittenBytes(unposted_bytes);
+        }
+    };
     size_t current = 0;
     bool unsignaled_has_user_data = false;
     uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
@@ -310,7 +331,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
     while (current < ndata) {
         if (remote_rq_window_size == 0 || sq_window_size == 0) {
             // There is no space left in SQ or remote RQ.
-            if (total_len > 0) {
+            if (posted_bytes > 0) {
                 break;
             } else {
                 errno = EAGAIN;
@@ -342,11 +363,13 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
             ssize_t len = CutRdmaSges(data, max_sge, _remote_recv_block_size - this_len,
                                       sglist, &sge_index, to, &in_pool, &unsignaled_has_user_data);
             if (len < 0) {
+                const int saved_errno = errno;
+                settle_failed_send(to);
+                errno = saved_errno;
                 return -1;
             }
             CHECK(len > 0);
             this_len += len;
-            total_len += len;
         }
         if (this_len == 0) {
             continue;
@@ -403,35 +426,31 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
             unsignaled_has_user_data = false;
         }
 
+        // A peer ACK or local completion can return credit before
+        // ibv_post_send returns. Debit both windows before publishing the WR.
+        remote_rq_window_size =
+            _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
+        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_acquire) - 1;
         ibv_send_wr* bad = nullptr;
         int err = ibv_post_send(_resource->qp, &wr, &bad);
         if (err != 0) {
-            // We use other way to guarantee the Send Queue is not full.
-            // So we just consider this error as an unrecoverable error.
             std::ostringstream oss;
             Debug(oss, ", ");
             LOG(WARNING) << "Fail to ibv_post_send: " << berror(err) << " " << oss.str();
-            errno = err;
+            settle_failed_send(to);
+            // Socket retries EAGAIN, but this WR already consumed data and credits.
+            errno = (err == EAGAIN ? ERDMA : err);
             return -1;
         }
 
+        posted_bytes += this_len;
         ++_sq_current;
         if (_sq_current == _sq_size - RESERVED_WR_NUM) {
             _sq_current = 0;
         }
-
-        // Update `_remote_rq_window_size' and `_sq_window_size'. Note that
-        // `_remote_rq_window_size' and `_sq_window_size' will never be negative.
-        // Because there is at most one thread can enter this function for each
-        // Socket, and the other thread of HandleCompletion can only add these
-        // counters.
-        remote_rq_window_size =
-            _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
-        // This can also observe newly returned SQ credits for the next iteration.
-        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_acquire) - 1;
     }
 
-    return total_len;
+    return posted_bytes;
 }
 
 int RqConnection::SendAck(int num) {
