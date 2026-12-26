@@ -206,6 +206,8 @@ private:
     }
     void _on_recycle();
     int _execute(TaskNode* head, bool high_priority, int* niterated);
+    // Returns true if the stop task recycled the queue.
+    static bool _drain_tasks(TaskNode* head);
     static void* _execute_tasks(void* arg);
     static void* _execute_tasks_pthread(void* arg);
 
@@ -240,8 +242,7 @@ private:
     ExecutionQueueOptions _options;
     butil::atomic<int>* _join_butex;
 
-    // For pthread mode.
-    pthread_t _pid;
+    // In pthread mode, _mutex protects _pthread_started and _current_head.
     bool _pthread_started;
     butil::Mutex _mutex;
     butil::ConditionVariable _cond;
