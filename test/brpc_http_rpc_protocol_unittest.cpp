@@ -3293,6 +3293,109 @@ TEST_F(HttpTest, h2_malformed_pseudo_header_resets_stream_only) {
     ASSERT_EQ("1", *value);
 }
 
+// RFC 9113 section 8.3: in a header block the pseudo-headers come before the
+// regular fields, none of them is repeated, and those defined for requests do
+// not appear in responses or the reverse.
+TEST_F(HttpTest, h2_misplaced_pseudo_header_resets_stream) {
+    const uint8_t END_HEADERS = 0x4;
+    brpc::Socket* const server = _socket.get();
+    brpc::Socket* const client = _h2_client_sock.get();
+    for (brpc::Socket* sock : { server, client }) {
+        brpc::policy::H2Context* ctx =
+            new brpc::policy::H2Context(sock, nullptr);
+        ASSERT_EQ(0, ctx->Init());
+        sock->initialize_parsing_context(&ctx);
+    }
+
+    struct HeaderBlock {
+        brpc::Socket* receiver;
+        bool valid;
+        std::vector<std::pair<std::string, std::string>> fields;
+    };
+    const HeaderBlock blocks[] = {
+        { server, true, { { ":method", "POST" }, { ":scheme", "http" },
+                          { ":path", "/a" }, { ":authority", "a" },
+                          { "content-type", "text/plain" }, { "x-a", "1" } } },
+        // Repeated.
+        { server, false, { { ":method", "GET" }, { ":method", "POST" } } },
+        { server, false, { { ":scheme", "http" }, { ":scheme", "https" } } },
+        { server, false, { { ":path", "/a" }, { ":path", "/b" } } },
+        { server, false, { { ":authority", "a" }, { ":authority", "b" } } },
+        { client, false, { { ":status", "200" }, { ":status", "404" } } },
+        // After a regular field.
+        { server, false, { { "x-a", "1" }, { ":path", "/a" } } },
+        { server, false, { { "content-type", "a/b" }, { ":path", "/a" } } },
+        { client, false, { { "x-a", "1" }, { ":status", "200" } } },
+        // Wrong direction.
+        { server, false, { { ":path", "/a" }, { ":status", "200" } } },
+        { client, false, { { ":status", "200" }, { ":method", "GET" } } },
+        { client, false, { { ":status", "200" }, { ":scheme", "http" } } },
+        { client, false, { { ":status", "200" }, { ":path", "/a" } } },
+        { client, false, { { ":status", "200" }, { ":authority", "a" } } },
+        // Right direction, bad value.
+        { client, false, { { ":status", "20x" } } },
+    };
+    int stream_id = 1;
+    for (const auto& block : blocks) {
+        brpc::policy::H2Context* ctx = static_cast<brpc::policy::H2Context*>(
+            block.receiver->parsing_context());
+        // The first `cut` fields are in a HEADERS frame and the others, if
+        // any, in a CONTINUATION frame.
+        for (size_t cut = 1; cut <= block.fields.size(); ++cut) {
+            butil::IOBuf part1;
+            butil::IOBuf part2;
+            std::string desc = (block.receiver == server ? "server" : "client");
+            for (size_t i = 0; i < block.fields.size(); ++i) {
+                const std::string& name = block.fields[i].first;
+                const std::string& value = block.fields[i].second;
+                AppendLiteralHeader(i < cut ? &part1 : &part2, name, value);
+                desc += (i == cut ? " | " : " ") + name + '=' + value;
+            }
+            brpc::policy::H2StreamContext sctx(false);
+            sctx.Init(ctx, stream_id);
+            brpc::policy::H2FrameHead head;
+            head.payload_size = part1.size();
+            head.type = brpc::policy::H2_FRAME_HEADERS;
+            head.flags = (part2.empty() ? END_HEADERS : 0);
+            head.stream_id = stream_id;
+            butil::IOBufBytesIterator it1(part1);
+            brpc::policy::H2ParseResult res =
+                sctx.OnHeaders(it1, head, part1.size(), 0);
+            if (!part2.empty()) {
+                ASSERT_TRUE(res.is_ok()) << desc;
+                head.payload_size = part2.size();
+                head.type = brpc::policy::H2_FRAME_CONTINUATION;
+                head.flags = END_HEADERS;
+                butil::IOBufBytesIterator it2(part2);
+                res = sctx.OnContinuation(it2, head);
+            }
+            EXPECT_EQ(block.valid ? brpc::H2_NO_ERROR : brpc::H2_PROTOCOL_ERROR,
+                      res.error()) << desc;
+            EXPECT_EQ(block.valid ? 0 : stream_id, res.stream_id()) << desc;
+            stream_id += 2;
+        }
+    }
+
+    // Each header block starts anew. A response can have several of them:
+    // interim response, final response, trailers.
+    brpc::policy::H2StreamContext sctx(false);
+    sctx.Init(static_cast<brpc::policy::H2Context*>(client->parsing_context()),
+              stream_id);
+    butil::IOBuf interim;
+    AppendLiteralHeader(&interim, ":status", "103");
+    AppendLiteralHeader(&interim, "x-a", "1");
+    ASSERT_TRUE(ConsumeHeadersBlock(&sctx, interim, stream_id).is_ok());
+    butil::IOBuf headers;
+    AppendLiteralHeader(&headers, ":status", "200");
+    AppendLiteralHeader(&headers, "content-type", "application/grpc");
+    ASSERT_TRUE(ConsumeHeadersBlock(&sctx, headers, stream_id).is_ok());
+    butil::IOBuf trailers;
+    AppendLiteralHeader(&trailers, "grpc-status", "0");
+    ASSERT_TRUE(ConsumeHeadersBlock(&sctx, trailers, stream_id).is_ok());
+    ASSERT_EQ(200, sctx.header().status_code());
+    ASSERT_TRUE(sctx.header().GetHeader("grpc-status") != nullptr);
+}
+
 // RFC 9113 section 8.2.1: a field name must not contain 0x00-0x20, 0x7f-0xff
 // or a colon that does not start a pseudo-header, and a field value must not
 // contain NUL, LF or CR. A message with such a field is malformed, whichever
@@ -3873,10 +3976,6 @@ TEST_F(HttpTest, http2_header_after_data) {
         {
             brpc::HPacker::Header header("content-length",
                     butil::string_printf("%llu", (unsigned long long)data_buf.size()));
-            hpacker.Encode(&header1_appender, header, options);
-        }
-        {
-            brpc::HPacker::Header header(":status", "200");
             hpacker.Encode(&header1_appender, header, options);
         }
         {
