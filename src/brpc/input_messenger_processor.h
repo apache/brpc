@@ -89,6 +89,10 @@ public:
         int num_bthread_created{0};
     };
 
+    // Handshakes precede the first RPC on this stream.
+    bool CanProbeHandshake() const { return !_handshake_finished; }
+    void FinishHandshake() { _handshake_finished = true; }
+
     bool AtMessageBoundary() const { return _read_buf.empty() && !_parser_has_partial_message; }
     // Response protocols that may alternate on the same client socket.
     static bool IsSharedResponseProtocol(int index);
@@ -154,6 +158,7 @@ private:
     // A parser consumed a prefix and still needs input to finish the message,
     // including the body of a progressively delivered HTTP message.
     bool _parser_has_partial_message{false};
+    bool _handshake_finished{false};
     butil::IOPortal _read_buf;
 
     // Bytes consumed since the last PARSE_OK by calls that returned

@@ -81,7 +81,6 @@
 #include "brpc/rtmp.h"
 #include "brpc/builtin/common.h"               // GetProgramName
 #include "brpc/details/tcmalloc_extension.h"
-#include "brpc/rdma/rdma_helper.h"
 #include "brpc/baidu_master_service.h"
 #include "brpc/transport_factory.h"
 #if BRPC_WITH_FLATBUFFERS
@@ -687,7 +686,7 @@ int Server::AddBuiltinServices() {
     return 0;
 }
 
-BUTIL_FORCE_INLINE bool is_rdma_handshake_protocol(const char* name) {
+BUTIL_FORCE_INLINE bool is_transport_handshake_protocol(const char* name) {
     return strcmp(name, "rdma_handshake") == 0;
 }
 
@@ -832,7 +831,7 @@ Acceptor* Server::BuildAcceptor() {
             continue;
         }
         if (has_whitelist && whitelist.count(protocols[i].name) == 0 &&
-            !is_rdma_handshake_protocol(protocols[i].name)) {
+            !is_transport_handshake_protocol(protocols[i].name)) {
             // rdma_handshake is always served since it only handles the
             // transport level handshake and dispatches no request.
             RPC_VLOG << "Skip protocol=" << protocols[i].name;
@@ -893,7 +892,7 @@ int Server::InitALPNOptions(const ServerSSLOptions* options,
         std::unordered_set<std::string> whitelist;
         ParseEnabledProtocols(enabled_protocols, &whitelist);
         if (!whitelist.empty() && whitelist.count(protocol->name) == 0 &&
-            !is_rdma_handshake_protocol(protocol->name)) {
+            !is_transport_handshake_protocol(protocol->name)) {
             LOG(ERROR) << "alpn=" << alpn << " is not in "
                        << "ServerOptions.enabled_protocols=`"
                        << enabled_protocols << '\'';
@@ -1059,14 +1058,7 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
         return -1;
     }
 
-    // Validate the user-provided ServerOptions BEFORE
-    // copy_and_fill_server_options below. This is important:
-    // copy_and_fill_server_options unconditionally transfers ownership of
-    // user-provided pointers (nshead_service, thrift_service, ...) into
-    // _options. If we instead validated against _options after the copy,
-    // a failed Start() would leave fake/invalid pointers behind in
-    // _options, and the NEXT Start() would attempt to `delete` them via
-    // FREE_PTR_IF_NOT_REUSED, crashing (see RdmaTest.server_option_invalid).
+    // Validate options before copying owned service pointers into the server.
     const ServerOptions default_opt;
     const ServerOptions& real_opt = opt ? *opt : default_opt;
 

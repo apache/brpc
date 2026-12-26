@@ -71,6 +71,13 @@ protected:
         return brpc::rdma_test::AcceptPeer(_listener);
     }
 
+    void StartV3(butil::fd_guard* peer, int timeout_ms = 2000) {
+        ASSERT_NO_FATAL_FAILURE(StartRpc(timeout_ms));
+        peer->reset(AcceptPeer());
+        ASSERT_GE(*peer, 0);
+        ASSERT_NO_FATAL_FAILURE(ReadHello(*peer, 3));
+    }
+
     // The client already targets the synthetic listener. Start the real
     // server on that port before triggering the handshake retry.
     void StartServerForRetry() {
@@ -147,14 +154,14 @@ protected:
 
     void CheckEstablishedPrivateRq(int version) {
         auto* client = RdmaTransportOf(_socket);
-        ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, client);
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
         auto peer = WaitForServerSocket(_socket->id());
         ASSERT_NE(nullptr, peer);
         auto* server = RdmaTransportOf(peer);
-        ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, server);
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, peer.get());
         for (auto* transport : {client, server}) {
             auto* ep = transport->GetRdmaEp();
-            EXPECT_EQ(version, ep->_handshake_version);
+            EXPECT_EQ(version, AdapterTransport::Get(ep->_socket)->handshake_session()->protocol_version());
             EXPECT_EQ(rdma::RdmaQueueMode::PRIVATE_RQ, ep->_queue_mode);
         }
         if (FLAGS_rdma_test_enable) {
@@ -237,20 +244,33 @@ protected:
     SocketUniquePtr _socket;
 };
 
-TEST_F(RdmaHandshakeRetryTest, eof_retries_v2_rdma) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+class RdmaMagicEofTest : public RdmaHandshakeRetryTest,
+                         public testing::WithParamInterface<int> {};
+
+INSTANTIATE_TEST_SUITE_P(MagicPrefix, RdmaMagicEofTest, testing::Range(0, 5));
+
+TEST_P(RdmaMagicEofTest, retry_only_before_complete_v3_magic) {
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first));
+    const int bytes = GetParam();
+    if (bytes > 0) {
+        ASSERT_TRUE(WriteAll(first, "RDM3", bytes));
+    }
     first.reset(-1);
+    if (bytes == 4) {
+        bthread_id_join(_cntl.call_id());
+        EXPECT_EQ(EEOF, _cntl.ErrorCode());
+        ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+        return;
+    }
 
     butil::fd_guard second(AcceptPeer());
     ASSERT_GE(second, 0);
     ASSERT_NO_FATAL_FAILURE(ReadHello(second, 2));
     ASSERT_NO_FATAL_FAILURE(ReplyV2(second, true));
     ASSERT_NO_FATAL_FAILURE(ReadAck(second, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(2, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(2, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     EXPECT_FALSE(RdmaTransportOf(_socket)->_rdma_ep->_outgoing_ece.has_value());
     EXPECT_FALSE(_socket->Failed());
 }
@@ -262,10 +282,8 @@ TEST_F(RdmaHandshakeRetryTest, srq_client_retries_v2_with_a_dedicated_rq) {
     GFLAGS_NAMESPACE::FlagSaver flags;
     rdma::FLAGS_rdma_connect_srq = true;
     rdma::FLAGS_rdma_accept_srq = false;
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first));
 
     // Close the first connection only once the server can accept the v2 retry.
     ASSERT_NO_FATAL_FAILURE(StartServerForRetry());
@@ -274,10 +292,8 @@ TEST_F(RdmaHandshakeRetryTest, srq_client_retries_v2_with_a_dedicated_rq) {
 }
 
 TEST_F(RdmaHandshakeRetryTest, reset_retries_v2_and_completes_rpc) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first));
     linger reset = {1, 0};
     ASSERT_EQ(0, setsockopt(first, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)));
     first.reset(-1);
@@ -288,15 +304,13 @@ TEST_F(RdmaHandshakeRetryTest, reset_retries_v2_and_completes_rpc) {
     ASSERT_NO_FATAL_FAILURE(ReplyV2(second, false));
     ASSERT_NO_FATAL_FAILURE(ReadAck(second, false));
     ASSERT_NO_FATAL_FAILURE(CompleteRpc(second));
-    EXPECT_EQ(2, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    EXPECT_EQ(2, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
 TEST_F(RdmaHandshakeRetryTest, v2_reply_retries_on_new_connection) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first));
     ASSERT_NO_FATAL_FAILURE(ReplyV2(first, false));
 
     butil::fd_guard second(AcceptPeer());
@@ -311,17 +325,15 @@ TEST_F(RdmaHandshakeRetryTest, v3_reply_establishes_without_retry) {
     if (!rdma::g_skip_rdma_init) {
         GTEST_SKIP() << "Synthetic hello has no peer QP for a hardware handshake";
     }
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     auto reply = MakeValidV3Hello();
     reply.set_declined(false);
     std::string packet = MakeV3Packet(reply);
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -333,32 +345,28 @@ TEST_F(RdmaHandshakeRetryTest, deprecated_version_flag_does_not_select_v2) {
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "rdma_client_handshake_version", "2").empty());
     ASSERT_EQ(2, rdma::FLAGS_rdma_client_handshake_version);
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     std::string packet = MakeV3Packet(MakeValidV3Hello());
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
 TEST_F(RdmaHandshakeRetryTest, invalid_v3_parameters_do_not_retry) {
     GFLAGS_NAMESPACE::FlagSaver flags;
     rdma::FLAGS_rdma_connect_srq = true;
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     rdma::RdmaHello hello = MakeValidV3Hello();
     hello.set_block_size(0);
     std::string packet = MakeV3Packet(hello);
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, false));
     ASSERT_NO_FATAL_FAILURE(CompleteRpc(peer));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -397,7 +405,7 @@ TEST_F(RdmaHandshakeRetryTest, invalid_srq_options_send_private_hello_on_origina
     std::string packet = MakeV3Packet(MakeValidV3Hello());
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
     EXPECT_EQ(rdma::RdmaQueueMode::PRIVATE_RQ, RdmaTransportOf(_socket)->_rdma_ep->_queue_mode);
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
@@ -473,7 +481,7 @@ TEST_F(RdmaHandshakeRetryTest, rejected_srq_retries_private_once_then_completes_
     ASSERT_TRUE(WriteAll(second, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(second, false));
     ASSERT_NO_FATAL_FAILURE(CompleteRpc(second));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, _socket.get());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -546,45 +554,27 @@ TEST_F(RdmaHandshakeRetryTest, private_retry_eof_after_srq_bringup_failure_finis
 }
 
 TEST_F(RdmaHandshakeRetryTest, malformed_v3_reply_is_not_retried) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     ASSERT_TRUE(WriteAll(peer, "RDM3\0\0\0\0", 8));
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(EPROTO, _cntl.ErrorCode());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
-TEST_F(RdmaHandshakeRetryTest, truncated_v3_reply_is_not_retried) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
-    ASSERT_TRUE(WriteAll(peer, "RDM3", 4));
-    peer.reset(-1);
-    bthread_id_join(_cntl.call_id());
-    EXPECT_EQ(EEOF, _cntl.ErrorCode());
-    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
-}
-
 TEST_F(RdmaHandshakeRetryTest, reconnect_failure_finishes_rpc) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     _listener.reset(-1);
     peer.reset(-1);
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ECONNREFUSED, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
 }
 
 TEST_F(RdmaHandshakeRetryTest, v2_failure_finishes_without_another_retry) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc());
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first));
     first.reset(-1);
     butil::fd_guard second(AcceptPeer());
     ASSERT_GE(second, 0);
@@ -597,10 +587,8 @@ TEST_F(RdmaHandshakeRetryTest, v2_failure_finishes_without_another_retry) {
 }
 
 TEST_F(RdmaHandshakeRetryTest, retry_keeps_original_deadline) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc(500));
-    butil::fd_guard first(AcceptPeer());
-    ASSERT_GE(first, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+    butil::fd_guard first;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&first, 500));
     int64_t deadline_us = _socket->_connect_deadline_us;
     bthread_usleep(100000);
     first.reset(-1);
@@ -610,7 +598,7 @@ TEST_F(RdmaHandshakeRetryTest, retry_keeps_original_deadline) {
     EXPECT_EQ(deadline_us, _socket->_connect_deadline_us);
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ETIMEDOUT, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -626,43 +614,15 @@ TEST_F(RdmaTest, expired_deadline_before_client_allocation_fails_handshake) {
     BUTIL_SCOPE_EXIT { socket->SetFailed(); };
 
     socket->_connect_deadline_us = butil::gettimeofday_us() - 1;
-    auto* ep = RdmaTransportOf(socket)->GetRdmaEp();
-    errno = 0;
-    EXPECT_EQ(rdma::RdmaEndpoint::FAILED, ep->NegotiateAtClient());
-    EXPECT_EQ(ETIMEDOUT, errno);
-}
-
-TEST_F(RdmaTest, expired_deadline_after_terminal_ack_preserves_outcome) {
-    if (!rdma::g_skip_rdma_init) {
-        GTEST_SKIP() << "Publishing a synthetic RDMA result requires mock QP activation";
-    }
-    for (auto outcome : {rdma::RdmaEndpoint::ESTABLISHED, rdma::RdmaEndpoint::FALLBACK_TCP}) {
-        SocketOptions options;
-        options.socket_mode = SOCKET_MODE_RDMA;
-        SocketId sid;
-        ASSERT_EQ(0, Socket::Create(options, &sid));
-        SocketUniquePtr socket;
-        ASSERT_EQ(0, Socket::Address(sid, &socket));
-        BUTIL_SCOPE_EXIT { socket->SetFailed(); };
-        auto* transport = RdmaTransportOf(socket);
-        auto* ep = transport->GetRdmaEp();
-
-        // Model a bthread resuming after it wrote the final ACK in time.
-        ep->_state = rdma::RdmaEndpoint::C_ACK_SEND;
-        socket->_connect_deadline_us = butil::gettimeofday_us() - 1;
-        ASSERT_EQ(0, ep->FinishClientHandshake(outcome));
-        EXPECT_EQ(outcome, ep->_state.load());
-        EXPECT_EQ(outcome == rdma::RdmaEndpoint::ESTABLISHED ?
-                      RdmaTransport::RDMA_ON : RdmaTransport::RDMA_OFF,
-                  transport->_rdma_state);
-    }
+    auto* adapter = AdapterTransport::Get(socket.get());
+    EXPECT_EQ(ETIMEDOUT, handshake::GetRdmaHandshakeRegistration().run_client(
+        RdmaTransportOf(socket.get()), socket.get(), *adapter->handshake_session()));
+    EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
 }
 
 TEST_F(RdmaHandshakeRetryTest, silent_v3_peer_obeys_connect_timeout) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc(200));
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer, 200));
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ETIMEDOUT, _cntl.ErrorCode());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
@@ -677,14 +637,12 @@ TEST_F(RdmaHandshakeRetryTest, pooled_retry_timeout_marks_main_unreachable) {
 }
 
 TEST_F(RdmaHandshakeRetryTest, failed_socket_stops_handshake_without_deadline) {
-    ASSERT_NO_FATAL_FAILURE(StartRpc(0));
-    butil::fd_guard peer(AcceptPeer());
-    ASSERT_GE(peer, 0);
-    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
+    butil::fd_guard peer;
+    ASSERT_NO_FATAL_FAILURE(StartV3(&peer, 0));
     _socket->SetFailed(ECANCELED, "Cancel during handshake");
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ECANCELED, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 

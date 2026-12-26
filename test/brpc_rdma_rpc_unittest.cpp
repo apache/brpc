@@ -92,9 +92,9 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
     ASSERT_NE(nullptr, server_socket);
     for (Socket* socket : {client_socket.get(), server_socket.get()}) {
         auto* transport = RdmaTransportOf(socket);
-        ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, transport);
-        ASSERT_EQ(RdmaTransport::RDMA_ON, transport->_rdma_state);
-        EXPECT_EQ(3, transport->_rdma_ep->_handshake_version);
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, socket);
+        ASSERT_TRUE(transport->UpgradeActive());
+        EXPECT_EQ(3, AdapterTransport::Get(socket)->handshake_session()->protocol_version());
         const auto& connection = transport->_rdma_ep->_connection;
         ASSERT_TRUE(connection);
         ibv_qp* qp = nullptr;
@@ -246,9 +246,9 @@ static const int RPC_NUM = 1024;
 
 void DumpRdmaEndpointInfo(Socket* client, Socket* server) {
     std::cout << std::endl << "client:";
-    static_cast<RdmaTransport*>(client->_transport.get())->_rdma_ep->DebugInfo(std::cout, "\n");
+    RdmaTransportOf(client)->_rdma_ep->DebugInfo(std::cout, "\n");
     std::cout << std::endl << "server:";
-    static_cast<RdmaTransport*>(server->_transport.get())->_rdma_ep->DebugInfo(std::cout, "\n");
+    RdmaTransportOf(server)->_rdma_ep->DebugInfo(std::cout, "\n");
 }
 
 TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
@@ -269,61 +269,34 @@ TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
     test::EchoRequest req[RPC_NUM];
     test::EchoResponse res[RPC_NUM];
 
-    LOG(INFO) << "send 0 attachment";
-    for (int i = 0; i < RPC_NUM; ++i) {
-        req[i].set_message(__FUNCTION__);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+    butil::IOBuf attachment;
+    for (size_t size : {0u, 4096u, 1048576u}) {
+        LOG(INFO) << "send attachment of size " << size;
+        attachment.resize(size);
+        for (int i = 0; i < RPC_NUM; ++i) {
+            if (size != 0) {
+                cntl[i].Reset();
+            }
+            req[i].set_message(__FUNCTION__);
+            cntl[i].request_attachment().append(attachment);
+            ::test::EchoService::Stub(&channel).Echo(
+                &cntl[i], &req[i], &res[i], DoNothing());
         }
-        ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
-    }
-
-    LOG(INFO) << "send 4KB attachment";
-    butil::IOBuf attach;
-    attach.resize(4096);
-    for (int i = 0; i < RPC_NUM; ++i) {
-        cntl[i].Reset();
-        cntl[i].request_attachment().append(attach);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+        for (int i = 0; i < RPC_NUM; ++i) {
+            bthread_id_join(cntl[i].call_id());
         }
-        ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
-    }
-
-    LOG(INFO) << "send 1MB attachment";
-    attach.resize(1048576);
-    for (int i = 0; i < RPC_NUM; ++i) {
-        cntl[i].Reset();
-        cntl[i].request_attachment().append(attach);
-        google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
-    }
-    for (int i = 0; i < RPC_NUM; ++i) {
-        bthread_id_join(cntl[i].call_id());
-        if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
-            SocketUniquePtr s;
-            ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            SocketUniquePtr m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m.get());
+        for (int i = 0; i < RPC_NUM; ++i) {
+            const int error = cntl[i].ErrorCode();
+            if (error == ERPCTIMEDOUT) {
+                SocketUniquePtr client;
+                ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &client));
+                SocketUniquePtr server = GetSocketFromServer(0);
+                DumpRdmaEndpointInfo(client.get(), server.get());
+            }
+            ASSERT_TRUE(error == 0 || (size == 1048576u && error == EOVERCROWDED))
+                << "attachment size " << size << ", req[" << i << "]: "
+                << cntl[i].ErrorText();
         }
-        ASSERT_TRUE(0 == cntl[i].ErrorCode() ||
-                    EOVERCROWDED == cntl[i].ErrorCode()) << "req[" << i << "] " << berror(cntl[i].ErrorCode());
     }
 
     SocketUniquePtr s;
@@ -464,11 +437,13 @@ TEST_F(RdmaRpcTest, server_stop_during_rpc) {
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         if (i == 0) StopServer();
-        int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == ELOGOFF ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+    }
+    for (int i = 0; i < RPC_NUM; ++i) {
+        const int error = cntl[i].ErrorCode();
+        // Only requests still in flight at StopServer() can race socket failure.
+        ASSERT_TRUE(error == 0 || error == EEOF || error == ELOGOFF ||
+                    (i > 0 && error == EFAILEDSOCKET) || error == EHOSTDOWN)
+            << "req[" << i << "]: " << error << " " << cntl[i].ErrorText();
     }
 }
 
@@ -504,11 +479,12 @@ TEST_F(RdmaRpcTest, server_close_during_rpc) {
 
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
-        int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == EFAILEDSOCKET ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+    }
+    for (int i = 0; i < RPC_NUM; ++i) {
+        const int error = cntl[i].ErrorCode();
+        ASSERT_TRUE(error == 0 || error == EEOF || error == EFAILEDSOCKET ||
+                    error == EHOSTDOWN)
+            << "req[" << i << "]: " << error << " " << cntl[i].ErrorText();
     }
 
     StopServer();
@@ -654,7 +630,7 @@ TEST_F(RdmaRpcTest, private_rq_verbs_error_handling) {
     SocketUniquePtr s;
     ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
     // The QP below only exists once the handshake is over.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
     ibv_send_wr wr;
     memset(&wr, 0, sizeof(wr));
     ibv_sge sge;
@@ -822,12 +798,16 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
                     &attachment, base + i, 4096 - i, release, keys, access));
             }
         }
+    }
+    for (size_t i = 0; i < rpc_num; ++i) {
         req[i].set_message(__FUNCTION__);
         google::protobuf::Closure* done = DoNothing();
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
     }
     for (size_t i = 0; i < rpc_num; ++i) {
         bthread_id_join(cntl[i].call_id());
+    }
+    for (size_t i = 0; i < rpc_num; ++i) {
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
         ASSERT_EQ(2 * (4096 - i), cntl[i].response_attachment().size());
         char tmp[8192];

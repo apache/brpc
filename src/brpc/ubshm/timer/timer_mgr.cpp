@@ -34,7 +34,7 @@ std::atomic<uint32_t> g_total_timer_num(0);
 TimerFdCtx *g_timer_fd_ctx_map = nullptr;
 uint32_t g_max_system_fd = 0;
 static pthread_t g_epoll_execute_thread = 0;
-static int32_t g_timer_module_initialized = 0;
+static std::atomic<bool> g_timer_module_initialized{false};
 
 #if defined(OS_MACOSX)
 static int timerfd_create_macosx(int clockid, int flags);
@@ -73,9 +73,6 @@ static RETURN_CODE DeleteTimerInner(uint32_t fd) {
     kevent(g_epoll_fd, &evt, 1, nullptr, 0, nullptr);
 #endif
 
-    uint64_t exp = 0;
-    read((int)fd, &exp, sizeof(exp));
-
     close((int)fd);
     std::atomic_fetch_sub(&g_total_timer_num, 1U);
     return UBRING_OK;
@@ -92,8 +89,12 @@ static RETURN_CODE StartTimeEpoll(void) {
         return UBRING_ERR;
     }
 
+    g_timer_module_initialized.store(true, std::memory_order_release);
     int ret = pthread_create(&g_epoll_execute_thread, nullptr, TimerEpoll, nullptr);
     if (UNLIKELY(ret != 0)) {
+        g_timer_module_initialized.store(false, std::memory_order_release);
+        close(g_epoll_fd);
+        g_epoll_fd = -1;
         LOG(ERROR) << "Failed to create thread err=" << ret;
         return UBRING_ERR;
     }
@@ -137,7 +138,7 @@ static RETURN_CODE TimerCtxMapCompletion(void) {
 }
 
 RETURN_CODE TimerInit(void) {
-    if (g_timer_module_initialized > 0) {
+    if (g_timer_module_initialized.load(std::memory_order_acquire)) {
         return UBRING_OK;
     }
 
@@ -174,7 +175,6 @@ RETURN_CODE TimerInit(void) {
         }
         return UBRING_ERR;
     }
-    g_timer_module_initialized = 1;
     return UBRING_OK;
 }
 
@@ -214,7 +214,7 @@ void *TimerEpoll(void *args) {
 #endif
 
     while (1) {
-        if (g_timer_module_initialized <= 0) {
+        if (!g_timer_module_initialized.load(std::memory_order_acquire)) {
             LOG(ERROR) << "The Timer module is not initialized.";
             break;
         }
@@ -251,7 +251,7 @@ void *TimerEpoll(void *args) {
 
             uint64_t exp = 0;
             if (read(timer_fd, &exp, sizeof(exp)) < 0) {
-                if (errno != EBADF) {
+                if (errno != EBADF && errno != EAGAIN) {
                     LOG(ERROR) << "Failed to read timerfd=" << timer_fd << " errno=" << errno;
                 }
                 continue;
@@ -301,9 +301,6 @@ void DeleteTimerSafe(uint32_t fd) {
     kevent(g_epoll_fd, &evt, 1, nullptr, 0, nullptr);
 #endif
 
-    uint64_t exp = 0;
-    read((int)fd, &exp, sizeof(exp));
-
     close((int)fd);
     std::atomic_fetch_sub(&g_total_timer_num, 1U);
 }
@@ -324,7 +321,8 @@ int32_t TimerStart(const itimerspec *time, void *(*cb)(void *), void *args) {
     }
 
 #if defined(OS_LINUX)
-    int timer_fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    // A queued event can outlive its timer and refer to a reused fd.
+    int timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
 #elif defined(OS_MACOSX)
     int timer_fd = timerfd_create_macosx(CLOCK_MONOTONIC, 0);
 #endif
@@ -420,7 +418,7 @@ void TimerModuleDestroy(void) {
     close(g_epoll_fd);
     g_epoll_fd = -1;
     g_total_timer_num = 0;
-    g_timer_module_initialized = 0;
+    g_timer_module_initialized.store(false, std::memory_order_release);
     int32_t ret = pthread_join(g_epoll_execute_thread, nullptr);
     if (ret != EOK) {
         LOG(ERROR) << "Failed to join pthread, during destroying timer module. ret=" << ret;

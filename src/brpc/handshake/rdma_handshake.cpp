@@ -1,0 +1,587 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include "brpc/handshake/rdma_handshake.h"
+
+#include <errno.h>
+#include <limits>
+#include <new>
+#include <string>
+
+#include "butil/logging.h"
+#include "butil/raw_pack.h"
+#include "butil/sys_byteorder.h"
+#include "brpc/adapter_transport.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
+#include "brpc/rdma_handshake.pb.h"
+#include "brpc/socket.h"
+
+namespace brpc {
+namespace rdma {
+namespace {
+
+void FillDeclinedV3Hello(RdmaHello* hello) {
+    hello->set_declined(true);
+    hello->set_block_size(0);
+    hello->set_sq_size(0);
+    hello->set_rq_size(0);
+    hello->set_lid(0);
+    hello->set_gid(std::string(16, '\0'));
+    hello->set_qp_num(0);
+}
+
+}  // namespace
+}  // namespace rdma
+}  // namespace brpc
+
+#if BRPC_WITH_RDMA
+
+#include <cstring>
+
+#include <gflags/gflags.h>
+
+#include "brpc/rdma_transport.h"
+#include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/srq_worker.h"
+
+namespace brpc {
+namespace rdma {
+
+DEFINE_int32(rdma_client_handshake_version, 3,
+             "Deprecated and ignored. Retained for command-line compatibility. "
+             "Clients always start with v3 and retry v2 once if the peer rejects v3.");
+DECLARE_bool(rdma_trace_verbose);
+DECLARE_bool(rdma_connect_srq);
+DECLARE_bool(rdma_accept_srq);
+
+extern const uint16_t MIN_QP_SIZE;
+extern const uint16_t MIN_BLOCK_SIZE;
+extern bool g_skip_rdma_init;
+
+DEFINE_bool(rdma_ece, false,
+            "Enable end-to-end ECE negotiation in the RDMA v3 handshake");
+
+void RdmaHandshakeProtocol::FillLocalHello(ParsedHello* local) const {
+    _ep->GetLocalConnectionInfo(local);
+}
+
+void RdmaHandshakeProtocol::PrepareClientEce() {
+    if (!FLAGS_rdma_ece) {
+        return;
+    }
+    ibv_ece ece;
+    const int rc = _ep->QueryLocalEce(&ece);
+    if (rc == 0) {
+        _ep->SetOutgoingEce(ece);
+    } else if (rc < 0) {
+        LOG_IF(WARNING, FLAGS_rdma_trace_verbose)
+            << "Fail to IbvQueryEce on client, ECE not advertised";
+    }
+}
+
+namespace v2_wire {
+
+void HelloMessage::Serialize(void* data) const {
+    butil::RawPacker(data)
+        .pack16(msg_len)
+        .pack16(hello_ver)
+        .pack16(impl_ver)
+        .pack32(block_size)
+        .pack16(sq_size)
+        .pack16(rq_size)
+        .pack16(lid)
+        .pack_bytes(gid.raw, sizeof(gid.raw))
+        .pack32(qp_num);
+}
+
+void HelloMessage::Deserialize(const void* data) {
+    butil::RawUnpacker(data)
+        .unpack16(msg_len)
+        .unpack16(hello_ver)
+        .unpack16(impl_ver)
+        .unpack32(block_size)
+        .unpack16(sq_size)
+        .unpack16(rq_size)
+        .unpack16(lid)
+        .unpack_bytes(gid.raw, sizeof(gid.raw))
+        .unpack32(qp_num);
+}
+
+static bool ValidHelloMessage(const HelloMessage& msg) {
+    return msg.hello_ver == HELLO_V2_VERSION &&
+           msg.impl_ver == IMPL_V2_VERSION &&
+           msg.block_size >= MIN_BLOCK_SIZE &&
+           msg.sq_size >= MIN_QP_SIZE &&
+           msg.rq_size >= MIN_QP_SIZE;
+}
+
+static void TranslateHello(const HelloMessage& msg, ParsedHello* out) {
+    out->block_size = msg.block_size;
+    out->sq_size = msg.sq_size;
+    out->rq_size = msg.rq_size;
+    out->lid = msg.lid;
+    out->gid = msg.gid;
+    out->qp_num = msg.qp_num;
+}
+
+static void FillMessage(const ParsedHello& local, HelloMessage* msg) {
+    msg->msg_len = HELLO_V2_MSG_LEN_MIN;
+    msg->hello_ver = HELLO_V2_VERSION;
+    msg->impl_ver = IMPL_V2_VERSION;
+    msg->block_size = local.block_size;
+    msg->sq_size = local.sq_size;
+    msg->rq_size = local.rq_size;
+    msg->lid = local.lid;
+    msg->gid = local.gid;
+    msg->qp_num = local.qp_num;
+}
+
+static handshake::StepResult SerializePayload(
+    const HelloMessage& msg, std::string* payload) {
+    uint8_t body[HELLO_V2_MSG_LEN_MIN - HELLO_MAGIC_LEN];
+    msg.Serialize(body);
+    // FrameCodec owns msg_len, so the protocol payload starts after it.
+    payload->assign(reinterpret_cast<const char*>(body + sizeof(uint16_t)),
+                    sizeof(body) - sizeof(uint16_t));
+    return handshake::STEP_OK;
+}
+
+static handshake::StepResult ParsePayload(
+    const std::string& payload, ParsedHello* remote) {
+    const size_t base_payload_len =
+        HELLO_V2_MSG_LEN_MIN - HELLO_MAGIC_LEN - sizeof(uint16_t);
+    if (payload.size() < base_payload_len) {
+        errno = EPROTO;
+        return handshake::STEP_ERROR;
+    }
+    uint8_t body[HELLO_V2_MSG_LEN_MIN - HELLO_MAGIC_LEN];
+    const uint16_t total_be = butil::HostToNet16(
+        static_cast<uint16_t>(HELLO_MAGIC_LEN + sizeof(uint16_t) +
+                              payload.size()));
+    memcpy(body, &total_be, sizeof(total_be));
+    memcpy(body + sizeof(total_be), payload.data(), base_payload_len);
+
+    HelloMessage msg{};
+    msg.Deserialize(body);
+    if (!ValidHelloMessage(msg)) {
+        return handshake::STEP_FALLBACK;
+    }
+    TranslateHello(msg, remote);
+    return handshake::STEP_OK;
+}
+
+}  // namespace v2_wire
+
+namespace v3_wire {
+
+static bool ValidHelloParameters(const RdmaHello& msg) {
+    if (msg.gid().size() != sizeof(ibv_gid)) {
+        return false;
+    }
+    const uint16_t max_uint16 = std::numeric_limits<uint16_t>::max();
+    if (msg.sq_size() > max_uint16 || msg.rq_size() > max_uint16 ||
+        msg.lid() > max_uint16) {
+        return false;
+    }
+    if (msg.block_size() < MIN_BLOCK_SIZE || msg.sq_size() < MIN_QP_SIZE) {
+        return false;
+    }
+    if (msg.srq_protocol() == 1) {
+        if (msg.rq_size() != 0 || msg.fc_window() < 4 ||
+            msg.fc_window() > max_uint16) {
+            return false;
+        }
+    } else if (msg.srq_protocol() != 0 || msg.has_fc_window() ||
+               msg.rq_size() < MIN_QP_SIZE) {
+        return false;
+    }
+    if (msg.has_mtu() &&
+        (msg.mtu() < IBV_MTU_256 || msg.mtu() > IBV_MTU_4096)) {
+        return false;
+    }
+    return true;
+}
+
+bool ValidRdmaHello(const RdmaHello& msg) {
+    return !msg.declined() && (msg.qp_num() != 0 || g_skip_rdma_init) &&
+           ValidHelloParameters(msg);
+}
+
+bool IsLegacyDeclinedHello(const RdmaHello& msg) {
+    if (msg.qp_num() != 0 || msg.has_ece() || msg.has_mtu() ||
+        msg.has_srq_protocol() || msg.has_fc_window()) {
+        return false;
+    }
+    // Older servers either sent private RQ parameters or zeroed the reply.
+    const ibv_gid zero_gid{};
+    return ValidHelloParameters(msg) ||
+           (msg.block_size() == 0 && msg.sq_size() == 0 &&
+            msg.rq_size() == 0 && msg.lid() == 0 &&
+            msg.gid().size() == sizeof(zero_gid) &&
+            memcmp(msg.gid().data(), zero_gid.raw, sizeof(zero_gid)) == 0);
+}
+
+static void FillLocalRdmaHello(const ParsedHello& local, RdmaHello* msg) {
+    msg->set_block_size(local.block_size);
+    msg->set_sq_size(local.sq_size);
+    msg->set_rq_size(local.rq_size);
+    msg->set_lid(local.lid);
+    msg->set_gid(reinterpret_cast<const char*>(local.gid.raw),
+                 sizeof(local.gid.raw));
+    msg->set_qp_num(local.qp_num);
+    if (local.srq_protocol != 0) {
+        msg->set_srq_protocol(local.srq_protocol);
+        msg->set_fc_window(local.fc_window);
+    }
+    if (local.path_mtu.has_value()) {
+        msg->set_mtu(*local.path_mtu);
+    }
+    if (FLAGS_rdma_ece && local.ece.has_value()) {
+        RdmaEce* ece = msg->mutable_ece();
+        ece->set_vendor_id(local.ece->vendor_id);
+        ece->set_options(local.ece->options);
+        ece->set_comp_mask(local.ece->comp_mask);
+    }
+}
+
+void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
+    out->srq_protocol = msg.srq_protocol();
+    out->fc_window = msg.fc_window();
+    out->block_size = msg.block_size();
+    out->sq_size = static_cast<uint16_t>(msg.sq_size());
+    out->rq_size = static_cast<uint16_t>(msg.rq_size());
+    out->lid = static_cast<uint16_t>(msg.lid());
+    fast_memcpy(out->gid.raw, msg.gid().data(), sizeof(out->gid.raw));
+    out->qp_num = msg.qp_num();
+    if (msg.has_mtu()) {
+        out->path_mtu = msg.mtu();
+    }
+    if (FLAGS_rdma_ece && msg.has_ece()) {
+        ibv_ece ece;
+        ece.vendor_id = msg.ece().vendor_id();
+        ece.options = msg.ece().options();
+        ece.comp_mask = msg.ece().comp_mask();
+        out->ece = ece;
+    }
+}
+
+static handshake::StepResult SerializePayload(
+    const RdmaHello& msg, std::string* payload) {
+    if (!msg.SerializeToString(payload) ||
+        payload->size() > HELLO_V3_MAX_PB_SIZE) {
+        errno = EPROTO;
+        return handshake::STEP_ERROR;
+    }
+    return handshake::STEP_OK;
+}
+
+static handshake::StepResult ParsePayload(
+    const std::string& payload, ParsedHello* remote, bool* peer_declined) {
+    RdmaHello msg;
+    if (!msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        errno = EPROTO;
+        return handshake::STEP_ERROR;
+    }
+    *peer_declined = msg.declined() || IsLegacyDeclinedHello(msg);
+    if (!ValidRdmaHello(msg)) {
+        return handshake::STEP_FALLBACK;
+    }
+    TranslateHello(msg, remote);
+    return handshake::STEP_OK;
+}
+
+}  // namespace v3_wire
+
+handshake::StepResult RdmaHandshakeProtocol::BuildHello(
+    bool enabled, std::string* payload) {
+    ParsedHello local{};
+    if (enabled) {
+        if (_client && _version == 3) {
+            PrepareClientEce();
+        }
+        FillLocalHello(&local);
+    }
+    if (_version == 2) {
+        v2_wire::HelloMessage msg{};
+        msg.msg_len = HELLO_V2_MSG_LEN_MIN;
+        if (enabled) {
+            v2_wire::FillMessage(local, &msg);
+        }
+        return v2_wire::SerializePayload(msg, payload);
+    }
+    RdmaHello msg;
+    if (enabled) {
+        if (_client) {
+            local.path_mtu = GetRdmaActiveMtu();
+        }
+        v3_wire::FillLocalRdmaHello(local, &msg);
+    } else {
+        FillDeclinedV3Hello(&msg);
+    }
+    return v3_wire::SerializePayload(msg, payload);
+}
+
+handshake::StepResult RdmaHandshakeProtocol::ParseHello(
+    const std::string& payload) {
+    _remote = ParsedHello{};
+    return _version == 2 ? v2_wire::ParsePayload(payload, &_remote)
+                         : v3_wire::ParsePayload(payload, &_remote, &_peer_declined);
+}
+
+}  // namespace rdma
+}  // namespace brpc
+
+#endif  // BRPC_WITH_RDMA
+
+namespace brpc {
+namespace handshake {
+
+class RdmaServerHandshakeAdapter : public HandshakeAdapter {
+public:
+    RdmaServerHandshakeAdapter() = default;
+    const std::string& DeclinedHello(const FrameSpec& spec) const override;
+    bool AcceptPositiveAck() const override { return true; }
+
+protected:
+    StepResult RunServerStep(
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello) override;
+
+private:
+    DISALLOW_COPY_AND_ASSIGN(RdmaServerHandshakeAdapter);
+};
+
+static constexpr uint16_t V2_HELLO_VERSION_INVALID =
+    std::numeric_limits<uint16_t>::max();
+
+const std::string& RdmaServerHandshakeAdapter::DeclinedHello(
+    const FrameSpec& spec) const {
+    static const std::string v2 = [] {
+        std::string payload(rdma::HELLO_V2_MSG_LEN_MIN - rdma::HELLO_MAGIC_LEN -
+                            sizeof(uint16_t), '\0');
+        butil::RawPacker(&payload[0]).pack16(V2_HELLO_VERSION_INVALID);
+        std::string frame;
+        CHECK_EQ(FRAME_OK, FrameCodec::Encode(rdma::RdmaHelloFrameSpec(2),
+                                               payload, &frame));
+        return frame;
+    }();
+    static const std::string v3 = [] {
+        rdma::RdmaHello reply;
+        rdma::FillDeclinedV3Hello(&reply);
+        std::string frame;
+        CHECK_EQ(FRAME_OK, FrameCodec::Encode(rdma::RdmaHelloFrameSpec(3),
+                                               reply.SerializeAsString(), &frame));
+        return frame;
+    }();
+    return &spec == &rdma::RdmaHelloFrameSpec(2) ? v2 : v3;
+}
+
+#if BRPC_WITH_RDMA
+namespace {
+
+const rdma::ParsedHello& RemoteHello(const HandshakeProtocol& protocol) {
+    return static_cast<const rdma::RdmaHandshakeProtocol&>(protocol).remote();
+}
+
+class RdmaClientHandshakeTransport : public HandshakeTransport {
+public:
+    explicit RdmaClientHandshakeTransport(RdmaTransport* transport)
+        : _endpoint(transport->GetRdmaEp()) {}
+
+    StepResult PrepareResources(HandshakeProtocol&) override {
+        if (!_retried && rdma::FLAGS_rdma_connect_srq &&
+            rdma::IsSrqAvailable()) {
+            const StepResult result = PrepareQueue(rdma::RdmaQueueMode::SHARED_RQ);
+            if (result != STEP_FALLBACK) {
+                _shared_rq = result == STEP_OK;
+                return result;
+            }
+        }
+        _shared_rq = false;
+        return PrepareQueue(rdma::RdmaQueueMode::PRIVATE_RQ);
+    }
+
+    void UsePrivateQueue() { _retried = true; }
+    bool shared_rq() const { return _shared_rq; }
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override {
+        return _endpoint->NegotiateUpgradeResources(
+                   RemoteHello(protocol), false) == 0
+            ? STEP_OK : STEP_FALLBACK;
+    }
+
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
+
+    void ResetResources() override { _endpoint->Reset(); }
+
+private:
+    StepResult PrepareQueue(rdma::RdmaQueueMode mode) {
+        if (_endpoint->CheckConnectDeadline() != 0) {
+            return STEP_ERROR;
+        }
+        if (_endpoint->PrepareUpgradeResources(mode) == 0) {
+            return STEP_OK;
+        }
+        return _endpoint->CheckConnectDeadline() == 0 ? STEP_FALLBACK : STEP_ERROR;
+    }
+
+    rdma::RdmaEndpoint* _endpoint;
+    bool _retried = false;
+    bool _shared_rq = false;
+};
+
+static bool ShouldRetryV2(int phase, const HandshakeSession::HelloRead& hello,
+                          int error) {
+    if (phase == HELLO_SEND) {
+        return error == EPIPE || error == ECONNRESET;
+    }
+    if (phase != HELLO_WAIT) {
+        return false;
+    }
+    if (hello.frame == FRAME_NOT_MINE) {
+        return hello.magic == rdma::HELLO_MAGIC;
+    }
+    return hello.frame == FRAME_IO_ERROR && hello.magic.empty() &&
+           (error == EEOF || error == ECONNRESET);
+}
+
+int RunRdmaClientHandshake(Transport* high_speed, Socket*,
+                           HandshakeSession& session) {
+    auto* transport = static_cast<RdmaTransport*>(high_speed);
+    auto* ep = transport->GetRdmaEp();
+    RdmaClientHandshakeTransport participant(transport);
+    rdma::RdmaHandshakeProtocol v3(ep, 3, true);
+    HandshakeSession::HelloRead hello;
+    auto result = session.RunClientAttempt(session.socket_io(), &v3,
+                                            &participant, &hello);
+    const int phase = session.phase(butil::memory_order_acquire);
+    if (result == STEP_ERROR && ShouldRetryV2(phase, hello, errno)) {
+        if (ep->ReconnectForHandshake() == 0) {
+            rdma::RdmaHandshakeProtocol v2(ep, 2, true);
+            participant.UsePrivateQueue();
+            return session.RunClient(session.socket_io(), &v2, &participant)
+                == STEP_ERROR ? errno : 0;
+        }
+    } else if (result == STEP_FALLBACK && phase == ACK_SEND &&
+               participant.shared_rq() && (hello.accepted || v3.peer_declined())) {
+        // Keep the acknowledged TCP connection if private RQ setup fails.
+        participant.UsePrivateQueue();
+        result = participant.PrepareResources(v3);
+        if (result == STEP_OK) {
+            if (ep->ReconnectForHandshake() == 0) {
+                return session.RunClient(session.socket_io(), &v3, &participant)
+                    == STEP_ERROR ? errno : 0;
+            }
+            result = STEP_ERROR;
+        }
+    }
+    return session.FinishClient(result, &participant) == STEP_ERROR
+        ? errno : 0;
+}
+
+int StartRdmaReceive(Transport* high_speed) {
+    auto* transport = static_cast<RdmaTransport*>(high_speed);
+    if (transport->GetRdmaEp()->StartCqEvents() >= 0) {
+        return 0;
+    }
+    // Debug readers can already hold the published connection. Socket
+    // recycling detaches it after those readers release their references.
+    return errno != 0 ? errno : ERDMA;
+}
+
+}  // namespace
+#endif
+
+const HandshakeRegistration& GetRdmaHandshakeRegistration() {
+    static RdmaServerHandshakeAdapter server;
+    static const HandshakeRegistration registration = {
+        SOCKET_MODE_RDMA, &server,
+        {&rdma::RdmaHelloFrameSpec(2), &rdma::RdmaHelloFrameSpec(3)},
+        nullptr,
+#if BRPC_WITH_RDMA
+        RdmaTransport::UpgradeReady, rdma::IsRdmaAvailable,
+        RunRdmaClientHandshake, StartRdmaReceive,
+#else
+        nullptr, nullptr, nullptr, nullptr,
+#endif
+    };
+    return registration;
+}
+
+#if BRPC_WITH_RDMA
+class RdmaServerHandshakeTransport : public HandshakeTransport {
+public:
+    RdmaServerHandshakeTransport(
+        RdmaTransport* transport, Socket* socket)
+        : _endpoint(transport->GetRdmaEp()), _socket(socket) {}
+
+    StepResult PrepareResources(HandshakeProtocol& protocol) override {
+        const bool use_srq = RemoteHello(protocol).srq_protocol == 1;
+        if (use_srq &&
+            (!rdma::FLAGS_rdma_accept_srq || !rdma::IsSrqAvailable())) {
+            return STEP_FALLBACK;
+        }
+        const auto mode = use_srq ? rdma::RdmaQueueMode::SHARED_RQ
+                                  : rdma::RdmaQueueMode::PRIVATE_RQ;
+        if (_endpoint->PrepareUpgradeResources(mode) == 0) {
+            return STEP_OK;
+        }
+        PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
+                      << _socket->description();
+        return STEP_FALLBACK;
+    }
+
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override {
+        if (_endpoint->NegotiateUpgradeResources(
+                RemoteHello(protocol), true) == 0) {
+            return STEP_OK;
+        }
+        PLOG(WARNING) << "Fail to negotiate rdma resources, fallback to tcp:"
+                      << _socket->description();
+        return STEP_FALLBACK;
+    }
+
+    bool CommitResources() override { return _endpoint->CommitUpgrade(); }
+    void ResetResources() override { _endpoint->Reset(); }
+
+private:
+    rdma::RdmaEndpoint* _endpoint;
+    Socket* _socket;
+};
+#endif
+
+StepResult RdmaServerHandshakeAdapter::RunServerStep(
+    butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+    const FrameSpec* hello) {
+#if BRPC_WITH_RDMA
+    if (!AdapterTransport::Get(socket)->upgrade_capable(SOCKET_MODE_RDMA)) {
+        return Decline(source, socket, hello, &session);
+    }
+    RdmaTransport* transport = RdmaTransport::Get(socket);
+    CHECK(transport->GetRdmaEp() != nullptr);
+
+    rdma::RdmaHandshakeProtocol v2(transport->GetRdmaEp(), 2, false);
+    rdma::RdmaHandshakeProtocol v3(transport->GetRdmaEp(), 3, false);
+    RdmaServerHandshakeTransport participant(transport, socket);
+    return session.RunServer(
+        session.socket_io(), {&v2, &v3}, source, &participant);
+#else
+    return Decline(source, socket, hello, &session);
+#endif
+}
+
+}  // namespace handshake
+}  // namespace brpc

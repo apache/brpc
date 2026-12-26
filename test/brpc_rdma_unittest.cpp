@@ -67,7 +67,7 @@ TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
     SocketUniquePtr main_socket;
     ASSERT_EQ(0, Socket::Address(main_sid, &main_socket));
     RdmaTransport* transport =
-        static_cast<RdmaTransport*>(main_socket->_transport.get());
+        RdmaTransportOf(main_socket);
     rdma::RdmaEndpoint* ep = transport->_rdma_ep;
 
     auto connection = std::shared_ptr<rdma::RqConnection>(
@@ -125,8 +125,9 @@ TEST_F(RdmaTest, stale_private_rq_async_error_does_not_fail_revived_socket) {
     SocketUniquePtr socket;
     ASSERT_EQ(0, Socket::Address(sid, &socket));
     BUTIL_SCOPE_EXIT { socket->SetFailed(); };
-    auto* endpoint = RdmaTransportOf(socket)->GetRdmaEp();
+    auto* endpoint = RdmaTransportOf(socket.get())->GetRdmaEp();
     auto old = std::make_shared<rdma::RqConnection>(socket.get());
+    ASSERT_TRUE(old->CommitHandshake());
     endpoint->_connection = old;
     std::weak_ptr<rdma::RqConnection> deferred = old;
 
@@ -134,6 +135,7 @@ TEST_F(RdmaTest, stale_private_rq_async_error_does_not_fail_revived_socket) {
     endpoint->Reset();
     socket->Revive(1);
     auto current = std::make_shared<rdma::RqConnection>(socket.get());
+    ASSERT_TRUE(current->CommitHandshake());
     endpoint->_connection = current;
     ASSERT_FALSE(socket->Failed());
 
@@ -158,7 +160,8 @@ TEST_F(RdmaTest, private_rq_async_error_fails_socket) {
     ASSERT_EQ(0, Socket::Address(sid, &socket));
     BUTIL_SCOPE_EXIT { socket->SetFailed(); };
     auto connection = std::make_shared<rdma::RqConnection>(socket.get());
-    RdmaTransportOf(socket)->GetRdmaEp()->_connection = connection;
+    ASSERT_TRUE(connection->CommitHandshake());
+    RdmaTransportOf(socket.get())->GetRdmaEp()->_connection = connection;
     rdma::RdmaResource resource;
     resource.connection = connection;
     resource.socket_id.store(sid, butil::memory_order_release);
@@ -182,8 +185,7 @@ TEST_F(RdmaTest, failed_socket_completes_connect_callback) {
         int calls = 0;
         int error = 0;
     } result;
-    rdma::RdmaConnect connector;
-    connector.StartConnect(socket.get(), [](int error, void* data) {
+    socket->_app_connect->StartConnect(socket.get(), [](int error, void* data) {
         auto* result = static_cast<Result*>(data);
         ++result->calls;
         result->error = error;
@@ -214,7 +216,9 @@ TEST_F(RdmaTest, private_rq_poller_remove_uses_registration_tag) {
     auto connection = std::shared_ptr<rdma::RqConnection>(
         new rdma::RqConnection(socket.get()));
     connection->_cq_sid = sid;
-    connection->PollerAddCqSid();
+    auto& group = rdma::RqConnection::_poller_groups[0];
+    group.state = rdma::RqConnection::PollerGroup::STARTED;
+    ASSERT_EQ(0, connection->PollerAddCqSid());
     EXPECT_EQ(BTHREAD_TAG_DEFAULT, connection->_poller_tag);
     rdma::RqConnection::CqSidOp op;
     EXPECT_TRUE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
@@ -226,6 +230,13 @@ TEST_F(RdmaTest, private_rq_poller_remove_uses_registration_tag) {
     EXPECT_EQ(rdma::RqConnection::CqSidOp::REMOVE, op.type);
     EXPECT_EQ(sid, op.sid);
     EXPECT_FALSE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
+
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::RqConnection::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(-1, connection->PollerAddCqSid());
+    EXPECT_EQ(ESHUTDOWN, errno);
+    EXPECT_FALSE(group.pollers[0].op_queue.Dequeue(op));
     EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
     connection->_cq_sid = INVALID_SOCKET_ID;
 }
@@ -248,8 +259,7 @@ TEST_F(RdmaTest, shared_connector_keeps_handshake_callbacks_separate) {
     SocketOptions options;
     options.socket_mode = SOCKET_MODE_RDMA;
     options.remote_side = TestEndpoint();
-    options.on_edge_triggered_events =
-        rdma::RdmaEndpoint::OnNewDataFromTcpAtClient;
+    options.need_on_edge_trigger = true;
     SocketId parent_id;
     ASSERT_EQ(0, Socket::Create(options, &parent_id));
     SocketUniquePtr parent;
@@ -288,8 +298,7 @@ TEST_F(RdmaTest, shared_connector_keeps_handshake_callbacks_separate) {
                 result->error = error;
                 result->calls.fetch_add(1, butil::memory_order_release);
             }, &results[i]);
-        ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT,
-                          RdmaTransportOf(children[i]));
+        ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, children[i].get());
         ASSERT_NO_FATAL_FAILURE(ReadHello(peers[i], 3));
     }
     EXPECT_EQ(0, results[0].calls.load());
@@ -331,7 +340,7 @@ TEST_F(RdmaTest, try_global_disable_rdma) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
     SocketUniquePtr s;
     ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     bthread_id_join(cntl.call_id());
     ASSERT_EQ(0, cntl.ErrorCode());
 
@@ -1046,7 +1055,8 @@ TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
     };
     _ep->_connection = std::make_shared<WakeDuringCheck>(_socket.get());
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
 
     auto* butex = _socket->_epollout_butex;
     const int before = butex->load(butil::memory_order_relaxed);
@@ -1058,7 +1068,8 @@ TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
 
 TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
     ASSERT_FALSE(_ep->IsWritable());
     ASSERT_EQ(0, _socket->SetFailed());
 
@@ -1070,7 +1081,8 @@ TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
 
 TEST_F(RdmaWritableTest, successful_wakeup_observes_failed_socket) {
     auto* transport = RdmaTransportOf(_socket);
-    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    AdapterTransport::Get(_socket.get())->handshake_session()
+        ->set_phase(handshake::ESTABLISHED);
     ASSERT_FALSE(_ep->IsWritable());
 
     // Use a separate butex so SetFailed() cannot wake this writer. Once
@@ -1677,6 +1689,43 @@ TEST_F(RdmaPollingTest, release_without_initialization_is_final) {
 
 INSTANTIATE_TEST_SUITE_P(FailureAtEachPoller, RdmaPollingTest,
                          ::testing::Values(0, 1, 2));
+
+TEST_F(RdmaTest, channels_share_connections_only_with_the_same_transport) {
+    for (const char* group : {"", "transport-signature"}) {
+        Channel channels[4];
+        for (int i = 0; i < 4; ++i) {
+            ChannelOptions options;
+            options.socket_mode = i < 2 ? SOCKET_MODE_TCP : SOCKET_MODE_RDMA;
+            options.connection_group = group;
+            ASSERT_EQ(0, channels[i].Init(TestEndpoint(), &options));
+        }
+        EXPECT_EQ(channels[0]._server_id, channels[1]._server_id);
+        EXPECT_EQ(channels[2]._server_id, channels[3]._server_id);
+        EXPECT_NE(channels[0]._server_id, channels[2]._server_id);
+    }
+}
+
+TEST_F(RdmaTest, cq_callback_outlives_main_socket) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId main_sid;
+    ASSERT_EQ(0, Socket::Create(options, &main_sid));
+    SocketUniquePtr main_socket;
+    ASSERT_EQ(0, Socket::Address(main_sid, &main_socket));
+    SocketId cq_sid;
+    ASSERT_EQ(0, Socket::Create(SocketOptions(), &cq_sid));
+    SocketUniquePtr cq_socket;
+    ASSERT_EQ(0, Socket::Address(cq_sid, &cq_socket));
+    auto connection = std::make_shared<rdma::RqConnection>(main_socket.get());
+    RdmaTransportOf(main_socket.get())->GetRdmaEp()->_connection = connection;
+    cq_socket->set_user(new rdma::RqConnection::CqContext(connection));
+    connection.reset();
+    main_socket->SetFailed();
+    main_socket.reset();
+    EXPECT_NE(0, Socket::Address(main_sid, &main_socket));
+    rdma::RqConnection::PollCq(cq_socket.get());
+    cq_socket->SetFailed();
+}
 
 #endif  // BRPC_WITH_RDMA
 

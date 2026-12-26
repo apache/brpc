@@ -61,7 +61,23 @@ RETURN_CODE UBRing::UbrTrxMapShm(SHM *local_shm, SHM *remote_shm)
     return UBRING_OK;
 }
 
+// Start peer monitoring only once the handshake accepts the mapping.
+RETURN_CODE UBRing::CommitHandshake() {
+    if (UbrAddTimer() != UBRING_OK) {
+        return UBRING_ERR;
+    }
+    _committed = true;
+    return UBRING_OK;
+}
+
 RETURN_CODE UBRing::UbrTrxClose() {
+    // Before commit there are no monitoring timers or peer close to wait for.
+    if (!_committed && _trx != nullptr) {
+        const auto rc = UbrTrxFreeShm(_trx);
+        const auto released = UBRingManager::ReleaseUbrTrxFromMgr(_trx);
+        _trx = nullptr;
+        return rc == UBRING_OK ? released : rc;
+    }
     RETURN_CODE close_check_rc = UbrTrxCloseCheck(_trx);
     if (UNLIKELY(close_check_rc != UBRING_OK)) {
         if (close_check_rc == UBRING_REENTRY) {
@@ -172,20 +188,19 @@ void* UBRing::UbrTrxCloseCallback(void* args) {
     if (local_rx_event_q->flag != UBR_STATE_CLOSED || local_tx_event_q->flag == UBR_STATE_CLOSED) {
         return nullptr;
     }
+    int expected = MAX_CLOSE_COUNT;
+    if (!ATOMIC_COMPARE_EXCHANGE_STRONG(trx->close_cnt, expected,
+                                        MAX_CLOSE_COUNT - 1)) {
+        return nullptr;
+    }
     trx->ubr_rx.trx_state = UBR_STATE_CLOSED;
     int fd = (int)trx->local_shm.fd;
     do {
-        if (ATOMIC_LOAD(trx->close_cnt) == 0) {
-            break;
-        }
-        ATOMIC_SUB(trx->close_cnt, 1);
 
         uint64_t start_time = GetCurNanoSeconds();
 
-        if (local_tx_event_q->flag == UBR_STATE_CONNECTED || ATOMIC_LOAD(trx->close_cnt) == 1) {
-            local_tx_event_q->flag = UBR_STATE_CLOSED;
-            trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
-        }
+        local_tx_event_q->flag = UBR_STATE_CLOSED;
+        trx->ubr_tx.trx_state = UBR_STATE_CLOSED;
         UbrEventQMsg* remote_rx_event_q = (UbrEventQMsg *)trx->ubr_tx.remote_rx_event_q.addr;
         if (remote_rx_event_q == nullptr) {
             LOG(ERROR) << "Trx close callback failed, " << trx->local_shm.name << " remote_rx_event_q is NULL.";
@@ -1014,11 +1029,6 @@ RETURN_CODE UBRing::UbrServerTrxInit(SHM* local_shm, SHM* remote_shm,
         return rc;
     }
 
-    if (UNLIKELY(UbrAddTimer() != UBRING_OK)) {
-        LOG(ERROR) << "Ubr add timer failed, local_name=" << local_shm->name;
-        return UBRING_ERR;
-    }
-
     ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->timeout =
         FLAGS_ub_connect_timeout_s;
     ((UbrDataStatusQMsg *)(_trx->ubr_rx.remote_data_status_q.addr))->timeout =
@@ -1131,7 +1141,7 @@ int UBRing::UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name)
 int UBRing::UbrMapRemoteShm(SHM *local_trx_shm, const char *local_name,
                           uint64_t remote_shm_len, UbrDataFormat format)
 {
-    RETURN_CODE rc = UbrMapRemoteShmAddTimer(
+    RETURN_CODE rc = MapPeerShm(
         local_trx_shm, local_name, remote_shm_len, format);
     if (UNLIKELY(rc != UBRING_OK)) {
         LOG(ERROR) << "Connect Trx failed, local shm name=" << local_trx_shm->name;
@@ -1169,15 +1179,13 @@ void UBRing::InitializeClientRemoteLegacyFormat()
 
 void UBRing::ActivateClientFormat()
 {
-    // Only publish the connected states here. UbrMapRemoteShmAddTimer has
-    // already started the timers; preserve that legacy ordering.
     ((UbrEventQMsg *)_trx->ubr_rx.remote_tx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     ((UbrEventQMsg *)_trx->ubr_rx.local_rx_event_q.addr)->flag = UBR_STATE_CONNECTED;
     _trx->ubr_tx.trx_state = UBR_STATE_CONNECTED;
     _trx->ubr_rx.trx_state = UBR_STATE_CONNECTED;
 }
 
-RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *local_name,
+RETURN_CODE UBRing::MapPeerShm(SHM *local_trx_shm, const char *local_name,
                                         uint64_t remote_shm_len,
                                         UbrDataFormat format)
 {
@@ -1227,20 +1235,11 @@ RETURN_CODE UBRing::UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *loca
         return rc;
     }
 
-    if (UNLIKELY(UbrAddTimer() != UBRING_OK)) {
-        LOG(ERROR) << "Ubr add timer failed, local_name=" << local_name;
-        ShmRemoteFree(&_trx->remote_shm);
-        return UBRING_ERR;
-    }
-
     UbrSetSleepTask(UBR_TASK_CONNECT_MAP_AFTER);
 
     uint32_t timeout = ((UbrDataStatusQMsg *)(_trx->ubr_tx.local_data_status_q.addr))->timeout;
     if (HasTimedOut(start_time, timeout) != UBRING_OK) {
         LOG(ERROR) << "Local shm " << local_trx_shm->name << " wait for connect remote map timeout.";
-        DeleteTimerSafe((uint32_t)_trx->hb_timer_fd);
-        DeleteTimerSafe((uint32_t)_trx->timer_fd);
-        ShmRemoteFree(&_trx->remote_shm);
         return UBRING_ERR_TIMEOUT;
     }
 
