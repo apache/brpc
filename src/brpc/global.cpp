@@ -49,6 +49,8 @@
 #include "brpc/policy/locality_aware_load_balancer.h"
 #include "brpc/policy/p2c_ewma_load_balancer.h"
 #include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/maglev_load_balancer.h"
+#include "brpc/policy/hrw_load_balancer.h"
 #include "brpc/policy/hasher.h"
 #include "brpc/policy/dynpart_load_balancer.h"
 
@@ -168,6 +170,8 @@ struct GlobalExtensions {
     ConsistentHashingLoadBalancer ch_md5_lb;
     ConsistentHashingLoadBalancer ch_ketama_lb;
     ConsistentHashingBoundedLoadBalancer ch_mh_bl_lb;
+    MaglevLoadBalancer ch_maglev_lb;
+    HRWLoadBalancer ch_hrw_lb;
     DynPartLoadBalancer dynpart_lb;
 
     AutoConcurrencyLimiter auto_cl;
@@ -417,6 +421,8 @@ static void GlobalInitializeOrDieImpl() {
     LoadBalancerExtension()->RegisterOrDie("c_md5", &g_ext->ch_md5_lb);
     LoadBalancerExtension()->RegisterOrDie("c_ketama", &g_ext->ch_ketama_lb);
     LoadBalancerExtension()->RegisterOrDie("c_murmurhash_bl", &g_ext->ch_mh_bl_lb);
+    LoadBalancerExtension()->RegisterOrDie("c_maglev", &g_ext->ch_maglev_lb);
+    LoadBalancerExtension()->RegisterOrDie("c_hrw", &g_ext->ch_hrw_lb);
     LoadBalancerExtension()->RegisterOrDie("_dynpart", &g_ext->dynpart_lb);
 
     // Compress Handlers
