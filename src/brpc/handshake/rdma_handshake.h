@@ -83,7 +83,7 @@ public:
     }
 
 protected:
-    void FillLocalHello(ParsedHello* local) const;
+    int FillLocalHello(ParsedHello* local) const;
     void PrepareClientEce();
 
     RdmaEndpoint* _ep;

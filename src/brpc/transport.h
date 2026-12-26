@@ -42,6 +42,11 @@ public:
     virtual ~Transport() = default;
     virtual void Init(Socket* socket, const SocketOptions& options) = 0;
     virtual void Release() = 0;
+    // Frame an outbound write in wire order before `data->size()' is charged to
+    // `_unwritten_bytes'. May detach the trailing `read_bulk_size' bytes for
+    // one-sided READ (accounting detached bytes separately). Returns 0 on
+    // success, or a positive errno on failure (which fails the Socket).
+    virtual int SetupWrite(size_t /*read_bulk_size*/, butil::IOBuf* /*data*/) { return 0; }
     virtual int Reset(int32_t expected_nref) = 0;
     virtual std::shared_ptr<AppConnect> Connect() = 0;
     virtual int CutFromIOBuf(butil::IOBuf* buf) = 0;
@@ -55,6 +60,8 @@ public:
                               int* num_bthread_created) = 0;
     virtual void Debug(std::ostream &os) = 0;
     virtual void OnTcpMessage() {}
+    // TCP closed after the high-speed transport was established.
+    virtual void OnTcpEof() {}
 
     bool HasOnEdgeTrigger() {
         return _on_edge_trigger != nullptr;

@@ -614,6 +614,7 @@ private:
 // passing a positive `block_size' argument to avoid this problem.
 class IOBufAsZeroCopyOutputStream
     : public google::protobuf::io::ZeroCopyOutputStream {
+friend class IOBufAppender;
 public:
     explicit IOBufAsZeroCopyOutputStream(IOBuf*);
     IOBufAsZeroCopyOutputStream(IOBuf*, uint32_t block_size);
@@ -868,8 +869,18 @@ public:
 // Create IOBuf by appending data *faster*
 class IOBufAppender {
 public:
+    // Populate *block with one writable backing block and return true, or
+    // return false to fall back to ordinary IOBuf blocks.
+    using BlockAllocator = std::function<bool(IOBuf* block)>;
+
     IOBufAppender();
-    
+    explicit IOBufAppender(BlockAllocator allocator);
+    IOBufAppender(IOBufAppender&& other) noexcept;
+    IOBufAppender& operator=(IOBufAppender&& other) noexcept;
+    DISALLOW_COPY_AND_ASSIGN(IOBufAppender);
+
+    void swap(IOBufAppender& other) noexcept;
+
     // Append `n' bytes starting from `data' to back side of the internal buffer
     // Costs 2/3 time of IOBuf.append for short data/strings on Intel(R) Xeon(R)
     // CPU E5-2620 @ 2.00GHz. Longer data/strings make differences smaller.
@@ -906,6 +917,7 @@ private:
     void* _data_end;
     IOBuf _buf;
     IOBufAsZeroCopyOutputStream _zc_stream;
+    BlockAllocator _allocator;
 };
 
 // Iterate bytes of a IOBuf.

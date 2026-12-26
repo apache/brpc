@@ -70,6 +70,9 @@ TEST_F(RdmaTest, v3_recognizes_legacy_refusals) {
     refusal.set_fc_window(0);
     EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
     refusal.clear_fc_window();
+    refusal.set_read_max_size(0);
+    EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
+    refusal.clear_read_max_size();
     refusal.set_gid("");
     EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
     refusal.set_gid(std::string(sizeof(ibv_gid), '\x01'));
@@ -209,6 +212,14 @@ TEST_F(RdmaTest, v3_client_hello_bytes_baseline) {
     ASSERT_NO_FATAL_FAILURE(ReadV3Hello(acc_fd, &msg));
     EXPECT_TRUE(msg.has_mtu());
     EXPECT_EQ(rdma::GetRdmaActiveMtu(), msg.mtu());
+    const bool offer_read = msg.srq_protocol() == 0 && rdma::RqConnection::CanNegotiateRead();
+    EXPECT_EQ(offer_read, msg.has_read_frame_version());
+    if (offer_read) {
+        EXPECT_EQ(rdma::GetRdmaReadCapabilities().responder_depth, msg.responder_read_depth());
+        EXPECT_EQ(rdma::FLAGS_rdma_read_min_size, msg.read_min_size());
+        EXPECT_GT(msg.max_read_segments(), 0u);
+        EXPECT_TRUE(msg.has_read_max_size());
+    }
 }
 
 TEST_F(RdmaTest, v3_server_hello_bytes_baseline) {
@@ -223,6 +234,8 @@ TEST_F(RdmaTest, v3_server_hello_bytes_baseline) {
     ASSERT_NO_FATAL_FAILURE(ExchangeV3Hello(fd, s, MakeValidV3Hello(), &reply));
     EXPECT_FALSE(reply.declined());
     EXPECT_FALSE(reply.has_mtu());
+    // A legacy client did not offer READ, even if this server supports it.
+    EXPECT_FALSE(reply.has_read_frame_version());
 
     fd.reset(-1);
     s.reset();
@@ -621,6 +634,84 @@ TEST_F(RdmaTest, v3_server_rejects_invalid_mtu) {
         ASSERT_TRUE(WaitForServerSocketGone());
     }
     StopServer();
+}
+
+static rdma::RdmaHello MakeReadHello() {
+    auto msg = MakeValidV3Hello();
+    msg.set_read_frame_version(1);
+    msg.set_responder_read_depth(16);
+    msg.set_read_min_size(64 * 1024);
+    msg.set_read_max_size(4 * 1024 * 1024);
+    msg.set_max_read_segments(128);
+    return msg;
+}
+
+static rdma::ParsedHello TranslateReadHello(const rdma::RdmaHello& msg) {
+    rdma::ParsedHello out{};
+    rdma::v3_wire::TranslateHello(msg, &out);
+    return out;
+}
+
+TEST(RdmaHandshakeReadTest, translate_v3_read_capabilities) {
+    auto msg = MakeReadHello();
+    const auto out = TranslateReadHello(msg);
+    EXPECT_EQ(16u, out.read_depth);
+    EXPECT_EQ(64u * 1024, out.read_min_size);
+    EXPECT_EQ(4u * 1024 * 1024, out.read_max_size);
+    EXPECT_EQ(128u, out.max_read_segments);
+
+    msg.set_srq_protocol(1);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+}
+
+TEST(RdmaHandshakeReadTest, read_requires_all_four_frame_capabilities) {
+    auto msg = MakeReadHello();
+    msg.clear_read_frame_version();
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_read_frame_version(0);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_read_frame_version(2);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+
+    msg = MakeReadHello();
+    msg.clear_responder_read_depth();
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_responder_read_depth(0);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_responder_read_depth(UINT8_MAX);
+    EXPECT_EQ(UINT8_MAX, TranslateReadHello(msg).read_depth);
+    msg.set_responder_read_depth(UINT8_MAX + 1);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+
+    msg = MakeReadHello();
+    msg.clear_read_min_size();
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_read_min_size(0);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+
+    msg = MakeReadHello();
+    msg.clear_max_read_segments();
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+    msg.set_max_read_segments(0);
+    EXPECT_EQ(0u, TranslateReadHello(msg).read_depth);
+}
+
+TEST(RdmaHandshakeReadTest, peer_receive_limit_is_independent_of_frame_capabilities) {
+    auto msg = MakeReadHello();
+    msg.clear_read_max_size();
+    auto out = TranslateReadHello(msg);
+    EXPECT_EQ(16u, out.read_depth);
+    EXPECT_EQ(0u, out.read_max_size);
+
+    msg.set_read_max_size(0);
+    out = TranslateReadHello(msg);
+    EXPECT_EQ(16u, out.read_depth);
+    EXPECT_EQ(0u, out.read_max_size);
+
+    msg.set_read_max_size(UINT32_MAX);
+    out = TranslateReadHello(msg);
+    EXPECT_EQ(16u, out.read_depth);
+    EXPECT_EQ(UINT32_MAX, out.read_max_size);
 }
 
 #endif  // BRPC_WITH_RDMA

@@ -56,6 +56,7 @@ void FillDeclinedV3Hello(RdmaHello* hello) {
 
 #include "brpc/rdma_transport.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/read_frame.h"
 #include "brpc/rdma/srq_worker.h"
 
 namespace brpc {
@@ -75,8 +76,8 @@ extern bool g_skip_rdma_init;
 DEFINE_bool(rdma_ece, false,
             "Enable end-to-end ECE negotiation in the RDMA v3 handshake");
 
-void RdmaHandshakeProtocol::FillLocalHello(ParsedHello* local) const {
-    _ep->GetLocalConnectionInfo(local);
+int RdmaHandshakeProtocol::FillLocalHello(ParsedHello* local) const {
+    return _ep->GetLocalConnectionInfo(local, _version == 3);
 }
 
 void RdmaHandshakeProtocol::PrepareClientEce() {
@@ -223,7 +224,10 @@ bool ValidRdmaHello(const RdmaHello& msg) {
 
 bool IsLegacyDeclinedHello(const RdmaHello& msg) {
     if (msg.qp_num() != 0 || msg.has_ece() || msg.has_mtu() ||
-        msg.has_srq_protocol() || msg.has_fc_window()) {
+        msg.has_srq_protocol() || msg.has_fc_window() ||
+        msg.has_read_frame_version() || msg.has_responder_read_depth() ||
+        msg.has_read_min_size() || msg.has_max_read_segments() ||
+        msg.has_read_max_size()) {
         return false;
     }
     // Older servers either sent private RQ parameters or zeroed the reply.
@@ -246,6 +250,12 @@ static void FillLocalRdmaHello(const ParsedHello& local, RdmaHello* msg) {
     if (local.srq_protocol != 0) {
         msg->set_srq_protocol(local.srq_protocol);
         msg->set_fc_window(local.fc_window);
+    } else if (local.read_depth != 0) {
+        msg->set_read_frame_version(RDMA_READ_FRAME_VERSION);
+        msg->set_responder_read_depth(local.read_depth);
+        msg->set_read_min_size(local.read_min_size);
+        msg->set_read_max_size(local.read_max_size);
+        msg->set_max_read_segments(local.max_read_segments);
     }
     if (local.path_mtu.has_value()) {
         msg->set_mtu(*local.path_mtu);
@@ -261,6 +271,16 @@ static void FillLocalRdmaHello(const ParsedHello& local, RdmaHello* msg) {
 void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
     out->srq_protocol = msg.srq_protocol();
     out->fc_window = msg.fc_window();
+    // An incomplete or unsupported READ offer still permits ordinary SEND.
+    if (msg.srq_protocol() == 0 &&
+        msg.read_frame_version() == RDMA_READ_FRAME_VERSION &&
+        msg.responder_read_depth() > 0 && msg.responder_read_depth() <= UINT8_MAX &&
+        msg.read_min_size() > 0 && msg.max_read_segments() > 0) {
+        out->read_depth = msg.responder_read_depth();
+        out->read_min_size = msg.read_min_size();
+        out->read_max_size = msg.read_max_size();
+        out->max_read_segments = msg.max_read_segments();
+    }
     out->block_size = msg.block_size();
     out->sq_size = static_cast<uint16_t>(msg.sq_size());
     out->rq_size = static_cast<uint16_t>(msg.rq_size());
@@ -313,7 +333,9 @@ handshake::StepResult RdmaHandshakeProtocol::BuildHello(
         if (_client && _version == 3) {
             PrepareClientEce();
         }
-        FillLocalHello(&local);
+        if (FillLocalHello(&local) != 0) {
+            return handshake::STEP_ERROR;
+        }
     }
     if (_version == 2) {
         v2_wire::HelloMessage msg{};

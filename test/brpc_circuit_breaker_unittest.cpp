@@ -26,6 +26,7 @@
 #include "butil/macros.h"
 #include "bthread/bthread.h"
 #include "brpc/circuit_breaker.h"
+#include "brpc/errno.pb.h"
 #include "brpc/socket.h"
 #include "brpc/server.h"
 #include "echo.pb.h"
@@ -197,6 +198,8 @@ TEST_F(CircuitBreakerTest, canceled_requests_in_half_open) {
     ASSERT_TRUE(_circuit_breaker.OnCallEnd(0, kLatency));
     for (int i = 0; i < 2 * kLongWindowSize; ++i) {
         ASSERT_TRUE(_circuit_breaker.OnCallEnd(ECANCELED, kLatency));
+        ASSERT_TRUE(_circuit_breaker.OnCallEnd(brpc::EREADALLOC, kLatency));
+        ASSERT_TRUE(_circuit_breaker.OnCallEnd(brpc::EREADRESPALLOC, kLatency));
     }
     EXPECT_EQ(0, _circuit_breaker.isolated_times());
 

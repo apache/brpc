@@ -41,6 +41,8 @@ Following table shows common error codes and their descriptions:
 | ERESPONSE      | 2002  | No    | fail to serialize the response, may be set on either client-side or server-side | Misc forms: "Missing required fields in response: …" "Fail to parse response message, " "Bad response" |
 | ELOGOFF        | 2003  | Yes   | Server has been stopped                  | "Server is going to quit"                |
 | ELIMIT         | 2004  | Yes   | Number of requests being  processed concurrently exceeds `ServerOptions.max_concurrency` | "Reached server's limit=%d on concurrent requests" |
+| EREADALLOC | 3003  | Yes   | The server's one-sided READ allocator rejected the request attachment before the service method ran. | Failed to allocate one-sided READ request attachment |
+| EREADRESPALLOC | 3004 | No | The client could not allocate the one-sided READ response attachment. The service may already have run. The circuit breaker ignores this error. | Failed to allocate one-sided READ response attachment |
 
 # User-defined Error Code
 

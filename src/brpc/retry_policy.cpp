@@ -33,6 +33,9 @@ bool RpcRetryPolicy::DoRetry(const Controller* controller) const {
             || ELOGOFF == error_code
             || ETIMEDOUT == error_code // This is not timeout of RPC.
             || ELIMIT == error_code
+            // Server refused READ target allocation before running the method;
+            // EREADRESPALLOC is excluded because the server already executed it.
+            || EREADALLOC == error_code
             || ENOENT == error_code
             || EPIPE == error_code
             || ECONNREFUSED == error_code

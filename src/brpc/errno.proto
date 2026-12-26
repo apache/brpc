@@ -55,4 +55,8 @@ enum Errno {
     // Errno related to RDMA (may happen at both sides)
     ERDMA                   = 3001;  // RDMA verbs error
     ERDMAMEM                = 3002;  // Memory not registered for RDMA    
+
+    // One-sided READ allocation failures
+    EREADALLOC              = 3003;  // Server could not allocate the one-sided READ request attachment
+    EREADRESPALLOC          = 3004;  // Client could not allocate the one-sided READ response attachment
 }

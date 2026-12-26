@@ -38,8 +38,12 @@ class RdmaTransport;
 namespace rdma {
 
 DECLARE_bool(rdma_use_polling);
+DECLARE_bool(rdma_enable_read);
+DECLARE_uint32(rdma_read_min_size);
 DECLARE_int32(rdma_poller_num);
 DECLARE_bool(rdma_disable_bthread);
+
+struct ReadInputBatch;
 
 class BAIDU_CACHELINE_ALIGNMENT RdmaEndpoint {
 friend class Socket;
@@ -64,6 +68,12 @@ public:
     // Return bytes cut if success, -1 if failed and errno set
     ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
 
+    // Optionally frame trailing registered `read_bulk_size` bytes of `*data` for
+    // one-sided RDMA READ. Returns 0 on success and a positive errno on failure.
+    int SetupWrite(size_t read_bulk_size, butil::IOBuf* data);
+
+    void OnTcpEof();
+
     // Whether the endpoint can send more data
     bool IsWritable() const;
 
@@ -76,8 +86,10 @@ public:
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
                 InputMessageClosure* last_msg);
+    int Deliver(RdmaConnection* source, ReadInputBatch* batch,
+                InputMessageClosure* last_msg);
 
-    void GetLocalConnectionInfo(ParsedHello* local) const;
+    int GetLocalConnectionInfo(ParsedHello* local, bool advertise_read) const;
     // Returns 0 on success, 1 when ECE query is unavailable, -1 on error.
     int QueryLocalEce(ibv_ece* ece) const;
     void SetOutgoingEce(const ibv_ece& ece);

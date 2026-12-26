@@ -84,6 +84,8 @@ BAIDU_REGISTER_ERRNO(brpc::ESHUTDOWNWRITE, "Shutdown write of socket");
 BAIDU_REGISTER_ERRNO(brpc::ERDMA, "RDMA verbs error");
 BAIDU_REGISTER_ERRNO(brpc::ERDMAMEM, "Memory not registered for RDMA");
 #endif
+BAIDU_REGISTER_ERRNO(brpc::EREADALLOC, "Failed to allocate one-sided READ request attachment");
+BAIDU_REGISTER_ERRNO(brpc::EREADRESPALLOC, "Failed to allocate one-sided READ response attachment");
 
 DECLARE_bool(log_as_json);
 
@@ -1537,6 +1539,11 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         rc = _current_call.sending_sock->Write(user_packet_guard, &wopt);
     } else {
         packet_size = packet.size();
+        // Only baidu_std and fb_rpc append request_attachment verbatim as the
+        // frame suffix and support one-sided READ reception.
+        if (_request_protocol == PROTOCOL_BAIDU_STD || _request_protocol == PROTOCOL_FLATBUFFERS_RPC) {
+            wopt.set_read_bulk_size(_request_attachment.size());
+        }
         rc = _current_call.sending_sock->Write(&packet, &wopt);
     }
     if (_span) {

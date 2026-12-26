@@ -103,6 +103,173 @@ When tuning these parameters:
 
 `rdma_sq_size`, `rdma_rq_size`, and `rdma_cqe_poll_once` apply to dedicated RQs, not SRQ. SRQ reads at most 32 CQEs per TX or RX CQ poll. The global `rdma_max_sge` setting still limits the number of SGEs in SRQ sends. Receive depth, CQ capacity, SGE count, and inline size are also constrained by NIC and driver capabilities.
 
+# One-sided RDMA READ
+
+For RPCs carrying large attachments, dedicated RQs combine two-sided `SEND` with one-sided `RDMA READ`:
+
+- Small messages remain on low-latency `SEND/RECV`;
+- For eligible large attachments, the sender transmits the RPC header, `meta`, serialized payload, and source memory descriptors over `SEND`, and the receiver allocates target buffers of the exact size and pulls the attachment via `RDMA READ`.
+
+See the [RDMA One-sided Transport Design](https://github.com/apache/brpc/discussions/3808) for the architecture, wire format, and benchmark results.
+
+## Enabling and Automatic Path Selection
+
+Set `--rdma_enable_read=true` on both client and server before calling `brpc::rdma::GlobalRdmaInitializeOrDie()`. READ works in both event and polling modes. Dedicated RQs negotiate one-sided READ capabilities (in-flight concurrency depth, per-transfer `read_max_size`, and maximum segment count) for `baidu_std` and `fb_rpc` during the v3 handshake.
+
+> **Note**: Initializing the first RDMA Server or dedicated-RQ Channel creates the default READ target memory pool at `--rdma_read_pool_initial_mb` (1 GiB by default). If memory allocation or MR registration fails, that `Server::Start` or `Channel::Init` fails directly (an SRQ-preferring client defers pool creation until falling back to a dedicated RQ, at which point failure aborts the handshake rather than silently downgrading to two-sided SEND).
+
+Requests and responses select paths independently. Most workloads only need to tune `--rdma_read_min_size`. A complete attachment of `B` bytes uses `RDMA READ` when all conditions below hold; **if any check fails, the message seamlessly falls back to ordinary `SEND` before emitting a READ header** (selection implementation: [`SelectReadSuffix`](../../src/brpc/rdma/read_frame.cpp)):
+
+| Check | Requirement | Flag / Default |
+| --- | --- | --- |
+| **Connection capability** | Dedicated RQ v3 handshake negotiated READ, with in-flight READ depth > 0 in this direction | `--rdma_enable_read=true` |
+| **Total attachment size `B`** | `B >= max(local, peer rdma_read_min_size)`, and within local `max_body_size`, `INT32_MAX`, and peer-advertised `read_max_size` | `--rdma_read_min_size=524288` (512 KiB)<br>`--max_body_size=67108864` (64 MiB) |
+| **Source MR permissions** | Every memory range covered by the attachment is registered with `REMOTE_READ` (zero `rkey` is valid; blocks marked `LOCAL_ONLY` or carrying only a legacy `lkey` cannot use READ) | See [Building attachments](#sender-side-building-attachments-and-backpressure) and [Registering external memory](#registering-external-user-memory-for-zero-copy) |
+| **Coalesced segments `N`** | After merging contiguous ranges sharing the same `rkey`, `N <= min(1024, peer limit)` | Negotiated during handshake |
+| **Segment cost** | When `S > 0`, requires `N <= 1 + ceil(B / S)` (accommodates unaligned head/tail page slices, e.g., up to 9 segments for 512 KiB; a 1 MiB attachment built from default 8 KiB blocks spans ~129 segments and falls back to SEND) | `--rdma_read_segment_cost=65536` (64 KiB; set to `0` to disable this check alone) |
+
+## Sender Side: Building Attachments and Backpressure
+
+Ordinary `IOBuf::append()` writes into 8 KiB blocks with embedded 32 B headers, leaving payloads non-contiguous so large attachments fall back to `SEND`. Use either of the following two patterns so outgoing attachments qualify for `RDMA READ`:
+
+1. **Copy into contiguous blocks from the built-in READ source pool with `MakeReadSourceAppender(block_size)`**:
+
+   ```cpp
+   #include "brpc/rdma/memory_allocator.h"
+
+   // Pass the desired contiguous block capacity (pass total attachment size if it fits in one Arena)
+   butil::IOBufAppender out = brpc::rdma::MakeReadSourceAppender(payload.size());
+   if (out.append(payload.data(), payload.size()) != 0) {
+       cntl.SetFailed("Cannot build request attachment");
+       return;
+   }
+   out.move_to(cntl.request_attachment());  // Or dst.append(out.buf().movable()) to append
+   ```
+
+   When READ is disabled or the device cannot negotiate it, warmup returns zero without registering the default source pool. The appender uses ordinary `IOBuf` blocks unless you supply a custom provider.
+
+   - **Default READ source pool sizing**: independent of the receive target pool, managed in 64 KiB pages, and unaffected by `max_body_size`:
+     - `--rdma_read_source_pool_initial_mb` (default `256` MiB): registered synchronously on first use; call `brpc::rdma::WarmUpDefaultReadSourcePool()` at startup to pre-warm registration before serving traffic;
+     - `--rdma_read_source_pool_mb` (default `1024` MiB): maximum capacity (set to `0` to disable the default source pool);
+     - `--rdma_read_source_pool_arena_mb` (default `64` MiB): single Arena size (power of two from 1 to 2048); initial and max capacities must be multiples of Arena size, and a single block cannot exceed one Arena (for larger attachments, pass a `block_size` at most one Arena to span multiple blocks).
+   - **Graceful fallback on exhaustion**: if no existing Arena has a large enough contiguous block, a new Arena is registered in the background while remaining bytes of the current write fall back to ordinary `IOBuf` blocks without failing the write. You can also pass a custom `RegisteredBlockProvider` to `MakeReadSourceAppender(block_size, provider)`.
+
+2. **Zero-copy wrap pre-registered user memory**: obtain `{lkey, rkey}` from the four-argument `RegisterMemoryForRdma` and attach ranges via `brpc::rdma::AppendRegisteredMemory` (see [Registering external memory](#registering-external-user-memory-for-zero-copy)).
+
+- **Sender socket watermark and source reclamation**:
+  - Published READ attachment bytes count toward the sending Socket's `_unwritten_bytes`; exceeding `--socket_max_unwritten_bytes` (default 64 MiB) causes subsequent ordinary writes to return `EOVERCROWDED`.
+  - Only `READ_DONE` adds the attachment size to the socket’s output byte count.
+  - Upon receiving `READ_DONE` or `READ_REJECTED` (or after QP destroy / `RESET` on disconnect), bRPC subtracts the bytes and drops source `IOBuf` references outside internal locks (avoid blocking inside custom deleters, which would stall other QPs on the same poller).
+
+## Receiver Side: Default Target Pool and Custom Allocators
+
+### Default Buddy Target Pool and Rejection Error Codes
+
+- **64 KiB page alignment and multi-segment stitching**:
+  - All READ connections in a process share one `ReadTargetAllocator`. The default sharded Buddy target pool allocates **64 KiB pages** (out-of-line metadata; every segment starts on a page boundary and all segments except the last have page-multiple lengths).
+  - It prefers a contiguous range within one Arena, stitching pages within or across Arenas via multiple local SGEs when fragmented.
+  - Check `attachment.backing_block_num() == 1` before reading a received attachment through a single raw pointer. A server can echo or forward an attachment zero-copy via `cntl->response_attachment().swap(cntl->request_attachment())`.
+- **Asynchronous queuing and bounded rejection**:
+  - When pages are temporarily scarce, requests wait asynchronously in a near-FIFO queue for page returns or background Arena growth without blocking subsequent ordinary `SEND` RPCs on the same connection.
+  - `--rdma_read_max_pending_inline_bytes` (default 64 MiB; **keep positive in production**) caps total inline bytes queued for target allocation per connection, and `--rdma_read_allocation_timeout_ms` (default 30,000 ms) bounds each wait.
+  - When over budget, timed out, or rejected by a custom allocator before READ WRs are posted, the receiver replies `READ_REJECTED`; **the connection stays healthy and rejections are excluded from circuit breaker statistics**:
+
+| Where Allocation Is Rejected | RPC Error Code | Meaning and Default Retry Behavior |
+| --- | --- | --- |
+| Server cannot allocate request attachment | `EREADALLOC` | Service method has not run; if retries remain, the client retries and prefers another server instance |
+| Client cannot allocate response attachment | `EREADRESPALLOC` | Service method may already have executed; not retried automatically by default |
+
+### Custom Target Allocator Quick Reference
+
+Both built-in target pools register memory for local writes and remote reads, including memory supplied through `memory_backend`. To manage registration yourself or use `LOCAL_ONLY` memory, implement `RegisteredBlockProvider` or `ReadTargetAllocator`.
+
+To back target buffers with Hugepages, SPDK DMA memory, or an application cache pool, install a custom allocator via `SetReadTargetAllocator()` after RDMA initialization and **before starting the first RDMA Server or dedicated-RQ Channel** (see [`brpc/rdma/memory_allocator.h`](../../src/brpc/rdma/memory_allocator.h) for the full `ReadTargetFuture` contract):
+
+| Scenario | How to Integrate | Behavior When Out of Space |
+| --- | --- | --- |
+| Use Hugepages / SPDK DMA memory while keeping multi-segment stitching, FIFO queuing, and background growth | Set `ReadTargetPoolOptions::memory_backend` and call `NewBuddyReadTargetAllocator(options)` | Built-in FIFO async queuing and background growth; rejects with `ENOBUFS` on timeout |
+| Require **single-segment contiguous** target buffers (per-transfer limit bounded by one Arena) | Call `NewContiguousReadTargetAllocator(options)` to create a fixed-capacity contiguous pool | Returns `EAGAIN` immediately without stitching or queuing |
+| Wrap an existing synchronous single-block pool | Implement `RegisteredBlockProvider` (override `MaxBlockSize()` if bounded) and wrap with `MakeSyncReadTargetAllocator()` | Rejects the READ immediately with the positive `errno` returned by `Allocate()` |
+| Custom multi-segment or external async allocation queue | Subclass `ReadTargetAllocator::Allocate()` to return a non-blocking `ReadTargetFuture` on the CQ thread | Return `Ready`/`Error` inline, or fulfill asynchronously via `MakeReadTargetPromise()` |
+
+### Using SPDK DMA Memory
+
+The example below installs a Buddy target pool backed by SPDK DMA memory (256 MiB initial registration, growing on demand up to 4 GiB):
+
+```cpp
+#include <errno.h>
+#include <memory>
+#include <utility>
+#include <spdk/env.h>
+#include "brpc/rdma/memory_allocator.h"
+#include "brpc/rdma/rdma_helper.h"
+
+int SetSpdkReadMemory() {
+    brpc::rdma::GlobalRdmaInitializeOrDie();
+    brpc::rdma::ReadTargetPoolOptions options;
+    options.arena_size = 64UL << 20;   // 64 MiB per arena
+    options.arena_count = 4;           // 256 MiB initial
+    options.max_arena_count = 64;      // 4 GiB max
+    options.memory_backend = {
+        [](size_t bytes) { return spdk_dma_malloc(bytes, 4096, nullptr); },
+        spdk_dma_free
+    };
+    auto pool = brpc::rdma::NewBuddyReadTargetAllocator(options);
+    if (!pool) {
+        return errno;
+    }
+    return brpc::rdma::SetReadTargetAllocator(std::move(pool));
+}
+```
+
+Usage notes:
+
+- The `memory_backend` callbacks may run concurrently. When tearing down a region, the pool deregisters the MR before calling `free`, so keep the SPDK environment alive until the last region is freed.
+- Small attachments falling back to `SEND` come from ordinary receive blocks, and slicing an `IOBuf` can shift its starting offset or tail length. Before submitting asynchronous NVMe I/O, verify controller page alignment, NVMe DMA mapping, and LBA length alignment, and hold an `IOBuf` reference until the NVMe completion callback fires.
+
+## Registering External User Memory for Zero-copy
+
+Attaching unregistered external memory via `append_user_data()` fails with `ERDMAMEM` on RDMA send. Initialize RDMA first, then pick the registration API matching whether peers need `RDMA READ` access (header: [`brpc/rdma/rdma_helper.h`](../../src/brpc/rdma/rdma_helper.h)):
+
+### Local Send Only (SEND)
+
+- **Recommended (supports valid zero `lkey`s)**: call `RegisterMemoryForRdma(buf, len, brpc::rdma::RdmaAccess::LOCAL_ONLY, &keys)` (returns `0` on success) and wrap blocks or subranges via `brpc::rdma::AppendRegisteredMemory(&iobuf, ptr, size, deleter, keys, brpc::rdma::RdmaAccess::LOCAL_ONLY)` (an empty `deleter` leaves lifetime management to the caller).
+- **Legacy overload**: call two-argument `RegisterMemoryForRdma(buf, len)` and pass the returned `lkey` (`1..UINT32_MAX`) as `meta` to `append_user_data_with_meta` (SEND uses that key directly and disables inline on the WR; `meta` may be omitted only when wrapping the exact registration base address, whereas subranges require an explicit key).
+
+### Local Send and Remote Read (SEND + READ)
+
+Call the four-argument `RegisterMemoryForRdma` overload with `RdmaAccess::REMOTE_READ` to register local write and `REMOTE_READ` permissions in one MR, then pass `{lkey, rkey}` to `brpc::rdma::AppendRegisteredMemory` (register a large region once and slice sub-blocks concurrently):
+
+```cpp
+brpc::rdma::MemoryRegistration keys;
+int err = brpc::rdma::RegisterMemoryForRdma(
+    region_base, region_len, brpc::rdma::RdmaAccess::REMOTE_READ, &keys);
+if (err != 0) {
+    // Handle registration error
+}
+
+// Wrap any subrange inside the registered region for both RDMA READ and SEND
+brpc::rdma::AppendRegisteredMemory(
+    &cntl.request_attachment(), sub_ptr, sub_len, my_sub_block_deleter,
+    keys, brpc::rdma::RdmaAccess::REMOTE_READ);
+```
+
+### Safe Deregistration and Reclamation
+
+Once all sub-blocks in a registered region have been returned and all in-flight transfers using it have completed, call `brpc::rdma::ReleaseRegisteredMemory(region_base, free_region)` to deregister the MR and free the underlying memory:
+
+- **Do not hold locks acquired by `free_region`**: while RDMA is active, bRPC offloads `ibv_dereg_mr` to a background `bthread` (or a detached `pthread` if `bthread` scheduling fails) and invokes `free_region(region_base)` on success; after RDMA shutdown, deregistration and `free_region` **run synchronously on the calling thread**.
+- **Failure pinning protection**: if scheduling or `ibv_dereg_mr` fails, bRPC logs an error and retains the kernel-pinned virtual address range and deleter closure in place rather than freeing pinned pages early or retrying indefinitely; reuse the address range only after `free_region` runs.
+
+## Compatibility and Security Boundaries
+
+- **Trust domain boundary**:
+  - With the default `--rdma_enable_read=false`, the ordinary RDMA `block_pool` registers MRs for local access only.
+  - With `--rdma_enable_read=true`, MRs in the ordinary `block_pool`, the default READ source pool, and the default READ target pool include `IBV_ACCESS_REMOTE_READ`. Because hardware `rkey` authorization applies to an entire MR, publishing a block's `rkey` physically permits the peer to read other blocks within the same MR. **Enable one-sided READ only when both peers belong to the same trust domain.**
+- **Protocol authentication constraints for one-sided READ**:
+  - One-sided READ frames require `InputMessageHandler::verify` to be null or set to the protocol's built-in verifier (`baidu_std` servers can still supply a custom `Authenticator` via `ServerOptions.auth` as usual).
+  - If a custom low-level `verify` callback is installed, the receiver closes the connection with `EPROTONOSUPPORT` upon encountering a READ frame (two-sided SEND and TCP are unaffected).
+
 # Parameters
 
 Configurable parameters:
@@ -129,7 +296,22 @@ Configurable parameters:
 * `rdma_poller_num`: Number of pollers. Default: 1.
 * `rdma_poller_yield`: Whether pollers voluntarily yield the CPU. Default: `false`.
 * `event_dispatcher_edisp_unsched`: Control whether EventDispatcher is unschedulable. Default: `false`. Set to `true` to make it unschedulable.
-* `rdma_disable_bthread`: Disable bthread. Default: `false`.
+* `rdma_disable_bthread` defaults to `false`. When enabled, two-sided messages run inline and pollers use pthread attributes. READ receive waits and asynchronous pool wakeups still use normal bthreads to avoid blocking the CQ.
+
+## One-sided RDMA READ Parameters
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `rdma_enable_read` | `false` | Enable one-sided RDMA READ negotiation and transfers on dedicated RQs (must be set on both peers before initialization) |
+| `rdma_read_min_size` | `524288` | Minimum attachment size in bytes eligible for one-sided READ (positive, set before initialization). The handshake uses the larger of the two values. |
+| `rdma_read_segment_cost` | `65536` | Sender segment cost `S` in bytes (default 64 KiB), requiring coalesced segments `N <= 1 + ceil(B / S)`; `0` disables this check |
+| `rdma_read_source_pool_initial_mb` | `256` | Capacity registered synchronously on first use of the default READ source pool (MiB) |
+| `rdma_read_source_pool_mb` | `1024` | Maximum capacity of the default READ source pool (MiB); `0` disables the default source pool |
+| `rdma_read_source_pool_arena_mb` | `64` | Single Arena size of the default READ source pool (MiB, power of two from 1 to 2048) |
+| `rdma_read_pool_initial_mb` | `1024` | Initial registered capacity of the default READ target pool (MiB) |
+| `rdma_read_pool_mb` | `4096` | Maximum capacity of the default READ target pool (MiB) |
+| `rdma_read_max_pending_inline_bytes` | `67108864` | Per-connection cap on total inline bytes of READs queued waiting for target memory (default 64 MiB; keep positive in production) |
+| `rdma_read_allocation_timeout_ms` | `30000` | Maximum wait time in milliseconds for a queued READ target allocation before rejecting with `ENOBUFS` |
 
 ## SRQ Flags and Parameters
 

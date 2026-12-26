@@ -163,6 +163,12 @@ protected:
             auto* ep = transport->GetRdmaEp();
             EXPECT_EQ(version, AdapterTransport::Get(ep->_socket)->handshake_session()->protocol_version());
             EXPECT_EQ(rdma::RdmaQueueMode::PRIVATE_RQ, ep->_queue_mode);
+            if (FLAGS_rdma_test_enable) {
+                auto* rq = dynamic_cast<rdma::RqConnection*>(ep->_connection.get());
+                ASSERT_NE(nullptr, rq);
+                EXPECT_EQ(version == 3 && rdma::RqConnection::CanNegotiateRead(),
+                          rq->one_sided_enabled());
+            }
         }
         if (FLAGS_rdma_test_enable) {
             bthread_id_join(_cntl.call_id());

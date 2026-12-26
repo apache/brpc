@@ -16,6 +16,7 @@
 // under the License.
 
 #if BRPC_WITH_RDMA
+#include <algorithm>
 #include <mutex>
 #include <new>
 #include <unordered_set>
@@ -24,6 +25,7 @@
 #include "butil/fd_utility.h"
 #include "butil/logging.h"                   // CHECK, LOG
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
+#include "butil/time.h"
 #include "bthread/bthread.h"
 #include "bthread/butex.h"
 #include "bthread/mutex.h"
@@ -34,13 +36,18 @@
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/rdma_endpoint.h"
+#include "brpc/rdma/read_session.h"
 #include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma_transport.h"
 #include "brpc/handshake/rdma_handshake_constants.h"
 
 
 DECLARE_int32(task_group_ntags);
+
 namespace brpc {
+
+DECLARE_bool(usercode_in_pthread);
+
 namespace rdma {
 extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
 extern int (*IbvDestroyCq)(ibv_cq*);
@@ -55,6 +62,11 @@ extern int (*IbvDestroyQp)(ibv_qp*);
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);
 extern bool g_skip_rdma_init;
 
+DEFINE_uint32(rdma_read_min_size, 512 * 1024, "Minimum registered bulk size for RDMA READ");
+DEFINE_bool(rdma_enable_read, false,
+            "Negotiate one-sided RDMA READ on private QPs. Set before RDMA initialization. "
+            "False uses SEND and disables remote reads of the shared block pool");
+
 DEFINE_int32(rdma_sq_size, 128, "SQ size for RDMA");
 DEFINE_int32(rdma_rq_size, 128, "RQ size for RDMA");
 DEFINE_int32(rdma_cqe_poll_once, 32, "The maximum of cqe number polled once.");
@@ -67,6 +79,7 @@ DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_disable_bthread);
+DECLARE_uint32(rdma_read_allocation_timeout_ms);
 
 extern const size_t RESERVED_WR_NUM = 3;
 // Inline size asked for at QP creation, and on Mellanox/NVIDIA NICs the
@@ -157,6 +170,23 @@ RdmaResource::~RdmaResource() {
     }
 }
 
+uint16_t RqConnection::ReadQueueDepth(const RdmaReadCapabilities& caps, uint16_t data_sq_size,
+                                      uint16_t rq_size) {
+    // Every WR can generate a flush CQE. In polling mode SEND and RECV share
+    // one CQ, so reserve the entire data window before adding READ slots.
+    uint32_t data_cqe = data_sq_size + (FLAGS_rdma_use_polling ? rq_size : 0);
+    if (!FLAGS_rdma_enable_read || caps.max_sge == 0 || caps.max_message_size == 0 ||
+        caps.responder_depth == 0 || caps.max_qp_wr <= data_sq_size || caps.max_cqe <= data_cqe) {
+        return 0;
+    }
+    return std::min({caps.initiator_depth, caps.max_qp_wr - data_sq_size, caps.max_cqe - data_cqe});
+}
+
+bool RqConnection::CanNegotiateRead() {
+    const RdmaLocalInfo info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ);
+    return ReadQueueDepth(GetRdmaReadCapabilities(), info.sq_size, info.rq_size) != 0;
+}
+
 RqConnection::RqConnection(Socket* s)
     : _socket(s)
     , _sid(s->id())
@@ -221,6 +251,8 @@ RqConnection::~RqConnection() {
 
 void RqConnection::GetLocalInfo(RdmaLocalInfo* info) const {
     *info = DefaultRdmaLocalInfo(RdmaQueueMode::PRIVATE_RQ);
+    info->read_depth = LocalReadDepth();
+    info->max_read_segments = RDMA_READ_MAX_SEGMENTS;
     info->sq_size = _sq_size;
     info->rq_size = _rq_size;
     info->qp_num = _resource && _resource->qp ? _resource->qp->qp_num : 0;
@@ -231,6 +263,46 @@ int RqConnection::QueryEce(ibv_ece* ece) {
            IbvQueryEce(_resource->qp, ece) : ENOTCONN;
 }
 
+uint16_t RqConnection::LocalReadDepth() const {
+    return _resource == nullptr ? 0 : std::min(_read_depth, _resource->read_wr_capacity);
+}
+
+int RqConnection::ApplyRemoteHello(const ParsedHello& remote,
+                                   ReceiveAllocatorConfig config) {
+    DCHECK(_read_session == nullptr);
+    _read_depth = std::min<uint32_t>(LocalReadDepth(), remote.read_depth);
+    if (_read_depth != 0) {
+        if (config.allocator == nullptr) {
+            _read_depth = 0;
+            errno = EINVAL;
+            return -1;
+        }
+        _read_session = std::make_unique<ReadSession>(*this, std::move(config),
+            std::max(FLAGS_rdma_read_min_size, remote.read_min_size), remote.read_max_size,
+            std::min(RDMA_READ_MAX_SEGMENTS, remote.max_read_segments));
+        int rc = _read_session->WatchSocketFailure();
+        if (rc != 0) {
+            _read_session.reset();
+            _read_depth = 0;
+            errno = rc;
+            return -1;
+        }
+    }
+    _remote_recv_block_size = remote.block_size;
+    _local_window_capacity = std::min(_sq_size, remote.rq_size) - RESERVED_WR_NUM;
+    _remote_window_capacity = std::min(_rq_size, remote.sq_size) - RESERVED_WR_NUM;
+    if (one_sided_enabled()) {
+        // Reserve SQ and RQ WRs for up to MAX_CONTROL_SLOTS in-flight READ result
+        // messages so control traffic never contends with or deadlocks on data credits.
+        _local_window_capacity -= ReadSession::MAX_CONTROL_SLOTS;
+        _remote_window_capacity -= ReadSession::MAX_CONTROL_SLOTS;
+    }
+    _sq_imm_window_size = RESERVED_WR_NUM;
+    _remote_rq_window_size.store(_local_window_capacity, butil::memory_order_relaxed);
+    _sq_window_size.store(_local_window_capacity, butil::memory_order_relaxed);
+    return 0;
+}
+
 int RqConnection::Activate(const ParsedHello& peer, bool is_server,
                            butil::optional<ibv_ece>* outgoing_ece) {
     if (!_resource || !_resource->qp) {
@@ -238,18 +310,23 @@ int RqConnection::Activate(const ParsedHello& peer, bool is_server,
         return -1;
     }
 
-    _remote_recv_block_size = peer.block_size;
-    _local_window_capacity = std::min(_sq_size, peer.rq_size) - RESERVED_WR_NUM;
-    _remote_window_capacity = std::min(_rq_size, peer.sq_size) - RESERVED_WR_NUM;
-    _sq_imm_window_size = RESERVED_WR_NUM;
-    _remote_rq_window_size.store(_local_window_capacity, butil::memory_order_relaxed);
-    _sq_window_size.store(_local_window_capacity, butil::memory_order_relaxed);
+    ReceiveAllocatorConfig config;
+    if (LocalReadDepth() != 0 && peer.read_depth != 0) {
+        int rc = GetReceiveAllocator(&config);
+        if (rc != 0) {
+            errno = rc;
+            return -1;
+        }
+    }
+    if (ApplyRemoteHello(peer, std::move(config)) != 0) {
+        return -1;
+    }
     bool use_ece;
-    if (InitializeRcQp(_resource->qp, peer, &use_ece) != 0 ||
+    if (InitializeRcQp(_resource->qp, peer, one_sided_enabled(), &use_ece) != 0 ||
         PostRecv(_rq_size, true) != 0) {
         return -1;
     }
-    if (ConnectRcQp(_resource->qp, peer, is_server, 0, 0) != QpActivationStage::RTS) {
+    if (ConnectRcQp(_resource->qp, peer, is_server, 0, 0, _read_depth) != QpActivationStage::RTS) {
         return -1;
     }
     QueryNegotiatedEce(_resource->qp, peer, is_server, use_ece, outgoing_ece);
@@ -261,7 +338,15 @@ void RqConnection::Close(int error) {
         return;
     }
     const bool notify = error != 0 && RecordFailure();
+    if (_read_session != nullptr) {
+        _read_session->Fail(error != 0 ? error : EPIPE);
+        _read_session->CancelPendingWorkBeforeFence();
+    }
     if (DeallocateResources()) {
+        if (_read_session != nullptr) {
+            // Allocation callbacks may still hold the connection and its session.
+            _read_session->ReleaseFencedBuffers();
+        }
         _sbuf.clear();
         _rbuf.clear();
         _rbuf_data.clear();
@@ -276,6 +361,17 @@ void RqConnection::Close(int error) {
             socket->SetFailed(error, "Private RQ connection closed: %s", berror(error));
         }
     }
+}
+
+void RqConnection::OnTcpEof() {
+    _eof.store(true, butil::memory_order_release);
+    if (_read_session != nullptr) {
+        _read_session->Fail(EEOF);
+    }
+}
+
+int RqConnection::SetupWrite(size_t read_bulk_size, butil::IOBuf* data) {
+    return _read_session != nullptr ? _read_session->SetupWrite(read_bulk_size, data) : 0;
 }
 
 void RqConnection::FailFromAsyncEvent() {
@@ -296,7 +392,8 @@ bool RqConnection::IsWritable() {
         return false;
     }
 
-    return _resource && _remote_rq_window_size.load(butil::memory_order_relaxed) > 0 &&
+    return _resource && !_eof.load(butil::memory_order_acquire) &&
+           _remote_rq_window_size.load(butil::memory_order_relaxed) > 0 &&
            _sq_window_size.load(butil::memory_order_relaxed) > 0;
 }
 
@@ -308,8 +405,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         }
         return -1;
     }
-    if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
-        // Just for UT
+    if (BAIDU_UNLIKELY(g_skip_rdma_init) || _eof.load(butil::memory_order_acquire)) {
         errno = EAGAIN;
         return -1;
     }
@@ -396,7 +492,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
             wr.send_flags |= IBV_SEND_INLINE;
         }
 
-        uint32_t imm = _new_rq_wrs.exchange(0, butil::memory_order_relaxed);
+        uint32_t imm = TakeCredits();
         wr.imm_data = butil::HostToNet32(imm);
         // Avoid too much recv completion event to reduce the cpu overhead
         bool solicited = false;
@@ -417,7 +513,7 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
             } else {
                 ++_unsolicited;
                 _unsolicited_bytes += this_len;
-                _accumulated_ack += imm;
+                _accumulated_ack += static_cast<uint16_t>(imm);
             }
         }
         if (solicited) {
@@ -469,10 +565,63 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
     return posted_bytes;
 }
 
+uint32_t RqConnection::TakeCredits() {
+    uint32_t imm = _new_rq_wrs.exchange(0, butil::memory_order_relaxed);
+    if (one_sided_enabled()) {
+        uint32_t control = _read_session->_control_credits_to_return.exchange(
+                0, butil::memory_order_relaxed);
+        imm |= control << 16;
+    }
+    return imm;
+}
+
+// Callers store `_read_wakeup = true' before calling ScheduleReadProgress().
+// Poller threads continuously call PollCq() and observe `_read_wakeup'.
+// In event mode, bumping `cq_socket->_nevent' ensures either an active PollCq()
+// loops via MoreReadEvents() or the 0->1 transition spawns Transport::OnEdge.
+int RqConnection::ScheduleReadProgress() {
+    SocketId cq = _cq_sid.load(butil::memory_order_acquire);
+    if (FLAGS_rdma_use_polling || cq == INVALID_SOCKET_ID) {
+        return 0;
+    }
+    SocketUniquePtr cq_socket;
+    if (Socket::Address(cq, &cq_socket) != 0) {
+        return -1;
+    }
+    if (!cq_socket->_transport->HasOnEdgeTrigger() ||
+        cq_socket->_fd.load(butil::memory_order_acquire) < 0) {
+        return -1;
+    }
+    if (cq_socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
+        Socket* const p = cq_socket.release();
+        bthread_attr_t attr = FLAGS_usercode_in_pthread ? BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL;
+        attr.keytable_pool = p->_keytable_pool;
+        attr.tag = p->_io_event.bthread_tag();
+        attr.flags = attr.flags & (~BTHREAD_GLOBAL_PRIORITY);
+        bthread_t tid;
+        int rc = bthread_start_background(&tid, &attr, Transport::OnEdge, p);
+        if (rc != 0) {
+            LOG(ERROR) << "Fail to start RDMA CQ progress bthread: " << berror(rc);
+            DereferenceSocket(p);
+            SocketUniquePtr main_socket;
+            if (Socket::Address(_sid, &main_socket) == 0 &&
+                !_closed.load(butil::memory_order_acquire)) {
+                main_socket->SetFailed(rc, "Fail to start RDMA CQ progress bthread: %s",
+                                       berror(rc));
+            }
+            return rc;
+        }
+    }
+    return 0;
+}
+
 int RqConnection::SendAck(int num) {
-    if (_new_rq_wrs.fetch_add(num, butil::memory_order_relaxed) > _remote_window_capacity / 2 &&
-        _sq_imm_window_size > 0) {
-        return SendImm(_new_rq_wrs.exchange(0, butil::memory_order_relaxed));
+    uint16_t pending = _new_rq_wrs.fetch_add(num, butil::memory_order_relaxed);
+    bool control_ack = one_sided_enabled() &&
+        _read_session->_control_credits_to_return.load(butil::memory_order_relaxed) >=
+            ReadSession::MAX_CONTROL_SLOTS / 2;
+    if (_sq_imm_window_size > 0 && (pending > _remote_window_capacity / 2 || control_ack)) {
+        return SendImm(TakeCredits());
     }
     return 0;
 }
@@ -509,8 +658,14 @@ int RqConnection::SendImm(uint32_t imm) {
 }
 
 ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
+    if (one_sided_enabled() && wc.opcode == IBV_WC_RDMA_READ) {
+        return _read_session->CompleteReadBatch(wc.wr_id);
+    }
     switch (wc.opcode) {
     case IBV_WC_SEND: {  // send completion
+        if (one_sided_enabled() && (wc.wr_id & ReadSession::READ_CONTROL_WR) != 0) {
+            return _read_session->CompleteReadControlSend(wc.wr_id);
+        }
         if (wc.wr_id == 0) {
             _sq_imm_window_size += 1;
             // If there are any unacknowledged recvs, send an ack.
@@ -542,10 +697,32 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
             errno = EPROTO;
             return -1;
         }
-        // A pure ACK leaves the posted buffer untouched. Reuse it in place.
-        const bool zero_copy = wc.byte_len > 0 && FLAGS_rdma_recv_zerocopy &&
+        const uint32_t imm = (wc.wc_flags & IBV_WC_WITH_IMM) ? butil::NetToHost32(wc.imm_data) : 0;
+        const uint32_t kind = one_sided_enabled() ? imm & ReadSession::READ_KIND_MASK : 0;
+        uint32_t acks = imm;
+        uint32_t returned = 0;
+        if (one_sided_enabled()) {
+            returned = (imm & ReadSession::READ_CONTROL_CREDIT_MASK) >> 16;
+            acks = imm & UINT16_MAX;
+            // Only this CQ adds credits. Validate them before consuming the payload.
+            const uint32_t available = _remote_rq_window_size.load(butil::memory_order_relaxed);
+            const uint32_t used =
+                ReadSession::MAX_CONTROL_SLOTS - _read_session->_remote_control_credits;
+            if (returned > used || available + acks > _local_window_capacity ||
+                (kind == 0 && wc.byte_len > 0 &&
+                 _read_session->_held_data_credits >= _remote_window_capacity)) {
+                errno = EPROTO;
+                return -1;
+            }
+        }
+        // A pure ACK or a READ control message can reuse the posted buffer in place.
+        const bool zero_copy = kind == 0 && wc.byte_len > 0 && FLAGS_rdma_recv_zerocopy &&
             wc.byte_len >= static_cast<uint32_t>(FLAGS_rdma_zerocopy_min_size);
-        if (wc.byte_len > 0) {
+        if (kind != 0) {
+            if (_read_session->HandleReadResults(kind, _rbuf_data[_rq_received], wc.byte_len) != 0) {
+                return -1;
+            }
+        } else if (wc.byte_len > 0) {
             CHECK(_receiving_enabled);
             butil::IOBuf& read_buf = _received;
             if (zero_copy) {
@@ -560,22 +737,30 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
                 }
             }
         }
-        if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
-            // Update window
-            uint32_t acks = butil::NetToHost32(wc.imm_data);
+        // Repost the consumed receive WR before publishing returned credits so a
+        // resumed writer cannot trigger a peer ACK against an empty RQ (rnr_retry=0).
+        if (PostRecv(1, zero_copy) < 0) {
+            return -1;
+        }
+        if (returned != 0) {
+            _read_session->_remote_control_credits += returned;
+        }
+        if (acks != 0) {
             uint16_t old_rq = _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
             if (old_rq == 0 && _sq_window_size.load(butil::memory_order_relaxed) > 0) {
                 _socket->WakeAsEpollOut();
             }
         }
-        // We must re-post recv WR
-        if (PostRecv(1, zero_copy) < 0) {
-            return -1;
+        if (kind != 0) {
+            _read_session->_control_credits_to_return.fetch_add(1, butil::memory_order_relaxed);
+        } else if (wc.byte_len > 0) {
+            if (one_sided_enabled()) {
+                ++_read_session->_held_data_credits;
+            } else if (SendAck(1) != 0) {
+                return -1;
+            }
         }
-        if (wc.byte_len > 0 && SendAck(1) != 0) {
-            return -1;
-        }
-        return wc.byte_len;
+        return kind != 0 ? 0 : wc.byte_len;
     }
     default:
         // Some driver bugs may lead to unexpected completion opcode.
@@ -697,11 +882,10 @@ ibv_qp* CreateQpWithInlineData(ibv_pd* pd, ibv_qp_init_attr* attr,
 }
 
 static ibv_qp* AllocateQp(ibv_cq* send_cq, ibv_cq* recv_cq, uint32_t sq_size,
-                          uint32_t rq_size, uint32_t* max_inline_data,
-                          RdmaAsyncEventContext* context = nullptr) {
+                          uint32_t rq_size, RdmaResource* resource) {
     ibv_qp_init_attr attr;
     memset(&attr, 0, sizeof(attr));
-    attr.qp_context = context;
+    attr.qp_context = static_cast<RdmaAsyncEventContext*>(resource);
     attr.send_cq = send_cq;
     attr.recv_cq = recv_cq;
     attr.cap.max_send_wr = sq_size;
@@ -709,13 +893,18 @@ static ibv_qp* AllocateQp(ibv_cq* send_cq, ibv_cq* recv_cq, uint32_t sq_size,
     attr.cap.max_send_sge = GetRdmaMaxSge();
     attr.cap.max_recv_sge = 1;
     attr.qp_type = IBV_QPT_RC;
-    return CreateQpWithInlineData(GetRdmaPd(), &attr, GetRdmaVendorId(),
-                                  max_inline_data);
+    ibv_qp* qp = CreateQpWithInlineData(GetRdmaPd(), &attr, GetRdmaVendorId(),
+                                        &resource->max_inline_data);
+    resource->max_read_sge = std::min(GetRdmaReadCapabilities().max_sge, attr.cap.max_send_sge);
+    resource->max_read_message_size = GetRdmaReadCapabilities().max_message_size;
+    return qp;
 }
 
-static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
+static RdmaResource* AllocateQpCq(uint16_t data_sq_size, uint16_t rq_size, uint16_t read_depth) {
     std::unique_ptr<RdmaResource, decltype(&DeleteRdmaResource)> resource(
         new RdmaResource, DeleteRdmaResource);
+    resource->read_wr_capacity = read_depth;
+    uint32_t sq_size = data_sq_size + read_depth;
     auto* context = static_cast<RdmaAsyncEventContext*>(resource.get());
     if (!FLAGS_rdma_use_polling) {
         resource->comp_channel = IbvCreateCompChannel(GetRdmaContext());
@@ -750,7 +939,7 @@ static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
         RegisterRdmaAsyncEventContext(resource->recv_cq, context);
 
         resource->qp = AllocateQp(resource->send_cq, resource->recv_cq, sq_size, rq_size,
-                                  &resource->max_inline_data, context);
+                                  resource.get());
         if (resource->qp == nullptr) {
             PLOG(WARNING) << "Fail to create QP";
             return nullptr;
@@ -766,7 +955,7 @@ static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
         resource->qp = AllocateQp(resource->polling_cq,
                                   resource->polling_cq,
                                   sq_size, rq_size,
-                                  &resource->max_inline_data, context);
+                                  resource.get());
         if (resource->qp == nullptr) {
             PLOG(WARNING) << "Fail to create QP";
             return nullptr;
@@ -778,16 +967,18 @@ static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
 }
 
 int RqConnection::Initialize() {
+    // Keep one READ depth snapshot for queue allocation, hello and activation.
+    _read_depth = ReadQueueDepth(GetRdmaReadCapabilities(), _sq_size, _rq_size);
     if (_sq_size <= FLAGS_rdma_prepared_qp_size &&
         _rq_size <= FLAGS_rdma_prepared_qp_size) {
         BAIDU_SCOPED_LOCK(*g_rdma_resource_mutex);
-        if (g_rdma_resource_list) {
+        if (g_rdma_resource_list && g_rdma_resource_list->read_wr_capacity >= _read_depth) {
             _resource = g_rdma_resource_list;
             g_rdma_resource_list = g_rdma_resource_list->next;
         }
     }
     if (_resource == nullptr) {
-        _resource = AllocateQpCq(_sq_size, _rq_size);
+        _resource = AllocateQpCq(_sq_size, _rq_size, _read_depth);
     } else {
         _resource->next = nullptr;
     }
@@ -1025,8 +1216,12 @@ void RqConnection::PollCq(Socket* m) {
     int progress = Socket::PROGRESS_INIT;
     bool notified = false;
     InputMessageClosure last_msg;
+    ReadInputBatch batch;
     ibv_wc wc[FLAGS_rdma_cqe_poll_once];
     while (true) {
+        if (s->Failed() || c->_eof.load(butil::memory_order_acquire)) {
+            return;
+        }
         int cnt = ibv_poll_cq(cq, FLAGS_rdma_cqe_poll_once, wc);
         if (cnt < 0) {
             const int saved_errno = errno;
@@ -1035,7 +1230,10 @@ void RqConnection::PollCq(Socket* m) {
                     s->description().c_str(), berror(saved_errno));
             return;
         }
-        if (cnt == 0) {
+        // A completed target allocation can resume a frame even on an idle QP.
+        const bool resume_read = c->one_sided_enabled() &&
+            c->_read_wakeup.exchange(false, butil::memory_order_acq_rel);
+        if (cnt == 0 && !resume_read) {
             if (FLAGS_rdma_use_polling) {
                 return;
             }
@@ -1090,11 +1288,20 @@ void RqConnection::PollCq(Socket* m) {
             notified = false;
             continue;
         }
-        notified = false;
+
+        // Another batch needs the CQ. Dispatch the previous SEND now, even
+        // if the new work consists only of credits or an allocation wakeup.
+        InputMessageBase* deferred = last_msg.release();
+        if (deferred != nullptr && !RdmaTransport::TryQueueMessage(deferred, 0)) {
+            last_msg.reset(deferred);
+        }
+        if (cnt != 0) {
+            notified = false;
+        }
 
         ssize_t bytes = 0;
         for (int i = 0; i < cnt; ++i) {
-            if (s->Failed()) {
+            if (s->Failed() || c->_eof.load(butil::memory_order_acquire)) {
                 return;
             }
 
@@ -1117,6 +1324,29 @@ void RqConnection::PollCq(Socket* m) {
                 bytes += nr;
             }
         }
+        if (c->one_sided_enabled()) {
+            if (s->Failed() || c->_eof.load(butil::memory_order_acquire)) {
+                return;
+            }
+            // Partial frame headers and bytes waiting for target memory are
+            // already socket activity. Decoding accounts their RPC bytes later.
+            if (bytes != 0) {
+                s->_last_readtime_us.store(butil::cpuwide_time_us(), butil::memory_order_relaxed);
+            }
+            const int rc = c->_read_session->Progress(resume_read, &batch);
+            if (c->_eof.load(butil::memory_order_acquire)) {
+                return;
+            }
+            if (rc != 0 ||
+                ((!batch.parts.empty() || batch.new_bytes != 0 ||
+                  batch.requires_message_boundary_at_end) &&
+                 ep->Deliver(c, &batch, &last_msg) != 0)) {
+                s->SetFailed(errno, "Failed to process RDMA READ frame on %s",
+                             s->description().c_str());
+                return;
+            }
+            continue;
+        }
         // Send CQE has no messages to process.
         if (send) {
             continue;
@@ -1132,6 +1362,7 @@ void RqConnection::PollCq(Socket* m) {
 
 void RqConnection::Debug(std::ostream& os, butil::StringPiece connector) const {
     os << "rdma_private_rq=ON"
+       << connector << "rdma_negotiated_read_depth=" << _read_depth
        << connector << "rdma_sq_imm_window_size=" << _sq_imm_window_size
        << connector << "rdma_remote_rq_window_size=" << _remote_rq_window_size.load(butil::memory_order_relaxed)
        << connector << "rdma_sq_window_size=" << _sq_window_size.load(butil::memory_order_relaxed)
@@ -1148,10 +1379,16 @@ void RqConnection::Debug(std::ostream& os, butil::StringPiece connector) const {
 }
 
 int RqConnection::GlobalInitialize() {
+    if (FLAGS_rdma_read_allocation_timeout_ms == 0) {
+        LOG(ERROR) << "rdma_read_allocation_timeout_ms must be positive";
+        errno = EINVAL;
+        return -1;
+    }
     g_rdma_resource_mutex = new bthread::Mutex;
     for (int i = 0; i < FLAGS_rdma_prepared_qp_cnt; ++i) {
-        RdmaResource* res = AllocateQpCq(FLAGS_rdma_prepared_qp_size,
-                                         FLAGS_rdma_prepared_qp_size);
+        uint16_t size = FLAGS_rdma_prepared_qp_size;
+        RdmaResource* res = AllocateQpCq(size, size,
+                                         ReadQueueDepth(GetRdmaReadCapabilities(), size, size));
         if (!res) {
             return -1;
         }

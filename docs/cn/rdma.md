@@ -104,6 +104,173 @@ SRQ 适用于海量连接、稀疏请求的 RPC 场景。例如，客户端需�
 
 `rdma_sq_size`、`rdma_rq_size` 和 `rdma_cqe_poll_once` 用于专用 RQ，不控制 SRQ。SRQ 每次查询 TX CQ 或 RX CQ 最多读取 32 个 CQE。全局 `rdma_max_sge` 仍会限制 SRQ 发送的 SGE 数。接收深度、CQ 容量、SGE 和 inline 大小还受网卡及驱动能力限制。
 
+# 单边 RDMA READ
+
+针对携带大块 attachment 的 RPC，专用 RQ 支持混合使用双边 `SEND` 与单边 `RDMA READ`：
+
+- 小消息继续走低延迟 `SEND/RECV`；
+- 满足条件的大 attachment 由发送方通过 `SEND` 发送协议头、`meta`、序列化 payload 及源内存 descriptors，接收方按准确长度分配目标内存后发起 `RDMA READ` 拉取数据。
+
+完整架构设计、协议帧格式与性能实测见 [RDMA 单边传输设计](https://github.com/apache/brpc/discussions/3808)。
+
+## 开启方式与自动选路
+
+在客户端与服务端调用 `brpc::rdma::GlobalRdmaInitializeOrDie()` 前同时设置 `--rdma_enable_read=true`。事件模式和轮询模式均支持 READ。专用 RQ 会在 v3 握手中为 `baidu_std` 和 `fb_rpc` 协商单边 READ 能力（包括在途并发深度、单笔最大长度 `read_max_size` 与最大 segment 数）。
+
+> **注意**：首个 RDMA Server 或专用 RQ Channel 初始化时即会按 `--rdma_read_pool_initial_mb`（默认 1 GiB）创建默认接收内存池；若内存分配或 MR 注册失败，对应的 `Server::Start` 或 `Channel::Init` 会直接失败（优先请求 SRQ 的客户端推迟到回退专用 RQ 时建池，此时失败会终止握手而不会静默退回双边 SEND）。
+
+请求和响应各自独立选路。日常调优通常只需关注 `--rdma_read_min_size`，完整 attachment（总字节数记为 `B`）同时满足下表全部条件时自动走 `RDMA READ`，**任一条件不满足则在发出帧头前无损退回普通 `SEND`**（详见 [`SelectReadSuffix`](../../src/brpc/rdma/read_frame.cpp)）：
+
+| 检查项 | 选路要求 | 相关参数 / 默认值 |
+| --- | --- | --- |
+| **连接能力** | 专用 RQ v3 握手成功协商 READ，且当前方向在途 READ 深度 > 0 | `--rdma_enable_read=true` |
+| **附件总长 `B`** | `B >= max(本端, 对端 rdma_read_min_size)`，且不超过本端 `max_body_size`、`INT32_MAX` 与对端通告的 `read_max_size` | `--rdma_read_min_size=524288`（512 KiB）<br>`--max_body_size=67108864`（64 MiB） |
+| **源 MR 权限** | Attachment 覆盖的所有内存块均具备 `REMOTE_READ` 权限（允许合法的零值 `rkey`；显式 `LOCAL_ONLY` 或仅带旧式 `lkey` 的块不可走 READ） | 见下文发送侧和用户自有内存注册示例 |
+| **合并后段数 `N`** | 地址连续且 `rkey` 相同的相邻区间合并后，`N <= min(1024, 对端上限)` | 握手自动协商 |
+| **分段成本** | 当 `S > 0` 时要求 `N <= 1 + ceil(B / S)`（允许首尾跨页残段，如 512 KiB 最多允许 9 段；普通 8 KiB 块拼成的 1 MiB 约 129 段，会自动退回 SEND） | `--rdma_read_segment_cost=65536`（64 KiB，设为 `0` 可单独关闭此项） |
+
+## 发送侧：构造 Attachment 与水位控制
+
+普通 `IOBuf::append()` 默认写入带 32B 块头的 8 KiB 块，各块有效数据地址不连续，大附件会因段数过多退回 `SEND`。要让发送侧稳定走 `RDMA READ`，推荐使用以下两种方式之一构造 attachment：
+
+1. **使用 `MakeReadSourceAppender(block_size)` 从内置发送内存池取连续大块**（拷贝写入）：
+
+   ```cpp
+   #include "brpc/rdma/memory_allocator.h"
+
+   // 传入期望的连续块字节数（不超过单个 Arena 时可直接传 attachment 总长）
+   butil::IOBufAppender out = brpc::rdma::MakeReadSourceAppender(payload.size());
+   if (out.append(payload.data(), payload.size()) != 0) {
+       cntl.SetFailed("Cannot build request attachment");
+       return;
+   }
+   out.move_to(cntl.request_attachment());  // 若需在已有内容后追加，用 dst.append(out.buf().movable())
+   ```
+
+   未开启 READ 或设备不具备 READ 协商能力时，预热函数直接返回 0，不注册默认发送内存池。未指定自定义内存提供者时，追加器使用普通 `IOBuf` 块。
+
+   - **默认发送内存池配置**：与接收内存池相互独立，按 64 KiB 页管理，容量不受 `max_body_size` 影响：
+     - `--rdma_read_source_pool_initial_mb`（默认 256 MiB）：首次使用时同步注册的初始容量；可在启动阶段调用 `brpc::rdma::WarmUpDefaultReadSourcePool()` 提前完成预热注册；
+     - `--rdma_read_source_pool_mb`（默认 1024 MiB）：最大容量上限（设为 `0` 可禁用默认发送内存池）；
+     - `--rdma_read_source_pool_arena_mb`（默认 64 MiB）：单个 Arena 大小（1～2048 之间的 2 的幂），初始容量与上限均须为其整数倍，单个申请块不能超过一个 Arena（超大附件请传入不超过 Arena 大小的 `block_size` 分多块写入）。
+   - **空间不足自动兜底**：若当前 Arena 无足够连续块，后台会异步扩容新 Arena，本次剩余数据自动改写普通 `IOBuf` 块，不会导致写入报错；也可向 `MakeReadSourceAppender(block_size, provider)` 传入自定义的 `RegisteredBlockProvider`。
+
+2. **零拷贝包装用户自有已注册内存**：调用四参数 `RegisterMemoryForRdma` 获取 `{lkey, rkey}` 后，用 `brpc::rdma::AppendRegisteredMemory` 挂入 attachment（详见 [用户自有内存注册与零拷贝](#用户自有内存注册与零拷贝)）。
+
+- **发送端连接水位与源内存回收**：
+  - 已发布 READ 的 attachment 字节数会计入当前 Socket 的 `_unwritten_bytes`；超过 `--socket_max_unwritten_bytes`（默认 64 MiB）时后续普通写入返回 `EOVERCROWDED` 反压；
+  - 只有收到 `READ_DONE` 后，attachment 字节数才会计入 Socket 的输出流量。
+  - 收到对端 `READ_DONE`、`READ_REJECTED` 或连接关闭并完成 QP 销毁 / `RESET` 后，框架扣回字节数并在锁外释放源 `IOBuf` 引用（自定义 deleter 请勿长时间阻塞，以免拖慢同一轮询器上的其他 QP）。
+
+## 接收侧：默认接收内存池与自定义分配器
+
+### 默认 Buddy 接收内存池与流控错误码
+
+- **64 KiB 页对齐与多段拼接**：
+  - 进程内所有 READ 连接共用同一个 `ReadTargetAllocator`。默认分片 Buddy 接收内存池按 **64 KiB 页**分配（元数据外置，起始地址按页对齐，除末段外每段长度均为页大小的整数倍）；
+  - 优先在单 Arena 内分配连续页；出现碎片时自动在单 Arena 或跨 Arena 拼接多段，单条或多条 READ WR 通过多个本地 SGE 写入；
+  - 用户若需用单个连续指针访问收到的 attachment，请先检查 `attachment.backing_block_num() == 1`；服务端也可直接通过 `cntl->response_attachment().swap(cntl->request_attachment())` 零拷贝原样回显或转发。
+- **缺页异步排队与拒绝保护**：
+  - 接收内存池暂时缺页时，请求进入近似 FIFO 队列异步等待归还或后台扩容，不阻塞同连接后续普通 `SEND` 消息的处理；
+  - `--rdma_read_max_pending_inline_bytes`（默认 64 MiB，**生产环境请保持正值**）限制单连接排队等待分配的请求 inline 字节总和，`--rdma_read_allocation_timeout_ms`（默认 30,000 ms）限制单笔最长等待时间；
+  - 超出预算、等待超时或被自定义分配器拒绝时，接收端在投递 READ WR 前回传 `READ_REJECTED`，**原连接保持可用且不计入熔断统计**：
+
+| 分配拒绝发生位置 | RPC 错误码 | 含义与默认重试行为 |
+| --- | --- | --- |
+| 服务端无法分配请求 attachment | `EREADALLOC` | 服务端方法尚未执行；若客户端配置了重试次数，默认优先换其他节点重试 |
+| 客户端无法分配响应 attachment | `EREADRESPALLOC` | 服务端方法可能已执行完毕；默认不自动重试 |
+
+### 自定义接收分配器速查
+
+两种内置接收内存池都由 bRPC 统一注册本地写和远端读权限，包括通过 `memory_backend` 提供的内存。若需自行管理注册或使用 `LOCAL_ONLY` 内存，请实现 `RegisteredBlockProvider` 或 `ReadTargetAllocator`。
+
+如需接入大页、SPDK DMA 或自有缓存池，可在 RDMA 初始化后、**启动首个 RDMA Server 或专用 RQ Channel 前**调用 `SetReadTargetAllocator()` 安装自定义分配器（完整接口契约与异步 `ReadTargetFuture` 用法见 [`memory_allocator.h`](../../src/brpc/rdma/memory_allocator.h)）：
+
+| 需求场景 | 接入方式 | 空间不足时的行为 |
+| --- | --- | --- |
+| 替换底层内存为 Hugepage / SPDK DMA，同时保留多段拼接、FIFO 等待与后台扩容 | 配置 `ReadTargetPoolOptions::memory_backend`，调用 `NewBuddyReadTargetAllocator(options)` | 内置 FIFO 异步排队与后台扩容，超时以 `ENOBUFS` 拒绝 |
+| 要求接收结果必须是**单段连续内存**（且单笔上限受单个 Arena 大小约束） | 调用 `NewContiguousReadTargetAllocator(options)` 创建固定容量连续池 | 无足够大连续块时立即返回 `EAGAIN`（不拼接、不排队） |
+| 接入用户现有的同步单块对象池 | 实现 `RegisteredBlockProvider`（可覆盖 `MaxBlockSize()` 通告单块上限），用 `MakeSyncReadTargetAllocator()` 包装 | 按 `Allocate()` 返回的正 `errno` 立即拒绝该笔 READ |
+| 接入用户自定义多段或外部异步分配队列 | 直接继承实现 `ReadTargetAllocator::Allocate()`，在 CQ 线程非阻塞返回 `ReadTargetFuture` | 同步返回 `Ready`/`Error`，或通过 `MakeReadTargetPromise()` 异步唤醒 |
+
+### 使用 SPDK DMA 内存
+
+以下示例将 SPDK DMA 内存作为 Buddy 接收内存池的底层后端（初始注册 256 MiB，按需扩容至 4 GiB）：
+
+```cpp
+#include <errno.h>
+#include <memory>
+#include <utility>
+#include <spdk/env.h>
+#include "brpc/rdma/memory_allocator.h"
+#include "brpc/rdma/rdma_helper.h"
+
+int SetSpdkReadMemory() {
+    brpc::rdma::GlobalRdmaInitializeOrDie();
+    brpc::rdma::ReadTargetPoolOptions options;
+    options.arena_size = 64UL << 20;   // 64 MiB per arena
+    options.arena_count = 4;           // 初始 256 MiB
+    options.max_arena_count = 64;      // 上限 4 GiB
+    options.memory_backend = {
+        [](size_t bytes) { return spdk_dma_malloc(bytes, 4096, nullptr); },
+        spdk_dma_free
+    };
+    auto pool = brpc::rdma::NewBuddyReadTargetAllocator(options);
+    if (!pool) {
+        return errno;
+    }
+    return brpc::rdma::SetReadTargetAllocator(std::move(pool));
+}
+```
+
+使用注意事项：
+
+- `memory_backend` 的分配与释放回调可能并发执行；内存池销毁时会先注销 MR 再调用 `free`，请确保 SPDK 环境在最后一个区域释放前保持有效；
+- 回退走普通 `SEND` 的小附件来自普通接收块，且 `IOBuf` 切片可能改变首段偏移或末段长度；向 NVMe 控制器提交异步 I/O 前，仍需检查各段地址的页边界、DMA 映射与 LBA 长度对齐，并在 NVMe 完成回调前一直持有该 `IOBuf` 引用。
+
+## 用户自有内存注册与零拷贝
+
+未向网卡注册的外部内存如果直接通过 `append_user_data()` 挂入 `IOBuf`，在 RDMA 发送时会直接报 `ERDMAMEM` 失败。请先初始化 RDMA，再根据是否需要允许对端发起 `RDMA READ` 选择注册接口（头文件 [`brpc/rdma/rdma_helper.h`](../../src/brpc/rdma/rdma_helper.h)）：
+
+### 仅用于本地发送（SEND）
+
+- **推荐方式（兼容合法的零值 `lkey`）**：调用 `RegisterMemoryForRdma(buf, len, brpc::rdma::RdmaAccess::LOCAL_ONLY, &keys)` 注册本地权限，成功返回 `0`，再通过 `brpc::rdma::AppendRegisteredMemory(&iobuf, ptr, size, deleter, keys, brpc::rdma::RdmaAccess::LOCAL_ONLY)` 包装块或子区间（空 `deleter` 表示由调用方自行管理生命周期）。
+- **兼容旧接口**：调用双参数 `RegisterMemoryForRdma(buf, len)` 获取 `lkey`，作为 `meta`（`1..UINT32_MAX`）传给 `append_user_data_with_meta`（框架会直接使用该 `lkey` 并对该 WR 关闭 inline；若直接包装注册基址也可省略 `meta` 由发送侧查表，但包装子区间必须显式传入 key）。
+
+### 同时支持远端读取（SEND + READ）
+
+调用四参数 `RegisterMemoryForRdma` 传入 `RdmaAccess::REMOTE_READ` 一次注册本地写与 `REMOTE_READ` 权限，并将返回的 `{lkey, rkey}` 交给 `brpc::rdma::AppendRegisteredMemory`（整段大区域只需注册一次，内部子块可并发切片复用）：
+
+```cpp
+brpc::rdma::MemoryRegistration keys;
+int err = brpc::rdma::RegisterMemoryForRdma(
+    region_base, region_len, brpc::rdma::RdmaAccess::REMOTE_READ, &keys);
+if (err != 0) {
+    // 处理注册失败
+}
+
+// 包装该注册区域内的任意子区间，可同时用于 RDMA READ 和 SEND
+brpc::rdma::AppendRegisteredMemory(
+    &cntl.request_attachment(), sub_ptr, sub_len, my_sub_block_deleter,
+    keys, brpc::rdma::RdmaAccess::REMOTE_READ);
+```
+
+### 安全注销与内存回收
+
+当该注册区域内的所有子块均已归还、且相关在途收发全部完成后，使用 `brpc::rdma::ReleaseRegisteredMemory(region_base, free_region)` 注销 MR 并释放底层内存：
+
+- **切勿持锁调用**：RDMA 运行期间框架会将 `ibv_dereg_mr` 卸载到后台 `bthread`（若 `bthread` 创建失败则回退到后台 `pthread`），并在注销成功后调用 `free_region(region_base)`；当 RDMA 已停用后，注销和 `free_region` 会**在当前调用线程同步执行**，因此调用前不得持有 `free_region` 内部可能获取的锁；
+- **注销失败保护**：若后台调度与 `ibv_dereg_mr` 失败，框架会打印错误日志并原地保留该段被内核锁定的虚拟地址与回调闭包，既不提前释放物理内存也不无限重试；调用方必须等 `free_region` 实际执行后才能复用该地址。
+
+## 兼容性、安全边界
+
+- **信任域安全边界**：
+  - 默认 `--rdma_enable_read=false` 时，普通 RDMA `block_pool` 仅以本地权限注册，不暴露远端访问能力；
+  - 开启 `--rdma_enable_read=true` 后，普通 `block_pool`、默认发送内存池和接收内存池的 MR 均包含 `IBV_ACCESS_REMOTE_READ`。由于 `rkey` 的硬件授权粒度是整个 MR，对端拿到某个块的 `rkey` 后在物理上可读取同一 MR 内的其他内存块，**请仅在通信双方处于同一信任域时开启单边 READ**。
+- **单边 READ 的协议认证限制**：
+  - 单边 READ 帧要求协议的 `InputMessageHandler::verify` 为空或使用协议内置校验函数（`baidu_std` 服务端仍可通过 `ServerOptions.auth` 正常接入自定义 `Authenticator`）；
+  - 若替换了底层自定义 `verify` 函数，接收端遇到 READ 帧会以 `EPROTONOSUPPORT` 关闭连接（双边 SEND 与 TCP 无此限制）。
+
 # 参数
 
 可配置参数如下：
@@ -130,7 +297,22 @@ SRQ 适用于海量连接、稀疏请求的 RPC 场景。例如，客户端需�
 * `rdma_poller_num`：轮询器数量，默认 1。
 * `rdma_poller_yield`：轮询器是否主动让出 CPU，默认 `false`。
 * `event_dispatcher_edisp_unsched`：控制 EventDispatcher 是否不可被调度，默认 `false`。设为 `true` 时不可被调度。
-* `rdma_disable_bthread`：禁用 bthread，默认 `false`。
+* `rdma_disable_bthread` 默认为 `false`。启用后直接处理普通双边消息，轮询线程使用 `BTHREAD_ATTR_PTHREAD`。单边 READ 接收等待和内存池异步唤醒仍使用普通 bthread，避免阻塞 CQ。
+
+## 单边 RDMA READ 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `rdma_enable_read` | `false` | 开启专用 RQ 上的单边 RDMA READ 协商与收发（需通信双端在初始化前同时开启） |
+| `rdma_read_min_size` | `524288` | 触发单边 READ 的最小 attachment 字节数（初始化前设置，必须为正数，握手取双端较大值） |
+| `rdma_read_segment_cost` | `65536` | 发送端分段成本阈值 `S`（字节，默认 64 KiB），要求合并后段数 `N <= 1 + ceil(B / S)`；设为 `0` 关闭该检查 |
+| `rdma_read_source_pool_initial_mb` | `256` | 默认 READ 发送内存池首次使用时同步注册的容量（MiB） |
+| `rdma_read_source_pool_mb` | `1024` | 默认 READ 发送内存池最大容量上限（MiB）；设为 `0` 禁用默认发送内存池 |
+| `rdma_read_source_pool_arena_mb` | `64` | 默认 READ 发送内存池单个 Arena 大小（MiB，取 1～2048 之间的 2 的幂） |
+| `rdma_read_pool_initial_mb` | `1024` | 默认 READ 接收内存池初始注册容量（MiB） |
+| `rdma_read_pool_mb` | `4096` | 默认 READ 接收内存池最大容量上限（MiB） |
+| `rdma_read_max_pending_inline_bytes` | `67108864` | 单条连接上排队等待分配目标内存的 READ 请求 inline 字节总上限（默认 64 MiB，生产环境请保持正值） |
+| `rdma_read_allocation_timeout_ms` | `30000` | 单笔 READ 接收内存分配排队的最长等待时间（毫秒，超时以 `ENOBUFS` 拒绝） |
 
 ## SRQ 开关与参数
 
