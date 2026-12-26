@@ -106,6 +106,40 @@ butil::Status AppendRequest(brpc::Socket* sock, const std::string& uri,
     return request->AppendAndDestroySelf(out, sock);
 }
 
+// RFC 9113 section 8.2.2: an endpoint must not generate a message with
+// connection-specific fields. |msg| is a request or a response that reads its
+// headers from |h|, |peer| is the HPACK decoder of the remote side.
+template <typename UnsentMessage>
+void CheckConnectionSpecificHeadersLeftOut(UnsentMessage* msg,
+                                           brpc::HttpHeader* h,
+                                           brpc::Socket* sock,
+                                           brpc::HPacker* peer) {
+    h->SetHeader("X-Kept", "1");
+    std::ostringstream expected;
+    msg->Print(expected);
+    const size_t expected_size = msg->EstimatedByteSize();
+
+    const std::string names[] = { "Connection", "Keep-Alive",
+        "Proxy-Connection", "TE", "Transfer-Encoding", "Upgrade" };
+    for (const std::string& name : names) {
+        h->SetHeader(name, "any value");
+    }
+    std::ostringstream printed;
+    msg->Print(printed);
+    EXPECT_EQ(expected.str(), printed.str());
+    EXPECT_EQ(expected_size, msg->EstimatedByteSize());
+
+    butil::IOBuf out;
+    ASSERT_TRUE(msg->AppendAndDestroySelf(&out, sock).ok());
+    std::map<std::string, std::string> headers;
+    ASSERT_TRUE(DecodeHeaderBlock(peer, &out, &headers));
+    EXPECT_EQ("1", headers["x-kept"]);
+    for (std::string name : names) {
+        brpc::tolower(&name);
+        EXPECT_EQ(0u, headers.count(name)) << name;
+    }
+}
+
 }  // namespace
 
 TEST(H2UnsentMessage, split_request_data_by_remote_window) {
@@ -379,6 +413,64 @@ TEST(H2UnsentMessage, append_and_destroy_self_keeps_hpack_state_on_refused_inser
     ASSERT_TRUE(DecodeHeaderBlock(&peer, &out, &headers));
     EXPECT_EQ("/user", headers[":path"]);
     EXPECT_EQ("Bearer bob", headers["authorization"]);
+}
+
+TEST(H2UnsentMessage, request_leaves_out_connection_specific_headers) {
+    brpc::SocketId id;
+    brpc::SocketUniquePtr sock;
+    brpc::SocketOptions options;
+    options.user = brpc::get_client_side_messenger();
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    ASSERT_EQ(0, brpc::Socket::Address(id, &sock));
+
+    brpc::policy::H2Context* ctx =
+        new brpc::policy::H2Context(sock.get(), nullptr);
+    ASSERT_EQ(0, ctx->Init());
+    sock->initialize_parsing_context(&ctx);
+    brpc::HPacker peer;
+    ASSERT_EQ(0, peer.Init(ctx->_unack_local_settings.header_table_size));
+
+    brpc::Controller cntl;
+    cntl.http_request().uri() = "http://example.com/echo";
+    CheckConnectionSpecificHeadersLeftOut(
+        brpc::policy::H2UnsentRequest::New(&cntl), &cntl.http_request(),
+        sock.get(), &peer);
+
+    // The only exception, gRPC requests carry it.
+    cntl.http_request().SetHeader("TE", "trailers");
+    butil::IOBuf out;
+    ASSERT_TRUE(brpc::policy::H2UnsentRequest::New(&cntl)
+                ->AppendAndDestroySelf(&out, sock.get()).ok());
+    std::map<std::string, std::string> headers;
+    ASSERT_TRUE(DecodeHeaderBlock(&peer, &out, &headers));
+    EXPECT_EQ("trailers", headers["te"]);
+}
+
+TEST(H2UnsentMessage, response_leaves_out_connection_specific_headers) {
+    brpc::Server server;
+    brpc::SocketId id;
+    brpc::SocketUniquePtr sock;
+    brpc::SocketOptions options;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    ASSERT_EQ(0, brpc::Socket::Address(id, &sock));
+
+    brpc::policy::H2Context* ctx =
+        new brpc::policy::H2Context(sock.get(), &server);
+    ASSERT_EQ(0, ctx->Init());
+    sock->initialize_parsing_context(&ctx);
+    brpc::policy::H2StreamContext* sctx =
+        new brpc::policy::H2StreamContext(false);
+    sctx->Init(ctx, 1);
+    ASSERT_EQ(0, ctx->TryToInsertStream(1, sctx));
+    sctx->_remote_ended = true;
+    brpc::HPacker peer;
+    ASSERT_EQ(0, peer.Init(ctx->_unack_local_settings.header_table_size));
+
+    brpc::Controller cntl;
+    brpc::policy::H2UnsentResponse* response =
+        brpc::policy::H2UnsentResponse::New(&cntl, 1, false);
+    CheckConnectionSpecificHeadersLeftOut(
+        response, response->_http_response.get(), sock.get(), &peer);
 }
 
 TEST(H2UnsentMessage, request_throughput) {
