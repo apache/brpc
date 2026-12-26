@@ -31,6 +31,7 @@
 #include "brpc/socket.h"                        // Socket
 #include "brpc/streaming_rpc_meta.pb.h"         // StreamFrameMeta
 #include "brpc/policy/most_common_message.h"
+#include "brpc/policy/rpc_message.h"
 #include "brpc/stream_impl.h"
 
 
@@ -61,34 +62,25 @@ void PackStreamMessage(butil::IOBuf* out,
 
 ParseResult ParseStreamingMessage(butil::IOBuf* source,
                             Socket* socket, bool /*read_eof*/, const void* arg) {
-    char header_buf[12];
-    const size_t n = source->copy_to(header_buf, sizeof(header_buf));
-    if (n >= 4) {
-        void* dummy = header_buf;
-        if (*(const uint32_t*)dummy != *(const uint32_t*)"STRM") {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
-    } else {
-        if (memcmp(header_buf, "STRM", n) != 0) {
-            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
-        }
+    uint32_t words[RpcHeader::SIZE / sizeof(uint32_t)];
+    size_t n = source->copy_to(words, sizeof(words));
+    RpcHeader header;
+    int rc = DecodeRpcHeader(words, n, PROTOCOL_STREAMING_RPC, &header);
+    if (rc != 0) {
+        return MakeParseError(rc == EAGAIN ? PARSE_ERROR_NOT_ENOUGH_DATA : PARSE_ERROR_TRY_OTHERS);
     }
-    if (n < sizeof(header_buf)) {
-        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
-    }
-    uint32_t body_size;
-    uint32_t meta_size;
-    butil::RawUnpacker(header_buf + 4).unpack32(body_size).unpack32(meta_size);
+    uint32_t body_size = header.body_size;
+    uint32_t meta_size = header.meta_size;
     if (body_size > FLAGS_max_body_size) {
         return MakeParseError(PARSE_ERROR_TOO_BIG_DATA);
-    } else if (source->length() < sizeof(header_buf) + body_size) {
+    } else if (source->length() - RpcHeader::SIZE < body_size) {
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
     if (BAIDU_UNLIKELY(meta_size > body_size)) {
         LOG(ERROR) << "meta_size=" << meta_size << " is bigger than body_size="
                    << body_size;
         // Pop the message
-        source->pop_front(sizeof(header_buf) + body_size);
+        source->pop_front(RpcHeader::SIZE + body_size);
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
     if (arg != nullptr) {
@@ -101,7 +93,7 @@ ParseResult ParseStreamingMessage(butil::IOBuf* source,
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
     }
-    source->pop_front(sizeof(header_buf));
+    source->pop_front(RpcHeader::SIZE);
     butil::IOBuf meta_buf;
     source->cutn(&meta_buf, meta_size);
     butil::IOBuf payload;

@@ -24,7 +24,7 @@
 namespace brpc {
 using OnEdgeTrigger = std::function<void (Socket*)>;
 class Transport {
-    friend class TransportFactory;
+friend class TransportFactory;
 public:
     static void* OnEdge(void* arg) {
         // the enclosed Socket is valid and free to access inside this function.
@@ -42,15 +42,20 @@ public:
     virtual ~Transport() = default;
     virtual void Init(Socket* socket, const SocketOptions& options) = 0;
     virtual void Release() = 0;
+    // Frame an outbound write in wire order before `data->size()' is charged to
+    // `_unwritten_bytes'. May detach the trailing `read_bulk_size' bytes for
+    // one-sided READ (accounting detached bytes separately). Returns 0 on
+    // success, or a positive errno on failure (which fails the Socket).
+    virtual int SetupWrite(size_t /*read_bulk_size*/, butil::IOBuf* /*data*/) { return 0; }
     virtual int Reset(int32_t expected_nref) = 0;
     virtual std::shared_ptr<AppConnect> Connect() = 0;
     virtual int CutFromIOBuf(butil::IOBuf* buf) = 0;
     virtual ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) = 0;
     virtual int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, timespec duetime) = 0;
     virtual void ProcessEvent(bthread_attr_t attr) = 0;
-    // Count workers started with BTHREAD_NOSIGNAL so MessageBatch can flush
-    // them together. For the last message, event-driven transports may leave
-    // input_msg with the caller for inline execution.
+    // Dispatch `input_msg' (typically in a BTHREAD_NOSIGNAL bthread, incrementing
+    // `*num_bthread_created' for a batched bthread_flush()). When `last_msg' is
+    // true, event-driven transports may leave `input_msg' for inline execution.
     virtual void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
                               int* num_bthread_created) = 0;
     virtual void Debug(std::ostream &os) = 0;

@@ -20,6 +20,8 @@
 #include "brpc/rdma/rdma_handshake.h"
 #include "brpc/rdma/rdma_handshake_constants.h"
 #include "brpc/rdma/rdma_handshake_server.h"
+#include "brpc/rdma/read_allocator.h"
+#include "brpc/rdma/read_frame.h"
 
 #include <string.h>
 #include <algorithm>            // std::min
@@ -298,7 +300,9 @@ bool ValidRdmaHello(const RdmaHello& msg) {
 
 bool IsLegacyDeclinedHello(const RdmaHello& msg) {
     if (msg.qp_num() != 0 || msg.has_ece() || msg.has_mtu() ||
-        msg.has_srq_protocol() || msg.has_fc_window()) {
+        msg.has_srq_protocol() || msg.has_fc_window() || msg.has_read_frame_version() ||
+        msg.has_responder_read_depth() || msg.has_read_min_size() || msg.has_max_read_segments() ||
+        msg.has_read_max_size()) {
         return false;
     }
     // Early v3 servers sent their private RQ parameters even when they had
@@ -316,7 +320,7 @@ bool IsLegacyDeclinedHello(const RdmaHello& msg) {
            memcmp(msg.gid().data(), zero_gid.raw, sizeof(zero_gid)) == 0;
 }
 
-void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
+int FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
     RdmaLocalInfo info;
     ep->GetLocalInfo(&info);
     msg->set_block_size(info.block_size);
@@ -325,21 +329,30 @@ void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
     if (info.srq_protocol != 0) {
         msg->set_srq_protocol(info.srq_protocol);
         msg->set_fc_window(info.fc_window);
+    } else if (info.read_depth != 0) {
+        // Nonzero before Activate() on a READ-capable client, and after Activate()
+        // on a server only when both peers negotiated READ on this dedicated QP.
+        ReceiveAllocatorConfig config;
+        int rc = GetReceiveAllocator(&config);
+        if (rc != 0) {
+            errno = rc;
+            return -1;
+        }
+
+        msg->set_read_frame_version(RDMA_READ_FRAME_VERSION);
+        msg->set_responder_read_depth(GetRdmaReadCapabilities().responder_depth);
+        msg->set_read_min_size(FLAGS_rdma_read_min_size);
+        msg->set_read_max_size(config.max_bytes);
+        msg->set_max_read_segments(info.max_read_segments);
     }
     msg->set_lid(GetRdmaLid());
     ibv_gid gid = GetRdmaGid();
     msg->set_gid(reinterpret_cast<const char*>(gid.raw), sizeof(gid.raw));
     msg->set_qp_num(info.qp_num);
 
-    // Advertise ECE only when enabled. Role-dependent payload:
-    //   Client hello: the locally queried ECE capabilities.
-    //   Server hello: the reduced/negotiated ECE queried after RTS.
-    // When the relevant ECE is not valid (disabled, unsupported, or query
-    // failed) the field is simply omitted and the peer degrades to no-ECE.
-    // Advertise ECE if there is anything to advertise. The endpoint pre-fills
-    // _outgoing_ece in a role-specific way: client side stores its locally
-    // queried capabilities. Server side stores the reduced/negotiated ECE
-    // after RTS. nullopt -> omit the field (peer degrades to no-ECE).
+    // Advertise ECE when enabled and _outgoing_ece is populated (locally
+    // queried capabilities on the client; reduced/negotiated ECE after RTS
+    // on the server). Omit the field otherwise so the peer degrades to no-ECE.
     if (FLAGS_rdma_ece && ep->_outgoing_ece.has_value()) {
         RdmaEce* ece = msg->mutable_ece();
         ece->set_vendor_id(ep->_outgoing_ece->vendor_id);
@@ -355,6 +368,7 @@ void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
     if (ep->_outgoing_mtu.has_value()) {
         msg->set_mtu(*ep->_outgoing_mtu);
     }
+    return 0;
 }
 
 int ReadAndParseV3Hello(RdmaEndpoint* ep, RdmaHello* out) {
@@ -406,6 +420,15 @@ int WriteV3Hello(RdmaEndpoint* ep, const RdmaHello& msg) {
 void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
     out->srq_protocol = msg.srq_protocol();
     out->fc_window = msg.fc_window();
+    if (msg.srq_protocol() == 0 &&
+        msg.read_frame_version() == RDMA_READ_FRAME_VERSION &&
+        msg.responder_read_depth() > 0 && msg.responder_read_depth() <= UINT8_MAX &&
+        msg.read_min_size() > 0 && msg.max_read_segments() > 0) {
+        out->read_depth = msg.responder_read_depth();
+        out->read_min_size = msg.read_min_size();
+        out->read_max_size = msg.read_max_size();
+        out->max_read_segments = msg.max_read_segments();
+    }
     out->block_size = msg.block_size();
     out->sq_size = static_cast<uint16_t>(msg.sq_size());
     out->rq_size = static_cast<uint16_t>(msg.rq_size());
@@ -450,7 +473,9 @@ int RdmaHandshakeClientV3::SendLocalHello() {
     _ep->_outgoing_mtu = GetRdmaActiveMtu();
 
     RdmaHello local_msg{};
-    v3_wire::FillLocalRdmaHello(_ep, &local_msg);
+    if (v3_wire::FillLocalRdmaHello(_ep, &local_msg) != 0) {
+        return -1;
+    }
     return v3_wire::WriteV3Hello(_ep, local_msg);
 }
 
@@ -531,8 +556,8 @@ int RdmaHandshakeServerV3::SendLocalHello() {
     auto rdma_transport = static_cast<RdmaTransport*>(_ep->_socket->_transport.get());
     if (rdma_transport->_rdma_state == RdmaTransport::RDMA_OFF) {
         FillDeclinedV3Hello(&local_msg);
-    } else {
-        v3_wire::FillLocalRdmaHello(_ep, &local_msg);
+    } else if (v3_wire::FillLocalRdmaHello(_ep, &local_msg) != 0) {
+        return -1;
     }
     return v3_wire::WriteV3Hello(_ep, local_msg);
 }

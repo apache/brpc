@@ -36,7 +36,7 @@
 #include "brpc/server.h"
 #include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"
-#include "brpc/policy/most_common_message.h"
+#include "brpc/policy/rpc_message.h"
 #include "brpc/policy/public_pbrpc_protocol.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "brpc/policy/dynpart_load_balancer.h"
@@ -44,10 +44,11 @@
 #include "brpc/details/load_balancer_with_naming.h"
 #include "brpc/parallel_channel.h"
 #include "brpc/redis.h"
+#include "brpc/retry_policy.h"
 #include "brpc/selective_channel.h"
 #include "brpc/socket_map.h"
 #include "brpc/controller.h"
-#include "echo.pb.h"
+#include <echo.pb.h>
 #include "brpc/options.pb.h"
 
 namespace brpc {
@@ -173,8 +174,8 @@ public:
 };
 
 static bool VerifyMyRequest(const brpc::InputMessageBase* msg_base) {
-    const brpc::policy::MostCommonMessage* msg = 
-        static_cast<const brpc::policy::MostCommonMessage*>(msg_base);
+    const auto* msg =
+        static_cast<const brpc::policy::RpcMessage*>(msg_base);
     brpc::Socket* ptr = msg->socket();
     
     brpc::policy::RpcMeta meta;
@@ -342,8 +343,8 @@ protected:
     }
 
     static void ProcessRpcRequest(brpc::InputMessageBase* msg_base) {
-        brpc::DestroyingPtr<brpc::policy::MostCommonMessage> msg(
-            static_cast<brpc::policy::MostCommonMessage*>(msg_base));
+        brpc::DestroyingPtr<brpc::policy::RpcMessage> msg(
+            static_cast<brpc::policy::RpcMessage*>(msg_base));
         brpc::SocketUniquePtr ptr(msg->ReleaseSocket());
         const brpc::AuthContext* auth = ptr->auth_context();
         if (auth) {
@@ -2417,7 +2418,7 @@ TEST(ResponseSocketTest, baidu_response_requires_sending_socket) {
     meta.set_correlation_id(cntl.current_id().value);
     meta.mutable_response()->set_error_code(0);
     auto make_response = [&meta](brpc::Socket* socket) {
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto* msg = brpc::policy::RpcMessage::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         EXPECT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoResponse response;
@@ -2524,6 +2525,193 @@ TEST(ResponseSocketTest, real_rpc_responses_match_sending_socket) {
     server.Join();
 }
 
+TEST(BaiduReadTest, mismatched_request_bulk_size_fails_before_dispatch) {
+    MyEchoService service;
+    service.SetMockFunc([](google::protobuf::RpcController*, const test::EchoRequest*,
+                           test::EchoResponse*, google::protobuf::Closure*) {
+        ADD_FAILURE() << "Dispatched a request with a mismatched bulk size";
+    });
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->ReleaseAdditionalReference();
+
+    test::EchoRequest request;
+    request.set_message("probe");
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(1);
+    meta.mutable_request()->set_service_name(test::EchoService::descriptor()->full_name());
+    meta.mutable_request()->set_method_name("Echo");
+    meta.set_attachment_size(1);
+    auto* msg = brpc::policy::RpcMessage::Get();
+    msg->meta.append(meta.SerializeAsString());
+    msg->payload.append(request.SerializeAsString());
+    msg->payload.append("x");
+    msg->read_bulk_size = 2;
+    msg->_arg = &server;
+    msg->_received_us = butil::cpuwide_time_us();
+    socket->ReAddress(&msg->_socket);
+    socket->PostponeEOF();
+    brpc::policy::ProcessRpcRequest(msg);
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+    server.Stop(0);
+    server.Join();
+}
+
+TEST(BaiduReadTest, mismatched_response_bulk_size_does_not_complete_call) {
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    socket->ReleaseAdditionalReference();
+    test::EchoResponse response;
+    brpc::Controller cntl;
+    cntl._response = &response;
+    socket->ReAddress(&cntl._current_call.sending_sock);
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(cntl.call_id(), nullptr, 2));
+    const brpc::CallId cid = cntl.current_id();
+    ASSERT_EQ(0, bthread_id_unlock(cid));
+
+    test::EchoResponse payload;
+    payload.set_message("must not be delivered");
+    brpc::policy::RpcMeta meta;
+    meta.set_correlation_id(cid.value);
+    meta.mutable_response()->set_error_code(0);
+    meta.set_attachment_size(1);
+    auto* msg = brpc::policy::RpcMessage::Get();
+    msg->meta.append(meta.SerializeAsString());
+    msg->payload.append(payload.SerializeAsString());
+    msg->payload.append("x");
+    msg->read_bulk_size = 2;
+    socket->ReAddress(&msg->_socket);
+    socket->PostponeEOF();
+    brpc::policy::ProcessRpcResponse(msg);
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+    EXPECT_TRUE(response.message().empty());
+    EXPECT_TRUE(cntl.response_attachment().empty());
+    ASSERT_EQ(0, bthread_id_trylock(cid, nullptr));
+    EXPECT_EQ(0, bthread_id_unlock(cid));
+}
+
+TEST(BaiduReadTest, allocation_refusals_only_fail_the_affected_rpc) {
+    butil::atomic<int> served{0};
+    MyEchoService service;
+    service.SetMockFunc([&served](google::protobuf::RpcController* cntl,
+                                  const test::EchoRequest*, test::EchoResponse*,
+                                  google::protobuf::Closure*) {
+        ++served;
+        static_cast<brpc::Controller*>(cntl)->response_attachment().append("bulk");
+    });
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard server_fd(fds[0]), client_fd(fds[1]);
+    auto open_socket = [](butil::fd_guard& fd, brpc::SocketUniquePtr* socket) {
+        brpc::SocketOptions options;
+        options.fd = fd;
+        brpc::SocketId id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+        fd.release();
+        ASSERT_EQ(0, brpc::Socket::Address(id, socket));
+        (*socket)->ReleaseAdditionalReference();
+    };
+    brpc::SocketUniquePtr server_sock, client_sock;
+    ASSERT_NO_FATAL_FAILURE(open_socket(server_fd, &server_sock));
+    ASSERT_NO_FATAL_FAILURE(open_socket(client_fd, &client_sock));
+
+    // Keep both sockets across calls. A refused READ delivers the inline
+    // protobuf and an allocation error in place of the advertised attachment.
+    const struct {
+        int request_error;
+        int response_error;
+        int rpc_error;
+        int served_count;
+    } cases[] = {
+        {EAGAIN, 0, brpc::EREADALLOC, 0},
+        {0, ENOMEM, brpc::EREADRESPALLOC, 1},
+        {0, 0, 0, 2},
+    };
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.rpc_error);
+        brpc::Controller cntl;
+        test::EchoResponse response;
+        cntl._response = &response;
+        cntl.set_max_retry(0);
+        client_sock->ReAddress(&cntl._current_call.sending_sock);
+        ASSERT_EQ(0, bthread_id_lock_and_reset_range(cntl.call_id(), nullptr, 2));
+        ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+
+        test::EchoRequest request;
+        request.set_message("probe");
+        brpc::policy::RpcMeta meta;
+        meta.set_correlation_id(cntl.current_id().value);
+        meta.mutable_request()->set_service_name(test::EchoService::descriptor()->full_name());
+        meta.mutable_request()->set_method_name("Echo");
+        auto* req = brpc::policy::RpcMessage::Get();
+        if (tc.request_error) {
+            meta.set_attachment_size(4);
+            req->read_bulk_size = 4;
+            req->read_allocation_error = tc.request_error;
+        }
+        req->meta.append(meta.SerializeAsString());
+        req->payload.append(request.SerializeAsString());
+        req->_arg = &server;
+        req->_received_us = butil::cpuwide_time_us();
+        server_sock->ReAddress(&req->_socket);
+        server_sock->PostponeEOF();
+        brpc::policy::ProcessRpcRequest(req);
+        ASSERT_FALSE(server_sock->Failed());
+
+        butil::IOBuf wire;
+        const int64_t deadline = butil::cpuwide_time_ms() + 5000;
+        brpc::ParseResult parsed(brpc::PARSE_ERROR_NOT_ENOUGH_DATA);
+        while (parsed.error() == brpc::PARSE_ERROR_NOT_ENOUGH_DATA) {
+            const int64_t remaining = deadline - butil::cpuwide_time_ms();
+            ASSERT_GT(remaining, 0);
+            pollfd pfd = {client_sock->fd(), POLLIN, 0};
+            ASSERT_EQ(1, poll(&pfd, 1, remaining));
+            char buf[1024];
+            const ssize_t n = read(pfd.fd, buf, sizeof(buf));
+            ASSERT_GT(n, 0);
+            wire.append(buf, n);
+            parsed = brpc::policy::ParseRpcMessage(&wire, client_sock.get(), false, nullptr);
+        }
+        ASSERT_TRUE(parsed.is_ok()) << parsed.error_str();
+        auto* resp = static_cast<brpc::policy::RpcMessage*>(parsed.message());
+        if (tc.response_error) {
+            resp->payload.pop_back(4);
+            resp->read_bulk_size = 4;
+            resp->read_allocation_error = tc.response_error;
+        }
+        client_sock->ReAddress(&resp->_socket);
+        client_sock->PostponeEOF();
+        brpc::policy::ProcessRpcResponse(resp);
+
+        EXPECT_FALSE(client_sock->Failed());
+        EXPECT_EQ(tc.served_count, served.load());
+        EXPECT_EQ(tc.rpc_error, cntl.ErrorCode()) << cntl.ErrorText();
+        EXPECT_EQ(tc.request_error != 0, brpc::DefaultRetryPolicy()->DoRetry(&cntl));
+        if (tc.rpc_error) {
+            EXPECT_TRUE(response.message().empty());
+            EXPECT_TRUE(cntl.response_attachment().empty());
+        } else {
+            EXPECT_EQ("received probe", response.message());
+            EXPECT_TRUE(cntl.response_attachment().equals("bulk"));
+        }
+    }
+    server.Stop(0);
+    server.Join();
+}
+
 // RpcMeta.attachment_size is a peer-controlled int32. Before it was
 // lower-bounded, a negative value passed the "larger than payload" guard and
 // `payload_size - attachment_size` overflowed (INT32_MIN) or produced a bogus
@@ -2549,7 +2737,7 @@ TEST(BaiduAttachmentSizeTest, negative_response_attachment_size_is_rejected) {
         meta.set_correlation_id(cntl.current_id().value);
         meta.mutable_response()->set_error_code(0);
         meta.set_attachment_size(attachment_size);
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto* msg = brpc::policy::RpcMessage::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoResponse response;
@@ -2594,7 +2782,7 @@ TEST(BaiduAttachmentSizeTest, negative_request_attachment_size_is_rejected) {
             test::EchoService::descriptor()->full_name());
         meta.mutable_request()->set_method_name("Echo");
         meta.set_attachment_size(attachment_size);
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto* msg = brpc::policy::RpcMessage::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoRequest request;

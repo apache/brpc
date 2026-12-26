@@ -79,7 +79,7 @@ public:
         // fallback may run the user callback on this thread.
         void DispatchLastMessage();
     private:
-        friend class InputMessengerProcessor;
+    friend class InputMessengerProcessor;
 
         Socket* socket;
         InputMessenger* messenger;
@@ -93,7 +93,7 @@ public:
     // Response protocols that may alternate on the same client socket.
     static bool IsSharedResponseProtocol(int index);
     int ProcessBufferedMessages(bool read_eof, MessageBatch* batch);
-    // Update message stats. If `*message' is non-null, queue any previous
+    // Update message stats; if `*message' is non-null, queue any previous
     // `*batch->last_msg', attach the socket, and run first-message authentication.
     // On success, the caller schedules `*message' (if still non-null).
     int PrepareMessage(size_t index, size_t size, MessageBatch* batch,

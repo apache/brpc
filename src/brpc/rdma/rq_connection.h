@@ -32,6 +32,9 @@ namespace brpc {
 namespace rdma {
 DECLARE_int32(rdma_poller_num);
 class RqConnection;
+struct ReceiveAllocatorConfig;
+struct RdmaReadCapabilities;
+// Per-connection dedicated QP/CQs, completion channel, and RDMA READ limits.
 struct RdmaResource : public RdmaAsyncEventContext {
     // Published once after `connection` is initialized. Acquire readers may
     // then copy that immutable weak reference. Invalid for unused resources.
@@ -54,6 +57,12 @@ struct RdmaResource : public RdmaAsyncEventContext {
     ibv_comp_channel* comp_channel{nullptr};
     // Largest message posted inline on `qp'.
     uint32_t max_inline_data{0};
+    // Maximum local SGEs per outbound IBV_WR_RDMA_READ on `qp'.
+    uint32_t max_read_sge{0};
+    // Maximum bytes transferred by a single IBV_WR_RDMA_READ WR.
+    uint32_t max_read_message_size{0};
+    // Extra SQ WRs and CQEs provisioned above data SQ depth for outbound READs.
+    uint16_t read_wr_capacity{0};
 
     RdmaResource() = default;
     ~RdmaResource();
@@ -71,6 +80,8 @@ public:
     int Activate(const ParsedHello& peer, bool is_server,
                  butil::optional<ibv_ece>* outgoing_ece) override;
     int EnableReceive() override;
+    void OnTcpEof() override;
+    int SetupWrite(size_t read_bulk_size, butil::IOBuf* data) override;
     ssize_t Send(butil::IOBuf** from, size_t count) override;
     bool IsWritable() override;
     void Close(int error = 0) override;
@@ -79,6 +90,7 @@ public:
 
     static int GlobalInitialize();
     static void GlobalRelease();
+    static bool CanNegotiateRead();
     static int PollingModeInitialize(bthread_tag_t tag,
                                      std::function<void()> callback,
                                      std::function<void()> init_fn,
@@ -88,6 +100,8 @@ public:
 private:
     friend struct RdmaResource;
 
+    class ReadSession;
+
     // Owned by the CQ Socket. A queued callback retains its exact connection.
     struct CqContext : public SocketUser {
         explicit CqContext(const std::shared_ptr<RqConnection>& c) : connection(c) {}
@@ -96,9 +110,18 @@ private:
         std::shared_ptr<RqConnection> connection;
     };
     explicit RqConnection(Socket* socket);
+
+    static void Destroy(RqConnection* conn);
+    int ApplyRemoteHello(const ParsedHello& peer, ReceiveAllocatorConfig config);
+    static uint16_t ReadQueueDepth(const RdmaReadCapabilities& caps,
+                                   uint16_t data_sq_size, uint16_t rq_size);
+    uint16_t LocalReadDepth() const;
+    bool one_sided_enabled() const { return _read_session != nullptr; }
+    int ScheduleReadProgress();
+    uint32_t TakeCredits();
     void FailFromAsyncEvent();
     int Initialize();
-    void DeallocateResources();
+    bool DeallocateResources();
     // Send Imm data to the remote side
     // Arguments:
     //     imm: imm data in the WR
@@ -119,8 +142,9 @@ private:
     // If wc is not RDMA RECV event:
     //     return 0 if success, -1 if failed and errno set
     // If wc is RDMA RECV event:
-    //     return bytes appended if success, -1 if failed and errno set
-    ssize_t HandleCompletion(ibv_wc& wc);
+    //     return data bytes appended to _received (0 for pure ACKs and READ
+    //     control messages), or -1 if failed and errno set
+    ssize_t HandleCompletion(const ibv_wc& wc);
 
     // Post a given number of WRs to Recv Queue
     // If zerocopy is true, reallocate block.
@@ -158,18 +182,32 @@ private:
     // Set before teardown and never cleared. Deferred async errors read it
     // after acquiring the Socket reference to reject this old generation.
     butil::atomic<bool> _closed{false};
+    // TCP EOF stops CQ processing while already dispatched messages finish.
+    butil::atomic<bool> _eof{false};
+    // Set when Close() fails both IbvDestroyQp and IbvModifyQp(RESET). Checked
+    // by Destroy() to keep this connection and its DMA buffers pinned without
+    // relying on shared_from_this() during destruction.
+    bool _unfenced{false};
+    // Owns the negotiated READ state and its work queues.
+    std::unique_ptr<ReadSession> _read_session;
+    // Starts at the local capacity and is capped by the peer during activation.
+    uint16_t _read_depth{0};
+    // Set by async allocation / timer callbacks so PollCq() runs ReadSession::Progress()
+    // even when no new hardware CQEs are present.
+    butil::atomic<bool> _read_wakeup{false};
+
     // Private QP/CQs and completion channel, or null after resource retirement.
-    RdmaResource* _resource;
-    // Received bytes accumulated for one parser dispatch after polling a batch.
+    RdmaResource* _resource{nullptr};
+    // Wire bytes that have arrived but have not yet been decoded or delivered.
     butil::IOBuf _received;
     // Parser delivery was enabled after the TCP handshake parser exited.
     bool _receiving_enabled{false};
     // The number of events requiring ack.
-    unsigned int _send_cq_events;
-    unsigned int _recv_cq_events;
+    unsigned int _send_cq_events{0};
+    unsigned int _recv_cq_events{0};
 
     // The SocketId which wrap the comp channel of CQ.
-    SocketId _cq_sid;
+    butil::atomic<SocketId> _cq_sid{INVALID_SOCKET_ID};
     // Tag used to register private-RQ polling. Close may run under another tag.
     // REMOVE must target the original polling group.
     bthread_tag_t _poller_tag{BTHREAD_TAG_INVALID};
@@ -184,34 +222,34 @@ private:
     // Data address of _rbuf
     std::vector<void*> _rbuf_data;
     // Remote block size for receiving
-    uint32_t _remote_recv_block_size;
+    uint32_t _remote_recv_block_size{0};
 
     // The number of new recv WRs acked to the remote side
-    uint16_t _accumulated_ack;
+    uint16_t _accumulated_ack{0};
     // The number of WRs sent without solicited flag
-    uint16_t _unsolicited;
+    uint16_t _unsolicited{0};
     // The bytes sent without solicited flag
-    uint32_t _unsolicited_bytes;
+    uint32_t _unsolicited_bytes{0};
     // The current index should be used for sending
-    uint16_t _sq_current;
+    uint16_t _sq_current{0};
     // The number of send WRs not signaled
-    uint16_t _sq_unsignaled;
+    uint16_t _sq_unsignaled{0};
     // The just completed send WR's index
-    uint16_t _sq_sent;
+    uint16_t _sq_sent{0};
     // The just completed recv WR's index
-    uint16_t _rq_received;
-    // The capacity of local window: min(local SQ, remote RQ)
-    uint16_t _local_window_capacity;
-    // The capacity of remote window: min(local RQ, remote SQ)
-    uint16_t _remote_window_capacity;
+    uint16_t _rq_received{0};
+    // Data SEND window capacity: min(local SQ, remote RQ) minus reserved ACK/control WRs.
+    uint16_t _local_window_capacity{0};
+    // Peer data SEND window capacity: min(local RQ, remote SQ) minus reserved ACK/control WRs.
+    uint16_t _remote_window_capacity{0};
     // The number of IMM WRs we can post to the local Send Queue.
-    uint16_t _sq_imm_window_size;
+    uint16_t _sq_imm_window_size{0};
     // The number of WRs we can send to remote side.
-    butil::atomic<uint16_t> _remote_rq_window_size;
+    butil::atomic<uint16_t> _remote_rq_window_size{0};
     // The number of WRs we can post to the local Send Queue
-    butil::atomic<uint16_t> _sq_window_size;
+    butil::atomic<uint16_t> _sq_window_size{0};
     // The number of new WRs posted in the local Recv Queue
-    butil::atomic<uint16_t> _new_rq_wrs;
+    butil::atomic<uint16_t> _new_rq_wrs{0};
 
     // Cq socket id operation type
     struct CqSidOp {
@@ -248,10 +286,10 @@ private:
         std::vector<Poller> pollers;
         // Serialize initialization, rollback and final shutdown for this tag.
         bthread::Mutex lifecycle_mutex;
-        State state;
-        int error;
+        State state{UNINITIALIZED};
+        int error{0};
         // Stops all poller loops in this tag when cleared.
-        butil::atomic<bool> running;
+        butil::atomic<bool> running{false};
         // Separate from running: successful batches must execute all init_fn
         // callbacks even if shutdown begins before a poller is scheduled.
         butil::atomic<int>* startup_result;

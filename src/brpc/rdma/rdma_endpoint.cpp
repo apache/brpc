@@ -59,7 +59,10 @@ BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
 DEFINE_bool(rdma_connect_srq, false, "Prefer shared receive queues on outgoing v3 RDMA handshakes");
 DEFINE_bool(rdma_accept_srq, true, "Accept shared receive queues on incoming RDMA handshakes");
 BRPC_VALIDATE_GFLAG(rdma_accept_srq, brpc::PassValidate);
-DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
+DEFINE_bool(rdma_disable_bthread, false,
+            "Dispatch two-sided messages inline and use pthread attributes for pollers. "
+            "One-sided RDMA READ waits and asynchronous Buddy pool wakeups still use "
+            "normal bthreads to avoid blocking the CQ");
 
 RdmaEndpoint::RdmaEndpoint(Socket* s)
     : _socket(s)
@@ -83,6 +86,10 @@ void RdmaEndpoint::Reset() {
     _outgoing_ece.reset();
     _outgoing_mtu.reset();
     _input_processor.Reset();
+}
+
+int RdmaEndpoint::SetupWrite(size_t read_bulk_size, butil::IOBuf* data) {
+    return _connection != nullptr ? _connection->SetupWrite(read_bulk_size, data) : 0;
 }
 
 void RdmaEndpoint::SelectQueueMode(RdmaQueueMode mode) {
@@ -131,7 +138,7 @@ void RdmaConnect::StartConnect(const Socket* socket,
         done(s->Failed() ? EFAILEDSOCKET : 0, data);
         return;
     }
-    auto task = std::make_unique<ClientHandshakeTask>();
+    std::unique_ptr<ClientHandshakeTask> task = std::make_unique<ClientHandshakeTask>();
     task->socket = std::move(s);
     task->done = done;
     task->data = data;
@@ -234,6 +241,9 @@ bool RdmaEndpoint::HandleTcpEventAfterEstablished() {
     ssize_t nr = read(_socket->fd(), &tmp, 1);
     if (nr == 0) {
         _socket->SetEOF();
+        if (!_socket->Failed() && _connection != nullptr) {
+            _connection->OnTcpEof();
+        }
         return false;
     }
     if (nr > 0) {
@@ -505,8 +515,8 @@ RdmaEndpoint::State RdmaEndpoint::AllocateClientQueue(RdmaQueueMode mode) {
 RdmaEndpoint::State RdmaEndpoint::NegotiateAtClient() {
     std::unique_ptr<RdmaHandshake> handshake = std::make_unique<RdmaHandshakeClientV3>(this);
     _handshake_version = handshake->ProtocolVersion();
-    auto first_mode = FLAGS_rdma_connect_srq && IsSrqAvailable()
-                          ? RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ;
+    RdmaQueueMode first_mode = FLAGS_rdma_connect_srq && IsSrqAvailable()
+        ? RdmaQueueMode::SHARED_RQ : RdmaQueueMode::PRIVATE_RQ;
     State next = AllocateClientQueue(first_mode);
     if (next == FALLBACK_TCP && first_mode == RdmaQueueMode::SHARED_RQ) {
         // No hello has been sent, so a private QP can use the original fd.
@@ -609,7 +619,7 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     auto rdma_transport = static_cast<RdmaTransport*>(s->_transport.get());
     RdmaEndpoint* ep = rdma_transport->GetRdmaEp();
     int error = 0;
-    auto complete = butil::MakeScopeGuard([&] {
+    BRPC_SCOPE_EXIT {
         // Report the error to AfterAppConnected so it can apply the connect
         // timeout policy before failing the Socket and releasing the WriteRequest.
         if (s->Failed() && error == 0) {
@@ -619,7 +629,7 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
             ep->_state.store(FAILED, butil::memory_order_release);
         }
         task->done(error, task->data);
-    });
+    };
 
     if (s->Failed()) {
         return nullptr;
@@ -870,11 +880,11 @@ ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count) {
 
 int RdmaEndpoint::AllocateResources() {
     CHECK(!_connection);
+    if (BAIDU_UNLIKELY(g_fail_resource_alloc_for_test.load(butil::memory_order_relaxed))) {
+        errno = EINVAL;
+        return -1;
+    }
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
-        if (g_fail_resource_alloc_for_test) {
-            errno = EINVAL;
-            return -1;
-        }
         return 0;
     }
     _connection = CreateRdmaConnection(
@@ -884,7 +894,7 @@ int RdmaEndpoint::AllocateResources() {
 
 void RdmaEndpoint::DeallocateResources() {
     // Detach before Close can release references or schedule late callbacks.
-    auto connection = std::move(_connection);
+    std::shared_ptr<RdmaConnection> connection = std::move(_connection);
     if (connection) {
         connection->Detach();
     }
@@ -947,6 +957,19 @@ int RdmaEndpoint::Deliver(RdmaConnection* source, butil::IOBuf* data,
         bytes, false, received_us, base_realtime, last_msg);
 }
 
+int RdmaEndpoint::Deliver(RdmaConnection* source, ReadInputBatch* batch,
+                          InputMessageClosure* last_msg) {
+    if (!OwnsConnection(source)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    int64_t received_us = butil::cpuwide_time_us();
+    int64_t base_realtime = butil::gettimeofday_us() - received_us;
+    auto transport = static_cast<RdmaTransport*>(_socket->_transport.get());
+    return transport->ProcessRdmaMessages(_input_processor, received_us, base_realtime,
+                                          batch, last_msg);
+}
+
 std::string RdmaEndpoint::GetStateStr() const {
     switch (_state.load(butil::memory_order_relaxed)) {
     case UNINIT: return "UNINIT";
@@ -979,6 +1002,11 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
 }
 
 int RdmaEndpoint::GlobalInitialize() {
+    if (FLAGS_rdma_read_min_size == 0) {
+        LOG(ERROR) << "rdma_read_min_size must be positive";
+        errno = EINVAL;
+        return -1;
+    }
     g_rdma_recv_block_size = GetRdmaBlockSize() - IOBUF_BLOCK_HEADER_LEN;
     if (g_rdma_recv_block_size <= 0) {
         LOG(ERROR) << "rdma_recv_block_type incorrect "

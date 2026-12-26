@@ -1871,10 +1871,10 @@ int SrqConnection::Activate(const ParsedHello& peer, bool is_server,
         return -1;
     }
     bool use_ece = false;
-    if (InitializeRcQp(_qp, peer, &use_ece) != 0) {
+    if (InitializeRcQp(_qp, peer, /*enable_read=*/false, &use_ece) != 0) {
         return -1;
     }
-    _activation_stage = ConnectRcQp(_qp, peer, is_server, 13, 7);
+    _activation_stage = ConnectRcQp(_qp, peer, is_server, 13, 7, /*read_depth=*/0);
     if (_activation_stage != QpActivationStage::RTS) {
         return -1;
     }

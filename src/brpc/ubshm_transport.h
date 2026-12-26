@@ -24,8 +24,8 @@
 
 namespace brpc {
 class UBShmTransport : public Transport {
-    friend class TransportFactory;
-    friend class ubring::UBShmEndpoint;
+friend class TransportFactory;
+friend class ubring::UBShmEndpoint;
 friend class ubring::UBConnect;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;

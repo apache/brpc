@@ -26,6 +26,7 @@
 #include <mesalink/openssl/x509.h>
 #endif
 #include <netinet/tcp.h>                         // getsockopt
+#include <utility>                               // std::exchange
 #include <gflags/gflags.h>
 #include "bthread/unstable.h"                    // bthread_timer_del
 #include "butil/fd_utility.h"                     // make_non_blocking
@@ -304,7 +305,6 @@ bool Socket::CreatedByConnect() const {
     return _user == static_cast<SocketUser*>(get_client_side_messenger());
 }
 
-SocketMessage* const DUMMY_USER_MESSAGE = (SocketMessage*)0x1;
 const uint32_t MAX_PIPELINED_COUNT = 16384;
 
 struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
@@ -314,10 +314,10 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
     butil::atomic<WriteRequest*> next;
     bthread_id_t id_wait;
 
-    void clear_and_set_control_bits(bool notify_on_success,
-                                    bool shutdown_write) {
+    void set_write_options(const WriteOptions& opt) {
         _socket_and_control_bits.set_extra(
-            (uint16_t)notify_on_success << 1 | (uint16_t)shutdown_write);
+            (uint16_t)opt.notify_on_success << 1 | (uint16_t)opt.shutdown_write);
+        _pc_and_udmsg.set_extra(opt.pipelined_count | ((opt.auth_flags & 0x03) << 14));
     }
 
     void set_socket(Socket* s) {
@@ -342,67 +342,81 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
         return _pc_and_udmsg.extra() & 0x3FFF;
     }
     uint32_t get_auth_flags() const {
-       return (_pc_and_udmsg.extra() >> 14) & 0x03;
+        return (_pc_and_udmsg.extra() >> 14) & 0x03;
     }
     void clear_pipelined_count_and_auth_flags() {
         _pc_and_udmsg.reset_extra();
     }
+    void set_iobuf(uint32_t read_bulk_size) {
+        // Bit 0 distinguishes a packed IOBuf from a SocketMessage pointer.
+        _pc_and_udmsg.set_value((uint64_t{read_bulk_size} << 1) | 1);
+    }
+    size_t pending_read_bulk_size() const { return _pc_and_udmsg.value() >> 1; }
+    bool needs_setup() const { return _pc_and_udmsg.value() != 0; }
+    void set_user_message(SocketMessage* msg) {
+        _pc_and_udmsg.set(msg);
+    }
     SocketMessage* user_message() const {
-        return _pc_and_udmsg.get();
+        return (_pc_and_udmsg.value() & 1) == 0 ? _pc_and_udmsg.get() : nullptr;
     }
-    void clear_user_message() {
-        _pc_and_udmsg.reset();
-    }
-    void set_pipelined_count_and_user_message(
-        uint32_t pc, SocketMessage* msg, uint32_t auth_flags) {
-        if (auth_flags) {
-            pc |= (auth_flags & 0x03) << 14;
-        }
-        _pc_and_udmsg.set_ptr_and_extra(msg, pc);
-    }
-
     bool reset_pipelined_count_and_user_message() {
-        SocketMessage* msg = user_message();
-        if (msg) {
-            if (msg != DUMMY_USER_MESSAGE) {
-                butil::IOBuf dummy_buf;
-                // We don't care about the return value since the request
-                // is already failed.
-                (void)msg->AppendAndDestroySelf(&dummy_buf, nullptr);
-            }
-            set_pipelined_count_and_user_message(0, nullptr, 0);
-            return true;
+        if (_pc_and_udmsg.value() == 0) {
+            return false;
         }
-        return false;
+        SocketMessage* msg = user_message();
+        if (msg != nullptr) {
+            butil::IOBuf dummy_buf;
+            (void)msg->AppendAndDestroySelf(&dummy_buf, nullptr);
+        }
+        _pc_and_udmsg.reset_ptr_and_extra();
+        return true;
     }
 
-    // Register pipelined_count and user_message
-    void Setup(Socket* s);
+    // Serialize and account for every queued write. Only frame writes and
+    // push pipelined info through the shutdown request itself. Returns 0,
+    // or a positive errno on transport framing failure (after failing `s').
+    int Setup(Socket* s, bool after_shutdown = false);
     
 private:
     // Socket pointer and some control bits.
     PackedPtr<Socket> _socket_and_control_bits;
-    // User message pointer, pipelined count auth flag.
+    // Packed into 8 bytes to keep sizeof(WriteRequest) == 64:
+    // - High 16 bits (extra): pipelined_count in [0:13], auth_flags in [14:15].
+    // - Low 48 bits (value): before Setup(), either an aligned SocketMessage*
+    //   (bit 0 == 0) or ((read_bulk_size << 1) | 1) for an IOBuf write (bit 0 == 1
+    //   even when read_bulk_size == 0). Setup() clears the low 48 bits once `data'
+    //   is charged to `_unwritten_bytes', telling failure cleanup to
+    //   call CancelUnwrittenBytes().
     PackedPtr<SocketMessage> _pc_and_udmsg;
 };
 
-void Socket::WriteRequest::Setup(Socket* s) {
-    SocketMessage* msg = user_message();
-    if (msg) {
-        clear_user_message();
-        if (msg != DUMMY_USER_MESSAGE) {
+int Socket::WriteRequest::Setup(Socket* s, bool after_shutdown) {
+    if (needs_setup()) {
+        SocketMessage* msg = user_message();
+        size_t read_bulk_size = msg == nullptr ? pending_read_bulk_size() : 0;
+        _pc_and_udmsg.reset();
+        if (msg != nullptr) {
             butil::Status st = msg->AppendAndDestroySelf(&data, s);
             if (!st.ok()) {
                 // Abandon the request.
                 data.clear();
-                bthread_id_error2(id_wait, st.error_code(), st.error_cstr());
-                return;
+                const bthread_id_t id = std::exchange(id_wait, INVALID_BTHREAD_ID);
+                bthread_id_error2(id, st.error_code(), st.error_cstr());
+                return 0;  // SocketMessage errors only abandon this request.
+            }
+        }
+        if (!after_shutdown && !data.empty()) {
+            int error = s->_transport->SetupWrite(read_bulk_size, &data);
+            if (error != 0) {
+                data.clear();
+                s->SetFailed(error, "Failed to frame outbound message");
+                return error;
             }
         }
         s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
     }
-    const uint32_t pc = pipelined_count();
-    if (pc) {
+    uint32_t pc = pipelined_count();
+    if (!after_shutdown && pc != 0) {
         // For positional correspondence between responses and requests,
         // which is common in cache servers: memcache, redis...
         // The struct will be popped when reading a message from the socket.
@@ -413,6 +427,7 @@ void Socket::WriteRequest::Setup(Socket* s) {
         clear_pipelined_count_and_auth_flags(); // avoid being pushed again
         s->PushPipelinedInfo(pi);
     }
+    return 0;
 }
 
 Socket::WriteRequest* const Socket::WriteRequest::UNCONNECTED =
@@ -1246,13 +1261,6 @@ bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
 
     // Link old list with new list.
     old_head->next.store(tail, butil::memory_order_relaxed);
-    // Call Setup() from oldest to newest, notice that the calling sequence
-    // matters for protocols using pipelined_count, this is why we don't
-    // call Setup in above loop which is from newest to oldest.
-    for (WriteRequest* q = tail; q;
-         q = q->next.load(butil::memory_order_relaxed)) {
-        q->Setup(this);
-    }
     if (new_tail) {
         *new_tail = new_head;
     }
@@ -1531,8 +1539,12 @@ void Socket::AfterAppConnected(int err, void* data) {
         if (sp) {
             sp->num_continuous_connect_timeouts.store(0, butil::memory_order_relaxed);
         }
-        // requests are not setup yet. check the comment on Setup() in Write()
-        req->Setup(s);
+        // Requests are not set up yet; see the comment on Setup() in StartWrite().
+        if (req->Setup(s) != 0) {
+            SocketUniquePtr guard(s);
+            s->ReleaseAllFailedWriteRequests(req);
+            return;
+        }
         bthread_t th;
         bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
         bthread_attr_set_name(&attr, "KeepWrite");
@@ -1694,9 +1706,8 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
     // wait until it points to a valid WriteRequest or nullptr.
     req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
     req->id_wait = opt.id_wait;
-    req->clear_and_set_control_bits(opt.notify_on_success, opt.shutdown_write);
-    req->set_pipelined_count_and_user_message(
-        opt.pipelined_count, DUMMY_USER_MESSAGE, opt.auth_flags);
+    req->set_write_options(opt);
+    req->set_iobuf(opt.read_bulk_size);
     return StartWrite(req, opt);
 }
 
@@ -1731,9 +1742,8 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
     // wait until it points to a valid WriteRequest or nullptr.
     req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
     req->id_wait = opt.id_wait;
-    req->clear_and_set_control_bits(opt.notify_on_success, opt.shutdown_write);
-    req->set_pipelined_count_and_user_message(
-        opt.pipelined_count, msg.release(), opt.auth_flags);
+    req->set_write_options(opt);
+    req->set_user_message(msg.release());
     return StartWrite(req, opt);
 }
 
@@ -1764,6 +1774,7 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
 
     // Fast fail when write has been shutdown.
     if (_is_write_shutdown) {
+        saved_errno = ESHUTDOWNWRITE;
         goto FAIL_TO_WRITE;
     }
     _is_write_shutdown = req->need_shutdown_write();
@@ -1783,7 +1794,10 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // NOTE: Setup() MUST be called after Connect which may call app_connect,
     // which is assumed to run before any SocketMessage.AppendAndDestroySelf()
     // in some protocols(namely RTMP).
-    req->Setup(this);
+    saved_errno = req->Setup(this);
+    if (saved_errno != 0) {
+        goto FAIL_TO_WRITE;
+    }
     
     if (opt.write_in_background || ssl_state() != SSL_OFF) {
         // Writing into SSL may block the current bthread, always write
@@ -1828,10 +1842,11 @@ KEEPWRITE_IN_BACKGROUND:
     return 0;
 
 FAIL_TO_WRITE:
-    // `SetFailed' before `ReturnFailedWriteRequest' (which will calls
-    // `on_reset' callback inside the id object) so that we immediately
-    // know this socket has failed inside the `on_reset' callback
     ReleaseAllFailedWriteRequests(req);
+    // Releasing the request already reports its failure to id_wait.
+    if (opt.id_wait != INVALID_BTHREAD_ID) {
+        return 0;
+    }
     errno = saved_errno;
     return -1;
 }
@@ -1847,8 +1862,10 @@ void* Socket::KeepWrite(void* void_arg) {
     // returning directly otherwise _write_head is permantly non-nullptr which
     // makes later Write() abnormal.
     WriteRequest* cur_tail = nullptr;
+    WriteRequest* first_unprepared = req->next.load(butil::memory_order_relaxed);
     do {
-        // req was written, skip it.
+        // Complete writes already on the wire before framing the newly linked
+        // requests. A framing error in the suffix must only fail unsent writes.
         bool need_shutdown = false;
         if (req->next.load(butil::memory_order_relaxed) != nullptr &&
             req->data.empty()) {
@@ -1861,8 +1878,18 @@ void* Socket::KeepWrite(void* void_arg) {
             LOG(WARNING) << "Shutdown write of " << *s;
             break;
         }
-
-        const ssize_t nw = s->DoWrite(req);
+        // Account for writes past shutdown for backpressure, but never
+        // publish READ sources that the peer cannot finish reading.
+        for (WriteRequest* q = first_unprepared; q != nullptr;
+             q = q->next.load(butil::memory_order_relaxed)) {
+            if (q->Setup(s.get(), s->_is_write_shutdown) != 0) {
+                goto FAIL_TO_WRITE;
+            }
+            if (q->need_shutdown_write()) {
+                s->_is_write_shutdown = true;
+            }
+        }
+        ssize_t nw = s->DoWrite(req);
         if (nw < 0) {
             if (errno != EAGAIN && errno != EOVERCROWDED) {
                 const int saved_errno = errno;
@@ -1915,13 +1942,16 @@ void* Socket::KeepWrite(void* void_arg) {
         }
         // Return when there's no more WriteRequests and req is completely
         // written.
+        WriteRequest* old_tail = cur_tail;
         if (s->IsWriteComplete(cur_tail, (req == cur_tail), &cur_tail)) {
             CHECK_EQ(cur_tail, req);
             s->ReturnSuccessfulWriteRequest(req);
             return nullptr;
         }
+        first_unprepared = old_tail->next.load(butil::memory_order_relaxed);
     } while (1);
 
+FAIL_TO_WRITE:
     // Error occurred, release all requests until no new requests.
     s->ReleaseAllFailedWriteRequests(req);
     return nullptr;
@@ -1935,8 +1965,6 @@ ssize_t Socket::DoWrite(WriteRequest* req) {
          p = p->next.load(butil::memory_order_relaxed)) {
         data_list[ndata++] = &p->data;
         if (p->need_shutdown_write()) {
-            // Write WriteRequest until shutdown write.
-            _is_write_shutdown = true;
             break;
         }
     }
@@ -2310,7 +2338,7 @@ int Socket::OnInputEvent(void* user_data, uint32_t events,
 
         bthread_attr_t attr = thread_attr;
         attr.keytable_pool = p->_keytable_pool;
-        attr.tag = bthread_self_tag();
+        attr.tag = p->_io_event.bthread_tag();
         // Only event dispatcher thread has flag BTHREAD_GLOBAL_PRIORITY
         attr.flags = attr.flags & (~BTHREAD_GLOBAL_PRIORITY);
         p->_transport->ProcessEvent(attr);

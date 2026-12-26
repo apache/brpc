@@ -34,12 +34,14 @@
 #include "butil/fd_utility.h"
 #include "butil/debug/leak_annotations.h"
 #include "butil/memory/scope_guard.h"
+#include "butil/posix/eintr_wrapper.h"
 #include "butil/files/scoped_temp_dir.h"
 #include <butil/fd_guard.h>
 #include "bthread/countdown_event.h"
 #include "bthread/unstable.h"
 #include "bthread/task_control.h"
 #include "brpc/socket.h"
+#include "brpc/tcp_transport.h"
 #include "brpc/describable.h"
 #include "brpc/errno.pb.h"
 #include "brpc/acceptor.h"
@@ -70,6 +72,7 @@ DECLARE_int32(socket_keepalive_interval_s);
 DECLARE_int32(socket_keepalive_count);
 DECLARE_int32(socket_recv_buffer_size);
 DECLARE_int32(socket_send_buffer_size);
+DECLARE_int64(socket_max_unwritten_bytes);
 DECLARE_int32(socket_tcp_user_timeout_ms);
 }
 
@@ -444,6 +447,36 @@ public:
     int completed = 0;
     int error = 0;
 };
+
+TEST_F(SocketTest, setup_write_failure_fails_socket_and_settles_bytes) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    class RejectTransport : public brpc::TcpTransport {
+    public:
+        int SetupWrite(size_t, butil::IOBuf* data) override {
+            return data->equals("bad") ? EPROTO : 0;
+        }
+    };
+    auto* transport = new RejectTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
+    butil::IOBuf bad;
+    bad.append("bad");
+    ASSERT_EQ(-1, socket->Write(&bad));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+    EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+}
 
 TEST_F(SocketTest, failed_socket_before_handshake_releases_queued_writes) {
     std::vector<brpc::SocketMode> modes;
@@ -2731,6 +2764,94 @@ TEST_F(SocketTest, shutdown_write) {
     }
 }
 
+TEST_F(SocketTest, blocked_shutdown_write_accounts_for_queued_writes_without_framing) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_socket_max_unwritten_bytes = 11;
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    class TrackingTransport : public brpc::TcpTransport {
+    public:
+        int SetupWrite(size_t read_bulk_size, butil::IOBuf*) override {
+            bulk_sizes.push_back(read_bulk_size);
+            return 0;
+        }
+        std::vector<size_t> bulk_sizes;
+    };
+    auto* transport = new TrackingTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
+    // Keep the shutdown request blocked while KeepWrite prepares its suffix.
+    char buf[4096] = {};
+    while (write(socket->fd(), buf, sizeof(buf)) > 0) {}
+    ASSERT_EQ(EAGAIN, errno);
+    brpc::Socket::WriteOptions opt;
+    opt.shutdown_write = true;
+    opt.read_bulk_size = 2;
+    opt.pipelined_count = 1;
+    butil::IOBuf data;
+    data.append("end");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+
+    // Keep these IDs alive through cleanup so duplicate errors are observable.
+    bthread_id_t ids[2];
+    std::vector<int> errors[2];
+    for (size_t i = 0; i < ARRAY_SIZE(ids); ++i) {
+        ASSERT_EQ(0, bthread_id_create(&ids[i], &errors[i],
+            [](bthread_id_t id, void* arg, int error) {
+                static_cast<std::vector<int>*>(arg)->push_back(error);
+                return bthread_id_unlock(id);
+            }));
+    }
+    opt.shutdown_write = false;
+    opt.id_wait = ids[0];
+    opt.read_bulk_size = 3;
+    data.append("read");
+    ASSERT_EQ(0, socket->Write(&data, &opt));
+    opt.read_bulk_size = 0;
+    opt.id_wait = ids[1];
+    brpc::SocketMessagePtr<MyErrorMessage> bad(
+        new MyErrorMessage(butil::Status(EINVAL, "Invalid input")));
+    ASSERT_EQ(0, socket->Write(bad, &opt));
+    WaitData last;
+    ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &last, OnWaitIdReset));
+    brpc::SocketMessagePtr<MyMessage> msg(new MyMessage("last", 4));
+    ASSERT_EQ(0, socket->Write(msg, &opt));
+
+    for (int i = 0; i < 500 && !socket->is_overcrowded(); ++i) {
+        bthread_usleep(10000);
+    }
+    EXPECT_EQ(11, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    data.append("more");
+    EXPECT_EQ(-1, socket->Write(&data));
+    EXPECT_EQ(brpc::EOVERCROWDED, errno);
+
+    ASSERT_EQ(0, butil::make_non_blocking(peer));
+    while (HANDLE_EINTR(read(peer, buf, sizeof(buf))) > 0) {}
+    ASSERT_EQ(0, bthread_id_join(opt.id_wait));
+    EXPECT_EQ(brpc::ESHUTDOWNWRITE, last.error_code);
+    EXPECT_EQ(std::vector<int>{brpc::ESHUTDOWNWRITE}, errors[0]);
+    EXPECT_EQ(std::vector<int>{EINVAL}, errors[1]);
+    for (auto wait_id : ids) {
+        EXPECT_EQ(0, bthread_id_lock(wait_id, nullptr));
+        EXPECT_EQ(0, bthread_id_unlock_and_destroy(wait_id));
+    }
+    EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    EXPECT_EQ(std::vector<size_t>{2}, transport->bulk_sizes);
+    brpc::PipelinedInfo pi;
+    EXPECT_TRUE(socket->PopPipelinedInfo(&pi));
+    EXPECT_FALSE(socket->PopPipelinedInfo(&pi));
+    EXPECT_FALSE(socket->Failed());
+}
+
 // A parsing context taking a while to be described, during which the bthread
 // parsing messages of the socket may reset the context.
 class SlowDescribedContext : public brpc::Destroyable, public brpc::Describable {
@@ -2846,4 +2967,13 @@ TEST_F(SocketTest, packed_ptr) {
     ptr.reset_ptr_and_extra();
     ASSERT_EQ(nullptr, ptr.get());
     ASSERT_EQ(0, ptr.extra());
+
+    uint64_t tagged_size = (uint64_t{INT32_MAX} << 2) | 3;
+    ptr.set_extra(0xc005);
+    ptr.set_value(tagged_size);
+    ASSERT_EQ(tagged_size, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
+    ptr.reset();
+    ASSERT_EQ(0u, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
 }

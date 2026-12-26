@@ -20,6 +20,7 @@
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -27,7 +28,6 @@
 #include "bthread/bthread.h"
 #include "butil/containers/flat_map.h"            // butil::FlatMap
 #include "butil/debug/leak_annotations.h"
-#include "butil/errno.h"
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"                     // butil::make_non_blocking
 #include "butil/logging.h"
@@ -35,7 +35,9 @@
 #include "brpc/socket.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
+#include "butil/errno.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
 
@@ -86,6 +88,7 @@ static ibv_gid g_gid;
 static uint16_t g_lid;
 static uint32_t g_active_mtu = IBV_MTU_1024;
 static int g_max_sge = 0;
+static RdmaReadCapabilities g_read_caps{};
 static uint32_t g_vendor_id = 0;
 static bool g_srq_available = false;
 static uint8_t g_port_num = 1;
@@ -101,7 +104,6 @@ DEFINE_int32(rdma_port, 1, "The port number to use. For RoCE, it is always 1.");
 DEFINE_int32(rdma_gid_index, -1, "The GID index to use. -1 means using the last one.");
 DECLARE_bool(rdma_connect_srq);
 
-static ibv_device** g_devices = nullptr;
 static ibv_context* g_context = nullptr;
 static SocketId g_async_socket;
 static ibv_pd* g_pd = nullptr;
@@ -116,9 +118,10 @@ static butil::FlatMap<void*, ibv_mr*>* g_user_mrs = nullptr;
 static pthread_mutex_t g_user_mrs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #if defined(UNIT_TEST)
-void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations) {
+butil::FlatMap<void*, ibv_mr*>* SetUserMrsForTest(
+        butil::FlatMap<void*, ibv_mr*>* registrations) {
     BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-    g_user_mrs = registrations;
+    return std::exchange(g_user_mrs, registrations);
 }
 
 int SetRdmaMaxSgeForTest(int max_sge) {
@@ -130,12 +133,6 @@ int SetRdmaMaxSgeForTest(int max_sge) {
 static void (*g_mem_dealloc)(void*) = nullptr;
 
 namespace {
-struct IbvDeviceDeleter {
-    void operator()(ibv_device** device_list) {
-      IbvFreeDeviceList(device_list);
-    }
-};
-
 struct IbvContextDeleter {
     void operator() (ibv_context* context) {
         IbvCloseDevice(context);
@@ -173,7 +170,7 @@ static void GlobalRelease() {
         }
     }
 
-    if (g_mrs) {
+    if (g_mrs != nullptr) {
         for (size_t i = 0; i < g_mrs->size(); ++i) {
             IbvDeregMr((*g_mrs)[i]);
         }
@@ -181,19 +178,13 @@ static void GlobalRelease() {
         g_mrs = nullptr;
     }
 
-    if (g_pd) {
+    if (g_pd != nullptr) {
         IbvDeallocPd(g_pd);
         g_pd = nullptr;
     }
-
-    if (g_context) {
+    if (g_context != nullptr) {
         IbvCloseDevice(g_context);
         g_context = nullptr;
-    }
-
-    if (g_devices) {
-        IbvFreeDeviceList(g_devices);
-        g_devices = nullptr;
     }
 }
 
@@ -406,7 +397,7 @@ static int ReadRdmaDynamicLib() {
     return 0;
 }
 
-static inline void ExitWithError() {
+static void ExitWithError() {
     GlobalRelease(); 
     exit(1);
 }
@@ -416,18 +407,19 @@ static inline void ExitWithError() {
  * available device if FLAGS_rdma_device is empty. Also, number of available
  * devices are written to `*num_available_devices`
  *
- * @param num_total Total number returned by ibv_open_devices
+ * @param devices Array returned by ibv_get_device_list
+ * @param num_total Number of entries in devices
  * @param num_available_devices Location to write num available
  * @return ibv_context* nullptr if no device available or device_name not match
  */
-static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
+static ibv_context* OpenDevice(ibv_device** devices, int num_total, int* num_available_devices) {
     *num_available_devices = 0;
     ibv_context* ret_context = nullptr;
     for (int i = 0; i < num_total; ++i) {
         std::unique_ptr<ibv_context, IbvContextDeleter> context{
-            IbvOpenDevice(g_devices[i]), IbvContextDeleter()};
-        const char* dev_name = IbvGetDeviceName(g_devices[i]);
-        if (!context) {
+            IbvOpenDevice(devices[i]), IbvContextDeleter()};
+        const char* dev_name = IbvGetDeviceName(devices[i]);
+        if (context == nullptr) {
             PLOG(ERROR) << "Fail to open rdma device " << dev_name;
             continue;
         }
@@ -444,7 +436,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
         }
 
         ++*num_available_devices;
-        if (ret_context) {
+        if (ret_context != nullptr) {
             continue;
         }
         if (!FLAGS_rdma_device.empty()) {
@@ -454,6 +446,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
                 g_gid_tbl_len = attr.gid_tbl_len;
                 g_lid = attr.lid;
                 g_active_mtu = attr.active_mtu;
+                g_read_caps.max_message_size = attr.max_msg_sz;
             } else {
                 LOG(INFO) << "Device name not match: " << context->device->name
                           << " vs " << FLAGS_rdma_device;
@@ -464,6 +457,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
             g_gid_tbl_len = attr.gid_tbl_len;
             g_lid = attr.lid;
             g_active_mtu = attr.active_mtu;
+            g_read_caps.max_message_size = attr.max_msg_sz;
         }
     }
     return ret_context;
@@ -488,9 +482,10 @@ static void GlobalRdmaInitializeOrDieImpl() {
         ExitWithError();
     }
 
-    int num = 0;
-    g_devices = IbvGetDeviceList(&num);
-    if (num == 0) {
+    int num_devices = 0;
+    std::unique_ptr<ibv_device*, decltype(IbvFreeDeviceList)> devices(
+        IbvGetDeviceList(&num_devices), IbvFreeDeviceList);
+    if (num_devices <= 0 || devices == nullptr) {
         LOG(ERROR) << "Fail to find rdma device";
         ExitWithError();
     }
@@ -498,9 +493,9 @@ static void GlobalRdmaInitializeOrDieImpl() {
     // Find the first active port
     g_port_num = FLAGS_rdma_port;
     int available_devices;
-    g_context = OpenDevice(num, &available_devices);
+    g_context = OpenDevice(devices.get(), num_devices, &available_devices);
 
-    if (!g_context) {
+    if (g_context == nullptr) {
         LOG(ERROR) << "Fail to find available RDMA device " << FLAGS_rdma_device;
         ExitWithError();
     }
@@ -523,7 +518,7 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     // Create protection domain
     g_pd = IbvAllocPd(g_context);
-    if (!g_pd) {
+    if (g_pd == nullptr) {
         PLOG(ERROR) << "Fail to allocate protection domain";
         ExitWithError();
     }
@@ -552,6 +547,11 @@ static void GlobalRdmaInitializeOrDieImpl() {
     } else {
         g_max_sge = attr.max_sge;
     }
+    g_read_caps.max_sge = std::max(0, attr.max_sge_rd);
+    g_read_caps.initiator_depth = std::min(255, std::max(0, attr.max_qp_init_rd_atom));
+    g_read_caps.responder_depth = std::min(255, std::max(0, attr.max_qp_rd_atom));
+    g_read_caps.max_qp_wr = std::max(0, attr.max_qp_wr);
+    g_read_caps.max_cqe = std::max(0, attr.max_cqe);
     g_vendor_id = attr.vendor_id;
     g_srq_available = ValidateSrqOptions() && ValidateSrqDevice(attr);
     if (FLAGS_rdma_connect_srq && FLAGS_rdma_use_polling) {
@@ -561,7 +561,9 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     // Initialize RDMA memory pool (block_pool)
     butil::SetDefaultBlockSize(GetRdmaBlockSize());
-    if (!InitBlockPool(RegisterPoolRegion, RdmaAccess::LOCAL_ONLY)) {
+    const RdmaAccess pool_access = RqConnection::CanNegotiateRead()
+        ? RdmaAccess::REMOTE_READ : RdmaAccess::LOCAL_ONLY;
+    if (!InitBlockPool(RegisterPoolRegion, pool_access)) {
         PLOG(ERROR) << "Fail to initialize RDMA memory pool";
         ExitWithError();
     }
@@ -773,6 +775,9 @@ void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory)
     ANNOTATE_LEAKING_OBJECT_PTR(task);
 }
 
+const RdmaReadCapabilities& GetRdmaReadCapabilities() {
+    return g_read_caps;
+}
 int GetRdmaMaxSge() {
     return g_max_sge;
 }
@@ -881,7 +886,9 @@ void ReleasePollingModeWithTag(bthread_tag_t tag) {
 #else
 
 #include <stdlib.h>
+#include <algorithm>
 #include "butil/logging.h"
+#include "butil/scoped_lock.h"
 
 namespace brpc {
 namespace rdma {

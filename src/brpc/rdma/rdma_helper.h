@@ -143,6 +143,16 @@ uint8_t GetRdmaPortNum();
 // Get max_sge supported by the device
 int GetRdmaMaxSge();
 
+struct RdmaReadCapabilities {
+    uint32_t max_message_size;
+    uint32_t max_sge;
+    uint32_t initiator_depth;
+    uint32_t responder_depth;
+    uint32_t max_qp_wr;
+    uint32_t max_cqe;
+};
+const RdmaReadCapabilities& GetRdmaReadCapabilities();
+
 // Get the vendor ID of the device
 uint32_t GetRdmaVendorId();
 
