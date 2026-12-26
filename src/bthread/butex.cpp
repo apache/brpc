@@ -358,7 +358,9 @@ int butex_wake_n(void* arg, size_t n, bool nosignal) {
     if (bthread_waiters.empty()) {
         return nwakeup;
     }
-    butil::FlatMap<bthread_tag_t, TaskGroup*> nwakeups;
+    // Waiters can be spread across multiple task groups that share a tag.
+    // Track each group once so every deferred wakeup gets flushed.
+    butil::FlatSet<TaskGroup*> nwakeups;
     nwakeups.init(FLAGS_task_group_ntags);
     // We will exchange with first waiter in the end.
     ButexBthreadWaiter* next = static_cast<ButexBthreadWaiter*>(
@@ -374,11 +376,10 @@ int butex_wake_n(void* arg, size_t n, bool nosignal) {
         unsleep_if_necessary(w, get_global_timer_thread());
         auto g = get_task_group(w->control, w->task_meta->attr.tag);
         g->ready_to_run_general(w->task_meta, true);
-        nwakeups[g->tag()] = g;
+        nwakeups.insert(g);
         ++nwakeup;
     }
-    for (auto it = nwakeups.begin(); it != nwakeups.end(); ++it) {
-        auto g = it->second;
+    for (TaskGroup* g : nwakeups) {
         if (!check_nosignal(nosignal, g->tag())) {
             g->flush_nosignal_tasks_general();
         }
@@ -438,7 +439,9 @@ int butex_wake_except(void* arg, bthread_t excluded_bthread) {
     if (bthread_waiters.empty()) {
         return nwakeup;
     }
-    butil::FlatMap<bthread_tag_t, TaskGroup*> nwakeups;
+    // Waiters can be spread across multiple task groups that share a tag.
+    // Track each group once so every deferred wakeup gets flushed.
+    butil::FlatSet<TaskGroup*> nwakeups;
     nwakeups.init(FLAGS_task_group_ntags);
     do {
         // pop reversely
@@ -447,11 +450,10 @@ int butex_wake_except(void* arg, bthread_t excluded_bthread) {
         unsleep_if_necessary(w, get_global_timer_thread());
         auto g = get_task_group(w->control, w->task_meta->attr.tag);
         g->ready_to_run_general(w->task_meta, true);
-        nwakeups[g->tag()] = g;
+        nwakeups.insert(g);
         ++nwakeup;
     } while (!bthread_waiters.empty());
-    for (auto it = nwakeups.begin(); it != nwakeups.end(); ++it) {
-        auto g = it->second;
+    for (TaskGroup* g : nwakeups) {
         g->flush_nosignal_tasks_general();
     }
     return nwakeup;
