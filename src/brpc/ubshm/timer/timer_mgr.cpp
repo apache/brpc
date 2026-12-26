@@ -324,7 +324,8 @@ int32_t TimerStart(const itimerspec *time, void *(*cb)(void *), void *args) {
     }
 
 #if defined(OS_LINUX)
-    int timer_fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    // Teardown may drain a one-shot timer already consumed by TimerEpoll.
+    int timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
 #elif defined(OS_MACOSX)
     int timer_fd = timerfd_create_macosx(CLOCK_MONOTONIC, 0);
 #endif
