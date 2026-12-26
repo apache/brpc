@@ -30,6 +30,7 @@
 #include "bthread/bthread.h"
 #include "bthread/task_group.h"
 #include "bthread/unstable.h"
+#include "butil/build_config.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/scoped_lock.h"
 #include "butil/time.h"
@@ -41,10 +42,13 @@ DECLARE_string(cpu_set);
 
 namespace bthread {
 DECLARE_bool(enable_bthread_priority_queue);
+DECLARE_int32(bthread_concurrency);
 DECLARE_int32(bthread_concurrency_by_tag);
 DECLARE_int32(bthread_current_tag);
+DECLARE_int32(bthread_min_concurrency);
 DECLARE_int32(bthread_parking_lot_of_each_tag);
 extern TaskControl* g_task_control;
+extern pthread_mutex_t g_task_control_mutex;
 #if defined(UNIT_TEST)
 extern decltype(&pthread_create) g_worker_pthread_create;
 #endif
@@ -101,10 +105,14 @@ size_t group_count() {
     return count;
 }
 
+bool set_min_concurrency(int num) {
+    return !GFLAGS_NAMESPACE::SetCommandLineOption(
+        "bthread_min_concurrency", std::to_string(num).c_str()).empty();
+}
+
 void init_scheduler(int ntags = 4) {
     ASSERT_EQ(nullptr, g_task_control);
-    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
-                     "bthread_min_concurrency", "0").empty());
+    ASSERT_TRUE(set_min_concurrency(0));
     ASSERT_EQ(0, bthread_setconcurrency(4));
     FLAGS_task_group_ntags = ntags;
     // Initialize without scheduling a task. Leave tag 0 with a single
@@ -339,11 +347,13 @@ TEST(TaskControlTest, remote_submission_validates_tags) {
 // Only the creating thread touches these in each isolated process.
 std::vector<pthread_t> created_workers;
 int fail_create_at = 0;
+int concurrency_at_failure = 0;
 
 int record_worker_create(pthread_t* tid, const pthread_attr_t* attr,
                          void* (*fn)(void*), void* arg) noexcept {
     static int attempts = 0;
     if (++attempts == fail_create_at) {
+        concurrency_at_failure = bthread_getconcurrency();
         return EAGAIN;
     }
     int rc = pthread_create(tid, attr, fn, arg);
@@ -403,6 +413,70 @@ TEST(TaskControlTest, pthread_create_failure_during_growth) {
         ASSERT_EQ(1, control.add_reserved_workers(1, 1));
         EXPECT_EQ(2, control.reserved_concurrency(1));
         EXPECT_EQ(created_workers, control._workers);
+    });
+}
+
+TEST(TaskControlTest, retry_partial_lazy_growth_by_tag) {
+    run_isolated([] {
+        FLAGS_task_group_ntags = 1;
+        ASSERT_EQ(0, bthread_setconcurrency(6));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(4, 0));
+
+        // Three workers start before the failure. Two fit the existing limit.
+        bthread::g_worker_pthread_create = record_worker_create;
+        fail_create_at = 4;
+        ASSERT_EQ(EPERM, bthread_setconcurrency_by_tag(9, 0));
+        EXPECT_EQ(7, g_task_control->normal_concurrency());
+        EXPECT_EQ(7, bthread_getconcurrency());
+        EXPECT_EQ(7, g_task_control->lazy_concurrency_limit());
+
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(9, 0));
+        EXPECT_EQ(9, g_task_control->normal_concurrency());
+        EXPECT_EQ(9, bthread_getconcurrency());
+        EXPECT_EQ(9, g_task_control->lazy_concurrency_limit());
+    });
+}
+
+TEST(TaskControlTest, retry_disabling_lazy_growth) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency(7));
+        bthread::g_worker_pthread_create = record_worker_create;
+        // Stop at the failure on tag 1, even though tag 0 still has room.
+        fail_create_at = 2;
+        ASSERT_FALSE(set_min_concurrency(0));
+        EXPECT_EQ(4, bthread::FLAGS_bthread_min_concurrency);
+        EXPECT_EQ(5, g_task_control->normal_concurrency());
+        EXPECT_EQ(7, bthread_getconcurrency());
+        EXPECT_EQ(7, g_task_control->lazy_concurrency_limit());
+
+        ASSERT_TRUE(set_min_concurrency(0));
+        EXPECT_EQ(7, g_task_control->normal_concurrency());
+        EXPECT_EQ(0, g_task_control->lazy_concurrency_limit());
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_after_worker_creation_failure) {
+    run_isolated([] {
+        bthread::g_worker_pthread_create = record_worker_create;
+        fail_create_at = 1;
+        ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(4, 0));
+        bthread::FLAGS_bthread_concurrency = 4;
+        EXPECT_EQ(4, bthread_getconcurrency());
+    });
+    // TaskTracer installs a process-global signal handler before starting
+    // workers, so run the post-init partial growth check in a fresh process.
+    run_isolated([] {
+        bthread::g_worker_pthread_create = record_worker_create;
+        bthread::FLAGS_bthread_concurrency = 4;
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(4, 0));
+        fail_create_at = 6;  // Only the first of three new workers starts.
+        ASSERT_EQ(EPERM, bthread_setconcurrency(7));
+        EXPECT_EQ(4, concurrency_at_failure);
+        EXPECT_EQ(5, bthread_getconcurrency());
+        EXPECT_EQ(5, g_task_control->normal_concurrency());
     });
 }
 #endif
@@ -784,6 +858,176 @@ TEST(TaskControlTest, sleep_interruption_preserves_tag) {
             EXPECT_EQ(0, bthread_interrupt(sleeper));
         }, 1);
         ASSERT_EQ(0, bthread_join(sleeper, nullptr));
+    });
+}
+
+void init_with_full_tag(int ntags) {
+    FLAGS_task_group_ntags = ntags;
+    bthread::FLAGS_bthread_concurrency = BTHREAD_MAX_CONCURRENCY + 4;
+    ASSERT_TRUE(set_min_concurrency(4));
+    ASSERT_EQ(0, bthread_setconcurrency_by_tag(4, 0));
+
+    // Simulate a full tag without starting BTHREAD_MAX_CONCURRENCY pthreads.
+    BAIDU_SCOPED_LOCK(bthread::g_task_control_mutex);
+    auto* c = g_task_control;
+    const int delta = BTHREAD_MAX_CONCURRENCY - c->normal_concurrency(0);
+    const auto order = butil::memory_order_relaxed;
+    c->_tagged_normal_concurrency[0].fetch_add(delta, order);
+    c->_normal_concurrency.fetch_add(delta, order);
+}
+
+TEST(TaskControlTest, disabling_lazy_growth_skips_full_tags) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_with_full_tag(2));
+        ASSERT_TRUE(set_min_concurrency(0));
+        EXPECT_EQ(BTHREAD_MAX_CONCURRENCY, bthread_getconcurrency_by_tag(0));
+        EXPECT_EQ(4, bthread_getconcurrency_by_tag(1));
+        EXPECT_EQ(0, g_task_control->lazy_concurrency_limit());
+    });
+}
+
+TEST(TaskControlTest, disabling_lazy_growth_when_all_tags_full) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_with_full_tag(1));
+        ASSERT_FALSE(set_min_concurrency(0));
+        EXPECT_EQ(4, bthread::FLAGS_bthread_min_concurrency);
+        EXPECT_EQ(BTHREAD_MAX_CONCURRENCY, bthread_getconcurrency_by_tag(0));
+        EXPECT_EQ(BTHREAD_MAX_CONCURRENCY + 4,
+                  g_task_control->lazy_concurrency_limit());
+    });
+}
+
+#if defined(LIBC_GLIBC)
+TEST(TaskControlTest, signal_task_rechecks_lazy_limit_under_lock) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler());
+        ASSERT_TRUE(set_min_concurrency(4));
+        // Occupy tag 0's only worker so the signal cannot wake an idle one.
+        run_on_worker([] {
+            const int normal = g_task_control->normal_concurrency();
+            ASSERT_EQ(0, bthread_setconcurrency(normal + 1));
+            auto& mutex = bthread::g_task_control_mutex;
+            std::unique_lock<pthread_mutex_t> lock(mutex);
+            std::thread signaler([] { g_task_control->signal_task(1, 0); });
+            // A contended glibc normal mutex has a lock word of 2. The
+            // signaler has passed the unlocked check against the old limit.
+            EXPECT_TRUE(wait_until([&] {
+                return __atomic_load_n(&mutex.__data.__lock,
+                                       __ATOMIC_RELAXED) == 2;
+            }));
+            bthread::FLAGS_bthread_concurrency = normal;
+            g_task_control->set_lazy_concurrency_limit(normal);
+            lock.unlock();
+            signaler.join();
+            EXPECT_EQ(normal, g_task_control->normal_concurrency());
+        });
+    });
+}
+#endif
+
+TEST(TaskControlTest, signal_task_during_lazy_concurrency_changes) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler());
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> signalers;
+        for (int tag : {0, 1}) {
+            signalers.emplace_back([&, tag] {
+                while (!stop.load()) {
+                    g_task_control->signal_task(2, tag);
+                }
+            });
+        }
+        BRPC_SCOPE_EXIT {
+            stop = true;
+            for (auto& thread : signalers) {
+                thread.join();
+            }
+        };
+
+        // Both tags compete for the same last slot on each iteration.
+        for (int limit = 5; limit <= 12; ++limit) {
+            ASSERT_TRUE(set_min_concurrency(4));
+            ASSERT_EQ(0, bthread_setconcurrency(limit));
+            ASSERT_TRUE(wait_until([&] {
+                return g_task_control->normal_concurrency() >= limit;
+            }));
+            ASSERT_TRUE(set_min_concurrency(0));
+            ASSERT_EQ(limit, g_task_control->normal_concurrency());
+        }
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_during_startup) {
+    run_isolated([] {
+        ASSERT_EQ(0, bthread_setconcurrency(4));
+        // Direct assignments bypass the flag validators.
+        bthread::FLAGS_bthread_min_concurrency = 5;
+        ASSERT_EQ(ENOMEM, bthread_setconcurrency_by_tag(5, 0));
+        ASSERT_EQ(nullptr, g_task_control);
+        bthread::FLAGS_bthread_concurrency = 6;
+        ASSERT_EQ(6, bthread_getconcurrency());
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn([](bthread_tag_t) {
+            EXPECT_EQ(6, bthread_getconcurrency());
+        }));
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(5, 0));
+        EXPECT_EQ(6, bthread_getconcurrency());
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_during_concurrency_changes) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(2));
+        std::atomic<bool> stop{false};
+        std::atomic<int> observed{0};
+        std::thread reader([&] {
+            while (!stop.load()) {
+                int limit = bthread_getconcurrency();
+                // Exclude intermediate counts during worker creation.
+                ASSERT_TRUE(limit == 4 || limit == 8 ||
+                            limit == 12 || limit == 16) << limit;
+                observed = limit;
+            }
+        });
+        BRPC_SCOPE_EXIT {
+            stop = true;
+            reader.join();
+        };
+
+        auto saw_limit = [&](int limit) {
+            return wait_until([&] { return observed == limit; });
+        };
+        ASSERT_TRUE(saw_limit(4));
+        ASSERT_EQ(0, bthread_setconcurrency(8));
+        ASSERT_TRUE(saw_limit(8));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency(16));
+        ASSERT_TRUE(saw_limit(16));
+        ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+                         "bthread_concurrency", "12").empty());
+        ASSERT_TRUE(saw_limit(12));
+        ASSERT_TRUE(set_min_concurrency(0));
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(10, 0));
+        ASSERT_TRUE(saw_limit(16));
+    });
+}
+
+TEST(TaskControlTest, getconcurrency_after_stale_flag_write) {
+    run_isolated([] {
+        ASSERT_NO_FATAL_FAILURE(init_scheduler(1));
+        ASSERT_TRUE(set_min_concurrency(4));
+        ASSERT_EQ(0, bthread_setconcurrency(8));
+
+        // Simulate gflags restoring an older value without running the validator.
+        bthread::FLAGS_bthread_concurrency = 4;
+        ASSERT_EQ(0, bthread_setconcurrency_by_tag(5, 0));
+        EXPECT_EQ(8, bthread_getconcurrency());
+
+        bthread::FLAGS_bthread_concurrency = 4;
+        EXPECT_TRUE(set_min_concurrency(6));
+        ASSERT_TRUE(set_min_concurrency(0));
+        EXPECT_EQ(8, g_task_control->normal_concurrency());
+        EXPECT_EQ(EPERM, bthread_setconcurrency(7));
+        EXPECT_EQ(8, bthread_getconcurrency());
     });
 }
 
