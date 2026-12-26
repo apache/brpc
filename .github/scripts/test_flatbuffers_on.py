@@ -261,6 +261,87 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.Runner(args)
 
+    def test_archive_cache_dir_inside_checkout_rejected(self):
+        source = self.root / "checkout"
+        source.mkdir()
+        args = argparse.Namespace(source=source, work=self.root / "work",
+                                  archive_cache_dir=source / "cache",
+                                  build_system="cmake", dependency_prefix=[])
+        with self.assertRaises(ValueError):
+            gate.Runner(args)
+
+    def test_download_reuses_verified_cached_archive(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(payload.read_bytes())
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(runner, "step") as step:
+            extracted = runner.download("pkg", "1.0", digest)
+        step.assert_not_called()
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+
+    def test_download_replaces_corrupt_cache_and_retries_transient_failure(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(b"corrupt")
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        attempts = []
+
+        def fake_step(name, command, timeout=240):
+            attempts.append((name, command))
+            out = Path(command[command.index("--output") + 1])
+            if len(attempts) <= 2:
+                out.write_bytes(b"partial")
+                raise RuntimeError(name + " failed")
+            out.write_bytes(payload.read_bytes())
+
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=fake_step):
+                extracted = runner.download("pkg", "1.0", digest)
+
+        self.assertEqual(3, len(attempts))
+        self.assertIn("--speed-time", attempts[0][1])
+        self.assertIn("--speed-limit", attempts[0][1])
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+        self.assertEqual(payload.read_bytes(), cached.read_bytes())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_fails_after_exhausting_retries(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=RuntimeError("curl exit 56")) as step:
+                with self.assertRaisesRegex(RuntimeError, "curl exit 56"):
+                    runner.download("pkg", "1.0", "0" * 64)
+        self.assertEqual(gate.DOWNLOAD_MAX_ATTEMPTS, step.call_count)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_cleans_temp_file_on_keyboard_interrupt(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+
+        def fake_step(name, command, timeout=240):
+            out = Path(command[command.index("--output") + 1])
+            out.write_bytes(b"partial")
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(runner, "step", side_effect=fake_step):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.download("pkg", "1.0", "0" * 64)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
     def test_source_directory_link_cannot_escape_checkout(self):
         runner = self.runner()
         outside = self.root / "outside"

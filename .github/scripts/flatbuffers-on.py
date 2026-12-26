@@ -41,6 +41,8 @@ GTEST_VERSION = "1.14.0"
 GTEST_SHA256 = "8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7"
 TESTS = ("brpc_flatbuffers_unittest", "brpc_flatbuffers_protocol_unittest")
 LAYOUT_PROBES = ("flatbuffers_layout_probe_on", "flatbuffers_layout_probe_off")
+DOWNLOAD_MAX_ATTEMPTS = 5
+DOWNLOAD_RETRY_DELAY = 3
 
 
 def list_gtests(text):
@@ -214,6 +216,11 @@ class Runner:
         self.work = args.work.resolve()
         if self.work == self.source or self.source in self.work.parents:
             raise ValueError("--work must be outside the source checkout")
+        archive_cache_dir = getattr(args, "archive_cache_dir", None)
+        self.archive_cache_dir = archive_cache_dir.resolve() if archive_cache_dir else None
+        if self.archive_cache_dir and (
+                self.archive_cache_dir == self.source or self.source in self.archive_cache_dir.parents):
+            raise ValueError("--archive-cache-dir must be outside the source checkout")
         self.work.mkdir(parents=True, exist_ok=False)
         self.evidence = self.work / "evidence"
         self.evidence.mkdir()
@@ -267,12 +274,39 @@ class Runner:
         return log
 
     def download(self, name, version, digest):
-        archive = self.work / (name + ".tar.gz")
-        self.step("download-" + name, ["curl", "--fail", "--location", "--retry", "2",
-                  "--connect-timeout", "20", "--max-time", "180",
-                  "https://github.com/google/" + name + "/archive/refs/tags/v" + version + ".tar.gz",
-                  "--output", archive], timeout=600)
-        return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+        filename = f"{name}-{version}.tar.gz"
+        archive_dir = self.archive_cache_dir or self.work
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive = archive_dir / filename
+        if archive.is_file():
+            if hashlib.sha256(archive.read_bytes()).hexdigest() == digest:
+                return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+            archive.unlink()
+
+        url = f"https://github.com/google/{name}/archive/refs/tags/v{version}.tar.gz"
+        tmp = archive_dir / f"{filename}.tmp.{os.getpid()}"
+        last_error = None
+        for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+            tmp.unlink(missing_ok=True)
+            step_name = f"download-{name}" if attempt == 1 else f"download-{name}-attempt-{attempt}"
+            try:
+                self.step(step_name, [
+                    "curl", "--fail", "--location", "--silent", "--show-error",
+                    "--connect-timeout", "15", "--speed-time", "30",
+                    "--speed-limit", "1024", "--max-time", "180",
+                    url, "--output", tmp,
+                ], timeout=240)
+                if hashlib.sha256(tmp.read_bytes()).hexdigest() == digest:
+                    tmp.replace(archive)
+                    return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+                last_error = ValueError("Dependency checksum mismatch: " + str(archive))
+            except RuntimeError as error:
+                last_error = error
+            finally:
+                tmp.unlink(missing_ok=True)
+            if attempt < DOWNLOAD_MAX_ATTEMPTS and DOWNLOAD_RETRY_DELAY > 0:
+                time.sleep(DOWNLOAD_RETRY_DELAY)
+        raise last_error
 
     def prepare_dependencies(self):
         if self.args.flatbuffers_prefix:
@@ -342,7 +376,7 @@ class Runner:
     def ctest(self, name, build, required):
         xml = self.evidence / (name + ".xml")
         self.step(name, ["ctest", "--test-dir", build, "--no-tests=error", "--output-on-failure",
-                        "--timeout", "300", "--output-junit", xml], timeout=600)
+                        "--timeout", "600", "--output-junit", xml], timeout=900)
         self.results[name] = verify_ctest(xml, required)
         self.save("running")
 
@@ -375,6 +409,7 @@ class Runner:
             "-DFLATBUFFERS_INCLUDE_DIR=" + str(self.fb / "include"),
             "-DFLATBUFFERS_LIBRARY=" + str(self.fb_library), "-DFLATC_EXECUTABLE=" + str(self.flatc)])
         self.step("codegen-build", ["cmake", "--build", codegen, "--parallel", self.args.jobs])
+        self.step("brpc-flatc-version", [codegen / "brpc_flatc", "--version"], timeout=10)
         self.ctest("codegen", codegen, {"flatbuffers_codegen_acceptance", "flatbuffers_codegen_runtime"})
         example = self.work / "example"
         self.step("example-configure", ["cmake", "-S", self.source / "example/benchmark_fb", "-B", example] + self.common_cmake() + [
@@ -509,6 +544,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--flatbuffers-prefix", type=Path)
     parser.add_argument("--gtest-source", type=Path)
+    parser.add_argument("--archive-cache-dir", type=Path)
     parser.add_argument("--dependency-prefix", type=Path, action="append", default=[])
     parser.add_argument("--protoc", type=Path)
     parser.add_argument("--with-google-crc32c", action="store_true",

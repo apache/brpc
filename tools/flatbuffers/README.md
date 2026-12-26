@@ -192,7 +192,7 @@ generator's naming rules.
 
 ## Pre-submit verification
 
-Local runs and the Linux/macOS codegen CI jobs use the same entry point:
+For self-contained local codegen verification, run:
 
 ```sh
 CXX=clang++ bash tools/flatbuffers/verify.sh /tmp/brpc-codegen-verify
@@ -212,7 +212,15 @@ acceptance and runtime tests. Missing tests or failures stop the script.
 `FLATBUFFERS_PREFIX` may reuse an existing matching installation.
 `CODEGEN_RUNTIME=OFF` only builds the generator and runs compile-only acceptance;
 it skips GTest, the core bRPC build/unit tests, and runtime tests, even when reusing
-a build directory. This is not the full CI check.
+a build directory.
+
+Hosted Linux and macOS CI runs the full `FlatBuffers ON` workflow
+(`.github/workflows/flatbuffers-on.yml`) through `.github/scripts/flatbuffers-on.py`,
+which uses GTest 1.14.0 and additionally runs `brpc_flatbuffers_protocol_unittest`,
+ON/OFF layout probes, Make/Bazel checks, and the `example/benchmark_fb` smoke test.
+To reproduce the full CI gate locally or investigate CI failures, follow the ON
+runner instructions in [docs/en/flatbuffers.md](../../docs/en/flatbuffers.md)
+([中文](../../docs/cn/flatbuffers.md)).
 
 For generator changes, add both rejected and accepted schemas, compile the
 actual output of both generators, and demonstrate that a new regression fails
