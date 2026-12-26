@@ -859,6 +859,11 @@ static bool stop_dumping = false;  // Protected by dump_mutex.
 #ifdef UNIT_TEST
 static bool dumping_thread_waiting = false;
 
+bool dumping_thread_stop_requested_for_test() {
+    BAIDU_SCOPED_LOCK(dump_mutex);
+    return stop_dumping;
+}
+
 bool dumping_thread_waiting_for_test() {
     // The waiter releases dump_mutex as part of pthread_cond_timedwait.
     BAIDU_SCOPED_LOCK(dump_mutex);

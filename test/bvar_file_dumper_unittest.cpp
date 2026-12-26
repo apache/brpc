@@ -30,6 +30,7 @@
 
 #ifdef UNIT_TEST
 namespace bvar {
+bool dumping_thread_stop_requested_for_test();
 bool dumping_thread_waiting_for_test();
 }
 #endif
@@ -46,12 +47,19 @@ void block_dump(std::ostream& os, void*) {
     }
     dump_entered = true;
     while (!release_dump) {
+#ifdef UNIT_TEST
+        // In the active case, stay in the callback until shutdown has sent
+        // its signal. The dumper must then skip the timed wait.
+        if (bvar::dumping_thread_stop_requested_for_test()) {
+            break;
+        }
+#endif
         usleep(1000);
     }
     os << 1;
 }
 
-void check_dumper_shutdown(void (*before_exit)()) {
+void check_dumper_shutdown(void (*before_exit)() = nullptr) {
     // Re-exec with a fresh dumping_thread_once even if another test enabled it.
 #ifdef GTEST_FLAG_SET
     GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -89,21 +97,18 @@ void check_dumper_shutdown(void (*before_exit)()) {
         while (!dump_entered) {
             usleep(1000);
         }
-        before_exit();
+        if (before_exit) {
+            before_exit();
+        }
         std::exit(0);
     }, ::testing::ExitedWithCode(0), "");
 }
 
+#ifdef UNIT_TEST
 TEST(FileDumperDeathTest, joins_active_dumper_before_flag_teardown) {
-    check_dumper_shutdown([] {
-        // Release the callback just before the dumper's exit handler.
-        if (std::atexit([] { release_dump = true; }) != 0) {
-            std::_Exit(4);
-        }
-    });
+    check_dumper_shutdown();
 }
 
-#ifdef UNIT_TEST
 TEST(FileDumperDeathTest, wakes_sleeping_dumper_on_exit) {
     check_dumper_shutdown([] {
         release_dump = true;
@@ -113,6 +118,11 @@ TEST(FileDumperDeathTest, wakes_sleeping_dumper_on_exit) {
             usleep(1000);
         }
     });
+}
+#else
+TEST(FileDumperDeathTest, joins_dumper_before_flag_teardown) {
+    // Without the test hooks, only check that the dumper exits and flushes.
+    check_dumper_shutdown([] { release_dump = true; });
 }
 #endif
 
