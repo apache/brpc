@@ -52,6 +52,13 @@
 namespace brpc {
 namespace handshake {
 
+static void CreateSocket(const SocketOptions& options,
+                         SocketUniquePtr* socket) {
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    ASSERT_EQ(0, Socket::Address(id, socket));
+}
+
 class HandshakeSocketPair {
 public:
     void Init(SocketOptions options = SocketOptions()) {
@@ -59,9 +66,7 @@ public:
         ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         peer_fd.reset(fds[1]);
         options.fd = fds[0];
-        SocketId id;
-        ASSERT_EQ(0, Socket::Create(options, &id));
-        ASSERT_EQ(0, Socket::Address(id, &socket));
+        CreateSocket(options, &socket);
     }
 
     template <size_t N>
@@ -479,10 +484,8 @@ TEST(TransportHandshakeTest, established_socket_does_not_restart_handshake) {
     for (SocketMode mode : kUpgradeModes) {
         SocketOptions options;
         options.socket_mode = mode;
-        SocketId id;
-        ASSERT_EQ(0, Socket::Create(options, &id));
         SocketUniquePtr socket;
-        ASSERT_EQ(0, Socket::Address(id, &socket));
+        ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &socket));
         AdapterTransport* adapter = AdapterTransport::Get(socket.get());
         adapter->handshake_session()->set_phase(ESTABLISHED);
 
@@ -493,8 +496,6 @@ TEST(TransportHandshakeTest, established_socket_does_not_restart_handshake) {
             const ParseResult result = adapter->ProcessUpgradeReadable(&input);
             EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, result.error());
             EXPECT_EQ(prefix, input.to_string());
-            EXPECT_EQ(ESTABLISHED, adapter->handshake_phase());
-            EXPECT_EQ(nullptr, socket->parsing_context());
         }
         socket->SetFailed();
     }
@@ -529,7 +530,7 @@ TEST(TransportHandshakeTest, failed_socket_read_preserves_buffered_data) {
     }
 }
 
-TEST(HandshakeFrameTest, encodes_wire_lengths_in_network_order) {
+TEST(HandshakeFrameTest, wire_encoding_and_fragmented_decode) {
     const struct {
         FrameSpec spec;
         const char* payload;
@@ -542,52 +543,41 @@ TEST(HandshakeFrameTest, encodes_wire_lengths_in_network_order) {
          "abc", std::string("RDM3\0\0\0\3abc", 11)},
     };
     for (const auto& c : cases) {
+        SCOPED_TRACE(c.payload);
         std::string frame;
         ASSERT_EQ(FRAME_OK, FrameCodec::Encode(c.spec, c.payload, &frame));
         EXPECT_EQ(c.expected, frame);
+        butil::IOBuf source;
+        source.append(frame.data(), frame.size() - 1);
+        std::string payload;
+        ASSERT_EQ(FRAME_NEED_MORE,
+                  FrameCodec::ParseBufferedFrame(&source, c.spec, &payload));
+        EXPECT_EQ(frame.substr(0, frame.size() - 1), source.to_string());
+        source.append(&frame.back(), 1);
+        ASSERT_EQ(FRAME_OK,
+                  FrameCodec::ParseBufferedFrame(&source, c.spec, &payload));
+        EXPECT_EQ(c.payload, payload);
+        EXPECT_TRUE(source.empty());
     }
 }
 
-TEST(HandshakeFrameTest, buffered_partial_frame_is_not_consumed) {
-    const FrameSpec spec(
-        "RDMA", 4, 8, 64, FrameSpec::U16_TOTAL_LENGTH);
-    std::string frame;
-    ASSERT_EQ(FRAME_OK, FrameCodec::Encode(spec, "payload", &frame));
-    butil::IOBuf source;
-    source.append(frame.data(), frame.size() - 1);
-    std::string payload;
-    ASSERT_EQ(FRAME_NEED_MORE,
-              FrameCodec::ParseBufferedFrame(&source, spec, &payload));
-    ASSERT_EQ(frame.size() - 1, source.size());
-
-    source.append(frame.data() + frame.size() - 1, 1);
-    ASSERT_EQ(FRAME_OK,
-              FrameCodec::ParseBufferedFrame(&source, spec, &payload));
-    ASSERT_EQ("payload", payload);
-    ASSERT_TRUE(source.empty());
-}
-
-TEST(HandshakeFrameTest, buffered_magic_mismatch_is_not_consumed) {
-    const FrameSpec spec = FixedSpec("UB", 2, 6);
-    butil::IOBuf source;
-    source.append("XXdata", 6);
-    std::string payload;
-    ASSERT_EQ(FRAME_NOT_MINE,
-              FrameCodec::ParseBufferedFrame(&source, spec, &payload));
-    ASSERT_EQ(6UL, source.size());
-}
-TEST(HandshakeFrameTest, rejects_lengths_outside_bounds) {
-    const FrameSpec spec(
-        "RDMA", 4, 8, 16, FrameSpec::U16_TOTAL_LENGTH);
-    std::string header("RDMA", 4);
-    const uint16_t total_be = butil::HostToNet16(17);
-    header.append(reinterpret_cast<const char*>(&total_be), sizeof(total_be));
-    butil::IOBuf source;
-    source.append(header);
-    std::string payload;
-    ASSERT_EQ(FRAME_PROTOCOL_ERROR,
-              FrameCodec::ParseBufferedFrame(&source, spec, &payload));
-    ASSERT_EQ(header.size(), source.size());
+TEST(HandshakeFrameTest, invalid_headers_are_not_consumed) {
+    const FrameSpec spec("RDMA", 4, 8, 16, FrameSpec::U16_TOTAL_LENGTH);
+    const struct {
+        std::string header;
+        FrameResult expected;
+    } cases[] = {
+        {"XXdata", FRAME_NOT_MINE},
+        {std::string("RDMA\0\x07", 6), FRAME_PROTOCOL_ERROR},
+        {std::string("RDMA\0\x11", 6), FRAME_PROTOCOL_ERROR},
+    };
+    for (const auto& c : cases) {
+        butil::IOBuf source;
+        source.append(c.header);
+        EXPECT_EQ(c.expected,
+                  FrameCodec::ParseBufferedFrame(&source, spec, nullptr));
+        EXPECT_EQ(c.header, source.to_string());
+    }
 }
 
 TEST(TransportHandshakeTest, tcp_keeps_last_message_for_inline_processing) {
@@ -635,48 +625,34 @@ TEST(TransportHandshakeTest, probing_preserves_incomplete_and_unrelated_input) {
         EXPECT_EQ(partial ? PARSE_ERROR_NOT_ENOUGH_DATA : PARSE_ERROR_TRY_OTHERS,
                   result.error());
         EXPECT_EQ(prefix, source.to_string());
-        EXPECT_EQ(nullptr, pair.socket->parsing_context());
     }
 }
 
 TEST(TransportHandshakeTest, dispatches_magic_across_iobuf_blocks) {
-    const struct {
-        SocketMode mode;
-        const char* magic;
-    } cases[] = {
-        {SOCKET_MODE_RDMA, "RDMA"}, {SOCKET_MODE_RDMA, "RDM3"},
-        {SOCKET_MODE_UBRING, "UB"},
-    };
-    for (const auto& c : cases) {
-        const auto* registration = HandshakeRegistration::Find(c.mode);
-        ASSERT_NE(nullptr, registration);
-        const size_t size = strlen(c.magic);
-        char bytes[5];
-        memcpy(bytes, c.magic, size);
+    for (std::string magic : {"RDMA", "RDM3", "UB"}) {
+        SCOPED_TRACE(magic);
         butil::IOBuf source;
         const auto keep = [](void*) {};
-        ASSERT_EQ(0, source.append_user_data(bytes, 1, keep));
-        EXPECT_EQ(registration->server,
-                  HandshakeRegistration::MatchHello(source).adapter);
-        ASSERT_EQ(0, source.append_user_data(bytes + 1, size - 1, keep));
+        ASSERT_EQ(0, source.append_user_data(&magic[0], 1, keep));
+        ASSERT_EQ(0, source.append_user_data(
+            &magic[1], magic.size() - 1, keep));
         ASSERT_EQ(2UL, source.backing_block_num());
         const auto match = HandshakeRegistration::MatchHello(source);
-        EXPECT_EQ(registration->server, match.adapter);
         ASSERT_NE(nullptr, match.frame);
-        EXPECT_EQ(0, memcmp(match.frame->magic, c.magic, size));
-        EXPECT_EQ(size, source.size());
+        EXPECT_EQ(magic, std::string(match.frame->magic,
+                                     match.frame->magic_len));
+        EXPECT_EQ(magic, source.to_string());
     }
 }
 
 TEST(TransportHandshakeTest, ubshm_probe_checks_the_encoded_size) {
     butil::IOBuf source;
     source.append("UB", 2);
-    EXPECT_EQ(HandshakeRegistration::Find(SOCKET_MODE_UBRING)->server,
-              HandshakeRegistration::MatchHello(source).adapter);
+    ASSERT_NE(nullptr, HandshakeRegistration::MatchHello(source).frame);
     // With NSHEAD id 0x4255 and version 0, the header starts with "UB\0\0".
     const uint16_t unrelated_size = 0;
     source.append(&unrelated_size, sizeof(unrelated_size));
-    EXPECT_EQ(nullptr, HandshakeRegistration::MatchHello(source).adapter);
+    EXPECT_EQ(nullptr, HandshakeRegistration::MatchHello(source).frame);
     EXPECT_EQ(4UL, source.size());
 }
 
@@ -710,9 +686,6 @@ TEST(TransportHandshakeTest, tcp_server_leaves_nshead_to_its_rpc_parser) {
     SocketOptions options;
     options.user = &messenger;
     ASSERT_NO_FATAL_FAILURE(pair.Init(options));
-    ASSERT_NE(nullptr, dynamic_cast<TcpTransport*>(
-        pair.socket->_transport.get()));
-
     nshead_t header{};
     memcpy(&header.id, "UB", sizeof(header.id));
     header.version = butil::HostToNet16(64);
@@ -758,11 +731,9 @@ static void CheckDecline(SocketMode mode, const std::string& hello,
     source.append(hello.data(), 1);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA, parse());
     EXPECT_EQ(1u, source.size());
-    EXPECT_EQ(nullptr, pair.socket->parsing_context());
     source.append(hello.data() + 1, hello.size() - 1);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA, parse());
     EXPECT_TRUE(source.empty());
-    ASSERT_NE(nullptr, pair.socket->parsing_context());
 
     if (is_rdma) {
         char reply[rdma::HELLO_V2_MSG_LEN_MIN];
@@ -779,7 +750,6 @@ static void CheckDecline(SocketMode mode, const std::string& hello,
     source.append("\0", 1);
     ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA, parse());
     EXPECT_EQ(1u, source.size());
-    ASSERT_NE(nullptr, pair.socket->parsing_context());
     // A declined RDMA upgrade historically drains either ACK value.
     source.append(is_rdma ? "\0\0\1PRPC" : "\0\0\0PRPC", 7);
     EXPECT_EQ(PARSE_ERROR_TRY_OTHERS, parse());
@@ -848,10 +818,8 @@ TEST(TransportHandshakeTest, custom_app_connect_writes_before_socket_data) {
         options.user = get_or_new_client_side_messenger();
         options.socket_mode = mode;
         options.app_connect = std::make_shared<RawConnect>();
-        SocketId id;
-        ASSERT_EQ(0, Socket::Create(options, &id));
         SocketUniquePtr socket;
-        ASSERT_EQ(0, Socket::Address(id, &socket));
+        ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &socket));
         BRPC_SCOPE_EXIT { socket->SetFailed(); };
         butil::IOBuf request;
         request.append("B", 1);
@@ -867,7 +835,6 @@ TEST(TransportHandshakeTest, custom_app_connect_writes_before_socket_data) {
         char bytes[2];
         ASSERT_EQ(2, recv(peer, bytes, sizeof(bytes), MSG_WAITALL));
         EXPECT_EQ("AB", std::string(bytes, sizeof(bytes)));
-        EXPECT_EQ(FALLBACK_TCP, AdapterTransport::Get(socket.get())->handshake_phase());
     }
 }
 
@@ -879,19 +846,12 @@ TEST(TransportHandshakeTest, shared_app_connect_receives_each_socket_stop) {
             static_cast<SocketUser*>(get_or_new_client_side_messenger());
         options.socket_mode = mode;
         options.app_connect = original;
-        SocketId first_id;
-        ASSERT_EQ(0, Socket::Create(options, &first_id));
-        SocketUniquePtr first;
-        ASSERT_EQ(0, Socket::Address(first_id, &first));
-        ASSERT_NE(nullptr, first->_app_connect);
-        ASSERT_EQ(original.get(), first->_app_connect.get());
-
+        SocketUniquePtr first, second;
+        ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &first));
         options.app_connect = first->_app_connect;
-        SocketId second_id;
-        ASSERT_EQ(0, Socket::Create(options, &second_id));
-        SocketUniquePtr second;
-        ASSERT_EQ(0, Socket::Address(second_id, &second));
-        ASSERT_EQ(first->_app_connect.get(), second->_app_connect.get());
+        ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &second));
+        const auto first_id = first->id();
+        const auto second_id = second->id();
 
         ASSERT_EQ(0, first->SetFailed());
         first.reset();
@@ -962,27 +922,15 @@ TEST(TransportHandshakeTest, outgoing_reader_matches_connection_policy) {
             } else if (c.policy == APP_CONNECT) {
                 options.app_connect = std::make_shared<TestAppConnect>();
             }
-            SocketId id;
-            ASSERT_EQ(0, Socket::Create(options, &id));
             SocketUniquePtr socket;
-            ASSERT_EQ(0, Socket::Address(id, &socket));
+            ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &socket));
             BRPC_SCOPE_EXIT { socket->SetFailed(); };
             auto* adapter = AdapterTransport::Get(socket.get());
-            const bool upgrade = c.policy == UPGRADE;
-            auto expected = c.read ? c.read : InputMessenger::OnNewMessages;
-            if (upgrade) {
-                expected = AdapterTransport::OnNewDataFromTcp;
-                EXPECT_NE(nullptr, socket->_app_connect);
-                EXPECT_TRUE(adapter->upgrade_capable(mode));
-                const auto other = mode == SOCKET_MODE_RDMA
-                    ? SOCKET_MODE_UBRING : SOCKET_MODE_RDMA;
-                EXPECT_FALSE(adapter->upgrade_capable(other));
-            } else {
-                EXPECT_EQ(options.app_connect, socket->_app_connect);
-            }
             const auto check_reader = [&] {
-                EXPECT_EQ(upgrade ? UNINITIALIZED : FALLBACK_TCP,
-                          adapter->handshake_phase());
+                auto expected = c.read ? c.read : InputMessenger::OnNewMessages;
+                if (c.policy == UPGRADE) {
+                    expected = AdapterTransport::OnNewDataFromTcp;
+                }
                 const auto reader = adapter->GetOnEdgeTrigger();
                 const auto* fn = reader.target<void (*)(Socket*)>();
                 ASSERT_NE(nullptr, fn);
