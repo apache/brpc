@@ -409,6 +409,7 @@ class Runner:
             "-DFLATBUFFERS_INCLUDE_DIR=" + str(self.fb / "include"),
             "-DFLATBUFFERS_LIBRARY=" + str(self.fb_library), "-DFLATC_EXECUTABLE=" + str(self.flatc)])
         self.step("codegen-build", ["cmake", "--build", codegen, "--parallel", self.args.jobs])
+        self.step("brpc-flatc-version", [codegen / "brpc_flatc", "--version"], timeout=10)
         self.ctest("codegen", codegen, {"flatbuffers_codegen_acceptance", "flatbuffers_codegen_runtime"})
         example = self.work / "example"
         self.step("example-configure", ["cmake", "-S", self.source / "example/benchmark_fb", "-B", example] + self.common_cmake() + [
