@@ -146,10 +146,11 @@ void QueryNegotiatedEce(ibv_qp* qp, const ParsedHello& peer,
                         bool is_server, bool use_ece,
                         butil::optional<ibv_ece>* outgoing_ece);
 
-// Registered-memory SGE conversion shared by both data paths.
-ssize_t CutRdmaSges(butil::IOBuf* from, ibv_sge* sges, size_t* index,
-                   butil::IOBuf* keepalive, size_t max_sge, size_t max_bytes,
-                   bool* in_pool, bool* has_user_data = nullptr);
+// Cut up to max_bytes into SGEs and retain their blocks in keepalive.
+// Clear *in_pool for non-pool memory and set *has_user_data for user blocks.
+ssize_t CutRdmaSges(butil::IOBuf* from, size_t max_sge, size_t max_bytes,
+                    ibv_sge* sges, size_t* index, butil::IOBuf* keepalive,
+                    bool* in_pool, bool* has_user_data);
 bool ShouldPostInline(bool in_pool, size_t length, uint32_t inline_size);
 }  // namespace rdma
 }  // namespace brpc

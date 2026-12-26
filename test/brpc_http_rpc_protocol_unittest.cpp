@@ -922,6 +922,203 @@ TEST_F(HttpTest, pooled_http_ignores_interim_response) {
     ASSERT_EQ("two", body2);
 }
 
+TEST_F(HttpTest, pooled_progressive_read_rejects_malformed_1xx) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-progressive-malformed-1xx";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+    // Use a separate connection group so the next RPC is served by a fresh
+    // connection instead of any state left behind by the failed one.
+    brpc::Channel channel2;
+    options.connection_group = "pooled-http-progressive-malformed-1xx-next";
+    ASSERT_EQ(0, channel2.Init(ep, &options));
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-1);
+            return;
+        }
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-2);
+            return;
+        }
+        {
+            butil::fd_guard fd_guard(fd);
+            if (!ReadHttpRequestHeaders(fd, 3000)) {
+                server_result.store(-3);
+                return;
+            }
+            // Send only the non-compliant 1xx headers. With progressive read
+            // enabled the client must reject the message at the header stage
+            // and close the connection without waiting for body bytes.
+            if (!WriteAll(fd,
+                          "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n")) {
+                server_result.store(-4);
+                return;
+            }
+            // The poisoned socket must not go back to the pool; the client
+            // closes it once the RPC fails.
+            if (!WaitReadable(fd, 3000)) {
+                server_result.store(-5);
+                return;
+            }
+            char buf[64];
+            if (::read(fd, buf, sizeof(buf)) > 0) {
+                server_result.store(-5);
+                return;
+            }
+        }
+        // Wait for a connection that sends the next RPC, skipping probe
+        // connections (e.g. health checks) that close without a request.
+        const int64_t deadline_us = butil::cpuwide_time_us() + 3000000;
+        int fd2 = -1;
+        while (fd2 < 0) {
+            int64_t remain_us = deadline_us - butil::cpuwide_time_us();
+            if (remain_us <= 0 ||
+                !WaitReadable(listenfd, (int)(remain_us / 1000))) {
+                server_result.store(-6);
+                return;
+            }
+            int fd_candidate = accept(listenfd, nullptr, nullptr);
+            if (fd_candidate < 0) {
+                server_result.store(-7);
+                return;
+            }
+            butil::fd_guard candidate_guard(fd_candidate);
+            std::string req;
+            bool closed_without_data = false;
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                remain_us = deadline_us - butil::cpuwide_time_us();
+                if (remain_us <= 0 ||
+                    !WaitReadable(fd_candidate, (int)(remain_us / 1000))) {
+                    server_result.store(-8);
+                    return;
+                }
+                char buf[1024];
+                ssize_t n = ::read(fd_candidate, buf, sizeof(buf));
+                if (n <= 0) {
+                    closed_without_data = true;
+                    break;
+                }
+                req.append(buf, n);
+            }
+            if (closed_without_data) {
+                continue;
+            }
+            if (req.find("GET /two ") == std::string::npos) {
+                server_result.store(-8);
+                return;
+            }
+            fd2 = candidate_guard.release();
+        }
+        butil::fd_guard fd2_guard(fd2);
+        if (!WriteAll(fd2, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")) {
+            server_result.store(-9);
+            return;
+        }
+        server_result.store(1);
+    });
+
+    {
+        brpc::Controller cntl;
+        cntl.response_will_be_read_progressively();
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/one";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(cntl.Failed());
+        EXPECT_NE(brpc::EHTTP, cntl.ErrorCode());
+        EXPECT_NE(brpc::ERPCTIMEDOUT, cntl.ErrorCode());
+    }
+    {
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(2000);
+        cntl.http_request().uri() = "/two";
+        cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+        channel2.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ("two", cntl.response_attachment().to_string());
+    }
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
+}
+
+TEST_F(HttpTest, pooled_progressive_read_rejects_switching_protocols) {
+    butil::EndPoint ep(butil::IP_ANY, 0);
+    butil::fd_guard listenfd(butil::tcp_listen(ep));
+    ASSERT_GE(listenfd, 0);
+    sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(0, getsockname(listenfd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+    ep.port = ntohs(addr.sin_port);
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.connection_type = brpc::CONNECTION_TYPE_POOLED;
+    options.connection_group = "pooled-http-progressive-101";
+    options.max_retry = 0;
+    ASSERT_EQ(0, channel.Init(ep, &options));
+
+    std::atomic<int> server_result(0);
+    std::thread server_thread([&]() {
+        if (!WaitReadable(listenfd, 3000)) {
+            server_result.store(-1);
+            return;
+        }
+        int fd = accept(listenfd, nullptr, nullptr);
+        if (fd < 0) {
+            server_result.store(-2);
+            return;
+        }
+        butil::fd_guard fd_guard(fd);
+        if (!ReadHttpRequestHeaders(fd, 3000)) {
+            server_result.store(-3);
+            return;
+        }
+        // 101 is not an interim response and must stay fatal.
+        if (!WriteAll(fd, "HTTP/1.1 101 Switching Protocols\r\n"
+                          "Upgrade: websocket\r\n\r\n"
+                          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")) {
+            server_result.store(-4);
+            return;
+        }
+        if (!WaitReadable(fd, 3000)) {
+            server_result.store(-5);
+            return;
+        }
+        char buf[64];
+        server_result.store(::read(fd, buf, sizeof(buf)) > 0 ? -5 : 1);
+    });
+
+    brpc::Controller cntl;
+    cntl.response_will_be_read_progressively();
+    cntl.set_timeout_ms(2000);
+    cntl.http_request().uri() = "/upgrade";
+    cntl.http_request().set_method(brpc::HTTP_METHOD_GET);
+    channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+    EXPECT_TRUE(cntl.Failed());
+    EXPECT_NE(brpc::EHTTP, cntl.ErrorCode());
+    EXPECT_NE(brpc::ERPCTIMEDOUT, cntl.ErrorCode());
+    server_thread.join();
+    ASSERT_EQ(1, server_result.load());
+}
+
 TEST_F(HttpTest, pooled_http_rejects_switching_protocols) {
     butil::EndPoint ep(butil::IP_ANY, 0);
     butil::fd_guard listenfd(butil::tcp_listen(ep));
@@ -3094,6 +3291,92 @@ TEST_F(HttpTest, h2_malformed_pseudo_header_resets_stream_only) {
     const std::string* value = sctx2->header().GetHeader("after-the-bad-one");
     ASSERT_TRUE(value != nullptr);
     ASSERT_EQ("1", *value);
+}
+
+// RFC 9113 section 8.2.1: a field name must not contain 0x00-0x20, 0x7f-0xff
+// or a colon that does not start a pseudo-header, and a field value must not
+// contain NUL, LF or CR. A message with such a field is malformed, whichever
+// side receives it.
+TEST_F(HttpTest, h2_field_with_prohibited_character_resets_stream) {
+    const std::pair<std::string, std::string> malformed[] = {
+        { "x-a", "1\r2" },
+        { "x-a", "1\n2" },
+        { "x-a", std::string("1\0" "2", 3) },
+        { "content-type", "text/plain\r\nx-b: 1" },
+        { std::string("x\0a", 3), "1" },
+        { "x\x1f" "a", "1" },
+        { "x a", "1" },
+        { "x:a", "1" },
+        { "x\x7f" "a", "1" },
+        { "x\x80" "a", "1" },
+        { "x\xff" "a", "1" },
+        { ":authority", "127.0.0.1\r\nx-b: 1" },
+        { ":path", std::string("/a\0b", 4) },
+        { ":path", "/a\r\nx-b: 1" },
+    };
+    for (brpc::Socket* sock : { _socket.get(), _h2_client_sock.get() }) {
+        brpc::policy::H2Context* ctx =
+            new brpc::policy::H2Context(sock, nullptr);
+        ASSERT_EQ(0, ctx->Init());
+        sock->initialize_parsing_context(&ctx);
+        const std::string side = ctx->is_server_side() ? "server " : "client ";
+
+        int stream_id = 1;
+        for (const auto& bad : malformed) {
+            const std::string desc = side +
+                butil::ToPrintableString(bad.first) + '=' +
+                butil::ToPrintableString(bad.second);
+            // The bad field and the one after it both enter the dynamic table.
+            brpc::policy::H2StreamContext sctx(false);
+            sctx.Init(ctx, stream_id);
+            butil::IOBuf payload;
+            AppendLiteralHeader(&payload, bad.first, bad.second, 0x40);
+            AppendLiteralHeader(&payload, "after-the-bad-one", "1", 0x40);
+            brpc::policy::H2ParseResult res =
+                ConsumeHeadersBlock(&sctx, payload, stream_id);
+            ASSERT_FALSE(res.is_ok()) << desc;
+            ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error())
+                << desc << ": " << brpc::H2ErrorToString(res.error());
+            ASSERT_EQ(stream_id, res.stream_id()) << desc;
+            stream_id += 2;
+
+            // Index 62 is the newest dynamic entry, the good field.
+            brpc::policy::H2StreamContext sctx2(false);
+            sctx2.Init(ctx, stream_id);
+            const uint8_t good_field[] = { 0x80 | 62 };
+            payload.clear();
+            payload.append(good_field, sizeof(good_field));
+            res = ConsumeHeadersBlock(&sctx2, payload, stream_id);
+            ASSERT_TRUE(res.is_ok()) << desc;
+            ASSERT_TRUE(sctx2.header().GetHeader("after-the-bad-one") != nullptr)
+                << desc;
+            stream_id += 2;
+
+            // Index 63 is the bad field, which is refused again.
+            brpc::policy::H2StreamContext sctx3(false);
+            sctx3.Init(ctx, stream_id);
+            const uint8_t bad_field[] = { 0x80 | 63 };
+            payload.clear();
+            payload.append(bad_field, sizeof(bad_field));
+            res = ConsumeHeadersBlock(&sctx3, payload, stream_id);
+            ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error()) << desc;
+            ASSERT_EQ(stream_id, res.stream_id()) << desc;
+            stream_id += 2;
+        }
+
+        // Everything else is still accepted: the visible ASCII characters next
+        // to the prohibited ranges in a name, HTAB and obs-text in a value.
+        brpc::policy::H2StreamContext sctx(false);
+        sctx.Init(ctx, stream_id);
+        butil::IOBuf payload;
+        AppendLiteralHeader(&payload, "x!~", "a\tb \xe4\xbd\xa0");
+        brpc::policy::H2ParseResult res =
+            ConsumeHeadersBlock(&sctx, payload, stream_id);
+        ASSERT_TRUE(res.is_ok()) << side << brpc::H2ErrorToString(res.error());
+        const std::string* value = sctx.header().GetHeader("x!~");
+        ASSERT_TRUE(value != nullptr);
+        ASSERT_EQ("a\tb \xe4\xbd\xa0", *value);
+    }
 }
 
 TEST_F(HttpTest, h2_oversized_single_headers_block_rejected) {

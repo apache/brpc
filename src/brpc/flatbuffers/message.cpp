@@ -24,7 +24,6 @@
 #include "butil/logging.h"
 #if BRPC_WITH_RDMA
 #include "butil/iobuf_inl.h"
-#include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_helper.h"
 #endif  // BRPC_WITH_RDMA
@@ -54,24 +53,24 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
     }
     // Registration failure must not prevent TCP use in an RDMA-enabled
     // process. An RDMA send of this unregistered buffer will fail with ERDMAMEM.
-    const uint32_t lkey = rdma::RegisterMemoryForRdma(data, size);
-    auto free_storage = [lkey](void* data) {
-        if (lkey != 0) {
-            rdma::DeregisterMemoryForRdma(data);
+    // FlatBuffers bodies travel inline, so local access suffices.
+    rdma::MemoryRegistration keys;
+    const bool registered = rdma::RegisterMemoryForRdma(
+        data, size, rdma::RdmaAccess::LOCAL_ONLY, &keys) == 0;
+    auto free_storage = [registered](void* data) {
+        if (registered) {
+            rdma::ReleaseRegisteredMemory(data, free);
+        } else {
+            free(data);
         }
-        free(data);
     };
     butil::IOBuf buffer;
-    BUTIL_SCOPE_EXIT {
-        if (buffer.empty()) {
-            free_storage(data);
-        } else {
-            // After append, the IOBuf deleter owns the allocation. If
-            // assign fails, dropping this last reference frees it.
-            buffer.clear();
-        }
-    };
-    if (buffer.append_user_data_with_meta(data, size, free_storage, lkey) != 0) {
+    const int append_rc = registered
+        ? rdma::AppendRegisteredMemory(&buffer, data, size, free_storage, keys,
+                                       rdma::RdmaAccess::LOCAL_ONLY)
+        : buffer.append_user_data(data, size, free_storage);
+    if (append_rc != 0) {
+        free_storage(data);
         return nullptr;
     }
     // Retain the user-data block, including its lkey and deleter, through

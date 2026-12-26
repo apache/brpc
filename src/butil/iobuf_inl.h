@@ -43,6 +43,18 @@ void SubmitIOBufSample(IOBuf::Block* block, int64_t ref);
 
 const uint16_t IOBUF_BLOCK_FLAGS_USER_DATA = 1 << 0;
 const uint16_t IOBUF_BLOCK_FLAGS_SAMPLED = 1 << 1;
+// Kind zero is the opaque metadata exposed by get_first_data_meta().
+const uint16_t IOBUF_BLOCK_META_SHIFT = 2;
+const uint16_t IOBUF_BLOCK_META_MASK = 0x7 << IOBUF_BLOCK_META_SHIFT;
+
+struct IOBufPrivateAccessor {
+    static int append_user_data(IOBuf* buf, void* data, size_t size,
+                                UserDataDeleter deleter, uint64_t meta, uint16_t kind);
+
+    static const IOBuf::BlockRef* block_ref(const IOBuf& buf, size_t i) {
+        return buf._pref_at(i);
+    }
+};
 
 inline ssize_t IOBuf::cut_into_file_descriptor(int fd, size_t size_hint) {
     return pcut_into_file_descriptor(fd, -1, size_hint);

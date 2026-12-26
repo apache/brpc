@@ -322,6 +322,9 @@ TEST_F(RdmaHandshakeRetryTest, v2_reply_retries_on_new_connection) {
 }
 
 TEST_F(RdmaHandshakeRetryTest, v3_reply_establishes_without_retry) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Synthetic hello has no peer QP for a hardware handshake";
+    }
     butil::fd_guard peer;
     ASSERT_NO_FATAL_FAILURE(StartV3(&peer));
     auto reply = MakeValidV3Hello();
@@ -335,6 +338,9 @@ TEST_F(RdmaHandshakeRetryTest, v3_reply_establishes_without_retry) {
 }
 
 TEST_F(RdmaHandshakeRetryTest, deprecated_version_flag_does_not_select_v2) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Synthetic hello has no peer QP for a hardware handshake";
+    }
     GFLAGS_NAMESPACE::FlagSaver saved_flags;
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
         "rdma_client_handshake_version", "2").empty());

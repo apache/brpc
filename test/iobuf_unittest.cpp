@@ -1743,6 +1743,30 @@ TEST_F(IOBufTest, append_user_data_with_meta) {
     }
 }
 
+TEST_F(IOBufTest, tagged_user_data_meta) {
+    char data[] = "abc";
+    const uint64_t meta = UINT64_C(0x123456789abcdef0);
+    for (uint16_t kind = 0; kind < 8; ++kind) {
+        int releases = 0;
+        butil::IOBuf buf;
+        ASSERT_EQ(0, butil::IOBufPrivateAccessor::append_user_data(
+            &buf, data, 3, [&](void*) { ++releases; }, meta, kind));
+        butil::IOBuf slice;
+        ASSERT_EQ(2u, buf.append_to(&slice, 2, 1));
+        buf.clear();
+        EXPECT_EQ(0, releases);
+
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(slice, 0);
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(kind, (ref->block->flags & butil::IOBUF_BLOCK_META_MASK) >>
+                         butil::IOBUF_BLOCK_META_SHIFT);
+        EXPECT_EQ(meta, ref->block->u.data_meta);
+        EXPECT_EQ(kind == 0 ? meta : 0, slice.get_first_data_meta());
+        slice.clear();
+        EXPECT_EQ(1, releases);
+    }
+}
+
 TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
     int calls = 0;
     auto data = std::make_shared<std::string>("user data");

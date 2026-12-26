@@ -66,6 +66,7 @@ void SetDefaultBlockSize(size_t block_size);
 // IOBuf is [NOT thread-safe]. Modifying a same IOBuf from different threads
 // simultaneously is unsafe and likely to crash.
 class IOBuf {
+friend struct IOBufPrivateAccessor;
 friend class IOBufAsZeroCopyInputStream;
 friend class IOBufAsZeroCopyOutputStream;
 friend class IOBufBytesIterator;

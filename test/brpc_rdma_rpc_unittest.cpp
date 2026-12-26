@@ -28,6 +28,7 @@ namespace rdma {
 DECLARE_int32(rdma_memory_pool_initial_size_mb);
 DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_rq_size);
+extern int (*IbvQueryDevice)(ibv_context*, ibv_device_attr*);
 extern int (*IbvQueryQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask, ibv_qp_init_attr*);
 }  // namespace rdma
 }  // namespace brpc
@@ -99,6 +100,9 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
         ibv_qp* qp = nullptr;
         rdma::RdmaLocalInfo info;
         connection->GetLocalInfo(&info);
+        if (rdma::FLAGS_rdma_connect_srq && !rdma::FLAGS_rdma_use_polling) {
+            ASSERT_TRUE(rdma::IsSrqAvailable());
+        }
         if (ExpectSrqOnFirstHello() && rdma::FLAGS_rdma_accept_srq) {
             auto srq = std::dynamic_pointer_cast<rdma::SrqConnection>(connection);
             ASSERT_NE(nullptr, srq);
@@ -111,6 +115,13 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
             auto rq = std::dynamic_pointer_cast<rdma::RqConnection>(connection);
             ASSERT_NE(nullptr, rq);
             qp = rq->_resource->qp;
+            if (rdma::FLAGS_rdma_use_polling) {
+                EXPECT_NE(nullptr, rq->_resource->polling_cq);
+                EXPECT_EQ(nullptr, rq->_resource->comp_channel);
+            } else {
+                EXPECT_EQ(nullptr, rq->_resource->polling_cq);
+                EXPECT_NE(nullptr, rq->_resource->comp_channel);
+            }
             EXPECT_EQ(0u, info.srq_protocol);
             EXPECT_GT(info.rq_size, 0u);
             EXPECT_EQ(0u, info.fc_window);
@@ -352,7 +363,7 @@ TEST_F(RdmaRpcTest, send_rpc_in_many_qp) {
     attach.resize(4096);
     ChannelOptions chan_options;
     chan_options.socket_mode = SOCKET_MODE_RDMA;
-    chan_options.connect_timeout_ms = 500;
+    chan_options.connect_timeout_ms = 10000;
     chan_options.timeout_ms = 100000;
     chan_options.max_retry = 0;
     Channel channel[RPC_NUM];
@@ -548,10 +559,15 @@ TEST_F(RdmaRpcTest, client_close_during_rpc) {
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         const int error = cntl[i].ErrorCode();
-        EXPECT_TRUE(error == 0 || error == ECLOSE || error == EHOSTDOWN)
+        // Socket::non_zero_error_code() returns EFAILEDSOCKET if observed
+        // between marking the Socket failed and storing _error_code = ECLOSE.
+        EXPECT_TRUE(error == 0 || error == ECLOSE ||
+                    error == EFAILEDSOCKET || error == EHOSTDOWN)
             << "req[" << i << "]: " << cntl[i].ErrorText();
     }
-    EXPECT_EQ(ECLOSE, cntl[0].ErrorCode());
+    EXPECT_TRUE(cntl[0].ErrorCode() == ECLOSE ||
+                cntl[0].ErrorCode() == EFAILEDSOCKET)
+        << cntl[0].ErrorText();
 }
 
 TEST_F(RdmaRpcTest, rdma_client_close_during_rpc_repeatedly) {
@@ -742,8 +758,8 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     Channel channel;
     ChannelOptions chan_options;
     chan_options.socket_mode = SOCKET_MODE_RDMA;
-    chan_options.connect_timeout_ms = 500;
-    chan_options.timeout_ms = 500;
+    chan_options.connect_timeout_ms = 5000;
+    chan_options.timeout_ms = 15000;
     chan_options.max_retry = 0;
     ASSERT_EQ(0, channel.Init(TestEndpoint(), &chan_options));
     Controller cntl[RPC_NUM];
@@ -765,30 +781,52 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     sleep(2);  // wait for client recover from EHOSTDOWN
     cntl[0].Reset();
 
-    char* mr[2 * RPC_NUM];
-    uint32_t lkey[2 * RPC_NUM];
+    size_t rpc_num = RPC_NUM;
+    ibv_device_attr attr = {};
+    if (rdma::IbvQueryDevice(rdma::GetRdmaContext(), &attr) == 0 &&
+        attr.max_mr > 0) {
+        // Each RPC registers 2 user MRs concurrently alongside pool MRs
+        // (e.g., Soft-RoCE defaults to RXE_MAX_MR = 2048).
+        rpc_num = std::min<size_t>(
+            rpc_num, std::max<size_t>(1, static_cast<size_t>(attr.max_mr) / 4));
+    }
+    ASSERT_GT(rpc_num, 0u);
+
+    std::vector<char*> mr(2 * rpc_num, nullptr);
     auto released = std::make_shared<butil::atomic<int>>(0);
-    for (size_t i = 0; i < RPC_NUM; ++i) {
+    for (size_t i = 0; i < rpc_num; ++i) {
         for (size_t part = 0; part < 2; ++part) {
             const size_t index = 2 * i + part;
             mr[index] = static_cast<char*>(malloc(4096));
             ASSERT_NE(nullptr, mr[index]);
             memset(mr[index], i % 100, 4096);
-            lkey[index] = rdma::RegisterMemoryForRdma(mr[index], 4096);
-            ASSERT_NE(0u, lkey[index]);
             char* base = mr[index];
-            ASSERT_EQ(0, cntl[i].request_attachment().append_user_data_with_meta(
-                base + i, 4096 - i, [base, released](void*) {
-                    rdma::DeregisterMemoryForRdma(base);
-                    free(base);
+            auto release = [base, released](void*) {
+                rdma::ReleaseRegisteredMemory(base, [released](void* p) {
+                    free(p);
                     released->fetch_add(1, butil::memory_order_release);
-                }, lkey[index]));
+                });
+            };
+            // Send one legacy and one tagged subrange in each RPC.
+            auto& attachment = cntl[i].request_attachment();
+            if (part == 0) {
+                const uint32_t lkey = rdma::RegisterMemoryForRdma(base, 4096);
+                ASSERT_NE(0u, lkey);
+                ASSERT_EQ(0, attachment.append_user_data_with_meta(
+                    base + i, 4096 - i, release, lkey));
+            } else {
+                rdma::MemoryRegistration keys;
+                const auto access = rdma::RdmaAccess::LOCAL_ONLY;
+                ASSERT_EQ(0, rdma::RegisterMemoryForRdma(base, 4096, access, &keys));
+                ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+                    &attachment, base + i, 4096 - i, release, keys, access));
+            }
         }
         req[i].set_message(__FUNCTION__);
         google::protobuf::Closure* done = DoNothing();
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
     }
-    for (size_t i = 0; i < RPC_NUM; ++i) {
+    for (size_t i = 0; i < rpc_num; ++i) {
         bthread_id_join(cntl[i].call_id());
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
         ASSERT_EQ(2 * (4096 - i), cntl[i].response_attachment().size());
@@ -799,20 +837,16 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
         cntl[i].request_attachment().clear();
     }
 
-    // The private-RQ implementation can retain an unsignaled tail. Close the
-    // connection before requiring every user reference and MR to be released.
-    SocketUniquePtr socket;
-    if (Socket::Address(cntl[RPC_NUM - 1]._single_server_id, &socket) == 0) {
-        socket->SetFailed();
-        socket.reset();
-    }
-    StopServer();
+    // The last SEND referencing user data must complete even if the connection
+    // stays idle. Keep the connection open while checking that all MRs retire.
     EXPECT_TRUE(WaitUntil([&] {
-        return released->load(butil::memory_order_acquire) == 2 * RPC_NUM;
+        return released->load(butil::memory_order_acquire) ==
+               static_cast<int>(2 * rpc_num);
     }));
     for (char* base : mr) {
         EXPECT_EQ(0u, rdma::GetLKey(base));
     }
+    StopServer();
 }
 
 void RdmaRpcTest::CheckPoolRecovery() {

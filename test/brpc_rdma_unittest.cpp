@@ -19,6 +19,8 @@
 
 #if BRPC_WITH_RDMA
 
+#include "butil/containers/flat_map.h"
+
 DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
 
 using namespace brpc;
@@ -30,8 +32,14 @@ extern SocketVarsCollector* g_vars;
 namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_bool(rdma_poller_yield);
+DECLARE_bool(rdma_memory_pool_user_specified_memory);
+void DestroyBlockPool();
 extern decltype(&bthread_start_background) g_start_rdma_poller_for_test;
 extern std::function<void()> g_before_rdma_poller_start_for_test;
+extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
+extern int (*IbvDeregMr)(ibv_mr*);
+void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations);
+int SetRdmaMaxSgeForTest(int max_sge);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 extern uint32_t InlineDataToRequest(uint32_t vendor_id, uint32_t size,
                                     bool refused);
@@ -431,6 +439,332 @@ TEST_F(RdmaTest, channel_option_invalid) {
     ASSERT_EQ(-1, channel.Init(TestEndpoint(), &chan_options));
 }
 
+class RdmaRegistrationTest : public ::testing::Test {
+protected:
+    struct Buffer {
+        ibv_mr mr{};
+        int access{0};
+        int deregistrations{0};
+        int deregister_error{0};
+        bthread_t deregister_tid{0};
+    } buffer;
+
+    void SetUp() override {
+        if (FLAGS_rdma_test_enable) {
+            GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+        }
+        ASSERT_EQ(0, registrations.init(16));
+        rdma::SetUserMrsForTest(&registrations);
+        rdma::IbvRegMr = [](ibv_pd*, void* base, size_t size, int access) {
+            auto* buf = static_cast<Buffer*>(base);
+            buf->access = access;
+            buf->mr.addr = base;
+            buf->mr.length = size;
+            return &buf->mr;
+        };
+        rdma::IbvDeregMr = [](ibv_mr* mr) {
+            auto* buf = static_cast<Buffer*>(mr->addr);
+            ++buf->deregistrations;
+            buf->deregister_tid = bthread_self();
+            return buf->deregister_error;
+        };
+    }
+
+    void TearDown() override {
+        if (!FLAGS_rdma_test_enable) {
+            rdma::IbvRegMr = old_register;
+            rdma::IbvDeregMr = old_deregister;
+            rdma::SetUserMrsForTest(nullptr);
+            EXPECT_TRUE(registrations.empty());
+        }
+    }
+
+    decltype(rdma::IbvRegMr) old_register = rdma::IbvRegMr;
+    decltype(rdma::IbvDeregMr) old_deregister = rdma::IbvDeregMr;
+    butil::FlatMap<void*, ibv_mr*> registrations;
+};
+
+static void CheckSendKey(butil::IOBuf data, uint32_t lkey, bool pooled) {
+    const auto bytes = data.backing_block(0);
+    butil::IOBuf keepalive;
+    ibv_sge sge{};
+    sge.lkey = ~lkey;
+    size_t index = 0;
+    bool in_pool = true;
+    bool has_user_data = false;
+    ASSERT_EQ(static_cast<ssize_t>(bytes.size()), rdma::CutRdmaSges(
+        &data, 1, bytes.size(), &sge, &index, &keepalive, &in_pool, &has_user_data));
+    EXPECT_EQ(1u, index);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(bytes.data()), sge.addr);
+    EXPECT_EQ(bytes.size(), sge.length);
+    EXPECT_EQ(lkey, sge.lkey);
+    EXPECT_EQ(pooled, in_pool);
+    EXPECT_TRUE(has_user_data);
+    EXPECT_TRUE(data.empty());
+}
+
+TEST_F(RdmaRegistrationTest, zero_keys_preserve_access_and_send) {
+    for (auto access : {rdma::RdmaAccess::LOCAL_ONLY, rdma::RdmaAccess::REMOTE_READ}) {
+        rdma::MemoryRegistration keys{1, 1};
+        ASSERT_EQ(0, rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer), access, &keys));
+        EXPECT_EQ(0u, keys.lkey);
+        EXPECT_EQ(0u, keys.rkey);
+        const bool remote = access == rdma::RdmaAccess::REMOTE_READ;
+        EXPECT_EQ(remote, (buffer.access & IBV_ACCESS_REMOTE_READ) != 0);
+        EXPECT_NE(0, buffer.access & IBV_ACCESS_LOCAL_WRITE);
+        EXPECT_EQ(EEXIST, rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer), access, &keys));
+
+        butil::IOBuf data;
+        ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+            &data, &buffer, sizeof(buffer), {}, keys, access));
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(data, 0);
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(remote ? rdma::RDMA_REMOTE_READ : rdma::RDMA_LOCAL_ONLY,
+                  rdma::BlockMetaKind(*ref->block));
+        CheckSendKey(data, 0, false);
+        data.clear();
+        // An empty deleter leaves the fixture's buffer registered and caller-owned.
+        EXPECT_TRUE(rdma::GetUserLKey(&buffer, &keys.lkey));
+        ASSERT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+    }
+    EXPECT_EQ(2, buffer.deregistrations);
+}
+
+TEST_F(RdmaRegistrationTest, slice_preserves_keys_and_hides_them_from_legacy_readers) {
+    char bytes[] = "abcdef";
+    const rdma::MemoryRegistration keys{0x87654321, 0xfedcba98};
+    for (auto access : {rdma::RdmaAccess::LOCAL_ONLY, rdma::RdmaAccess::REMOTE_READ}) {
+        int released = 0;
+        butil::IOBuf data, slice;
+        ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+            &data, bytes, 6, [&](void*) { ++released; }, keys, access));
+        ASSERT_EQ(3u, data.append_to(&slice, 3, 2));
+        data.clear();
+        EXPECT_EQ(0, released);
+        EXPECT_EQ(0u, slice.get_first_data_meta());
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(slice, 0);
+        ASSERT_NE(nullptr, ref);
+        const bool remote = access == rdma::RdmaAccess::REMOTE_READ;
+        EXPECT_EQ(remote ? UINT64_C(0xfedcba9887654321) : keys.lkey, ref->block->u.data_meta);
+        EXPECT_EQ(remote ? keys.rkey : 0, rdma::BlockKeys(*ref->block).rkey);
+        EXPECT_EQ("cde", slice.backing_block(0));
+        CheckSendKey(slice, keys.lkey, false);
+        slice.clear();
+        EXPECT_EQ(1, released);
+    }
+}
+
+TEST_F(RdmaRegistrationTest, send_resolves_legacy_subrange_and_current_manual_registration) {
+    auto ignore = [](void*) {};
+    butil::IOBuf legacy, manual;
+    ASSERT_EQ(0, legacy.append_user_data_with_meta(
+        reinterpret_cast<char*>(&buffer) + 1, 4, ignore, UINT32_MAX));
+    CheckSendKey(legacy, UINT32_MAX, false);
+
+    rdma::MemoryRegistration keys;
+    ASSERT_EQ(0, rdma::RegisterMemoryForRdma(
+        &buffer, sizeof(buffer), rdma::RdmaAccess::LOCAL_ONLY, &keys));
+    ASSERT_EQ(0, manual.append_user_data(&buffer, sizeof(buffer), ignore));
+    CheckSendKey(manual, 0, false);
+    manual.clear();
+    ASSERT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+
+    // A 64-bit opaque handle must never be truncated into a SEND key.
+    ASSERT_EQ(0, manual.append_user_data_with_meta(&buffer, sizeof(buffer), ignore,
+                                                  UINT64_C(0x100000001)));
+    manual.pop_front(1);
+    for (uint32_t lkey : {17u, 23u}) {
+        buffer.mr.lkey = lkey;
+        ASSERT_EQ(lkey, rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer)));
+        CheckSendKey(manual, lkey, false);
+        ASSERT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+    }
+}
+
+TEST_F(RdmaRegistrationTest, registration_uses_fallback_result) {
+    constexpr int kSilentFailure = -1;
+    static int first_error;
+    static int fallback_error;
+    rdma::IbvRegMr = [](ibv_pd*, void* base, size_t, int access) -> ibv_mr* {
+        const int entry_errno = errno;
+        auto* buf = static_cast<Buffer*>(base);
+        EXPECT_EQ(0, entry_errno);
+        const bool first = access & IBV_ACCESS_RELAXED_ORDERING;
+        if (first) {
+            buf->access = access;
+        } else {
+            EXPECT_EQ(buf->access, access | IBV_ACCESS_RELAXED_ORDERING);
+        }
+        const int error = first ? first_error : fallback_error;
+        if (error == 0) {
+            buf->mr.addr = base;
+            return &buf->mr;
+        }
+        if (error != kSilentFailure) {
+            errno = error;
+        }
+        return nullptr;
+    };
+    auto check = [&](int first, int fallback, int expected) {
+        first_error = first;
+        fallback_error = fallback;
+        rdma::MemoryRegistration keys{1, 2};
+        errno = EAGAIN;
+        const int rc = rdma::RegisterMemoryForRdma(
+            &buffer, sizeof(buffer), rdma::RdmaAccess::REMOTE_READ, &keys);
+        const int error = errno;
+        ASSERT_EQ(expected, rc);
+        if (rc == 0) {
+            EXPECT_EQ(0u, keys.lkey);
+            EXPECT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+        } else {
+            EXPECT_EQ(expected, error);
+            EXPECT_EQ(1u, keys.lkey);
+            EXPECT_EQ(2u, keys.rkey);
+            EXPECT_EQ(0, buffer.deregistrations);
+        }
+        EXPECT_TRUE(registrations.empty());
+    };
+    check(kSilentFailure, kSilentFailure, EIO);
+    check(EOPNOTSUPP, kSilentFailure, EIO);
+    check(kSilentFailure, ENOMEM, ENOMEM);
+    check(EOPNOTSUPP, 0, 0);
+}
+
+TEST_F(RdmaRegistrationTest, legacy_zero_lkey_rolls_back_registration) {
+    const uint32_t key = rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0u, key);
+    EXPECT_EQ(1, buffer.deregistrations);
+    EXPECT_TRUE(registrations.empty());
+}
+
+TEST_F(RdmaRegistrationTest, legacy_zero_lkey_failed_rollback_retains_mr_for_retry) {
+    buffer.deregister_error = EIO;
+    const uint32_t key = rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer));
+    EXPECT_EQ(EBUSY, errno);
+    EXPECT_EQ(0u, key);
+    EXPECT_EQ(0u, rdma::GetLKey(&buffer));
+    ASSERT_NE(nullptr, registrations.seek(&buffer));
+    EXPECT_EQ(&buffer.mr, *registrations.seek(&buffer));
+    rdma::MemoryRegistration keys;
+    EXPECT_EQ(EEXIST, rdma::RegisterMemoryForRdma(
+        &buffer, sizeof(buffer), rdma::RdmaAccess::LOCAL_ONLY, &keys));
+    EXPECT_EQ(EIO, rdma::TryDeregisterMemoryForRdma(&buffer));
+    buffer.deregister_error = 0;
+    ASSERT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+    EXPECT_EQ(3, buffer.deregistrations);
+    EXPECT_TRUE(registrations.empty());
+
+    buffer.mr.lkey = 17;
+    ASSERT_EQ(17u, rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer)));
+    rdma::DeregisterMemoryForRdma(&buffer);
+    EXPECT_EQ(4, buffer.deregistrations);
+}
+
+TEST_F(RdmaRegistrationTest, legacy_failed_rollback_can_be_released_asynchronously) {
+    buffer.deregister_error = EIO;
+    const uint32_t key = rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer));
+    ASSERT_EQ(EBUSY, errno);
+    ASSERT_EQ(0u, key);
+    buffer.deregister_error = 0;
+    bthread::CountdownEvent done;
+    rdma::ReleaseRegisteredMemory(&buffer, [&](void* base) {
+        EXPECT_EQ(&buffer, base);
+        done.signal();
+    });
+    ASSERT_EQ(0, done.timed_wait(butil::seconds_from_now(5)));
+    EXPECT_EQ(2, buffer.deregistrations);
+    EXPECT_TRUE(registrations.empty());
+}
+
+TEST_F(RdmaRegistrationTest, legacy_registration_reserves_ebusy_for_failed_rollback) {
+    rdma::IbvRegMr = [](ibv_pd*, void*, size_t, int) -> ibv_mr* {
+        errno = EBUSY;
+        return nullptr;
+    };
+    const uint32_t key = rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(0u, key);
+    rdma::MemoryRegistration keys;
+    for (auto access : {rdma::RdmaAccess::LOCAL_ONLY, rdma::RdmaAccess::REMOTE_READ}) {
+        EXPECT_EQ(EBUSY, rdma::RegisterMemoryForRdma(&buffer, sizeof(buffer), access, &keys));
+        EXPECT_EQ(EBUSY, errno);
+    }
+    EXPECT_EQ(0, buffer.deregistrations);
+    EXPECT_TRUE(registrations.empty());
+}
+
+TEST_F(RdmaRegistrationTest, failed_deregistration_can_be_retried) {
+    buffer.mr.lkey = 17;
+    buffer.mr.rkey = 23;
+    rdma::MemoryRegistration keys;
+    ASSERT_EQ(0, rdma::RegisterMemoryForRdma(
+        &buffer, sizeof(buffer), rdma::RdmaAccess::REMOTE_READ, &keys));
+    EXPECT_EQ(17u, keys.lkey);
+    EXPECT_EQ(23u, keys.rkey);
+    buffer.deregister_error = EBUSY;
+    EXPECT_EQ(EBUSY, rdma::TryDeregisterMemoryForRdma(&buffer));
+    EXPECT_EQ(keys.lkey, rdma::GetLKey(&buffer));
+    buffer.deregister_error = 0;
+    EXPECT_EQ(0, rdma::TryDeregisterMemoryForRdma(&buffer));
+    EXPECT_EQ(0u, rdma::GetLKey(&buffer));
+}
+
+TEST_F(RdmaRegistrationTest, duplicate_release_during_deregistration_drops_callback) {
+    rdma::MemoryRegistration keys;
+    ASSERT_EQ(0, rdma::RegisterMemoryForRdma(
+        &buffer, sizeof(buffer), rdma::RdmaAccess::LOCAL_ONLY, &keys));
+    static std::weak_ptr<int> duplicate_owner;
+    rdma::IbvDeregMr = [](ibv_mr* mr) {
+        auto owner = std::make_shared<int>(0);
+        duplicate_owner = owner;
+        rdma::ReleaseRegisteredMemory(mr->addr, [owner](void*) {
+            ADD_FAILURE() << "Buffer released twice";
+        });
+        return 0;
+    };
+    bthread::CountdownEvent done;
+    rdma::ReleaseRegisteredMemory(&buffer, [&](void*) { done.signal(); });
+    ASSERT_EQ(0, done.timed_wait(butil::seconds_from_now(5)));
+    EXPECT_TRUE(duplicate_owner.expired());
+}
+
+TEST_F(RdmaRegistrationTest, release_offloads_deregistration_from_caller) {
+    rdma::MemoryRegistration keys;
+    ASSERT_EQ(0, rdma::RegisterMemoryForRdma(
+        &buffer, sizeof(buffer), rdma::RdmaAccess::LOCAL_ONLY, &keys));
+    struct Release {
+        Buffer* buffer;
+        bthread::CountdownEvent done;
+    } release{&buffer, {}};
+    auto run = [](void* arg) -> void* {
+        auto* release = static_cast<Release*>(arg);
+        rdma::ReleaseRegisteredMemory(release->buffer, [release](void* base) {
+            EXPECT_EQ(release->buffer, base);
+            EXPECT_EQ(1, release->buffer->deregistrations);
+            release->done.signal();
+        });
+        return nullptr;
+    };
+    bthread_t caller;
+    ASSERT_EQ(0, bthread_start_background(&caller, nullptr, run, &release));
+    ASSERT_EQ(0, bthread_join(caller, nullptr));
+    ASSERT_EQ(0, release.done.timed_wait(butil::seconds_from_now(5)));
+    EXPECT_NE(caller, buffer.deregister_tid);
+
+    // A duplicate release must skip the callback both before and after
+    // shutdown removes the empty registration map.
+    auto duplicate_free = [](void*) { ADD_FAILURE() << "Buffer released twice"; };
+    EXPECT_EQ(ENOENT, rdma::TryDeregisterMemoryForRdma(&buffer));
+    rdma::ReleaseRegisteredMemory(&buffer, duplicate_free);
+    rdma::SetUserMrsForTest(nullptr);
+    BUTIL_SCOPE_EXIT { rdma::SetUserMrsForTest(&registrations); };
+    EXPECT_EQ(ENODEV, rdma::TryDeregisterMemoryForRdma(&buffer));
+    rdma::ReleaseRegisteredMemory(&buffer, duplicate_free);
+    EXPECT_EQ(1, buffer.deregistrations);
+}
+
 class RdmaWritableTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -510,6 +844,136 @@ protected:
     bool _saved_skip_rdma_init = false;
     bool _saved_recv_zerocopy = false;
 };
+
+TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock registration requires the software RDMA environment";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_memory_pool_user_specified_memory = true;
+    auto register_region = [](void*, size_t, rdma::RdmaAccess, rdma::MemoryRegistration* keys) {
+        *keys = {0, 0};
+        return true;
+    };
+    ASSERT_TRUE(rdma::InitBlockPool(register_region, rdma::RdmaAccess::LOCAL_ONLY));
+    BUTIL_SCOPE_EXIT { rdma::DestroyBlockPool(); };
+    constexpr size_t kRegionBytes = 1024 * 1024;
+    void* base = nullptr;
+    ASSERT_EQ(0, posix_memalign(&base, 4096, kRegionBytes));
+    ASSERT_EQ(base, rdma::UserExtendBlockPool(base, 1, 0));
+
+    std::vector<ibv_sge> posted;
+    _qp.qp_context = &posted;
+    _context.ops.post_recv = [](ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr**) {
+        static_cast<std::vector<ibv_sge>*>(qp->qp_context)->push_back(*wr->sg_list);
+        return 0;
+    };
+    char* tail = static_cast<char*>(base) + kRegionBytes - 8;
+    // Only an explicit RDMA tag overrides the pool's SEND key.
+    butil::IOBuf wrapped, legacy, tagged;
+    ASSERT_EQ(0, wrapped.append_user_data(tail, 8, [](void*) {}));
+    CheckSendKey(wrapped, 0, true);
+    ASSERT_EQ(0, legacy.append_user_data_with_meta(tail, 8, [](void*) {}, 42));
+    CheckSendKey(legacy, 0, true);
+    ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+        &tagged, tail, 8, {}, {17, 0}, rdma::RdmaAccess::LOCAL_ONLY));
+    CheckSendKey(tagged, 17, false);
+
+    ASSERT_EQ(0, _connection->DoPostRecv(tail, 8));
+    ASSERT_EQ(1u, posted.size());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(tail), posted[0].addr);
+    EXPECT_EQ(8u, posted[0].length);
+    EXPECT_EQ(0u, posted[0].lkey);
+
+    EXPECT_EQ(-1, _connection->DoPostRecv(tail, 9));
+    EXPECT_EQ(ERDMAMEM, errno);
+    char outside;
+    EXPECT_EQ(-1, _connection->DoPostRecv(&outside, 1));
+    EXPECT_EQ(ERDMAMEM, errno);
+    EXPECT_EQ(1u, posted.size());
+}
+
+TEST_F(RdmaWritableTest, signals_final_user_data_send_after_draining_inputs) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    struct PostedSend {
+        bool signaled;
+        uint64_t wr_id;
+    };
+    std::vector<PostedSend> posted;
+    _qp.qp_context = &posted;
+    _context.ops.post_send = [](ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr**) {
+        auto* sends = static_cast<std::vector<PostedSend>*>(qp->qp_context);
+        sends->push_back({(wr->send_flags & IBV_SEND_SIGNALED) != 0, wr->wr_id});
+        return 0;
+    };
+    // The last WR may contain only an ordinary block, with user data in an earlier WR.
+    butil::IOBuf ordinary;
+    ASSERT_EQ(0, ordinary.push_back('t'));
+    ibv_mr mr{};
+    mr.lkey = 17;
+    butil::FlatMap<void*, ibv_mr*> registrations;
+    ASSERT_EQ(0, registrations.init(16));
+    ASSERT_NE(nullptr, registrations.insert(
+        butil::IOBufPrivateAccessor::block_ref(ordinary, 0)->block->data, &mr));
+    rdma::SetUserMrsForTest(&registrations);
+    BUTIL_SCOPE_EXIT { rdma::SetUserMrsForTest(nullptr); };
+
+    // Stay below the periodic signaling threshold to isolate batch and window limits.
+    _connection->_remote_recv_block_size = 4;
+    const struct {
+        const char* name;
+        size_t bytes;
+        size_t ndata;
+        int max_sge;
+        size_t expected_wrs;
+        uint32_t sq_credits = 32;
+        uint32_t remote_credits = 32;
+        bool ordinary_tail = false;
+    } cases[] = {
+        {"single input", 3, 1, 2, 1},
+        {"trailing empty input", 3, 2, 2, 1},
+        {"exact byte limit", 4, 1, 2, 1},
+        {"exact SGE limit", 3, 1, 1, 1},
+        {"single input split across WRs", 12, 1, 2, 3},
+        {"user data followed by ordinary block", 4, 2, 1, 2, 32, 32, true},
+        {"last SQ credit", 8, 1, 2, 1, 1, 32},
+        {"last remote RQ credit", 8, 1, 2, 1, 32, 1},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const int old_max_sge = rdma::SetRdmaMaxSgeForTest(test.max_sge);
+        BUTIL_SCOPE_EXIT { rdma::SetRdmaMaxSgeForTest(old_max_sge); };
+        _connection->_sq_window_size.store(test.sq_credits, butil::memory_order_relaxed);
+        _connection->_remote_rq_window_size.store(test.remote_credits, butil::memory_order_relaxed);
+        posted.clear();
+        auto released = std::make_shared<int>(0);
+        char bytes[12] = {};
+        butil::IOBuf data, tail;
+        ASSERT_EQ(0, rdma::AppendRegisteredMemory(
+            &data, bytes, test.bytes, [released](void*) { ++*released; }, {},
+            rdma::RdmaAccess::LOCAL_ONLY));
+        if (test.ordinary_tail) {
+            tail = ordinary;
+        }
+        butil::IOBuf* inputs[] = {&data, &tail};
+        const size_t bytes_to_send = test.bytes + tail.size();
+        const size_t sent = std::min(
+            bytes_to_send, test.expected_wrs * _connection->_remote_recv_block_size);
+        ASSERT_EQ(static_cast<ssize_t>(sent), _connection->Send(inputs, test.ndata));
+        ASSERT_EQ(bytes_to_send - sent, data.size() + tail.size());
+        data.clear();  // Drop any unsent tail before completing the SEND.
+        ASSERT_EQ(test.expected_wrs, posted.size());
+        for (size_t i = 0; i < posted.size(); ++i) {
+            EXPECT_EQ(i + 1 == posted.size(), posted[i].signaled);
+        }
+        ASSERT_EQ(test.expected_wrs, posted.back().wr_id);
+        EXPECT_EQ(0, *released);
+        ASSERT_EQ(0, CompleteSend(posted.back().wr_id));
+        EXPECT_EQ(1, *released);
+    }
+}
 
 TEST_F(RdmaWritableTest, send_completion_with_one_remote_credit) {
     _connection->_remote_rq_window_size.store(1, butil::memory_order_relaxed);
