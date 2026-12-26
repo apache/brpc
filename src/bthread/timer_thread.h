@@ -97,9 +97,9 @@ private:
     Bucket* _buckets;        // list of tasks to be run
     FastPthreadMutex _mutex;    // protect _nearest_run_time
     int64_t _nearest_run_time;
-    // the futex for wake up timer thread. can't use _nearest_run_time because
-    // it's 64-bit.
-    int _nsignals;
+    // The futex needs a 32-bit word. On macOS the waiter reads it
+    // atomically outside _mutex when deciding whether to sleep.
+    butil::atomic<int> _nsignals;
     // Number of tasks buffered in the internal min-heap, published by the
     // timer thread each iteration. Not part of the public API; read by unit
     // tests through the -fno-access-control build flag.

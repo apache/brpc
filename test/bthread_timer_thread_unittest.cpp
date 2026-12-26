@@ -17,8 +17,12 @@
 
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <ostream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +30,7 @@
 #include "bthread/timer_thread.h"
 #include "bthread/bthread.h"
 #include "butil/logging.h"
+#include "bvar/variable.h"
 
 namespace {
 
@@ -314,6 +319,110 @@ public:
 private:
     bthread::TimerThread* _timer_thread;
 };
+
+TEST(TimerThreadTest, bvar_sampling_while_tasks_run) {
+    // Callback storage must outlive the timer even on early return.
+    std::atomic<int> completed(0);
+    bthread::TimerThread timer_thread;
+    bthread::TimerThreadOptions options;
+    options.bvar_prefix = "timer_thread_bvar_race_test";
+    ASSERT_EQ(0, timer_thread.start(&options));
+    std::atomic<bool> running(true);
+    int scheduled = 0;
+    int failures = 0;
+    std::thread producer([&] {
+        while (running.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < 128; ++i) {
+                if (timer_thread.schedule(count_routine, &completed,
+                                          butil::microseconds_from_now(1)) ==
+                    bthread::TimerThread::INVALID_TASK_ID) {
+                    ++failures;
+                } else {
+                    ++scheduled;
+                }
+            }
+            usleep(1000);
+        }
+    });
+    const bool observed = WaitUntil([] {
+        return std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_scheduled_second").c_str()) > 0 &&
+               std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_triggered_second").c_str()) > 0 &&
+               std::atof(bvar::Variable::describe_exposed(
+                   "timer_thread_bvar_race_test_usage").c_str()) > 0;
+    });
+    running.store(false, std::memory_order_relaxed);
+    producer.join();
+    // stop_and_join() may discard pending tasks. Drain accepted callbacks
+    // first, then join to let the last callback return its task to the pool.
+    const bool drained = WaitUntil([&] {
+        return completed.load(std::memory_order_acquire) == scheduled;
+    });
+    timer_thread.stop_and_join();
+    EXPECT_TRUE(observed);
+    EXPECT_EQ(0, failures);
+    EXPECT_GT(scheduled, 0);
+    EXPECT_TRUE(drained) << "completed " << completed.load() << " of " << scheduled;
+}
+
+// Hold the registry reference inside describe() until hide() removes the
+// name. Merely counting reads before stop does not ensure overlap.
+class BlockingDescription : public std::streambuf {
+public:
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+
+    int_type overflow(int_type ch) override {
+        entered.store(true, std::memory_order_release);
+        return WaitUntil([this] { return release.load(std::memory_order_acquire); })
+            ? traits_type::not_eof(ch) : traits_type::eof();
+    }
+};
+
+void CheckReadDuringShutdown(const char* suffix) {
+    bthread::TimerThread timer_thread;
+    bthread::TimerThreadOptions options;
+    options.bvar_prefix = "timer_thread_bvar_shutdown_test";
+    ASSERT_EQ(0, timer_thread.start(&options));
+    const std::string prefix = options.bvar_prefix + "_";
+    const std::string name = prefix + suffix;
+    ASSERT_TRUE(WaitUntil([&] {
+        return !bvar::Variable::describe_exposed(prefix + "task_count").empty();
+    }));
+
+    BlockingDescription buffer;
+    std::ostream output(&buffer);
+    std::thread reader([&] {
+        bvar::Variable::describe_exposed(name, output);
+    });
+    const bool entered = WaitUntil([&] {
+        return buffer.entered.load(std::memory_order_acquire);
+    });
+    std::thread stopper([&] { timer_thread.stop_and_join(); });
+    const bool hidden = WaitUntil([&] {
+        return bvar::Variable::describe_exposed(name).empty();
+    });
+    // task_latency is the last local constructed in run(). If the read
+    // only blocks in the window's base destructor, it is already gone.
+    const bool before_teardown =
+        !bvar::Variable::describe_exposed(prefix + "task_count").empty();
+    buffer.release.store(true, std::memory_order_release);
+    reader.join();
+    stopper.join();
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(hidden);
+    EXPECT_TRUE(before_teardown);
+    EXPECT_TRUE(output.good());
+    EXPECT_TRUE(bvar::Variable::describe_exposed(prefix + "task_count").empty());
+}
+
+TEST(TimerThreadTest, bvar_reads_during_shutdown) {
+    for (const char* suffix : {"scheduled_second", "triggered_second", "usage"}) {
+        SCOPED_TRACE(suffix);
+        CheckReadDuringShutdown(suffix);
+    }
+}
 
 // All producers use one bucket so Bucket::schedule() overlaps the timer
 // thread's consume_tasks(). This is primarily a TSAN regression for the

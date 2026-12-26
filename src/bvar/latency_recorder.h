@@ -98,7 +98,9 @@ public:
         expose(prefix1, prefix2);
     }
 
-    ~LatencyRecorder() { hide(); }
+    ~LatencyRecorder() {
+        hide_and_stop_series();
+    }
 
     // Record the latency.
     LatencyRecorder& operator<<(int64_t latency);
@@ -167,6 +169,23 @@ public:
     { return _max_latency_window.name(); }
     const std::string& count_name() const { return _count.name(); }
     const std::string& qps_name() const { return _qps.name(); }
+
+private:
+    void hide_and_stop_series() {
+        // hide() drains registry readers, but series callbacks can still
+        // access this recorder and its windows until their samplers stop.
+        hide();
+        _count.hide_and_stop_series();
+        _qps.hide_and_stop_series();
+        _latency_p1.hide_and_stop_series();
+        _latency_p2.hide_and_stop_series();
+        _latency_p3.hide_and_stop_series();
+        _latency_999.hide_and_stop_series();
+        _latency_9999.hide_and_stop_series();
+        _latency_percentiles.hide_and_stop_series();
+        _latency_window.hide_and_stop_series();
+        _max_latency_window.hide_and_stop_series();
+    }
 };
 
 std::ostream& operator<<(std::ostream& os, const LatencyRecorder&);
