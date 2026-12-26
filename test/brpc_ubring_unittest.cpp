@@ -1083,6 +1083,12 @@ protected:
         if (!IsUBAvailable()) {
             GlobalUBInitializeOrDie();
         } else {
+            // A failed teardown can leave deferred close callbacks running.
+            ASSERT_EQ(0u, TransactionCount());
+            if (UBRingManager::g_ubr_mgr.trx_mgr != nullptr) {
+                UBRingManager::UbrMgrFini();
+                ShmMgrFini();
+            }
             ASSERT_EQ(UBRING_OK, UBRingManager::UbrMgrInit());
             ASSERT_EQ(UBRING_OK, ShmMgrInit());
             ASSERT_EQ(0, UBShmEndpoint::GlobalInitialize());
