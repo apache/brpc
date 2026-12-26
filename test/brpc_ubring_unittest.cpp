@@ -1079,10 +1079,14 @@ protected:
         _saved_skip = g_skip_ub_init;
         FLAGS_ub_flying_io_timeout_s = 1;
         g_skip_ub_init = false;
-        GlobalUBInitializeOrDie();
-        ShmMgrInit();
-        UBRingManager::UbrMgrInit();
-        UBShmEndpoint::GlobalInitialize();
+        // The first initialization also starts the process-wide timer thread.
+        if (!IsUBAvailable()) {
+            GlobalUBInitializeOrDie();
+        } else {
+            ASSERT_EQ(UBRING_OK, UBRingManager::UbrMgrInit());
+            ASSERT_EQ(UBRING_OK, ShmMgrInit());
+            ASSERT_EQ(0, UBShmEndpoint::GlobalInitialize());
+        }
 
         brpc::SocketOptions options;
         ASSERT_EQ(0, brpc::Socket::Create(options, &_socket_id));
@@ -1119,9 +1123,6 @@ protected:
         FLAGS_ubr_max_managed_num = 1;
         UBShmEndpointTest::SetUp();
     }
-
-private:
-    GFLAGS_NAMESPACE::FlagSaver _flag_saver;
 };
 
 bool TrxIsFree() {
@@ -1268,7 +1269,6 @@ TEST_F(UBShmEndpointTest, already_failed_socket_skips_window_wait) {
     SHM local = {nullptr, 4 * 1024 * 1024, 0, {0}, 0};
     ASSERT_EQ(0, transport.GetUBShmEp()->AllocateClientResources(&local, "failed_writer"));
     ASSERT_TRUE(transport.GetUBShmEp()->CommitUpgrade());
-    transport.GetUBShmEp()->SetNegotiatedDataFormat(UBR_DATA_FORMAT_IPC_V2);
 
     ASSERT_EQ(0, socket->SetFailed());
     const int64_t waits = brpc::g_vars->nwaitepollout.get_value();
@@ -1292,12 +1292,6 @@ TEST(UBShmExitDeathTest, stops_pollers_before_static_storage_is_destroyed) {
         }
         std::exit(0);
     }, ::testing::ExitedWithCode(0), "");
-}
-
-TEST_F(UBShmEndpointTest, construct_initial_state) {
-    ASSERT_NE(nullptr, _ep);
-    EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_NONE,
-              _ep->negotiated_data_format());
 }
 
 TEST_F(UBShmEndpointTest, rejects_invalid_poller_configuration) {
@@ -1371,15 +1365,6 @@ TEST_F(UBShmEndpointTest, queued_poll_does_not_retain_a_destroyed_endpoint) {
     EXPECT_EQ(nullptr, poller->user());
     UBShmEndpoint::Poll(op);
     EXPECT_EQ(0u, UBRingManager::g_ubr_mgr.trx_num);
-}
-
-TEST_F(UBShmEndpointTest, reset_clears_negotiated_data_format) {
-    _ep->SetNegotiatedDataFormat(brpc::ubring::UBR_DATA_FORMAT_LEGACY_64);
-
-    _ep->Reset();
-
-    EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_NONE,
-              _ep->negotiated_data_format());
 }
 
 TEST_F(UBShmEndpointTest, allocate_client_resources_real_shm) {
@@ -1665,8 +1650,6 @@ TEST_F(UBShmServerTest, failed_server_allocation_cleans_resources_and_serves_tcp
     EXPECT_FALSE(transport->UpgradeActive());
     EXPECT_EQ(nullptr, transport->GetUBShmEp()->_ub_ring.load());
     EXPECT_EQ(brpc::INVALID_SOCKET_ID, transport->GetUBShmEp()->_poller_sid);
-    EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_NONE,
-              transport->GetUBShmEp()->negotiated_data_format());
     ASSERT_NO_FATAL_FAILURE(SendAndCheckUBFallbackRPC(peer, false, 102));
     EXPECT_EQ(brpc::handshake::FALLBACK_TCP, adapter->handshake_phase());
     EXPECT_FALSE(server_socket->Failed());
@@ -1855,9 +1838,6 @@ TEST_F(UBShmServerTest, upgraded_client_receives_shared_memory_rpc_responses) {
         EXPECT_EQ(brpc::handshake::ESTABLISHED,
                   brpc::AdapterTransport::Get(socket.get())->handshake_phase());
         EXPECT_TRUE(brpc::UBShmTransport::Get(socket.get())->UpgradeActive());
-        EXPECT_EQ(brpc::ubring::UBR_DATA_FORMAT_IPC_V2,
-                  brpc::UBShmTransport::Get(socket.get())->GetUBShmEp()
-                      ->negotiated_data_format());
     }
     server.Stop(0);
     server.Join();

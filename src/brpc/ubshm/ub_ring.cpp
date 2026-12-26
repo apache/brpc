@@ -70,18 +70,14 @@ RETURN_CODE UBRing::CommitHandshake() {
     return UBRING_OK;
 }
 
-void UBRing::UbrTrxAbort() {
-    if (_committed) {
-        // The final ACK write failed after client commit.
-        UbrTrxClose();
-    } else if (_trx) {
-        UbrTrxFreeShm(_trx);
-        UBRingManager::ReleaseUbrTrxFromMgr(_trx);
-        _trx = nullptr;
-    }
-}
-
 RETURN_CODE UBRing::UbrTrxClose() {
+    // Before commit there are no monitoring timers or peer close to wait for.
+    if (!_committed && _trx != nullptr) {
+        const auto rc = UbrTrxFreeShm(_trx);
+        const auto released = UBRingManager::ReleaseUbrTrxFromMgr(_trx);
+        _trx = nullptr;
+        return rc == UBRING_OK ? released : rc;
+    }
     RETURN_CODE close_check_rc = UbrTrxCloseCheck(_trx);
     if (UNLIKELY(close_check_rc != UBRING_OK)) {
         if (close_check_rc == UBRING_REENTRY) {

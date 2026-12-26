@@ -74,7 +74,6 @@ UBShmEndpoint::~UBShmEndpoint() {
 void UBShmEndpoint::Reset() {
     _receive_events_started.store(false, butil::memory_order_release);
     DeallocateResources();
-    _negotiated_data_format = UBR_DATA_FORMAT_NONE;
 }
 
 bool UBShmEndpoint::CommitUpgrade() {
@@ -346,11 +345,7 @@ void UBShmEndpoint::DeallocateResources() {
             sleep_us *= 2;
         }
     }
-    if (_negotiated_data_format == UBR_DATA_FORMAT_NONE) {
-        ring->UbrTrxAbort();
-    } else {
-        ring->UbrTrxClose();
-    }
+    ring->UbrTrxClose();
     delete ring;
 }
 

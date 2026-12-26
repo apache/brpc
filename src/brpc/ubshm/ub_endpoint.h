@@ -37,9 +37,6 @@
 namespace brpc {
 class Socket;
 class UBShmTransport;
-namespace handshake {
-class UBShmServerHandshakeAdapter;
-}
 namespace ubring {
 
 DECLARE_int32(ub_poller_num);
@@ -54,7 +51,6 @@ bool BuildServerShmName(const char* peer_name,
 class BAIDU_CACHELINE_ALIGNMENT UBShmEndpoint : public SocketUser {
 friend class Socket;
 friend class ::brpc::UBShmTransport;
-friend class ::brpc::handshake::UBShmServerHandshakeAdapter;
 
 public:
     explicit UBShmEndpoint(Socket* s);
@@ -69,13 +65,6 @@ public:
     // Reset the endpoint (for next use)
     void Reset();
     bool CommitUpgrade();
-    void SetNegotiatedDataFormat(UbrDataFormat format) {
-        _negotiated_data_format = format;
-    }
-    UbrDataFormat negotiated_data_format() const {
-        return _negotiated_data_format;
-    }
-
     // Cut data from the given IOBuf list and use UBRING to send
     // Return bytes cut if success, -1 if failed and errno set
     ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
@@ -150,9 +139,7 @@ private:
     // Not owner
     Socket* _socket;
     SocketId _socket_id;
-    UbrDataFormat _negotiated_data_format{UBR_DATA_FORMAT_NONE};
-    // may run concurrently with them, so it is reference counted: see
-    // AcquireRing() and ReleaseRing().
+    // Pollers and writers pin the ring with AcquireRing() during use.
     butil::atomic<UBRing*> _ub_ring{nullptr};
     // Number of threads currently using _ub_ring. DeallocateResources() waits
     // until it drops to zero; ReleaseRing() only touches this counter, so the

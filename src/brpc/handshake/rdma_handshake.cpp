@@ -488,7 +488,7 @@ int RunRdmaClientHandshake(Transport* high_speed, Socket*,
             result = STEP_ERROR;
         }
     }
-    return session.FinishClient(result, &participant, v3) == STEP_ERROR
+    return session.FinishClient(result, &participant) == STEP_ERROR
         ? errno : 0;
 }
 

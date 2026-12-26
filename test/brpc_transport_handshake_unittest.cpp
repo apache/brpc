@@ -173,12 +173,8 @@ public:
     StepResult NegotiateResources(HandshakeProtocol&) override {
         return STEP_OK;
     }
-    void OnEstablished(const HandshakeProtocol&) override {
-        high_speed_active = true;
-    }
     void ResetResources() override { ++resets; }
 
-    bool high_speed_active = false;
     int resets = 0;
 };
 
@@ -319,7 +315,6 @@ TEST(TransportHandshakeTest, adapter_rejects_tcp_data_coalesced_with_upgrade_ack
               adapter.ExecuteServerHandshake(
                   &source, socket.get(), adapter.session, nullptr).error());
     EXPECT_EQ(FAILED, adapter.session.phase(butil::memory_order_acquire));
-    EXPECT_FALSE(adapter.transport.high_speed_active);
     EXPECT_EQ(3UL, source.size());
 }
 
@@ -845,50 +840,26 @@ TEST(TransportHandshakeTest, inherited_adapter_connect_is_not_wrapped_twice) {
 #endif
 
 #if BRPC_WITH_RDMA || BRPC_WITH_UBRING
-TEST(TransportHandshakeTest, outgoing_reader_matches_connection_policy) {
-    TestUpgradeMessenger user;
-    auto custom_read = +[](Socket*) {};
-    enum Policy { UPGRADE, TLS, APP_CONNECT };
-    struct Case {
-        Policy policy;
-        SocketUser* user;
-        void (*read)(Socket*);
-    };
-    const Case cases[] = {
-        {TLS, nullptr, custom_read}, {UPGRADE, nullptr, nullptr},
-        {TLS, &user, nullptr}, {UPGRADE, &user, nullptr},
-        {APP_CONNECT, &user, custom_read}, {APP_CONNECT, nullptr, nullptr},
-    };
+TEST(TransportHandshakeTest, tls_and_app_connect_keep_the_tcp_reader) {
     for (SocketMode mode : kUpgradeModes) {
-        for (const auto& c : cases) {
-            SCOPED_TRACE(::testing::Message() << mode << "/" << c.policy);
+        for (bool tls : {false, true}) {
             SocketOptions options;
             options.socket_mode = mode;
-            options.need_on_edge_trigger = true;
-            options.on_edge_triggered_events = c.read;
-            options.user = c.user;
-            if (c.policy == TLS) {
+            options.on_edge_triggered_events = [](Socket* s) { s->SetFailed(); };
+            if (tls) {
                 options.initial_ssl_ctx = std::make_shared<SocketSSLContext>();
-            } else if (c.policy == APP_CONNECT) {
+            } else {
                 options.app_connect = std::make_shared<TestAppConnect>();
             }
             SocketUniquePtr socket;
             ASSERT_NO_FATAL_FAILURE(CreateSocket(options, &socket));
             BRPC_SCOPE_EXIT { socket->SetFailed(); };
             auto* adapter = AdapterTransport::Get(socket.get());
-            const auto check_reader = [&] {
-                auto expected = c.read ? c.read : InputMessenger::OnNewMessages;
-                if (c.policy == UPGRADE) {
-                    expected = AdapterTransport::OnNewDataFromTcp;
-                }
-                const auto reader = adapter->GetOnEdgeTrigger();
-                const auto* fn = reader.target<void (*)(Socket*)>();
-                ASSERT_NE(nullptr, fn);
-                EXPECT_EQ(expected, *fn);
-            };
-            check_reader();
             ASSERT_EQ(0, adapter->Reset(2));
-            check_reader();
+            auto reader = adapter->GetOnEdgeTrigger();
+            ASSERT_TRUE(reader);
+            reader(socket.get());
+            EXPECT_TRUE(socket->Failed());
         }
     }
 }

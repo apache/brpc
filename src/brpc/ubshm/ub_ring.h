@@ -48,7 +48,6 @@ public:
     RETURN_CODE UbrAddCloseTimer();
 
     RETURN_CODE CommitHandshake();
-    void UbrTrxAbort();
     RETURN_CODE UbrAddTimer();
 
     static void *UbrTrxCloseCallback(void *args);

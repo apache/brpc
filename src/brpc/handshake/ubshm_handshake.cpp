@@ -344,9 +344,6 @@ public:
     }
 
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
-    void OnEstablished(const HandshakeProtocol& protocol) override {
-        _endpoint->SetNegotiatedDataFormat(UBShmWire(protocol).local_format());
-    }
     void ResetResources() override { _endpoint->Reset(); }
 
 private:
@@ -450,9 +447,6 @@ public:
         return STEP_OK;
     }
     bool CommitResources() override { return _endpoint->CommitUpgrade(); }
-    void OnEstablished(const HandshakeProtocol& protocol) override {
-        _endpoint->SetNegotiatedDataFormat(UBShmWire(protocol).local_format());
-    }
     void ResetResources() override { _endpoint->Reset(); }
 
 private:

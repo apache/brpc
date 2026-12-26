@@ -73,9 +73,6 @@ static RETURN_CODE DeleteTimerInner(uint32_t fd) {
     kevent(g_epoll_fd, &evt, 1, nullptr, 0, nullptr);
 #endif
 
-    uint64_t exp = 0;
-    read((int)fd, &exp, sizeof(exp));
-
     close((int)fd);
     std::atomic_fetch_sub(&g_total_timer_num, 1U);
     return UBRING_OK;
@@ -251,7 +248,7 @@ void *TimerEpoll(void *args) {
 
             uint64_t exp = 0;
             if (read(timer_fd, &exp, sizeof(exp)) < 0) {
-                if (errno != EBADF) {
+                if (errno != EBADF && errno != EAGAIN) {
                     LOG(ERROR) << "Failed to read timerfd=" << timer_fd << " errno=" << errno;
                 }
                 continue;
@@ -301,9 +298,6 @@ void DeleteTimerSafe(uint32_t fd) {
     kevent(g_epoll_fd, &evt, 1, nullptr, 0, nullptr);
 #endif
 
-    uint64_t exp = 0;
-    read((int)fd, &exp, sizeof(exp));
-
     close((int)fd);
     std::atomic_fetch_sub(&g_total_timer_num, 1U);
 }
@@ -324,7 +318,7 @@ int32_t TimerStart(const itimerspec *time, void *(*cb)(void *), void *args) {
     }
 
 #if defined(OS_LINUX)
-    // Teardown may drain a one-shot timer already consumed by TimerEpoll.
+    // A queued event can outlive its timer and refer to a reused fd.
     int timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
 #elif defined(OS_MACOSX)
     int timer_fd = timerfd_create_macosx(CLOCK_MONOTONIC, 0);

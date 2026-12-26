@@ -109,7 +109,6 @@ public:
     // Commit local resources before the client sends a positive ACK or the
     // server accepts one. Return false with errno set if the resources failed.
     virtual bool CommitResources() { return true; }
-    virtual void OnEstablished(const HandshakeProtocol&) {}
     virtual void ResetResources() = 0;
 };
 
@@ -165,8 +164,7 @@ public:
     };
     StepResult RunClientAttempt(HandshakeIO& io, HandshakeProtocol* protocol,
                                 HandshakeTransport* transport, HelloRead* hello);
-    StepResult FinishClient(StepResult result, HandshakeTransport* transport,
-                            const HandshakeProtocol& protocol);
+    StepResult FinishClient(StepResult result, HandshakeTransport* transport);
     StepResult RunClient(HandshakeIO& io, HandshakeProtocol* protocol,
                          HandshakeTransport* transport);
     StepResult RunServer(HandshakeIO& io,
