@@ -40,7 +40,10 @@ extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 extern int (*IbvDeregMr)(ibv_mr*);
 void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations);
 int SetRdmaMaxSgeForTest(int max_sge);
+extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
+extern int (*IbvDestroyCq)(ibv_cq*);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
+extern int (*IbvDestroyQp)(ibv_qp*);
 extern uint32_t InlineDataToRequest(uint32_t vendor_id, uint32_t size,
                                     bool refused);
 extern ibv_qp* CreateQpWithInlineData(ibv_pd* pd, ibv_qp_init_attr* attr,
@@ -168,6 +171,110 @@ TEST_F(RdmaTest, private_rq_async_error_fails_socket) {
     // A fatal CQ event must fail the Socket without another event or CQE.
     failure();
     ASSERT_TRUE(WaitUntil([&] { return socket->Failed(); }));
+}
+
+TEST_F(RdmaTest, private_rq_destroy_failure_requires_reset_before_releasing_buffers) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    // Exercise Create's deleter with a private polling CQ and no channel fd.
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = true;
+    auto create_cq = rdma::IbvCreateCq;
+    auto destroy_cq = rdma::IbvDestroyCq;
+    auto create_qp = rdma::IbvCreateQp;
+    auto destroy_qp = rdma::IbvDestroyQp;
+    auto modify_qp = rdma::IbvModifyQp;
+    const auto inline_size = rdma::g_inline_data_request.load();
+    BUTIL_SCOPE_EXIT {
+        rdma::IbvCreateCq = create_cq;
+        rdma::IbvDestroyCq = destroy_cq;
+        rdma::IbvCreateQp = create_qp;
+        rdma::IbvDestroyQp = destroy_qp;
+        rdma::IbvModifyQp = modify_qp;
+        rdma::g_inline_data_request.store(inline_size);
+    };
+    struct Calls {
+        int reset_error;
+        int destroys = 0;
+        int resets = 0;
+        std::weak_ptr<char> send;
+        std::weak_ptr<char> recv;
+    };
+    rdma::IbvCreateCq = [](ibv_context*, int, void*, ibv_comp_channel*, int) {
+        return new ibv_cq{};
+    };
+    rdma::IbvDestroyCq = [](ibv_cq* cq) {
+        delete cq;
+        return 0;
+    };
+    rdma::IbvCreateQp = [](ibv_pd*, ibv_qp_init_attr*) { return new ibv_qp{}; };
+    rdma::IbvDestroyQp = [](ibv_qp* qp) {
+        auto* calls = static_cast<Calls*>(qp->qp_context);
+        if (++calls->destroys == 1) {
+            return EBUSY;
+        }
+        delete qp;
+        return 0;
+    };
+    rdma::IbvModifyQp = [](ibv_qp* qp, ibv_qp_attr* attr, ibv_qp_attr_mask mask) {
+        auto* calls = static_cast<Calls*>(qp->qp_context);
+        ++calls->resets;
+        EXPECT_EQ(IBV_QP_STATE, mask);
+        EXPECT_EQ(IBV_QPS_RESET, attr->qp_state);
+        EXPECT_FALSE(calls->send.expired());
+        EXPECT_FALSE(calls->recv.expired());
+        return calls->reset_error;
+    };
+    auto attach_buffer = [](butil::IOBuf* buf) -> std::weak_ptr<char> {
+        auto block = std::make_shared<char>();
+        EXPECT_EQ(0, buf->append_user_data(block.get(), 1, [block](void*) {}));
+        return block;
+    };
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+    auto* ep = RdmaTransportOf(socket)->GetRdmaEp();
+    for (int reset_error : {0, EIO}) {
+        SCOPED_TRACE(reset_error);
+        Calls calls{};
+        calls.reset_error = reset_error;
+        auto conn = rdma::RqConnection::Create(socket.get());
+        ASSERT_NE(nullptr, conn);
+        conn->_resource->qp->qp_context = &calls;
+        calls.send = attach_buffer(&conn->_sbuf[0]);
+        calls.recv = attach_buffer(&conn->_rbuf[0]);
+        ep->_connection = conn;
+        ep->Reset();
+        EXPECT_EQ(nullptr, ep->_connection);
+        EXPECT_TRUE(conn->detached());
+        EXPECT_FALSE(socket->Failed());
+        EXPECT_EQ(reset_error != 0, conn->_unfenced);
+        EXPECT_EQ(reset_error == 0, conn->_resource == nullptr);
+        EXPECT_EQ(reset_error == 0, calls.send.expired());
+        EXPECT_EQ(reset_error == 0, calls.recv.expired());
+
+        auto* raw = conn.get();
+        std::weak_ptr<rdma::RqConnection> weak = conn;
+        conn.reset();  // The deleter calls Close again.
+        EXPECT_TRUE(weak.expired());
+        EXPECT_EQ(1, calls.resets);
+        EXPECT_EQ(reset_error == 0 ? 2 : 1, calls.destroys);
+        if (reset_error != 0) {
+            // Both buffers must outlive the last owner. Only the test can
+            // reclaim this connection because its mock QP cannot perform DMA.
+            ASSERT_FALSE(calls.send.expired());
+            ASSERT_FALSE(calls.recv.expired());
+            delete raw->_resource;
+            delete raw;
+        }
+        EXPECT_TRUE(calls.send.expired());
+        EXPECT_TRUE(calls.recv.expired());
+    }
 }
 
 TEST_F(RdmaTest, failed_socket_completes_connect_callback) {
@@ -1464,6 +1571,48 @@ TEST_P(RdmaPollingTest, failed_creation_is_permanent) {
 }
 
 class RdmaPollingConcurrencyTest : public RdmaPollingTest {};
+
+TEST_F(RdmaPollingConcurrencyTest, concurrent_enable_receive_attaches_one_cq_socket) {
+    rdma::FLAGS_rdma_poller_num = 1;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(SocketOptions(), &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+    std::weak_ptr<rdma::RqConnection> weak;
+    {
+        auto conn = std::make_shared<rdma::RqConnection>(socket.get());
+        weak = conn;
+        conn->_resource = new rdma::RdmaResource;
+        BUTIL_SCOPE_EXIT { conn->Close(); };
+
+        std::atomic<int> ready{0};
+        auto enable = [&] {
+            ++ready;
+            while (ready.load() != 2) {
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(0, conn->EnableReceive());
+        };
+        std::thread peer(enable);
+        enable();
+        peer.join();
+
+        auto& ops = rdma::RqConnection::_poller_groups[0].pollers[0].op_queue;
+        rdma::RqConnection::CqSidOp op;
+        ASSERT_TRUE(ops.Dequeue(op));
+        EXPECT_EQ(rdma::RqConnection::CqSidOp::ADD, op.type);
+        EXPECT_EQ(conn->_cq_sid.load(), op.sid);
+        SocketUniquePtr cq_socket;
+        ASSERT_EQ(0, Socket::Address(op.sid, &cq_socket));
+        auto* context = static_cast<rdma::RqConnection::CqContext*>(cq_socket->user());
+        ASSERT_NE(nullptr, context);
+        EXPECT_EQ(conn, context->connection);
+        EXPECT_FALSE(ops.Dequeue(op));
+    }
+    // A second CQ context would still own the connection after Close.
+    EXPECT_TRUE(weak.expired());
+}
 
 TEST_F(RdmaPollingConcurrencyTest, initialize_waits_for_rollback_result) {
     for (bool disable_bthread : {false, true}) {
