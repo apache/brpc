@@ -42,21 +42,21 @@ namespace policy {
 // empty tag means 1 when the flag is not set, so that servers without weights
 // can be used directly.
 // Returns false if the server should not be added.
-inline bool GetHashingWeight(const ServerId& server, uint32_t* weight) {
-    if (butil::StringToUint(server.tag, weight) && *weight > 0) {
+inline bool GetHashingWeight(const std::string& tag, uint32_t* weight) {
+    if (butil::StringToUint(tag, weight) && *weight > 0) {
         return true;
     }
     if (FLAGS_default_weight_of_wlb > 0) {
-        LOG(WARNING) << "Invalid weight=`" << server.tag << "', use "
+        LOG(WARNING) << "Invalid weight=`" << tag << "', use "
                      << FLAGS_default_weight_of_wlb << " instead";
         *weight = FLAGS_default_weight_of_wlb;
         return true;
     }
-    if (server.tag.empty()) {
+    if (tag.empty()) {
         *weight = 1;
         return true;
     }
-    LOG(ERROR) << "Invalid weight=`" << server.tag << "'";
+    LOG(ERROR) << "Invalid weight=`" << tag << "'";
     return false;
 }
 
@@ -65,12 +65,7 @@ struct ServerHash {
     uint64_t h2;
 };
 
-// Hash the address only. If the weight was hashed as well, changing it would
-// remap all keys of the server.
-inline ServerHash HashServerAddress(const butil::EndPoint& addr) {
-    const butil::EndPointStr str = butil::endpoint2str(addr);
-    const char* data = str.c_str();
-    const size_t len = strlen(data);
+inline ServerHash HashServerKey(const char* data, size_t len) {
 #if !defined(ARCH_CPU_LITTLE_ENDIAN)
     // MurmurHash3 reads complete 16-byte blocks as native integers. Swap them
     // so that clients of different byte orders get the same hash.
@@ -88,17 +83,40 @@ inline ServerHash HashServerAddress(const butil::EndPoint& addr) {
     return hash;
 }
 
-// Servers can't be told apart by address if they have no address, e.g. the
-// sub channels of SelectiveChannel, which are all 0.0.0.0:0. Reject them
-// rather than routing traffic incorrectly.
-inline bool HasIdentifiableAddress(const butil::EndPoint& addr) {
-    if (addr.ip == butil::IP_ANY && addr.port == 0) {
-        LOG(ERROR) << "c_maglev and c_hrw identify servers by address, which "
-                      "don't support servers without one, e.g. sub channels of "
-                      "SelectiveChannel";
+// The weight must not be hashed, otherwise changing it would remap all keys of
+// the server.
+inline ServerHash HashServerAddress(const butil::EndPoint& addr) {
+    const butil::EndPointStr str = butil::endpoint2str(addr);
+    return HashServerKey(str.c_str(), strlen(str.c_str()));
+}
+
+// Servers without address, e.g. sub channels of SelectiveChannel which are all
+// 0.0.0.0:0, can't be told apart by address. Their tags must be "weight@name"
+// and they're identified by the unique name. The weight may be omitted.
+inline bool HasNoAddress(const butil::EndPoint& addr) {
+    return addr.ip == butil::IP_ANY && addr.port == 0;
+}
+
+// Get weight of the server and the hash identifying it.
+// Returns false if the server should not be added.
+inline bool GetHashingInfo(const ServerId& server, const butil::EndPoint& addr,
+                           uint32_t* weight, ServerHash* hash) {
+    if (!HasNoAddress(addr)) {
+        *hash = HashServerAddress(addr);
+        return GetHashingWeight(server.tag, weight);
+    }
+    const size_t pos = server.tag.find('@');
+    if (pos == std::string::npos || pos + 1 == server.tag.size()) {
+        LOG(ERROR) << "Server without address, e.g. sub channel of "
+                      "SelectiveChannel, needs tag `weight@name\' in c_maglev "
+                      "and c_hrw, got `" << server.tag << "\'";
         return false;
     }
-    return true;
+    // The leading NUL distinguishes names from addresses.
+    std::string key(1, '\0');
+    key.append(server.tag, pos + 1, std::string::npos);
+    *hash = HashServerKey(key.data(), key.size());
+    return GetHashingWeight(server.tag.substr(0, pos), weight);
 }
 
 // The draw of weighted rendezvous hashing, the largest one wins.

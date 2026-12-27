@@ -204,15 +204,21 @@ void MaglevLoadBalancer::Rebuild() {
 bool MaglevLoadBalancer::AddWithoutRebuild(const ServerId& id) {
     Server server;
     server.id = id;
-    if (!GetHashingWeight(id, &server.weight)) {
-        return false;
-    }
     SocketUniquePtr ptr;
     if (Socket::AddressFailedAsWell(id.id, &ptr) == -1
-        || !HasIdentifiableAddress(ptr->remote_side())) {
+        || !GetHashingInfo(id, ptr->remote_side(),
+                           &server.weight, &server.hash)) {
         return false;
     }
-    server.hash = HashServerAddress(ptr->remote_side());
+    if (HasNoAddress(ptr->remote_side())) {
+        // Names must be unique. There're few sub channels, scanning is fine.
+        for (const auto& item : _servers) {
+            if (item.second.hash.h1 == server.hash.h1) {
+                LOG(ERROR) << "Duplicated name of server in c_maglev";
+                return false;
+            }
+        }
+    }
     return _servers.emplace(id.id, server).second;
 }
 

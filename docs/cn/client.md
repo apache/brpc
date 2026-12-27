@@ -303,7 +303,7 @@ locality-aware，优先选择延时低的下游，直到其延时高于其他机
 
 `c_maglev`和`c_hrw`按地址区分服务器，因此有以下限制：
 
-- 不支持[SelectiveChannel](combo_channel.md#selectivechannel)，它的子channel没有地址，AddChannel会失败。
+- [SelectiveChannel](combo_channel.md#selectivechannel)的子channel没有地址，tag必须写成`权重@名字`，比如`schan.AddChannel(sub_channel, "2@sh001", nullptr)`，权重可以省略。子channel按名字区分，名字不能重复。
 - 用于PartitionChannel时tag是分区信息而不是权重，需要设置-default_weight_of_wlb（此时不区分权重）。
 - request_code可以是64位的，而`c_murmurhash`等只接受32位。
 

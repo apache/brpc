@@ -640,11 +640,55 @@ TEST_P(WeightedHashingTest, access_servers_by_channel) {
     }
 }
 
-TEST_P(WeightedHashingTest, servers_without_address_are_rejected) {
+TEST_P(WeightedHashingTest, servers_without_address_need_names) {
     // What sub channels of SelectiveChannel look like.
     LBPtr lb = NewLB(GetParam());
-    ASSERT_FALSE(lb->AddServer(CreateServer("0.0.0.0:0", "1")));
+    for (const char* tag : { "", "1", "1@" }) {
+        ASSERT_FALSE(lb->AddServer(CreateServer("0.0.0.0:0", tag))) << tag;
+    }
+    ASSERT_FALSE(lb->AddServer(CreateServer("0.0.0.0:0", "x@a")));
+    const brpc::ServerId a = CreateServer("0.0.0.0:0", "1@a");
+    ASSERT_TRUE(lb->AddServer(a));
+    ASSERT_FALSE(lb->AddServer(CreateServer("0.0.0.0:0", "2@a")))
+        << "duplicated name";
+    ASSERT_TRUE(lb->AddServer(CreateServer("0.0.0.0:0", "@b")));
+    // A name can be reused after being removed, e.g. to change the weight.
+    ASSERT_TRUE(lb->RemoveServer(a));
+    ASSERT_TRUE(lb->AddServer(CreateServer("0.0.0.0:0", "2@a")));
+    // Servers with address are not affected.
     ASSERT_TRUE(lb->AddServer(CreateServer("0.0.0.0:8000", "1")));
+}
+
+TEST_P(WeightedHashingTest, servers_without_address_are_identified_by_names) {
+    const size_t NKEY = 20000;
+    // Names of the selected servers.
+    auto select = [&](const std::vector<std::string>& tags) {
+        LBPtr lb = NewLB(GetParam());
+        std::map<brpc::SocketId, std::string> names;
+        for (const std::string& tag : tags) {
+            const brpc::ServerId id = CreateServer("0.0.0.0:0", tag);
+            names[id.id] = tag.substr(tag.find('@') + 1);
+            EXPECT_TRUE(lb->AddServer(id));
+        }
+        std::vector<std::string> result;
+        for (size_t i = 0; i < NKEY; ++i) {
+            brpc::SocketUniquePtr ptr;
+            const int rc = Select(lb.get(), i, &ptr);
+            EXPECT_EQ(0, rc);
+            if (rc != 0) {
+                break;
+            }
+            result.push_back(names[ptr->id()]);
+        }
+        return result;
+    };
+    const std::vector<std::string> equal = select({ "1@a", "1@b" });
+    EXPECT_NEAR(NKEY / 2, std::count(equal.begin(), equal.end(), "a"), 600);
+    const std::vector<std::string> weighted = select({ "1@a", "3@b" });
+    EXPECT_NEAR(NKEY / 4, std::count(weighted.begin(), weighted.end(), "a"),
+                600);
+    // Independent of the order of adding.
+    EXPECT_EQ(weighted, select({ "3@b", "1@a" }));
 }
 
 TEST_P(WeightedHashingTest, weights_are_kept_without_the_heaviest_server) {

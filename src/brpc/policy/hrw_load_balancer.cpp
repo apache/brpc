@@ -27,22 +27,33 @@ namespace brpc {
 namespace policy {
 
 bool HRWLoadBalancer::MakeServer(const ServerId& id, Server* server) {
-    if (!GetHashingWeight(id, &server->weight)) {
+    SocketUniquePtr ptr;
+    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1) {
         return false;
     }
-    SocketUniquePtr ptr;
-    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1
-        || !HasIdentifiableAddress(ptr->remote_side())) {
+    ServerHash hash;
+    if (!GetHashingInfo(id, ptr->remote_side(), &server->weight, &hash)) {
         return false;
     }
     server->id = id.id;
-    server->hash = HashServerAddress(ptr->remote_side()).h1;
+    server->hash = hash.h1;
+    server->has_name = HasNoAddress(ptr->remote_side());
     return true;
 }
 
 bool HRWLoadBalancer::Add(Servers& bg, const Server& server) {
     if (bg.weight_map.seek(server.id) != nullptr) {
         return false;
+    }
+    if (server.has_name) {
+        // Names must be unique. There're few sub channels, scanning is fine.
+        for (const Group& g : bg.groups) {
+            if (std::find(g.hashes.begin(), g.hashes.end(), server.hash)
+                != g.hashes.end()) {
+                LOG(ERROR) << "Duplicated name of server in c_hrw";
+                return false;
+            }
+        }
     }
     bg.weight_map[server.id] = server.weight;
     // Groups are sorted by weight, there may be many of them.

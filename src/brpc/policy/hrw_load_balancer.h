@@ -49,6 +49,8 @@ private:
         SocketId id;
         uint32_t weight;
         uint64_t hash;
+        // Identified by name in tag rather than address.
+        bool has_name;
     };
     // Servers with same weight. `hashes' and `ids' are parallel arrays because
     // selection scans hashes only.
