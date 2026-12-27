@@ -85,14 +85,15 @@ private:
 void InstallAllocationHooks() {
     // Install once before the tests. Only the allocating test thread injects
     // failures; background RPC threads continue to use the real allocators.
-    static auto allocate_block = butil::iobuf::blockmem_allocate;
-    butil::iobuf::blockmem_allocate = [](size_t size) -> void* {
+    static auto allocate_block =
+        butil::iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    butil::iobuf::blockmem_allocate.store([](size_t size) -> void* {
         if (g_fail_pool_allocation) {
             errno = ENOMEM;
             return nullptr;
         }
         return allocate_block(size);
-    };
+    }, butil::memory_order_release);
     static auto register_memory = brpc::rdma::IbvRegMr;
     brpc::rdma::IbvRegMr = [](ibv_pd* pd, void* data, size_t size,
                             int access) -> ibv_mr* {

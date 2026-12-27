@@ -134,8 +134,8 @@ public:
         old_deregister = brpc::rdma::IbvDeregMr;
         brpc::rdma::IbvRegMr = Register;
         brpc::rdma::IbvDeregMr = Deregister;
-        previous_deallocate = butil::iobuf::blockmem_deallocate;
-        butil::iobuf::blockmem_deallocate = Deallocate;
+        previous_deallocate = butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire);
+        butil::iobuf::blockmem_deallocate.store(Deallocate, butil::memory_order_release);
         registrations = 0;
         deregistrations = 0;
         registration_attempts.store(0);
@@ -156,7 +156,7 @@ public:
         EXPECT_EQ(0u, SrqReceivePool::LivePools());
         EXPECT_EQ(0u, SrqReceivePool::RegisteredBytes());
         EXPECT_EQ(registrations.load(), deregistrations.load());
-        butil::iobuf::blockmem_deallocate = previous_deallocate;
+        butil::iobuf::blockmem_deallocate.store(previous_deallocate, butil::memory_order_release);
         brpc::rdma::IbvRegMr = old_register;
         brpc::rdma::IbvDeregMr = old_deregister;
     }
