@@ -225,6 +225,7 @@ public:
     // merely malformed or unacceptable does not fail here, it sets
     // `_rejected_error` instead, see the comment on that field.
     int ConsumeHeaders(butil::IOBufBytesIterator& it);
+    H2ParseResult OnEndHeaders(bool end_stream);
     H2ParseResult OnEndStream();
 
     H2ParseResult OnData(butil::IOBufBytesIterator&, const H2FrameHead&,
@@ -306,6 +307,9 @@ friend class H2Context;
     // which ConsumeHeaders() keeps out of the request header.
     bool _header_section_received;
     bool _in_trailer_section;
+    bool _final_response_received;
+    uint32_t _interim_response_count;
+    int _block_status_code;
     // Pseudo-headers that the current header block may still contain, a mask
     // of H2_PSEUDO_*. A block starts with those defined for requests (server
     // side) or responses (client side), each may appear once, and none may
@@ -483,6 +487,8 @@ friend void InitFrameHandlers();
     // Stream whose header block has been started but not ended by
     // END_HEADERS, 0 when no header block is open.
     int _expect_continuation_stream_id;
+    butil::intrusive_ptr<H2StreamContext> _header_block_sctx;
+    bool _header_block_discarded;
     uint32_t _header_block_continuations;
     uint64_t _header_block_wire_bytes;
     // Token bucket (1e6 micro-tokens per frame) for flood-prone control/empty

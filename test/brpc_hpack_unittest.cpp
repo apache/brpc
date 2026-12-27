@@ -705,3 +705,31 @@ TEST_F(HPackTest, empty_header_name) {
         ASSERT_EQ(-1, p.Decode(&buf, &h)) << "case " << i;
     }
 }
+
+TEST_F(HPackTest, incomplete_literal_returns_zero_without_advancing) {
+    const uint8_t cases[][6] = {
+        {0x40, 0x01, 'x', 0x02, 'a', 'b'},  // incremental indexing
+        {0x00, 0x01, 'x', 0x02, 'a', 'b'},  // without indexing
+        {0x10, 0x01, 'x', 0x02, 'a', 'b'},  // never indexed
+    };
+    for (size_t c = 0; c < ARRAY_SIZE(cases); ++c) {
+        brpc::HPacker p;
+        ASSERT_EQ(0, p.Init(4096));
+        for (size_t len = 1; len < 6; ++len) {
+            butil::IOBuf buf;
+            buf.append(cases[c], len);
+            butil::IOBufBytesIterator it(buf);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(0, p.Decode(it, &h)) << "case " << c << " len " << len;
+            ASSERT_EQ(len, it.bytes_left()) << "case " << c << " len " << len;
+        }
+        butil::IOBuf full;
+        full.append(cases[c], 6);
+        butil::IOBufBytesIterator it(full);
+        brpc::HPacker::Header h;
+        ASSERT_EQ(6, p.Decode(it, &h)) << "case " << c;
+        ASSERT_EQ(0u, it.bytes_left());
+        ASSERT_EQ("x", h.name);
+        ASSERT_EQ("ab", h.value);
+    }
+}

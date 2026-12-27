@@ -86,11 +86,15 @@ DEFINE_uint32(h2_max_control_frames_burst, 200,
               "Burst capacity of flood-prone HTTP/2 control/empty frames "
               "(PING, SETTINGS, empty DATA, repeated non-END_STREAM HEADERS) "
               "allowed per connection. 0 means unlimited.");
+DEFINE_uint32(h2_max_interim_responses, 16,
+              "Maximum number of 1xx interim response header blocks allowed "
+              "per HTTP/2 stream. 0 means unlimited.");
 
 BRPC_VALIDATE_GFLAG(h2_max_continuation_frames, PassValidate);
 BRPC_VALIDATE_GFLAG(h2_max_settings_per_frame, PassValidate);
 BRPC_VALIDATE_GFLAG(h2_max_control_frames_per_sec, PassValidate);
 BRPC_VALIDATE_GFLAG(h2_max_control_frames_burst, PassValidate);
+BRPC_VALIDATE_GFLAG(h2_max_interim_responses, PassValidate);
 
 static bool CheckStreamWindowSize(const char*, int32_t val) {
     return val >= 0;
@@ -375,6 +379,7 @@ H2Context::H2Context(Socket* socket, const Server* server)
     , _last_sent_stream_id(1)
     , _goaway_stream_id(-1)
     , _expect_continuation_stream_id(0)
+    , _header_block_discarded(false)
     , _header_block_continuations(0)
     , _header_block_wire_bytes(0)
     , _control_frame_tokens(-1)
@@ -827,8 +832,11 @@ H2ParseResult H2Context::OnHeaders(
         return MakeH2Error(H2_FRAME_SIZE_ERROR);
     }
     frag_size -= pad_length;
+    _header_block_sctx.reset();
+    _header_block_discarded = false;
     butil::intrusive_ptr<H2StreamContext> sctx_holder;
     H2StreamContext* sctx = nullptr;
+    bool discarded = false;
     if (is_server_side() &&
         frame_head.stream_id > _last_received_stream_id) { // new stream
         if ((frame_head.stream_id & 1) == 0) {
@@ -872,22 +880,41 @@ H2ParseResult H2Context::OnHeaders(
                     return MakeH2Error(H2_ENHANCE_YOUR_CALM);
                 }
                 RPC_VLOG << "Fail to find stream_id=" << frame_head.stream_id;
-                // Ignore the message without closing the socket.
-                H2StreamContext tmp_sctx(false);
-                tmp_sctx.Init(this, frame_head.stream_id);
-                const H2ParseResult res =
-                    tmp_sctx.OnHeaders(it, frame_head, frag_size, pad_length);
-                if (!res.is_ok() && res.stream_id() == 0) {
-                    return res;
+                if (frame_head.flags & H2_FLAGS_END_HEADERS) {
+                    H2StreamContext tmp_sctx(false);
+                    tmp_sctx.Init(this, frame_head.stream_id);
+                    tmp_sctx._rejected_error = H2_STREAM_CLOSED_ERROR;
+                    const H2ParseResult res = tmp_sctx.OnHeaders(
+                        it, frame_head, frag_size, pad_length);
+                    if (!res.is_ok() && res.stream_id() == 0) {
+                        return res;
+                    }
+                    return MakeH2Message(nullptr);
                 }
-                return MakeH2Message(nullptr);
+                sctx_holder.reset(new H2StreamContext(false), false);
+                sctx = sctx_holder.get();
+                sctx->Init(this, frame_head.stream_id);
+                sctx->_rejected_error = H2_STREAM_CLOSED_ERROR;
+                discarded = true;
             } else {
                 LOG(ERROR) << "Fail to find stream_id=" << frame_head.stream_id;
                 return MakeH2Error(H2_PROTOCOL_ERROR);
             }
         }
     }
-    return sctx->OnHeaders(it, frame_head, frag_size, pad_length);
+    const H2ParseResult res =
+        sctx->OnHeaders(it, frame_head, frag_size, pad_length);
+    if (!(frame_head.flags & H2_FLAGS_END_HEADERS) && res.is_ok()) {
+        _header_block_sctx = sctx_holder;
+        _header_block_discarded = discarded;
+    }
+    if (discarded) {
+        if (!res.is_ok() && res.stream_id() == 0) {
+            return res;
+        }
+        return MakeH2Message(nullptr);
+    }
+    return res;
 }
 
 bool H2StreamContext::HeaderFragmentTooLarge() const {
@@ -920,6 +947,7 @@ H2ParseResult H2StreamContext::OnHeaders(
     // counter; it stays cumulative across the CONTINUATION frames that finish
     // this same block.
     _decoded_header_list_size = 0;
+    _block_status_code = -1;
     _conn_ctx->_header_block_continuations = 0;
     _conn_ctx->_header_block_wire_bytes = frag_size;
     if (_conn_ctx->HeaderBlockWireTooLarge()) {
@@ -931,11 +959,6 @@ H2ParseResult H2StreamContext::OnHeaders(
         return MakeH2Error(H2_ENHANCE_YOUR_CALM);
     }
     _allowed_pseudo_headers = ReceivablePseudoHeaders(_conn_ctx);
-    // Responses keep merging their trailers, the client reads grpc-status
-    // and grpc-message from there. On the server side, RFC 9113 section 8.1
-    // requires a trailer HEADERS block to carry END_STREAM; rejecting repeated
-    // non-END_STREAM HEADERS and charging the flood budget prevents a peer
-    // from looping header blocks indefinitely on one open stream.
     const bool is_repeat_headers = _header_section_received;
     _header_section_received = true;
     if (_conn_ctx->is_server_side()) {
@@ -953,7 +976,8 @@ H2ParseResult H2StreamContext::OnHeaders(
                 _rejected_error = H2_PROTOCOL_ERROR;
             }
         }
-    } else if (is_repeat_headers && !(frame_head.flags & H2_FLAGS_END_STREAM)) {
+    } else if (_final_response_received &&
+               !(frame_head.flags & H2_FLAGS_END_STREAM)) {
         if (!_conn_ctx->ConsumeControlFrameToken()) {
             LOG_EVERY_SECOND(WARNING)
                 << "HTTP/2 repeated non-END_STREAM HEADERS flood on "
@@ -989,15 +1013,7 @@ H2ParseResult H2StreamContext::OnHeaders(
                 << ", stream_id=" << frame_head.stream_id;
             return MakeH2Error(H2_PROTOCOL_ERROR);
         }
-        // The whole block went through the decoder, the connection is in a
-        // consistent state again and only this stream needs to be reset.
-        if (_rejected_error != H2_NO_ERROR) {
-            return MakeH2Error(_rejected_error, stream_id());
-        }
-        if (frame_head.flags & H2_FLAGS_END_STREAM) {
-            return OnEndStream();
-        }
-        return MakeH2Message(nullptr);
+        return OnEndHeaders((frame_head.flags & H2_FLAGS_END_STREAM) != 0);
     } else {
         if (_rejected_error == H2_NO_ERROR &&
             (frame_head.flags & H2_FLAGS_END_STREAM)) {
@@ -1008,27 +1024,85 @@ H2ParseResult H2StreamContext::OnHeaders(
     }
 }
 
+H2ParseResult H2StreamContext::OnEndHeaders(bool end_stream) {
+    if (_rejected_error != H2_NO_ERROR) {
+        return MakeH2Error(_rejected_error, stream_id());
+    }
+    if (_conn_ctx->is_client_side() && !_final_response_received) {
+        if (_block_status_code >= 100 && _block_status_code < 200) {
+            const uint32_t max_interim = FLAGS_h2_max_interim_responses;
+            if (max_interim > 0 && _interim_response_count >= max_interim) {
+                LOG_EVERY_SECOND(WARNING)
+                    << "Too many 1xx interim responses, max=" << max_interim
+                    << ", stream_id=" << stream_id();
+                return MakeH2Error(H2_ENHANCE_YOUR_CALM);
+            }
+            if (_interim_response_count <
+                std::numeric_limits<uint32_t>::max()) {
+                ++_interim_response_count;
+            }
+        } else {
+            _final_response_received = true;
+        }
+    }
+    if (end_stream) {
+        return OnEndStream();
+    }
+    return MakeH2Message(nullptr);
+}
+
 H2ParseResult H2Context::OnContinuation(
     butil::IOBufBytesIterator& it, const H2FrameHead& frame_head) {
-    butil::intrusive_ptr<H2StreamContext> sctx =
-        FindHeaderStream(frame_head.stream_id);
+    butil::intrusive_ptr<H2StreamContext> sctx;
+    bool discarded = false;
+    if (_header_block_sctx &&
+        _header_block_sctx->stream_id() == frame_head.stream_id) {
+        sctx = _header_block_sctx;
+        discarded = _header_block_discarded;
+        if (frame_head.flags & H2_FLAGS_END_HEADERS) {
+            _header_block_sctx.reset();
+            _header_block_discarded = false;
+        }
+    } else {
+        sctx = FindHeaderStream(frame_head.stream_id);
+    }
     if (sctx == nullptr) {
         if (is_client_side()) {
             RPC_VLOG << "Fail to find stream_id=" << frame_head.stream_id;
-            // Ignore the message without closing the socket.
-            H2StreamContext tmp_sctx(false);
-            tmp_sctx.Init(this, frame_head.stream_id);
-            const H2ParseResult res = tmp_sctx.OnContinuation(it, frame_head);
-            if (!res.is_ok() && res.stream_id() == 0) {
-                return res;
+            if (frame_head.flags & H2_FLAGS_END_HEADERS) {
+                H2StreamContext tmp_sctx(false);
+                tmp_sctx.Init(this, frame_head.stream_id);
+                tmp_sctx._rejected_error = H2_STREAM_CLOSED_ERROR;
+                const H2ParseResult res =
+                    tmp_sctx.OnContinuation(it, frame_head);
+                if (!res.is_ok() && res.stream_id() == 0) {
+                    return res;
+                }
+                return MakeH2Message(nullptr);
             }
-            return MakeH2Message(nullptr);
+            sctx.reset(new H2StreamContext(false), false);
+            sctx->Init(this, frame_head.stream_id);
+            sctx->_rejected_error = H2_STREAM_CLOSED_ERROR;
+            discarded = true;
+            _header_block_sctx = sctx;
+            _header_block_discarded = true;
         } else {
             LOG(ERROR) << "Fail to find stream_id=" << frame_head.stream_id;
             return MakeH2Error(H2_PROTOCOL_ERROR);
         }
     }
-    return sctx->OnContinuation(it, frame_head);
+    const H2ParseResult res = sctx->OnContinuation(it, frame_head);
+    if (!res.is_ok()) {
+        _header_block_sctx.reset();
+        _header_block_discarded = false;
+    }
+    if (discarded) {
+        if (!res.is_ok() && res.stream_id() == 0) {
+            return res;
+        }
+        return MakeH2Message(nullptr);
+    }
+    return res;
 }
 
 H2ParseResult H2StreamContext::OnContinuation(
@@ -1078,18 +1152,12 @@ H2ParseResult H2StreamContext::OnContinuation(
     }
     _remaining_header_fragment.pop_front(size - it2.bytes_left());
     if (frame_head.flags & H2_FLAGS_END_HEADERS) {
-        if (it2.bytes_left() != 0) {
+        if (!_remaining_header_fragment.empty()) {
             LOG(ERROR) << "Incomplete header: payload_size=" << frame_head.payload_size
                 << ", stream_id=" << frame_head.stream_id;
             return MakeH2Error(H2_PROTOCOL_ERROR);
         }
-        // See the same check in H2StreamContext::OnHeaders().
-        if (_rejected_error != H2_NO_ERROR) {
-            return MakeH2Error(_rejected_error, stream_id());
-        }
-        if (_stream_ended) {
-            return OnEndStream();
-        }
+        return OnEndHeaders(_stream_ended);
     }
     return MakeH2Message(nullptr);
 }
@@ -1659,6 +1727,9 @@ H2StreamContext::H2StreamContext(bool read_body_progressively)
     , _rst_received(false)
     , _header_section_received(false)
     , _in_trailer_section(false)
+    , _final_response_received(false)
+    , _interim_response_count(0)
+    , _block_status_code(-1)
     , _allowed_pseudo_headers(0)
     , _rst_error(H2_NO_ERROR)
     , _remote_window_left(0)
@@ -1856,6 +1927,7 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                         _rejected_error = H2_PROTOCOL_ERROR;
                     } else {
                         h.set_status_code(sc);
+                        _block_status_code = sc;
                     }
                 }
                 break;
