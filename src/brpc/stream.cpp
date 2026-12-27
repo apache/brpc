@@ -1021,8 +1021,9 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
 
 void Stream::FailRpcResponse(int error_code, const char* reason) {
     _rpc_response_failed = true;
-    Close(error_code, "%s", reason);
+    // Capture the call id before Close(): SetFailed() may recycle this stream.
     const uint64_t call_id = _rpc_call_id.load(butil::memory_order_acquire);
+    Close(error_code, "%s", reason);
     if (call_id != 0) {
         // Fail the RPC waiting for the response so that it ends immediately
         // instead of hanging or waiting for timeout.
