@@ -458,8 +458,8 @@ friend void InitFrameHandlers();
 
     H2StreamContext* FindStream(int stream_id);
     butil::intrusive_ptr<H2StreamContext> FindOpenStream(int stream_id);
-    butil::intrusive_ptr<H2StreamContext> FindHeaderStream(
-        int stream_id, bool* first_late_response = nullptr);
+    butil::intrusive_ptr<H2StreamContext> FindHeaderStream(int stream_id);
+    bool ConsumeLateResponseAllowance(int stream_id, bool end_stream);
     // Atomically checks stream and pending-DATA limits, inserts the client
     // stream, and appends DATA allowed by the current remote windows. On
     // success, ownership of sctx is transferred to this context. On failure,
@@ -508,8 +508,12 @@ friend void InitFrameHandlers();
     typedef butil::FlatMap<int, H2StreamContext*> StreamMap;
     mutable butil::Mutex _stream_mutex;
     StreamMap _pending_streams;
-    // Oldest first. Only locally canceled client streams get one late response.
-    std::vector<int> _locally_canceled_streams;
+    struct CanceledStream {
+        int stream_id;
+        bool saw_nonfinal_headers;
+    };
+    // Oldest first. Allow one initial header block and one END_STREAM.
+    std::vector<CanceledStream> _locally_canceled_streams;
     // Relaxed atomic snapshot of _pending_streams.size(), updated under
     // _stream_mutex and read lock-free by VolatilePendingStreamSize().
     butil::atomic<size_t> _volatile_pending_stream_size;

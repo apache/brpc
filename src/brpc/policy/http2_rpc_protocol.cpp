@@ -494,7 +494,7 @@ H2StreamContext* H2Context::RemoveStreamAndDeferWU(
             if (_locally_canceled_streams.size() == kMaxRememberedCancels) {
                 _locally_canceled_streams.erase(_locally_canceled_streams.begin());
             }
-            _locally_canceled_streams.push_back(stream_id);
+            _locally_canceled_streams.push_back({stream_id, false});
         }
     }
     // The remote stream will not send any more data, sending back the
@@ -560,22 +560,27 @@ butil::intrusive_ptr<H2StreamContext> H2Context::FindOpenStream(int stream_id) {
     return butil::intrusive_ptr<H2StreamContext>(sctx);
 }
 
-butil::intrusive_ptr<H2StreamContext> H2Context::FindHeaderStream(
-    int stream_id, bool* first_late_response) {
-    if (first_late_response) {
-        *first_late_response = false;
+bool H2Context::ConsumeLateResponseAllowance(int stream_id, bool end_stream) {
+    std::unique_lock<butil::Mutex> mu(_stream_mutex);
+    auto it = std::find_if(_locally_canceled_streams.begin(), _locally_canceled_streams.end(),
+                           [stream_id](const CanceledStream& s) { return s.stream_id == stream_id; });
+    if (it == _locally_canceled_streams.end()) {
+        return false;
     }
+    if (end_stream) {
+        _locally_canceled_streams.erase(it);
+    } else if (it->saw_nonfinal_headers) {
+        return false;
+    } else {
+        it->saw_nonfinal_headers = true;
+    }
+    return true;
+}
+
+butil::intrusive_ptr<H2StreamContext> H2Context::FindHeaderStream(int stream_id) {
     std::unique_lock<butil::Mutex> mu(_stream_mutex);
     H2StreamContext** psctx = _pending_streams.seek(stream_id);
     if (psctx == nullptr) {
-        auto it = std::find(_locally_canceled_streams.begin(),
-                            _locally_canceled_streams.end(), stream_id);
-        if (it != _locally_canceled_streams.end()) {
-            _locally_canceled_streams.erase(it);
-            if (first_late_response) {
-                *first_late_response = true;
-            }
-        }
         return nullptr;
     }
     H2StreamContext* sctx = *psctx;
@@ -894,12 +899,13 @@ H2ParseResult H2Context::OnHeaders(
         }
         sctx_holder.reset(sctx);
     } else {
-        bool first_late_response;
-        sctx_holder = FindHeaderStream(frame_head.stream_id, &first_late_response);
+        sctx_holder = FindHeaderStream(frame_head.stream_id);
         sctx = sctx_holder.get();
         if (sctx == nullptr) {
             if (is_client_side()) {
-                if (!first_late_response && !ConsumeControlFrameToken()) {
+                if (!ConsumeLateResponseAllowance(frame_head.stream_id,
+                                                  frame_head.flags & H2_FLAGS_END_STREAM) &&
+                    !ConsumeControlFrameToken()) {
                     LOG_EVERY_SECOND(WARNING)
                         << "HTTP/2 unknown-stream HEADERS flood on "
                         << *_socket;
@@ -1041,8 +1047,7 @@ H2ParseResult H2StreamContext::OnHeaders(
         }
         return OnEndHeaders((frame_head.flags & H2_FLAGS_END_STREAM) != 0);
     } else {
-        if (_rejected_error == H2_NO_ERROR &&
-            (frame_head.flags & H2_FLAGS_END_STREAM)) {
+        if (frame_head.flags & H2_FLAGS_END_STREAM) {
             // Delay calling OnEndStream() in OnContinuation()
             _stream_ended = true;
         }
@@ -1086,7 +1091,8 @@ H2ParseResult H2Context::OnContinuation(
         sctx = _header_block_sctx;
         discarded = _header_block_discarded;
         if (!discarded && is_client_side() && !FindHeaderStream(frame_head.stream_id)) {
-            // Finish decoding the block, but the removed stream cannot receive it.
+            // END_STREAM belongs to the opening HEADERS, not the CONTINUATION.
+            ConsumeLateResponseAllowance(frame_head.stream_id, sctx->_stream_ended);
             sctx->_rejected_error = H2_STREAM_CLOSED_ERROR;
             _header_block_discarded = discarded = true;
         }
@@ -1219,8 +1225,10 @@ H2ParseResult H2Context::OnData(
     butil::intrusive_ptr<H2StreamContext> sctx =
         FindOpenStream(frame_head.stream_id);
     if (sctx == nullptr) {
-        if (frag_size == 0 && (frame_head.flags & H2_FLAGS_END_STREAM) &&
-            !ConsumeControlFrameToken()) {
+        const bool end_stream = frame_head.flags & H2_FLAGS_END_STREAM;
+        const bool late_end = end_stream && is_client_side() &&
+            ConsumeLateResponseAllowance(frame_head.stream_id, true);
+        if (frag_size == 0 && end_stream && !late_end && !ConsumeControlFrameToken()) {
             LOG_EVERY_SECOND(WARNING)
                 << "HTTP/2 empty DATA frame flood on closed/unknown stream on "
                 << *_socket;
