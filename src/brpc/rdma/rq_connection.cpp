@@ -532,9 +532,9 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
             butil::IOBuf& read_buf = _received;
             if (zero_copy) {
                 _rbuf[_rq_received].cutn(&read_buf, wc.byte_len);
-            } else {
-                // Copy data when the receive data is really small
-                read_buf.append(_rbuf_data[_rq_received], wc.byte_len);
+            } else if (read_buf.append(_rbuf_data[_rq_received], wc.byte_len) != 0) {
+                errno = ENOMEM;
+                return -1;
             }
         }
         if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
@@ -1057,7 +1057,7 @@ void RqConnection::PollCq(Socket* m) {
                               << wc[i].status << "): " << s->description();
                 s->SetFailed(ERDMA, "RDMA completion error(%d) from %s: %s",
                              wc[i].status, s->description().c_str(), berror(ERDMA));
-                continue;
+                return;
             }
 
             ssize_t nr = c->HandleCompletion(wc[i]);
@@ -1066,9 +1066,9 @@ void RqConnection::PollCq(Socket* m) {
                 PLOG(WARNING) << "Fail to handle RDMA completion: " << s->description();
                 s->SetFailed(saved_errno, "Fail to handle rdma completion from %s: %s",
                              s->description().c_str(), berror(saved_errno));
-            } else if (nr > 0) {
-                bytes += nr;
+                return;
             }
+            bytes += nr;
         }
         // Send CQE has no messages to process.
         if (send) {

@@ -19,6 +19,7 @@
 
 #if BRPC_WITH_RDMA
 
+#include "butil/auto_reset.h"
 #include "butil/containers/flat_map.h"
 
 DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
@@ -33,6 +34,8 @@ namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_bool(rdma_poller_yield);
 DECLARE_bool(rdma_memory_pool_user_specified_memory);
+DECLARE_int32(rdma_memory_pool_buckets);
+DECLARE_int32(rdma_cqe_poll_once);
 void DestroyBlockPool();
 extern decltype(&bthread_start_background) g_start_rdma_poller_for_test;
 extern std::function<void()> g_before_rdma_poller_start_for_test;
@@ -865,22 +868,28 @@ protected:
     bool _saved_recv_zerocopy = false;
 };
 
-TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) {
-    if (FLAGS_rdma_test_enable) {
-        GTEST_SKIP() << "Mock registration requires the software RDMA environment";
-    }
-    GFLAGS_NAMESPACE::FlagSaver flags;
+static constexpr size_t kTestRegionBytes = 1024 * 1024;
+
+static void InitTestBlockPool(void** base) {
     rdma::FLAGS_rdma_memory_pool_user_specified_memory = true;
+    rdma::FLAGS_rdma_memory_pool_buckets = 1;
     auto register_region = [](void*, size_t, rdma::RdmaAccess, rdma::MemoryRegistration* keys) {
         *keys = {0, 0};
         return true;
     };
     ASSERT_TRUE(rdma::InitBlockPool(register_region, rdma::RdmaAccess::LOCAL_ONLY));
-    BUTIL_SCOPE_EXIT { rdma::DestroyBlockPool(); };
-    constexpr size_t kRegionBytes = 1024 * 1024;
+    ASSERT_EQ(0, posix_memalign(base, 4096, kTestRegionBytes));
+    ASSERT_EQ(*base, rdma::UserExtendBlockPool(*base, 1, 0));
+}
+
+TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock registration requires the software RDMA environment";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
     void* base = nullptr;
-    ASSERT_EQ(0, posix_memalign(&base, 4096, kRegionBytes));
-    ASSERT_EQ(base, rdma::UserExtendBlockPool(base, 1, 0));
+    ASSERT_NO_FATAL_FAILURE(InitTestBlockPool(&base));
+    BUTIL_SCOPE_EXIT { rdma::DestroyBlockPool(); };
 
     std::vector<ibv_sge> posted;
     _qp.qp_context = &posted;
@@ -888,7 +897,7 @@ TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) 
         static_cast<std::vector<ibv_sge>*>(qp->qp_context)->push_back(*wr->sg_list);
         return 0;
     };
-    char* tail = static_cast<char*>(base) + kRegionBytes - 8;
+    char* tail = static_cast<char*>(base) + kTestRegionBytes - 8;
     // Only an explicit RDMA tag overrides the pool's SEND key.
     butil::IOBuf wrapped, legacy, tagged;
     ASSERT_EQ(0, wrapped.append_user_data(tail, 8, [](void*) {}));
@@ -911,6 +920,89 @@ TEST_F(RdmaWritableTest, post_recv_checks_the_full_range_and_accepts_zero_lkey) 
     EXPECT_EQ(-1, _connection->DoPostRecv(&outside, 1));
     EXPECT_EQ(ERDMAMEM, errno);
     EXPECT_EQ(1u, posted.size());
+}
+
+class RdmaFullRqTest : public RdmaWritableTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(RdmaWritableTest::SetUp());
+        if (FLAGS_rdma_test_enable) {
+            GTEST_SKIP() << "Mock registration requires the software RDMA environment";
+        }
+        void* base = nullptr;
+        ASSERT_NO_FATAL_FAILURE(InitTestBlockPool(&base));
+        // The 128 receive WRs consume the entire 1 MiB region.
+        rdma::g_rdma_recv_block_size =
+            rdma::GetBlockSize(0) - rdma::IOBUF_BLOCK_HEADER_LEN;
+        for (size_t i = 0; i < _connection->_rq_size; ++i) {
+            void* block = rdma::AllocBlock(rdma::g_rdma_recv_block_size);
+            ASSERT_NE(nullptr, block);
+            _connection->_rbuf_data[i] = block;
+            ASSERT_EQ(0, _connection->_rbuf[i].append_user_data(
+                block, rdma::g_rdma_recv_block_size, rdma::DeallocBlock));
+        }
+        ASSERT_EQ(nullptr, rdma::AllocBlock(rdma::GetBlockSize(0)));
+        _connection->_receiving_enabled = true;
+    }
+
+    void TearDown() override {
+        if (!FLAGS_rdma_test_enable) {
+            _connection->_rbuf.clear();
+            rdma::g_rdma_recv_block_size = _block_size;
+            rdma::DestroyBlockPool();
+        }
+        RdmaWritableTest::TearDown();
+    }
+
+    GFLAGS_NAMESPACE::FlagSaver _flags;
+    const uint32_t _block_size = rdma::g_rdma_recv_block_size;
+};
+
+TEST_F(RdmaFullRqTest, failed_copy_does_not_deliver_partial_batch) {
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::FLAGS_rdma_cqe_poll_once = 2;
+    _socket->set_user(get_or_new_client_side_messenger());
+    SocketUniquePtr cq_socket;
+    ASSERT_EQ(0, Socket::Create(SocketOptions(), &_connection->_cq_sid));
+    ASSERT_EQ(0, Socket::Address(_connection->_cq_sid, &cq_socket));
+    cq_socket->set_user(new rdma::RqConnection::CqContext(_connection));
+    ibv_cq cq{};
+    cq.context = &_context;
+    _resource.polling_cq = &cq;
+    BUTIL_SCOPE_EXIT {
+        _resource.polling_cq = nullptr;
+        cq_socket->SetFailed();
+    };
+    _context.ops.poll_cq = [](ibv_cq* cq, int, ibv_wc* wc) {
+        if (cq->cq_context) {
+            return 0;
+        }
+        cq->cq_context = cq;
+        wc[0] = {};
+        wc[0].opcode = IBV_WC_RECV;
+        wc[0].byte_len = 1;
+        wc[1] = wc[0];
+        wc[1].byte_len = 2;
+        return 2;
+    };
+    memcpy(_connection->_rbuf_data[0], "a", 1);
+    memcpy(_connection->_rbuf_data[1], "bc", 2);
+
+    // Leave two bytes in TLS so the second append fails after copying 'b'.
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf scratch;
+    const size_t capacity = butil::GetDefaultBlockSize() - rdma::IOBUF_BLOCK_HEADER_LEN;
+    ASSERT_EQ(0, scratch.append(std::string(capacity - 2, 'x')));
+    {
+        butil::AutoReset<decltype(&rdma::AllocBlock)> allocator(
+            &butil::iobuf::blockmem_allocate, rdma::AllocBlock);
+        rdma::RqConnection::PollCq(cq_socket.get());
+    }
+    EXPECT_TRUE(_socket->Failed());
+    EXPECT_EQ(ENOMEM, _socket->_error_code);
+    EXPECT_EQ(1, _connection->_rq_received);
+    EXPECT_EQ("ab", _connection->_received.to_string());
+    EXPECT_TRUE(_ep->_input_processor.read_buf().empty());
 }
 
 TEST_F(RdmaWritableTest, signals_final_user_data_send_after_draining_inputs) {
