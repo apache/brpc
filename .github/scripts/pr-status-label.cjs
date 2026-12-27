@@ -35,10 +35,11 @@ const STATUS = [REVIEWABLE, PROGRESS, AUTHOR, MAINTAINER, READY, BLOCKED];
 const TRACKER = /^<!-- pr-status-label:ready-to-merge sha=([0-9a-f]{40})(?: label=(\d+))? -->$/;
 const PROGRESS_RECORD = /^<!-- pr-status-label:review-in-progress sha=([0-9a-f]{40}) label=(\d+) -->$/;
 const WARNING = '<!-- pr-status-label -->';
-const SIGNAL_EVENTS = ['pull_request', 'pull_request_review', 'pull_request_review_comment'];
+const SIGNAL_EVENTS = ['pull_request'];
 const REVIEW_STATES = ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 const FORMAL_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 
+const ACTIVE_STATUS = STATUS.filter(name => name !== BLOCKED);
 const statusOf = pr => pr.labels.map(label => label.name)
   .filter(name => STATUS.includes(name)).sort();
 const active = pr => pr.state === 'open' && !pr.draft;
@@ -47,6 +48,10 @@ const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
 const SCHEDULE_BATCH_LIMIT = 10;
 const SCHEDULE_CLEANUP_LIMIT = 5;
 const SCHEDULE_INTERVAL_MS = 4 * 3600 * 1000;
+const RECENT_SCHEDULE_CRON = '7 * * * *';
+const READY_SCHEDULE_CRON = '17 */4 * * *';
+const RECENT_SCHEDULE_INTERVAL_MS = 3600 * 1000;
+const RECENT_SCHEDULE_WINDOW_MS = 2 * 3600 * 1000;
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -327,11 +332,48 @@ async function resolveWorkflowRunPrs({ github, context }) {
 
 async function collect({ github, context, now = Date.now() }) {
   const event = context.payload;
-  // Low-frequency scheduled sweeps only check open ready-to-merge PRs (for
-  // base-branch conflicts or expired confirmation grace) and inactive PRs
-  // carrying workflow labels, hard-capped to avoid scanning the full backlog.
+  // Scheduled sweeps avoid full-backlog scans:
+  // - Hourly recent-activity sweep checks recently updated active labeled PRs
+  //   (reconciling reviews and review-thread replies without fork review triggers).
+  // - 4-hour targeted sweep checks open ready-to-merge PRs (for base-branch
+  //   conflicts or expired confirmation grace) and inactive labeled PRs.
   if (context.eventName === 'schedule') {
     const { owner, repo } = context.repo;
+    if (event.schedule === RECENT_SCHEDULE_CRON) {
+      const cutoff = now - RECENT_SCHEDULE_WINDOW_MS;
+      const recent = [];
+      let cursor = null;
+      do {
+        const data = await github.graphql(`
+          query($owner:String!, $repo:String!, $active:[String!], $cursor:String) {
+            repository(owner:$owner, name:$repo) {
+              pullRequests(states:OPEN, labels:$active, first:100, after:$cursor,
+                orderBy:{field:UPDATED_AT, direction:DESC}) {
+                nodes { number isDraft updatedAt }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }`, { owner, repo, active: ACTIVE_STATUS, cursor });
+        const page = data?.repository?.pullRequests;
+        let reachedOlder = false;
+        for (const pr of page?.nodes || []) {
+          const updatedMs = Date.parse(pr.updatedAt);
+          if (!Number.isNaN(updatedMs) && updatedMs < cutoff) {
+            reachedOlder = true;
+            break;
+          }
+          if (!pr.isDraft && !Number.isNaN(updatedMs)) recent.push(pr.number);
+        }
+        cursor = !reachedOlder && page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
+      } while (cursor);
+      const uniqueRecent = [...new Set(recent)].sort((a, b) => a - b);
+      if (uniqueRecent.length <= SCHEDULE_BATCH_LIMIT) return uniqueRecent;
+      const start = (Math.floor(now / RECENT_SCHEDULE_INTERVAL_MS) * SCHEDULE_BATCH_LIMIT)
+        % uniqueRecent.length;
+      return [...uniqueRecent.slice(start), ...uniqueRecent.slice(0, start)]
+        .slice(0, SCHEDULE_BATCH_LIMIT);
+    }
+    if (event.schedule && event.schedule !== READY_SCHEDULE_CRON) return [];
     const closedData = await github.graphql(`
       query($owner:String!, $repo:String!, $all:[String!]) {
         repository(owner:$owner, name:$repo) {
@@ -619,11 +661,12 @@ async function sync({
   };
 
   const pr = await readPr();
-  // Scheduled sweeps only recheck ready-to-merge PRs, clean up inactive PRs,
-  // and repair unlabeled PRs only after an interrupted bot swap. Skip legacy
-  // non-ready jobs without blocking post-write rechecks; unlabeled jobs are
-  // checked against swap history below.
+  // Ready/cleanup scheduled sweeps only recheck ready-to-merge PRs, clean up
+  // inactive PRs, and repair unlabeled PRs only after an interrupted bot swap.
+  // Recent-activity scheduled sweeps reconcile all active labeled PRs; unlabeled
+  // jobs are still checked against swap history below.
   if (context.eventName === 'schedule' && !_expected
+      && event.schedule !== RECENT_SCHEDULE_CRON
       && active(pr) && statusOf(pr).length && !statusOf(pr).includes(READY)) return;
   if (!active(pr)) {
     for (let attempt = 0; attempt < 3; attempt++) {

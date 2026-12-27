@@ -53,6 +53,7 @@ function fixture(options = {}) {
   let reads = 0;
   let reviewReads = 0;
   let checkPages = 0;
+  let activeRecentQueries = 0;
   const checkShas = [];
   const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
     || options.timeline?.filter(item => item.event === 'labeled'
@@ -190,6 +191,19 @@ function fixture(options = {}) {
           .slice(0, 5).map(pr => ({ number: pr.number }));
         return { repository: { pullRequests: { nodes: closed } } };
       }
+      if (query.includes('states:OPEN, labels:$active')) {
+        activeRecentQueries += 1;
+        const recent = (options.openPrs || []).filter(pr => pr.state !== 'closed'
+          && pr.labels?.some(label => variables.active.includes(label.name)))
+          .sort((a, b) => (b.updatedAt || b.updated_at || '').localeCompare(a.updatedAt || a.updated_at || ''));
+        const start = Number(variables.cursor || 0);
+        return { repository: { pullRequests: {
+          nodes: recent.slice(start, start + 100).map(pr => ({
+            number: pr.number, isDraft: !!pr.draft, updatedAt: pr.updatedAt || pr.updated_at || null,
+          })),
+          pageInfo: { hasNextPage: recent.length > start + 100, endCursor: String(start + 100) },
+        } } };
+      }
       if (query.includes('states:OPEN, labels:$all')) {
         const enrolled = (options.openPrs || []).filter(pr => pr.state !== 'closed'
           && pr.labels?.some(label => variables.all.includes(label.name)));
@@ -224,6 +238,7 @@ function fixture(options = {}) {
     },
   };
   return { pr, github, context, comments, reviews, timeline, writes, warnings, checkShas,
+    get activeRecentQueries() { return activeRecentQueries; },
     async run() {
       await sync({ github, context, core: { info() {}, warning(msg) { warnings.push(msg); } },
         number: 1, now: options.now });
@@ -234,7 +249,7 @@ function fixture(options = {}) {
 function signalOptions(reviews, extra = {}) {
   return { labels: [PROGRESS], reviews, eventName: 'workflow_run',
     payload: { workflow_run: { name: 'PR activity signal',
-      event: 'pull_request_review', head_sha: HEAD,
+      event: 'pull_request', head_sha: HEAD,
       pull_requests: [{ number: 1, head: { sha: HEAD }, base: { repo: { full_name: 'apache/brpc' } } }],
       display_title: `PR review signal #1 review #${reviews[reviews.length - 1].id}` } }, ...extra };
 }
@@ -535,20 +550,22 @@ test('collection ignores issues and accepts PR comments without slash commands',
 
 test('relay collection ignores titles and uses only GitHub PR associations', async () => {
   const f = fixture({ eventName: 'workflow_run', payload: { pull_request: undefined,
-    workflow_run: { name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD,
+    workflow_run: { name: 'PR activity signal', event: 'pull_request', head_sha: HEAD,
       display_title: 'PR review signal #999 review #10',
       pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }] } } });
   assert.deepEqual(await collect(f), [1]);
-  f.context.payload.workflow_run.event = 'push';
-  assert.deepEqual(await collect(f), []);
-  f.context.payload.workflow_run.event = 'pull_request_review_comment';
+  for (const rejected of ['push', 'pull_request_review', 'pull_request_review_comment']) {
+    f.context.payload.workflow_run.event = rejected;
+    assert.deepEqual(await collect(f), []);
+  }
+  f.context.payload.workflow_run.event = 'pull_request';
   f.context.payload.workflow_run.pull_requests = [];
   assert.deepEqual(await collect(f), []); // A forged title cannot fill a missing association.
   const fallback = fixture({ eventName: 'workflow_run', associatedPrs: [
     { number: 2, base: { repo: { full_name: 'apache/brpc' } } },
     { number: 3, base: { repo: { full_name: 'other/brpc' } } },
   ], payload: { pull_request: undefined, workflow_run: {
-    name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD } } });
+    name: 'PR activity signal', event: 'pull_request', head_sha: HEAD } } });
   assert.deepEqual(await collect(fallback), [2]);
   f.context.payload.repository.id = 123;
   f.context.payload.workflow_run.pull_requests = [
@@ -1199,7 +1216,8 @@ test('fork workflow_run collection verifies commit associations and search candi
     { number: 40, state: 'open', head: { sha: HEAD } },
     { number: 41, state: 'open', head: { sha: OLD } },
   ], payload: { pull_request: undefined, workflow_run: {
-    name: 'PR activity signal', event: 'pull_request_review',
+    name: 'PR activity signal', event: 'pull_request',
+    path: '.github/workflows/pr-review-signal.yml',
     head_sha: HEAD, head_branch: 'fix', head_repository: { owner: { login: 'apache' } },
     pull_requests: [],
   } } });
@@ -1214,7 +1232,8 @@ test('fork workflow_run collection verifies commit associations and search candi
     },
     commitsByPr: { 51: [{ sha: HEAD }] },
     payload: { pull_request: undefined, workflow_run: {
-      name: 'PR activity signal', event: 'pull_request_review',
+      name: 'PR activity signal', event: 'pull_request',
+      path: '.github/workflows/pr-review-signal.yml',
       head_sha: OLD, pull_requests: [],
     } } });
   assert.deepEqual(await collect(searchActivity), [50]);
@@ -2110,4 +2129,118 @@ test('persistently stale successful label reads report an affected recovery wind
   assert.deepEqual(await f.run(), [MAINTAINER]);
   assert.equal(f.warnings.length, 1);
   assert.match(f.warnings[0], /PR #1.*status\/awaiting-maintainer.*window/);
+});
+
+test('hourly recent-activity sweep selects bounded recently updated active PRs with rotation', async () => {
+  const now = Date.parse('2026-11-28T10:07:00Z');
+  const recentSweep = openPrs => fixture({ eventName: 'schedule',
+    payload: { schedule: '7 * * * *' }, openPrs });
+  const mixed = recentSweep([
+    { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:30:00Z' },
+    { number: 2, labels: [{ name: AUTHOR }], updatedAt: '2026-11-28T08:07:00Z' }, // inclusive boundary
+    { number: 3, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-28T08:06:59Z' }, // outside 2h window
+    { number: 4, labels: [{ name: BLOCKED }], updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 5, labels: [{ name: PROGRESS }], draft: true, updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 6, labels: [{ name: 'area/http' }], updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 7, labels: [{ name: READY }], updatedAt: '2026-11-28T09:50:00Z' },
+  ]);
+  assert.deepEqual(await collect({ ...mixed, now }), [1, 2, 7]);
+
+  // Stops paginating once PRs are older than the lookback window.
+  const manyOld = recentSweep([
+    { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:50:00Z' },
+    ...Array.from({ length: 150 }, (_, i) => ({
+      number: 10 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T05:00:00Z',
+    })),
+  ]);
+  assert.deepEqual(await collect({ ...manyOld, now }), [1]);
+  assert.equal(manyOld.activeRecentQueries, 1);
+
+  // Paginates beyond 100 recent PRs when all fall inside the lookback window.
+  const manyRecent = recentSweep(Array.from({ length: 101 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:50:00Z',
+  })));
+  const batch101 = await collect({ ...manyRecent, now });
+  assert.equal(batch101.length, 10);
+  assert.equal(manyRecent.activeRecentQueries, 2);
+
+  // Rotates bursts larger than the per-run cap across consecutive hourly runs without starvation.
+  const burst = recentSweep(Array.from({ length: 15 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:40:00Z',
+  })));
+  const slot0 = await collect({ ...burst, now });
+  const slot1 = await collect({ ...burst, now: now + 3600 * 1000 });
+  assert.equal(slot0.length, 10);
+  assert.equal(slot1.length, 10);
+  assert.equal(new Set([...slot0, ...slot1]).size, 15);
+
+  // Ready/cleanup cron uses the ready/cleanup path and unrecognized legacy crons return empty.
+  const readyOnly = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    openPrs: [
+      { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T10:00:00Z' },
+      { number: 2, labels: [{ name: READY }], updatedAt: '2026-11-28T01:00:00Z' },
+    ] });
+  assert.deepEqual(await collect({ ...readyOnly, now }), [2]);
+  const legacy = fixture({ eventName: 'schedule', payload: { schedule: '17,47 * * * *' },
+    openPrs: [{ number: 2, labels: [{ name: READY }], updatedAt: '2026-11-28T10:00:00Z' }] });
+  assert.deepEqual(await collect({ ...legacy, now }), []);
+});
+
+test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {
+  const recentPayload = { schedule: '7 * * * *' };
+  // Copilot/outside COMMENTED review moves ready-for-review to awaiting-maintainer.
+  const copilotReview = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [REVIEWABLE], permission: 'none',
+    reviews: [review('COMMENTED', { user: { login: 'copilot-pull-request-reviewer[bot]' } })] });
+  assert.deepEqual(await copilotReview.run(), [MAINTAINER]);
+
+  // Maintainer CHANGES_REQUESTED moves review-in-progress to awaiting-author.
+  const changesRequested = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [PROGRESS], reviews: [review('CHANGES_REQUESTED')] });
+  assert.deepEqual(await changesRequested.run(), [AUTHOR]);
+
+  // Author review-thread reply moves awaiting-author to awaiting-maintainer.
+  const threadReply = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [AUTHOR], reviews: [review('CHANGES_REQUESTED')], threadReplies: [
+      { id: 123, user: { login: 'reviewer' }, pull_request_review_id: 10, body: 'Fix this.' },
+      { id: 124, user: { login: 'author' }, body: 'Fixed.', in_reply_to_id: 123,
+        created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await threadReply.run(), [MAINTAINER]);
+
+  // Review dismissal withdraws an automated awaiting-author handoff.
+  const dismissed = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [AUTHOR], reviews: [review('DISMISSED')], timeline: [
+      labelEvent(AUTHOR, '03:00', { actor: { login: 'github-actions[bot]' } }),
+      { id: 2, event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+        dismissed_review: { review_id: 10, state: 'changes_requested' } },
+    ] });
+  assert.deepEqual(await dismissed.run(), [MAINTAINER]);
+
+  // Blocked and unlabeled PRs remain untouched on the recent-activity sweep.
+  const blocked = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [BLOCKED], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await blocked.run(), [BLOCKED]);
+  assert.equal(blocked.writes.length, 0);
+
+  const unlabeled = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await unlabeled.run(), []);
+  assert.equal(unlabeled.writes.length, 0);
+
+  // Ready/cleanup sweep still skips active non-ready PRs.
+  const readySweep = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    labels: [PROGRESS], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await readySweep.run(), [PROGRESS]);
+  assert.equal(readySweep.writes.length, 0);
+});
+
+test('workflow definitions exclude fork review triggers and match scheduled sweep crons', () => {
+  const activityWorkflow = readFileSync(join(__dirname, '../workflows/pr-review-signal.yml'), 'utf8');
+  assert.doesNotMatch(activityWorkflow, /\bpull_request_review(?:_comment)?:/);
+  const statusWorkflow = readFileSync(join(__dirname, '../workflows/pr-status-label.yml'), 'utf8');
+  assert.match(statusWorkflow, /cron:\s*'7 \* \* \* \*'/);
+  assert.match(statusWorkflow, /cron:\s*'17 \*\/4 \* \* \*'/);
+  assert.match(statusWorkflow, /github\.event\.workflow_run\.event == 'pull_request'/);
+  assert.doesNotMatch(statusWorkflow, /pull_request_review(?:_comment)?/);
 });

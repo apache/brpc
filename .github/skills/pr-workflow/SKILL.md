@@ -134,11 +134,16 @@ invalidates readiness regardless of commit creation time.
 The GitHub adapter follows the
 [ASF Actions policy](https://infra.apache.org/github-actions-policy.html#a-safer-replacement-for-pull_request_target):
 no workflow uses `pull_request_target`. `PR label signal` handles `status/*`
-label additions; `PR activity signal` handles the other lifecycle, review and
-thread-reply events. Both have empty permissions and execute only a fixed
-notification command. The default-branch `workflow_run` receiver performs
-writes, including cleanup after closure. Fork PR lookup resolves GitHub-owned
-head branch/SHA associations across open and closed PRs when
+label additions; `PR activity signal` handles the other PR lifecycle events
+(`opened`, `reopened`, `ready_for_review`, `converted_to_draft`, `synchronize`,
+`unlabeled`, `closed`). Both have empty permissions and execute only a fixed
+notification command. Review and review-thread events are intentionally omitted
+from fork-context signal workflows because GitHub applies its fork approval gate
+to the triggering actor (such as Copilot or outside reviewers) before evaluating
+job `if:` conditions; those transitions are reconciled by the default-branch
+hourly recent-activity sweep instead. The default-branch `workflow_run` receiver
+performs writes, including cleanup after closure. Fork PR lookup resolves
+GitHub-owned head branch/SHA associations across open and closed PRs when
 `workflow_run.pull_requests` is empty.
 
 For a label snapshot, the receiver first verifies that GitHub executed the
@@ -222,42 +227,50 @@ human judgment about which head is being reviewed; the Action does not guess.
   previously accepted heads remain actionable even when the base changes.
   A changed head aborts the reconciliation. Head, labels and label-event IDs
   remain guarded.
-- Full-backlog historical scans are disabled. A low-frequency scheduled sweep
-  runs every four hours (6 runs/day) and only selects open `status/ready-to-merge`
-  PRs (to catch base-branch conflicts or expired confirmation grace windows) and
-  draft/closed/merged PRs still carrying workflow labels, hard-capped at 10 PRs per
-  run (and 0 sync jobs when none match). Manual dispatch requires a specific PR
-  number, and the trusted script rejects untargeted dispatches and skips legacy
-  queued non-ready scheduled jobs. An unlabeled scheduled sync may recover only
-  an interrupted bot label swap recorded in timeline history; it cannot enroll
-  an unrelated or manually unlabeled PR. Other workflow states rely on
-  event-driven reconciliation or an explicit dispatch for that PR.
+- Full-backlog historical scans are disabled. Two bounded default-branch
+  scheduled sweeps handle non-instant transitions without fork approval prompts:
+  - An hourly recent-activity sweep (`7 * * * *`, 24 runs/day) selects open
+    non-draft PRs carrying active non-`status/blocked` workflow labels whose
+    `updatedAt` is within the last two hours, capped at 10 PRs per run with
+    hourly rotation (and 0 sync jobs when none match). This reconciles review
+    submissions, review dismissals, and inline review-thread replies.
+  - A low-frequency sweep every four hours (`17 */4 * * *`, 6 runs/day) checks
+    open `status/ready-to-merge` PRs (to catch base-branch conflicts or expired
+    confirmation grace windows) and draft/closed/merged PRs still carrying
+    workflow labels, hard-capped at 10 PRs per run (and 0 sync jobs when none
+    match).
+  Manual dispatch requires a specific PR number, and the trusted script rejects
+  untargeted dispatches and skips legacy queued non-ready scheduled jobs. An
+  unlabeled scheduled sync may recover only an interrupted bot label swap
+  recorded in timeline history; it cannot enroll an unrelated or manually
+  unlabeled PR.
   Ready rotation advances by its minimum guaranteed capacity, independently of
   cleanup volume, so varying cleanup counts cannot repeatedly skip a group.
   Draft and closed PRs rotate through a shared cleanup quota of at most 5,
   leaving at least 5 places for ready PRs. Draft discovery queries only PRs
   carrying workflow labels; other active enrolled PRs are not selected.
 
-Fork lifecycle, review and thread-reply events use read-only signal workflows and a
-default-branch receiver; no PR code or artifacts run with a write token. Per-PR
-writes are serialized with `queue: max` (up to 100 pending jobs). Services that
-publish reviews using `GITHUB_TOKEN` do not generate downstream events; they
-should perform their authorized handoff for prompt updates rather than waiting
-for automatic recovery. Semantic review, AI scheduling,
-review-service timeout detection, approval and merging stay with reviewers and
-maintainers, not this Action. There is no per-PR AI triage command or LLM scan.
+Fork lifecycle events use read-only signal workflows and a default-branch
+receiver; no PR code or artifacts run with a write token. Per-PR writes are
+serialized with `queue: max` (up to 100 pending jobs). Services that publish
+reviews using `GITHUB_TOKEN` do not generate downstream events; they should
+perform their authorized handoff for prompt updates rather than waiting for
+scheduled recovery. Semantic review, AI scheduling, review-service timeout
+detection, approval and merging stay with reviewers and maintainers, not this
+Action. There is no per-PR AI triage command or LLM scan.
 
-Runner admission filters ignore upstream push workflows, ordinary issue comments
-and non-author PR conversation comments before starting the collector.
-Thread-reply signals likewise require an author response. Author comments are
-admitted regardless of payload status labels, so replies that race an automatic
+Runner admission filters ignore upstream push workflows, review/review-comment
+relay events, ordinary issue comments and non-author PR conversation comments
+before starting the collector. Author conversation comments are admitted
+regardless of payload status labels, so replies that race an automatic
 awaiting-author handoff are not suppressed. The trusted script still re-reads
 current API facts before deciding or writing a state.
 
-Event-driven handoffs and the 4-hour targeted ready/inactive sweep share runner
-capacity with build CI, capping scheduled work to at most 6 runs and 66 jobs per
-day (and typically only a few jobs). Before expanding periodic coverage to other
-states, measure actual job runtime and queue delay.
+Event-driven handoffs and the bounded default-branch sweeps share runner
+capacity with build CI, capping scheduled work to 30 collector runs and at most
+330 total jobs per day (typically only a few dozen sync jobs when PRs are
+actively reviewed). Before expanding periodic coverage further, measure actual
+job runtime and queue delay.
 
 ### Recover a missed handoff
 
@@ -265,10 +278,12 @@ Run **PR status label** on the default branch with the affected `pr_number`.
 Check the resulting label against the actual review task and adjust it manually
 if needed. Two cases can wait indefinitely without fresh activity.
 
-- A conflicting push can prevent the activity signal from running. The sweep
-  skips active review-in-progress tasks. If the reviewer has stopped or only
-  reviewed the previous revision, request a fresh review. A targeted run can
-  requeue a recorded old head. If the reviewer is still working on the new
+- A conflicting push can prevent the `pull_request` activity signal from
+  running. An enrolled PR updated within the two-hour recent-activity window is
+  still picked up on the hourly sweep; if it misses that window (or the PR is
+  unlabeled), use the targeted dispatch above. If the reviewer has stopped or
+  only reviewed the previous revision, request a fresh review. A targeted run
+  can requeue a recorded old head. If the reviewer is still working on the new
   revision, keep the task in progress.
 - If removing the old label succeeds and adding its replacement fails, the
   next scheduled collection cannot discover the unlabeled PR. Rerunning all
