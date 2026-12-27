@@ -124,7 +124,9 @@ std::function<void()> RdmaResource::PrepareAsyncEvent(ibv_event_type type) {
     };
 }
 
-static void DeleteRdmaResource(RdmaResource* resource) {
+static void RetireRdmaResource(RdmaResource* resource,
+                               std::vector<butil::IOBuf>&& sbuf,
+                               std::vector<butil::IOBuf>&& rbuf) {
     // Stop all virtual callbacks and wait for in-flight callback capture before
     // entering the destructor. Unregistering each CQ only when it is destroyed
     // would allow PrepareAsyncEvent to race with object destruction.
@@ -132,14 +134,34 @@ static void DeleteRdmaResource(RdmaResource* resource) {
     UnregisterRdmaAsyncEventContext(resource->polling_cq);
     UnregisterRdmaAsyncEventContext(resource->send_cq);
     UnregisterRdmaAsyncEventContext(resource->recv_cq);
+    if (resource->qp != nullptr) {
+        const int error = IbvDestroyQp(resource->qp);
+        if (error != 0) {
+            // DMA may still reference both queues. Keep the QP, its CQs and
+            // all posted buffers alive through process exit.
+            struct RetainedResource {
+                RdmaResource* resource;
+                std::vector<butil::IOBuf> sbuf;
+                std::vector<butil::IOBuf> rbuf;
+            };
+            static auto* mutex = new bthread::Mutex;
+            static auto* quarantine = new std::vector<RetainedResource>;
+            LOG(ERROR) << "Fail to destroy private QP, retaining resources for socket_id="
+                       << resource->socket_id.load(butil::memory_order_relaxed)
+                       << ": " << berror(error);
+            BAIDU_SCOPED_LOCK(*mutex);
+            quarantine->push_back({resource, std::move(sbuf), std::move(rbuf)});
+            return;
+        }
+    }
     delete resource;
 }
 
+static void DeleteUnusedRdmaResource(RdmaResource* resource) {
+    RetireRdmaResource(resource, {}, {});
+}
+
 RdmaResource::~RdmaResource() {
-    if (qp != nullptr) {
-        int error = IbvDestroyQp(qp);
-        LOG_IF(WARNING, error != 0) << "Fail to destroy QP: " << berror(error);
-    }
     for (auto* cq : {polling_cq, send_cq, recv_cq}) {
         if (cq) {
             int error = IbvDestroyCq(cq);
@@ -690,8 +712,8 @@ static ibv_qp* AllocateQp(ibv_cq* send_cq, ibv_cq* recv_cq, uint32_t sq_size,
 }
 
 static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
-    std::unique_ptr<RdmaResource, decltype(&DeleteRdmaResource)> resource(
-        new RdmaResource, DeleteRdmaResource);
+    std::unique_ptr<RdmaResource, decltype(&DeleteUnusedRdmaResource)> resource(
+        new RdmaResource, DeleteUnusedRdmaResource);
     auto* context = static_cast<RdmaAsyncEventContext*>(resource.get());
     if (!FLAGS_rdma_use_polling) {
         resource->comp_channel = IbvCreateCompChannel(GetRdmaContext());
@@ -871,7 +893,7 @@ void RqConnection::DeallocateResources() {
     // Destroy activated QPs directly. RESET plus an empty CQ cannot prove that
     // async events have drained, so an old QP must not be rebound to another
     // SocketId. The preallocated pool keeps only unused resources.
-    DeleteRdmaResource(_resource);
+    RetireRdmaResource(_resource, std::move(_sbuf), std::move(_rbuf));
     _resource = nullptr;
 
     // Detach everything from this connection so that the function is
@@ -1125,7 +1147,7 @@ void RqConnection::GlobalRelease() {
         while (g_rdma_resource_list) {
             RdmaResource* res = g_rdma_resource_list;
             g_rdma_resource_list = g_rdma_resource_list->next;
-            DeleteRdmaResource(res);
+            DeleteUnusedRdmaResource(res);
         }
     }
     // release polling mode at exit or call RqConnection::PollingModeRelease

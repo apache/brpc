@@ -19,6 +19,7 @@
 
 #if BRPC_WITH_RDMA
 
+#include "butil/auto_reset.h"
 #include "butil/containers/flat_map.h"
 
 DEFINE_bool(rdma_test_enable, false, "Enable tests requiring RDMA hardware.");
@@ -41,6 +42,8 @@ extern int (*IbvDeregMr)(ibv_mr*);
 void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations);
 int SetRdmaMaxSgeForTest(int max_sge);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
+extern int (*IbvDestroyQp)(ibv_qp*);
+extern int (*IbvDestroyCq)(ibv_cq*);
 extern uint32_t InlineDataToRequest(uint32_t vendor_id, uint32_t size,
                                     bool refused);
 extern ibv_qp* CreateQpWithInlineData(ibv_pd* pd, ibv_qp_init_attr* attr,
@@ -1078,6 +1081,43 @@ TEST_F(RdmaWritableTest, failed_socket_rejects_send) {
     ASSERT_EQ(-1, _connection->Send(&input, 1));
     EXPECT_EQ(ERDMAMEM, errno);
     EXPECT_EQ(1u, data.size());
+}
+
+TEST_F(RdmaWritableTest, failed_qp_destruction_retains_buffers_and_cq) {
+    if (FLAGS_rdma_test_enable) {
+        GTEST_SKIP() << "Mock verbs require the software RDMA environment";
+    }
+    static int attempts;
+    attempts = 0;
+    butil::AutoReset<decltype(rdma::IbvDestroyQp)> destroy_qp(
+        &rdma::IbvDestroyQp, [](ibv_qp*) {
+            ++attempts;
+            return EBUSY;
+        });
+    butil::AutoReset<decltype(rdma::IbvDestroyCq)> destroy_cq(
+        &rdma::IbvDestroyCq, [](ibv_cq*) {
+            ADD_FAILURE() << "The QP still owns this CQ";
+            return 0;
+        });
+    auto released = std::make_shared<int>(0);
+    auto release = [released](void* p) {
+        ++*released;
+        delete static_cast<char*>(p);
+    };
+    ASSERT_EQ(0, _connection->_rbuf[0].append_user_data(new char, 1, release));
+    ASSERT_EQ(0, _connection->_sbuf[0].append_user_data(new char, 1, release));
+    static ibv_qp qp{};
+    static ibv_cq cq{};
+    _connection->_resource = new rdma::RdmaResource;
+    _connection->_resource->qp = &qp;
+    _connection->_resource->polling_cq = &cq;
+    _connection->Close();
+    _connection->Close();
+    EXPECT_EQ(nullptr, _connection->_resource);
+    _ep->_connection.reset();
+    _connection.reset();
+    EXPECT_EQ(1, attempts);
+    EXPECT_EQ(0, *released);
 }
 
 TEST_F(RdmaWritableTest, send_completion_with_one_remote_credit) {
