@@ -58,6 +58,7 @@ private:
         std::vector<SocketId> ids;
     };
     struct Servers {
+        // Sorted by weight.
         std::vector<Group> groups;
         // Maps SocketId to weight.
         butil::FlatMap<SocketId, uint32_t> weight_map;
@@ -65,7 +66,6 @@ private:
 
     static bool MakeServer(const ServerId& id, Server* server);
     static bool Add(Servers& bg, const Server& server);
-    static bool Remove(Servers& bg, const ServerId& id);
     static size_t BatchAdd(Servers& bg, const std::vector<Server>& servers);
     static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
 

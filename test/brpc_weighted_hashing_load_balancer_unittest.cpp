@@ -640,6 +640,59 @@ TEST_P(WeightedHashingTest, access_servers_by_channel) {
     }
 }
 
+TEST_P(WeightedHashingTest, servers_without_address_are_rejected) {
+    // What sub channels of SelectiveChannel look like.
+    LBPtr lb = NewLB(GetParam());
+    ASSERT_FALSE(lb->AddServer(CreateServer("0.0.0.0:0", "1")));
+    ASSERT_TRUE(lb->AddServer(CreateServer("0.0.0.0:8000", "1")));
+}
+
+TEST_P(WeightedHashingTest, weights_are_kept_without_the_heaviest_server) {
+    const int N = 100000;
+    for (const bool failed : { false, true }) {
+        SCOPED_TRACE(failed);
+        LBPtr lb = NewLB(GetParam());
+        const std::vector<brpc::ServerId> ids = {
+            CreateServer(0, "1000"), CreateServer(1, "10"),
+            CreateServer(2, "1") };
+        ASSERT_EQ(3u, lb->AddServersInBatch(ids));
+        std::unique_ptr<brpc::ExcludedServers, void(*)(brpc::ExcludedServers*)>
+            excluded(brpc::ExcludedServers::Create(1),
+                     brpc::ExcludedServers::Destroy);
+        if (failed) {
+            ASSERT_EQ(0, brpc::Socket::SetFailed(ids[0].id));
+        } else {
+            excluded->Add(ids[0].id);
+        }
+        int count = 0;
+        for (int i = 0; i < N; ++i) {
+            brpc::SocketUniquePtr ptr;
+            ASSERT_EQ(0, Select(lb.get(), i, &ptr, excluded.get()));
+            ASSERT_NE(ids[0].id, ptr->id());
+            count += (ptr->id() == ids[2].id);
+        }
+        EXPECT_NEAR(N / 11, count, N / 100);
+    }
+}
+
+TEST_P(WeightedHashingTest, batch_changes_with_many_weights) {
+    LBPtr lb = NewLB(GetParam());
+    LBPtr expected_lb = NewLB(GetParam());
+    std::vector<brpc::ServerId> ids;
+    std::vector<brpc::ServerId> removed;
+    std::vector<brpc::ServerId> kept;
+    for (int i = 0; i < 200; ++i) {
+        // Some weights are shared, some are not.
+        ids.push_back(CreateServer(i, std::to_string(i % 2 ? i + 1 : i % 5 + 1)));
+        (i % 3 ? kept : removed).push_back(ids.back());
+    }
+    ASSERT_EQ(ids.size(), lb->AddServersInBatch(ids));
+    ASSERT_EQ(removed.size(), lb->RemoveServersInBatch(removed));
+    ASSERT_EQ(0u, lb->RemoveServersInBatch(removed));
+    ASSERT_EQ(kept.size(), expected_lb->AddServersInBatch(kept));
+    ASSERT_EQ(SelectAll(expected_lb.get(), 10000), SelectAll(lb.get(), 10000));
+}
+
 class MaglevTest : public WeightedHashingTest {};
 class HRWTest : public WeightedHashingTest {};
 

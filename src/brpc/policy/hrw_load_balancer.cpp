@@ -17,7 +17,6 @@
 
 
 #include <algorithm>                                   // std::find
-#include <cmath>                                       // std::log
 #include <limits>                                      // std::numeric_limits
 #include <new>                                         // std::nothrow
 #include "brpc/socket.h"
@@ -32,7 +31,8 @@ bool HRWLoadBalancer::MakeServer(const ServerId& id, Server* server) {
         return false;
     }
     SocketUniquePtr ptr;
-    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1) {
+    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1
+        || !HasIdentifiableAddress(ptr->remote_side())) {
         return false;
     }
     server->id = id.id;
@@ -45,36 +45,16 @@ bool HRWLoadBalancer::Add(Servers& bg, const Server& server) {
         return false;
     }
     bg.weight_map[server.id] = server.weight;
-    auto group = std::find_if(
-        bg.groups.begin(), bg.groups.end(),
-        [&](const Group& g) { return g.weight == server.weight; });
-    if (group == bg.groups.end()) {
+    // Groups are sorted by weight, there may be many of them.
+    auto group = std::lower_bound(
+        bg.groups.begin(), bg.groups.end(), server.weight,
+        [](const Group& g, uint32_t weight) { return g.weight < weight; });
+    if (group == bg.groups.end() || group->weight != server.weight) {
         group = bg.groups.emplace(group);
         group->weight = server.weight;
     }
     group->hashes.push_back(server.hash);
     group->ids.push_back(server.id);
-    return true;
-}
-
-bool HRWLoadBalancer::Remove(Servers& bg, const ServerId& id) {
-    uint32_t weight = 0;
-    if (bg.weight_map.erase(id.id, &weight) == 0) {
-        return false;
-    }
-    const auto group = std::find_if(
-        bg.groups.begin(), bg.groups.end(),
-        [&](const Group& g) { return g.weight == weight; });
-    const size_t index =
-        std::find(group->ids.begin(), group->ids.end(), id.id)
-        - group->ids.begin();
-    group->hashes[index] = group->hashes.back();
-    group->hashes.pop_back();
-    group->ids[index] = group->ids.back();
-    group->ids.pop_back();
-    if (group->ids.empty()) {
-        bg.groups.erase(group);
-    }
     return true;
 }
 
@@ -91,8 +71,30 @@ size_t HRWLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (const ServerId& id : servers) {
-        count += Remove(bg, id);
+        count += bg.weight_map.erase(id.id);
     }
+    if (count == 0) {
+        return 0;
+    }
+    // Compact all groups in one pass rather than searching for each server,
+    // which is quadratic.
+    size_t ngroup = 0;
+    for (Group& group : bg.groups) {
+        size_t n = 0;
+        for (size_t i = 0; i < group.ids.size(); ++i) {
+            if (bg.weight_map.seek(group.ids[i]) != nullptr) {
+                group.hashes[n] = group.hashes[i];
+                group.ids[n] = group.ids[i];
+                ++n;
+            }
+        }
+        group.hashes.resize(n);
+        group.ids.resize(n);
+        if (n != 0) {
+            std::swap(bg.groups[ngroup++], group);
+        }
+    }
+    bg.groups.resize(ngroup);
     return count;
 }
 
@@ -102,7 +104,7 @@ bool HRWLoadBalancer::AddServer(const ServerId& id) {
 }
 
 bool HRWLoadBalancer::RemoveServer(const ServerId& id) {
-    return _db_servers.Modify(Remove, id);
+    return RemoveServersInBatch(std::vector<ServerId>(1, id)) != 0;
 }
 
 size_t HRWLoadBalancer::AddServersInBatch(
@@ -146,9 +148,7 @@ SocketId HRWLoadBalancer::Pick(const Servers& servers, uint64_t key,
         if (max_index == n) {
             continue;
         }
-        // Map the highest 53 bits, precision of double, into (0,1).
-        const double u = ((max_hash >> 11) + 0.5) / (1ULL << 53);
-        const double draw = std::log(u) / group.weight;
+        const double draw = RendezvousDraw(max_hash, group.weight);
         if (draw > best_draw) {
             best_draw = draw;
             best_id = group.ids[max_index];
@@ -179,14 +179,22 @@ int HRWLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
     }
     // Excluded servers are the last chance.
     for (const bool allow_excluded : { false, true }) {
-        id = Pick(*s, key, [&](SocketId candidate) {
-            SocketUniquePtr ptr;
-            return (allow_excluded
-                    || !ExcludedServers::IsExcluded(in.excluded, candidate))
-                && IsServerAvailable(candidate, &ptr);
-        });
-        if (id != INVALID_SOCKET_ID && IsServerAvailable(id, out->ptr)) {
-            return 0;
+        // A candidate may fail after being picked, pick again so that other
+        // candidates are tried before excluded ones. Bounded in case that
+        // servers keep failing and reviving.
+        for (size_t i = 0; i < s->weight_map.size(); ++i) {
+            id = Pick(*s, key, [&](SocketId candidate) {
+                SocketUniquePtr ptr;
+                return (allow_excluded
+                        || !ExcludedServers::IsExcluded(in.excluded, candidate))
+                    && IsServerAvailable(candidate, &ptr);
+            });
+            if (id == INVALID_SOCKET_ID) {
+                break;
+            }
+            if (IsServerAvailable(id, out->ptr)) {
+                return 0;
+            }
         }
     }
     return EHOSTDOWN;

@@ -282,7 +282,7 @@ Number of virtual nodes per server defaults to -chash_num_replicas(default 100) 
 
 Check out [Consistent Hashing](consistent_hashing.md) for more details.
 
-Other kind of lb does not need to set Controller.set_request_code(). If request code is set, it will not be used by lb. For example, lb=rr, and call Controller.set_request_code(), even if request_code is the same for every request, lb will balance the requests using the rr policy.
+Algorithms other than consistent hashing (prefixed with `c_`) do not need Controller.set_request_code(). If request code is set, it will not be used by lb. For example, lb=rr, and call Controller.set_request_code(), even if request_code is the same for every request, lb will balance the requests using the rr policy.
 
 ### c_murmurhash_bl
 
@@ -294,13 +294,19 @@ which is weighted Maglev hashing ("Maglev: A Fast and Reliable Software Network 
 
 Weight comes from the instance tag, with the same requirements as wrr. An empty tag means 1 if -default_weight_of_wlb is not set. The table is rebuilt when weights or servers change, which moves a few more requests than necessary to different servers.
 
-Size of the table defaults to -maglev_table_size (default 65537) and can be overridden per channel: `c_maglev:table_size=655373`. It must be a prime number not greater than 5000011, and greater than the number of servers, otherwise some servers get no traffic. The traffic to a server deviates from its weight by about 1/slots, where slots is about `table_size * weight / sum of weights`. Increase table_size when there are many servers or the weights are very different, at the cost of slower rebuilding. All clients of a cluster should use the same table_size, and changing it moves almost all requests to different servers.
+Size of the table defaults to -maglev_table_size (default 65537) and can be overridden per channel: `c_maglev:table_size=655373`. It must be a prime number not greater than 5000011, and not less than the number of servers, otherwise some servers get no traffic. To follow weights accurately it should be many times the number of servers. A server gets about `table_size * weight / sum of weights` slots. The traffic of a server with few slots deviates by about 1/slots, and these rounding errors also accumulate on heavy servers. Increase table_size when there are many servers or the weights are very different, at the cost of slower rebuilding. All clients of a cluster should use the same table_size, and changing it moves almost all requests to different servers.
 
 ### c_hrw
 
 which is weighted rendezvous hashing, also known as highest random weight (HRW). For each request_code, every server draws `ln(u) / weight`, where u in (0,1) is hashed from the request_code and the server address, and the server with the highest draw is selected. This is the same as straw2 in Ceph CRUSH. Controller.set_request_code() is required. Weight is set as in `c_maglev`. No other settings.
 
 There's no lookup table. Traffic strictly follows the weights, and changing weights or servers only moves the requests that have to be moved. The cost is O(N) selection, so it suits clusters that are not large or change weights frequently. Servers with the same weight are computed together, so fewer distinct weights make selection faster. If an address appears multiple times with different tags, only the one with the largest weight is selected.
+
+`c_maglev` and `c_hrw` tell servers apart by address, which implies:
+
+- [SelectiveChannel](combo_channel.md#selectivechannel) is not supported: its sub channels have no address and AddChannel fails.
+- In PartitionChannel the tag is the partition rather than the weight, -default_weight_of_wlb needs to be set (servers are not weighted then).
+- request_code may be 64-bit, while `c_murmurhash` and the like only accept 32-bit.
 
 ### Client-side throttling for recovery from cluster downtime
 

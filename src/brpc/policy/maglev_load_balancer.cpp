@@ -17,6 +17,11 @@
 
 
 #include <algorithm>                                   // std::sort
+#include <functional>                                  // std::greater
+#include <iterator>                                    // std::back_inserter
+#include <limits>                                      // std::numeric_limits
+#include <numeric>                                     // std::iota
+#include <queue>                                       // std::priority_queue
 #include <new>                                         // std::nothrow
 #include <stdint.h>                                    // UINT32_MAX
 #include <gflags/gflags.h>
@@ -90,6 +95,8 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
     const size_t n = servers.size();
     std::shared_ptr<Table> table = std::make_shared<Table>();
     table->servers.reserve(n);
+    table->hashes.reserve(n);
+    table->weights.reserve(n);
     std::vector<Turn> turns;
     turns.reserve(n);
     uint64_t max_weight = 0;
@@ -99,20 +106,37 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
                             (uint32_t)(hash.h2 % (table_size - 1)) + 1, 0, 0 };
         turns.push_back(turn);
         table->servers.push_back(servers[i].id.id);
+        table->hashes.push_back(hash.h1);
+        table->weights.push_back(servers[i].weight);
         max_weight = std::max<uint64_t>(max_weight, servers[i].weight);
     }
 
     const uint32_t EMPTY = UINT32_MAX;
     table->slots.assign(table_size, EMPTY);
     uint32_t nfilled = 0;
-    // `target' starts from 0 so that every server takes a slot in the first
-    // round, otherwise servers with tiny weights may get nothing.
+    // Servers take slots in rounds. A server with weight w takes a slot in a
+    // round when round * w >= target, and target increases by max_weight after
+    // each slot, so that it takes w/max_weight as many turns as the heaviest
+    // one. `target' starts from 0 so that every server takes a slot in the
+    // first round, otherwise servers with tiny weights may get nothing.
+    // Don't check servers which are not due in each round, which is slow when
+    // weights are very different. Servers due in the next round, which is the
+    // common case, are in `next'. Others wait in `later'.
+    typedef std::pair<uint64_t/*round*/, uint32_t/*index*/> Schedule;
+    std::priority_queue<Schedule, std::vector<Schedule>,
+                        std::greater<Schedule> > later;
+    // Indexes of servers due in this round, ascending.
+    std::vector<uint32_t> current(n);
+    std::iota(current.begin(), current.end(), 0);
+    std::vector<uint32_t> next;
+    std::vector<uint32_t> due;
     for (uint64_t round = 1; nfilled < table_size; ++round) {
-        for (size_t i = 0; i < n && nfilled < table_size; ++i) {
-            Turn& turn = turns[i];
-            if (round * servers[i].weight < turn.target) {
-                continue;
+        next.clear();
+        for (const uint32_t i : current) {
+            if (nfilled >= table_size) {
+                break;
             }
+            Turn& turn = turns[i];
             turn.target += max_weight;
             while (table->slots[turn.next] != EMPTY) {
                 turn.next += turn.skip;
@@ -123,7 +147,25 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
             table->slots[turn.next] = i;
             ++turn.nslot;
             ++nfilled;
+            if ((round + 1) * servers[i].weight >= turn.target) {
+                next.push_back(i);
+            } else {
+                later.emplace((turn.target + servers[i].weight - 1)
+                              / servers[i].weight, i);
+            }
         }
+        // Skip rounds in which no server is due.
+        if (next.empty() && !later.empty()) {
+            round = later.top().first - 1;
+        }
+        due.clear();
+        while (!later.empty() && later.top().first == round + 1) {
+            due.push_back(later.top().second);
+            later.pop();
+        }
+        current.clear();
+        std::merge(next.begin(), next.end(), due.begin(), due.end(),
+                   std::back_inserter(current));
     }
 
     const auto minmax = std::minmax_element(
@@ -136,7 +178,7 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
             " table_size=" << table_size << " of c_maglev is less than number"
             " of servers=" << n;
     } else if (table->min_slots_per_server < MIN_ACCURATE_SLOTS) {
-        LOG(WARNING) << "Some servers only have " << table->min_slots_per_server
+        LOG_EVERY_SECOND(WARNING) << "Some servers only have " << table->min_slots_per_server
             << " slots in c_maglev, traffic to them may not match their"
                " weights. Consider increasing table_size=" << table_size;
     }
@@ -166,7 +208,8 @@ bool MaglevLoadBalancer::AddWithoutRebuild(const ServerId& id) {
         return false;
     }
     SocketUniquePtr ptr;
-    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1) {
+    if (Socket::AddressFailedAsWell(id.id, &ptr) == -1
+        || !HasIdentifiableAddress(ptr->remote_side())) {
         return false;
     }
     server.hash = HashServerAddress(ptr->remote_side());
@@ -244,17 +287,30 @@ int MaglevLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
             return 0;
         }
     }
-    // Most servers are excluded or unavailable. Excluded servers are the last
-    // chance.
+    // Most servers are excluded or unavailable. Select among the rest by
+    // weighted rendezvous hashing so that keys still spread by weights. This
+    // also covers servers without slots. Excluded servers are the last chance.
     const size_t n = table->servers.size();
     for (const bool allow_excluded : { false, true }) {
+        double best_draw = -std::numeric_limits<double>::infinity();
+        SocketUniquePtr best;
         for (size_t i = 0; i < n; ++i) {
-            const SocketId id = table->servers[(hash % n + i) % n];
-            if ((allow_excluded
-                 || !ExcludedServers::IsExcluded(in.excluded, id))
-                && IsServerAvailable(id, out->ptr)) {
-                return 0;
+            const SocketId id = table->servers[i];
+            const double draw = RendezvousDraw(
+                butil::fmix64(table->hashes[i] ^ hash), table->weights[i]);
+            if (draw > best_draw
+                && (allow_excluded
+                    || !ExcludedServers::IsExcluded(in.excluded, id))) {
+                SocketUniquePtr ptr;
+                if (IsServerAvailable(id, &ptr)) {
+                    best_draw = draw;
+                    best.swap(ptr);
+                }
             }
+        }
+        if (best != nullptr) {
+            out->ptr->swap(best);
+            return 0;
         }
     }
     return EHOSTDOWN;

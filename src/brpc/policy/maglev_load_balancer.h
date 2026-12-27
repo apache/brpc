@@ -56,6 +56,9 @@ private:
     // Immutable after being built, shared by both buffers of _db_table.
     struct Table {
         std::vector<SocketId> servers;
+        // Used when lookups in `slots' fail.
+        std::vector<uint64_t> hashes;
+        std::vector<uint32_t> weights;
         // Indexes into `servers'.
         std::vector<uint32_t> slots;
         size_t min_slots_per_server;
