@@ -457,7 +457,9 @@ public:
     };
 
     // True if write of socket is shutdown.
-    bool IsWriteShutdown() const { return _is_write_shutdown; }
+    bool IsWriteShutdown() const {
+        return _is_write_shutdown.load(butil::memory_order_relaxed);
+    }
 
     int Write(butil::IOBuf *msg, const WriteOptions* options = nullptr);
 
@@ -747,6 +749,10 @@ public:
 private:
     int ConductError(bthread_id_t);
     int StartWrite(WriteRequest*, const WriteOptions&);
+
+    void SetWriteShutdown(bool shutdown) {
+        _is_write_shutdown.store(shutdown, butil::memory_order_relaxed);
+    }
 
     // Create a Socket according to `options', put the identifier into `id'.
     // Returns 0 on success, -1 otherwise.
@@ -1086,7 +1092,7 @@ private:
     // Storing data that are not flushed into `fd' yet.
     butil::atomic<WriteRequest*> _write_head;
 
-    bool _is_write_shutdown;
+    butil::atomic<bool> _is_write_shutdown;
 
     butil::Mutex _stream_mutex;
     std::set<StreamId> *_stream_set;
