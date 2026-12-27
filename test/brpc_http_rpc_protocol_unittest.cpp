@@ -3590,9 +3590,14 @@ TEST_F(HttpTest, h2_connection_specific_field_resets_stream) {
         { { "TRAILERS" }, true },
         { { "trailers,trailers" }, true },
         { { "trailers", "trailers" }, true },
-        { { "trailers, " }, true },
+        { { "trailers," }, true },
+        { { "trailers, ,trailers" }, true },
         { { "", "trailers", "" }, true },
         { { "trailers", "gzip" }, false },
+        // Whitespace is fine between the members, but not around the value.
+        { { "trailers, " }, false },
+        { { " trailers" }, false },
+        { { "trailers\t" }, false },
     };
     for (const auto& fields : te_fields) {
         std::string desc = "te";
@@ -3647,8 +3652,8 @@ public:
 // RFC 9113 section 8.2.2 and RFC 9110 section 7.6.1. The headers that bRPC sets
 // itself are sent even if the copied Connection names them.
 TEST_F(HttpTest, h2_response_leaves_out_connection_specific_headers) {
-    brpc::Server server;
     CopiedHeadersService svc;
+    brpc::Server server;
     ASSERT_EQ(0, server.AddService(&svc, brpc::SERVER_DOESNT_OWN_SERVICE));
     ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
 

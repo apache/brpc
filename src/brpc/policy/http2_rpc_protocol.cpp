@@ -1587,6 +1587,13 @@ static bool NormalizeTE(std::string* te) {
     return true;
 }
 
+// RFC 9113 section 8.2.1: a value must not start or end with whitespace.
+static bool HasOuterWhitespace(const std::string& value) {
+    butil::StringPiece trimmed;
+    return butil::TrimWhitespaceASCII(value, butil::TRIM_ALL, &trimmed) !=
+           butil::TRIM_NONE;
+}
+
 int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
     HPacker& hpacker = _conn_ctx->hpacker();
     HttpHeader& h = header();
@@ -1632,7 +1639,9 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
         // the service has set.
         if (_conn_ctx->is_server_side()) {
             const bool is_te = (pair.name == "te");
-            if (is_te ? !NormalizeTE(&pair.value)
+            // NormalizeTE() removes whitespace, so look for it before.
+            if (is_te ? (HasOuterWhitespace(pair.value) ||
+                         !NormalizeTE(&pair.value))
                       : IsConnectionSpecificField(pair.name)) {
                 LOG(ERROR) << "Connection-specific header=`" << pair.name
                            << "' in request, stream_id=" << _stream_id;

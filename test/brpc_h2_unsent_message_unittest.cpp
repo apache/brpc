@@ -69,7 +69,8 @@ brpc::policy::H2FrameHead PopFrame(butil::IOBuf* buf, std::string* payload) {
 }
 
 // Decode the header block carried by the HEADERS and CONTINUATION frames in
-// |buf| with |peer|, the HPACK decoder of the remote side.
+// |buf| with |peer|, the HPACK decoder of the remote side. The values of a
+// repeated field are joined with commas.
 // Returns false if the block cannot be decoded.
 bool DecodeHeaderBlock(brpc::HPacker* peer, butil::IOBuf* buf,
                        std::map<std::string, std::string>* headers) {
@@ -88,7 +89,10 @@ bool DecodeHeaderBlock(brpc::HPacker* peer, butil::IOBuf* buf,
         if (peer->Decode(&block, &h) <= 0) {
             return false;
         }
-        (*headers)[h.name] = h.value;
+        const auto inserted = headers->emplace(h.name, h.value);
+        if (!inserted.second) {
+            inserted.first->second += ',' + h.value;
+        }
     }
     return true;
 }
