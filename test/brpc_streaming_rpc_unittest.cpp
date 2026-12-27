@@ -788,6 +788,18 @@ TEST_F(StreamingRpcTest, fail_rpc_on_malformed_stream_response) {
     malformed_meta_response.append(&meta_size, sizeof(meta_size));
     malformed_meta_response.append(malformed_meta, sizeof(malformed_meta));
     check_malformed_response(malformed_meta_response);
+    if (HasFatalFailure()) {
+        return;
+    }
+
+    // A valid PRPC envelope with an empty RpcMeta does not carry the bound
+    // correlation_id and must fail the RPC as well.
+    const uint32_t zero = 0;
+    butil::IOBuf empty_meta_response;
+    empty_meta_response.append("PRPC", 4);
+    empty_meta_response.append(&zero, sizeof(zero));
+    empty_meta_response.append(&zero, sizeof(zero));
+    check_malformed_response(empty_meta_response);
 }
 
 TEST_F(StreamingRpcTest, ignore_data_frame_after_stream_closed) {

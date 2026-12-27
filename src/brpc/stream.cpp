@@ -1004,6 +1004,13 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
         FailRpcResponse(EPROTO, "Fail to parse rpc response message");
         return;
     }
+    const uint64_t call_id = _rpc_call_id.load(butil::memory_order_acquire);
+    if (call_id != 0 &&
+        static_cast<uint64_t>(meta.correlation_id()) != call_id) {
+        msg->Destroy();
+        FailRpcResponse(EPROTO, "Unmatched correlation id in rpc response");
+        return;
+    }
     _host_socket->PostponeEOF();
     _host_socket->ReAddress(&msg->_socket);
     msg->_received_us = butil::gettimeofday_us(); 
