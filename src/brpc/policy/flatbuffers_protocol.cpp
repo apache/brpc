@@ -46,7 +46,7 @@ const size_t kHeaderSize = 12;
 
 // The 12-byte header is "FRPC", body_size and meta_size, both in network byte
 // order and packed with butil::RawPacker into alignas(4) buffers. The body
-// starts with a frpc::RequestMeta or frpc::ResponseMeta table
+// starts with a brpc_frpc::RequestMeta or brpc_frpc::ResponseMeta table
 // (flatbuffers_rpc_meta.fbs) of meta_size bytes.
 
 // Lets a FlatBufferBuilder build the small metadata tables without touching
@@ -143,7 +143,7 @@ int AppendHeaderAndMeta(const MetaBuilder& meta, size_t payload_size,
 void BuildResponseMeta(MetaBuilder* meta, int error_code, size_t message_size,
                        size_t attachment_size, uint64_t correlation_id) {
     meta->fbb.Clear();
-    meta->fbb.Finish(frpc::CreateResponseMeta(
+    meta->fbb.Finish(brpc_frpc::CreateResponseMeta(
         meta->fbb, error_code, static_cast<uint32_t>(message_size),
         static_cast<uint32_t>(attachment_size), correlation_id));
 }
@@ -304,7 +304,7 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
     const Server* server = static_cast<const Server*>(message->arg());
     ScopedNonServiceError non_service_error(server);
     MetaReader reader;
-    const frpc::RequestMeta* meta = reader.Read<frpc::RequestMeta>(message->meta);
+    const brpc_frpc::RequestMeta* meta = reader.Read<brpc_frpc::RequestMeta>(message->meta);
     if (meta == nullptr) {
         socket->SetFailed(EREQUEST, "Invalid FlatBuffers request metadata");
         return;
@@ -411,7 +411,7 @@ void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
     DestroyingPtr<MostCommonMessage> message(
         static_cast<MostCommonMessage*>(message_base));
     MetaReader reader;
-    const frpc::ResponseMeta* meta = reader.Read<frpc::ResponseMeta>(message->meta);
+    const brpc_frpc::ResponseMeta* meta = reader.Read<brpc_frpc::ResponseMeta>(message->meta);
     if (meta == nullptr) {
         if (message->socket()) {
             message->socket()->SetFailed(ERESPONSE, "Invalid FlatBuffers response metadata");
@@ -512,7 +512,7 @@ void PackFlatBuffersRequest(butil::IOBuf* buf, SocketMessage**,
     }
     const size_t attachment_size = cntl->request_attachment().size();
     MetaBuilder meta;
-    meta.fbb.Finish(frpc::CreateRequestMeta(
+    meta.fbb.Finish(brpc_frpc::CreateRequestMeta(
         meta.fbb, fb_method->service()->index(),
         static_cast<uint32_t>(fb_method->index()),
         static_cast<uint32_t>(request.size()),

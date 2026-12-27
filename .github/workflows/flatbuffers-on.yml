@@ -140,7 +140,7 @@ jobs:
          needs.check-schedule.result == 'success' &&
          needs.check-schedule.outputs.should_run == 'true')
       ) }}
-    name: FB ON (${{ matrix.os }}, ${{ matrix.system }}, ${{ matrix.compiler }}${{ matrix.protobuf && format(', {0}', matrix.protobuf) || '' }})
+    name: FB ON (${{ matrix.os }}, ${{ matrix.system }}, ${{ matrix.compiler }}, ${{ matrix.fb }}${{ matrix.protobuf && format(', {0}', matrix.protobuf) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -148,16 +148,19 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache}
-          - {os: ubuntu-22.04, system: cmake, compiler: clang, cc: clang, cxx: clang++, cache: ccache}
-          - {os: ubuntu-22.04, system: make, compiler: gcc, cc: gcc, cxx: g++, cache: ccache}
-          - {os: ubuntu-22.04, system: make, compiler: clang, cc: clang, cxx: clang++, cache: ccache}
-          - {os: ubuntu-22.04, system: bazel, compiler: gcc, cc: gcc, cxx: g++, cache: bazel}
-          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@29, protobuf_tag: pb29, cache: ccache}
-          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@21, protobuf_tag: pb21, cache: ccache}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '2.0.0', fb_sha: '9ddb9031'}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '23.5.26', fb_sha: '1cce06b1'}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: ubuntu-22.04, system: cmake, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: ubuntu-22.04, system: make, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: ubuntu-22.04, system: make, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: ubuntu-22.04, system: bazel, compiler: gcc, cc: gcc, cxx: g++, cache: bazel, fb: bazel}
+          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@29, protobuf_tag: pb29, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@21, protobuf_tag: pb21, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      FB_VERSION: ${{ matrix.fb }}
       BUILD_SYSTEM: ${{ matrix.system }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -168,7 +171,7 @@ jobs:
       # directory here for the remaining steps.
       - name: Set the work directory
         shell: bash
-        run: echo "FB_WORK=$RUNNER_TEMP/brpc-fb-${{ matrix.system }}-${{ matrix.compiler }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}" >> "$GITHUB_ENV"
+        run: echo "FB_WORK=$RUNNER_TEMP/brpc-fb-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}" >> "$GITHUB_ENV"
 
       - name: Validate the gate's report checks
         run: python3 .github/scripts/test_flatbuffers_on.py
@@ -187,7 +190,7 @@ jobs:
             ${{ runner.temp }}/fb-deps/gperftools-install
             ${{ runner.temp }}/fb-deps/flatbuffers-install
             ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
-          key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
+          key: ${{ runner.os }}-${{ runner.arch }}-fb-${{ matrix.fb }}-${{ matrix.fb_sha }}-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
 
       - name: Restore FlatBuffers, GTest, and Gperftools dependencies (read-only on pull requests)
         id: deps-cache-restore
@@ -203,7 +206,7 @@ jobs:
             ${{ runner.temp }}/fb-deps/gperftools-install
             ${{ runner.temp }}/fb-deps/flatbuffers-install
             ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
-          key: ${{ runner.os }}-${{ runner.arch }}-fb-25.2.10-b9c2df49-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
+          key: ${{ runner.os }}-${{ runner.arch }}-fb-${{ matrix.fb }}-${{ matrix.fb_sha }}-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
 
       - name: Install focused Linux dependencies
         if: runner.os == 'Linux'
@@ -277,7 +280,7 @@ jobs:
       - uses: ./.github/actions/setup-build-cache
         with:
           kind: ${{ matrix.cache }}
-          cache-key: fb-on-${{ matrix.system }}-${{ matrix.compiler }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
+          cache-key: fb-on-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
 
       - name: Build and run the FB ON gates
         shell: bash
@@ -289,6 +292,7 @@ jobs:
           archive_cache="$RUNNER_TEMP/fb-deps/archives"
           reused_fb=false
           if [[ "$BUILD_SYSTEM" != "bazel" ]]; then
+            args+=(--flatbuffers-version "$FB_VERSION")
             if [[ "$CACHE_HIT" == "true" && -x "$fb_prefix/bin/flatc" && -f "$fb_prefix/lib/libflatbuffers.a" ]]; then
               args+=(--flatbuffers-prefix "$fb_prefix")
               reused_fb=true
@@ -322,7 +326,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: flatbuffers-on-${{ matrix.os }}-${{ matrix.system }}-${{ matrix.compiler }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
+          name: flatbuffers-on-${{ matrix.os }}-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
           path: ${{ env.FB_WORK }}/evidence/
           if-no-files-found: warn
           retention-days: 14
