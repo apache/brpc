@@ -453,12 +453,13 @@ friend void InitFrameHandlers();
     H2ParseResult OnContinuation(butil::IOBufBytesIterator&, const H2FrameHead&);
 
     H2StreamContext* RemoveStreamLocked(int stream_id);
-    H2StreamContext* RemoveStreamAndDeferWU(int stream_id);
+    H2StreamContext* RemoveStreamAndDeferWU(int stream_id, bool locally_canceled = false);
     void RemoveGoAwayStreams(int goaway_stream_id, std::vector<H2StreamContext*>* out_streams);
 
     H2StreamContext* FindStream(int stream_id);
     butil::intrusive_ptr<H2StreamContext> FindOpenStream(int stream_id);
-    butil::intrusive_ptr<H2StreamContext> FindHeaderStream(int stream_id);
+    butil::intrusive_ptr<H2StreamContext> FindHeaderStream(
+        int stream_id, bool* first_late_response = nullptr);
     // Atomically checks stream and pending-DATA limits, inserts the client
     // stream, and appends DATA allowed by the current remote windows. On
     // success, ownership of sctx is transferred to this context. On failure,
@@ -507,6 +508,8 @@ friend void InitFrameHandlers();
     typedef butil::FlatMap<int, H2StreamContext*> StreamMap;
     mutable butil::Mutex _stream_mutex;
     StreamMap _pending_streams;
+    // Oldest first. Only locally canceled client streams get one late response.
+    std::vector<int> _locally_canceled_streams;
     // Relaxed atomic snapshot of _pending_streams.size(), updated under
     // _stream_mutex and read lock-free by VolatilePendingStreamSize().
     butil::atomic<size_t> _volatile_pending_stream_size;

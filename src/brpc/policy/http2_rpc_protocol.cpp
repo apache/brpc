@@ -17,6 +17,9 @@
 
 
 #include "brpc/policy/http2_rpc_protocol.h"
+
+#include <algorithm>
+
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/reloadable_flags.h"
 #include "brpc/server.h"
@@ -474,13 +477,24 @@ H2StreamContext* H2Context::RemoveStreamLocked(int stream_id) {
     return sctx;
 }
 
-H2StreamContext* H2Context::RemoveStreamAndDeferWU(int stream_id) {
+H2StreamContext* H2Context::RemoveStreamAndDeferWU(
+    int stream_id, bool locally_canceled) {
     H2StreamContext* sctx = nullptr;
     {
         std::unique_lock<butil::Mutex> mu(_stream_mutex);
         sctx = RemoveStreamLocked(stream_id);
         if (sctx == nullptr) {
             return nullptr;
+        }
+        if (locally_canceled) {
+            // An incomplete response header block can outlive the request.
+            sctx->_pending_data.clear();
+            sctx->_pending_trailer.clear();
+            const size_t kMaxRememberedCancels = 256;
+            if (_locally_canceled_streams.size() == kMaxRememberedCancels) {
+                _locally_canceled_streams.erase(_locally_canceled_streams.begin());
+            }
+            _locally_canceled_streams.push_back(stream_id);
         }
     }
     // The remote stream will not send any more data, sending back the
@@ -547,10 +561,21 @@ butil::intrusive_ptr<H2StreamContext> H2Context::FindOpenStream(int stream_id) {
 }
 
 butil::intrusive_ptr<H2StreamContext> H2Context::FindHeaderStream(
-    int stream_id) {
+    int stream_id, bool* first_late_response) {
+    if (first_late_response) {
+        *first_late_response = false;
+    }
     std::unique_lock<butil::Mutex> mu(_stream_mutex);
     H2StreamContext** psctx = _pending_streams.seek(stream_id);
     if (psctx == nullptr) {
+        auto it = std::find(_locally_canceled_streams.begin(),
+                            _locally_canceled_streams.end(), stream_id);
+        if (it != _locally_canceled_streams.end()) {
+            _locally_canceled_streams.erase(it);
+            if (first_late_response) {
+                *first_late_response = true;
+            }
+        }
         return nullptr;
     }
     H2StreamContext* sctx = *psctx;
@@ -869,11 +894,12 @@ H2ParseResult H2Context::OnHeaders(
         }
         sctx_holder.reset(sctx);
     } else {
-        sctx_holder = FindHeaderStream(frame_head.stream_id);
+        bool first_late_response;
+        sctx_holder = FindHeaderStream(frame_head.stream_id, &first_late_response);
         sctx = sctx_holder.get();
         if (sctx == nullptr) {
             if (is_client_side()) {
-                if (!ConsumeControlFrameToken()) {
+                if (!first_late_response && !ConsumeControlFrameToken()) {
                     LOG_EVERY_SECOND(WARNING)
                         << "HTTP/2 unknown-stream HEADERS flood on "
                         << *_socket;
@@ -1059,6 +1085,11 @@ H2ParseResult H2Context::OnContinuation(
         _header_block_sctx->stream_id() == frame_head.stream_id) {
         sctx = _header_block_sctx;
         discarded = _header_block_discarded;
+        if (!discarded && is_client_side() && !FindHeaderStream(frame_head.stream_id)) {
+            // Finish decoding the block, but the removed stream cannot receive it.
+            sctx->_rejected_error = H2_STREAM_CLOSED_ERROR;
+            _header_block_discarded = discarded = true;
+        }
         if (frame_head.flags & H2_FLAGS_END_HEADERS) {
             _header_block_sctx.reset();
             _header_block_discarded = false;
@@ -2328,7 +2359,8 @@ void H2UnsentRequest::DestroyStreamUserData(SocketUniquePtr& sending_sock,
         _cntl = nullptr;
         if (_stream_id != 0) {
             H2Context* ctx = static_cast<H2Context*>(sending_sock->parsing_context());
-            H2StreamContext* sctx = ctx->RemoveStreamAndDeferWU(_stream_id);
+            H2StreamContext* sctx = ctx->RemoveStreamAndDeferWU(
+                _stream_id, /*locally_canceled=*/true);
             if (sctx != NULL) {
                 // The stream is still active locally (neither completed via
                 // OnEndStream nor reset by the peer). Notify the peer with
