@@ -733,3 +733,144 @@ TEST_F(HPackTest, incomplete_literal_returns_zero_without_advancing) {
         ASSERT_EQ("ab", h.value);
     }
 }
+
+TEST_F(HPackTest, incomplete_multibyte_integer_returns_zero_without_advancing) {
+    // Multi-byte name length (>= 127) and value length (>= 127).
+    const std::string long_name(260, 'n');
+    const std::string long_val(260, 'v');
+    const uint8_t prefixes[] = {0x40, 0x00, 0x10};
+    for (size_t pi = 0; pi < ARRAY_SIZE(prefixes); ++pi) {
+        const std::pair<std::string, std::string> kv_cases[] = {
+            {long_name, "ok"},
+            {"x", long_val},
+        };
+        for (size_t ki = 0; ki < ARRAY_SIZE(kv_cases); ++ki) {
+            brpc::HPacker p;
+            ASSERT_EQ(0, p.Init(4096));
+            butil::IOBuf encoded;
+            encoded.push_back(prefixes[pi]);
+            auto append_str = [&](const std::string& s) {
+                if (s.size() < 127) {
+                    encoded.push_back(static_cast<uint8_t>(s.size()));
+                } else {
+                    encoded.push_back(0x7f);
+                    size_t rem = s.size() - 127;
+                    while (rem >= 128) {
+                        encoded.push_back(static_cast<uint8_t>((rem & 0x7f) | 0x80));
+                        rem >>= 7;
+                    }
+                    encoded.push_back(static_cast<uint8_t>(rem));
+                }
+                encoded.append(s);
+            };
+            append_str(kv_cases[ki].first);
+            append_str(kv_cases[ki].second);
+
+            const std::string raw = encoded.to_string();
+            for (size_t len = 1; len < raw.size(); ++len) {
+                butil::IOBuf part;
+                part.append(raw.data(), len);
+                butil::IOBufBytesIterator it(part);
+                brpc::HPacker::Header h;
+                ASSERT_EQ(0, p.Decode(it, &h))
+                    << "prefix=" << pi << " kv=" << ki << " len=" << len;
+                ASSERT_EQ(len, it.bytes_left())
+                    << "prefix=" << pi << " kv=" << ki << " len=" << len;
+            }
+            butil::IOBuf full;
+            full.append(raw);
+            butil::IOBufBytesIterator it(full);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(static_cast<ssize_t>(raw.size()), p.Decode(it, &h));
+            ASSERT_EQ(0u, it.bytes_left());
+            ASSERT_EQ(kv_cases[ki].first, h.name);
+            ASSERT_EQ(kv_cases[ki].second, h.value);
+        }
+    }
+
+    // Indexed header field with multi-byte index >= 127 (index 256 ->
+    // 0xff 0x81 0x01) and literal with indexed name >= 127.
+    {
+        brpc::HPacker enc;
+        ASSERT_EQ(0, enc.Init(16384));
+        brpc::HPacker dec;
+        ASSERT_EQ(0, dec.Init(16384));
+        brpc::HPackOptions opt;
+        opt.index_policy = brpc::HPACK_INDEX_HEADER;
+        for (int i = 0; i < 200; ++i) {
+            butil::IOBufAppender app;
+            brpc::HPacker::Header h("k" + std::to_string(i), "v" + std::to_string(i));
+            enc.Encode(&app, h, opt);
+            brpc::HPacker::Header out;
+            ASSERT_GT(dec.Decode(&app.buf(), &out), 0);
+        }
+        // Newest entry (k199) is at index 62; index 256 is k5 (62 + 194 = 256).
+        const uint8_t indexed_256[] = {0xff, 0x81, 0x01};
+        for (size_t len = 1; len < sizeof(indexed_256); ++len) {
+            butil::IOBuf part;
+            part.append(indexed_256, len);
+            butil::IOBufBytesIterator it(part);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(0, dec.Decode(it, &h)) << "len=" << len;
+            ASSERT_EQ(len, it.bytes_left()) << "len=" << len;
+        }
+        {
+            butil::IOBuf full;
+            full.append(indexed_256, sizeof(indexed_256));
+            butil::IOBufBytesIterator it(full);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(static_cast<ssize_t>(sizeof(indexed_256)), dec.Decode(it, &h));
+            ASSERT_EQ(0u, it.bytes_left());
+            ASSERT_EQ("k5", h.name);
+            ASSERT_EQ("v5", h.value);
+        }
+
+        // Literal without indexing, indexed name at index 256 (4-bit prefix
+        // 0x0f, 256 - 15 = 241 = 0x71 + 0x01*128 -> 0x0f 0xf1 0x01).
+        const uint8_t lit_idx_256[] = {0x0f, 0xf1, 0x01, 0x02, 'o', 'k'};
+        for (size_t len = 1; len < sizeof(lit_idx_256); ++len) {
+            butil::IOBuf part;
+            part.append(lit_idx_256, len);
+            butil::IOBufBytesIterator it(part);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(0, dec.Decode(it, &h)) << "len=" << len;
+            ASSERT_EQ(len, it.bytes_left()) << "len=" << len;
+        }
+        {
+            butil::IOBuf full;
+            full.append(lit_idx_256, sizeof(lit_idx_256));
+            butil::IOBufBytesIterator it(full);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(static_cast<ssize_t>(sizeof(lit_idx_256)), dec.Decode(it, &h));
+            ASSERT_EQ(0u, it.bytes_left());
+            ASSERT_EQ("k5", h.name);
+            ASSERT_EQ("ok", h.value);
+        }
+    }
+
+    // Dynamic table size update >= 31 (256 -> 0x3f 0xe1 0x01) followed by
+    // indexed :method: GET (0x82).
+    {
+        brpc::HPacker p;
+        ASSERT_EQ(0, p.Init(4096));
+        const uint8_t size_update_only[] = {0x3f, 0xe1, 0x01};
+        for (size_t len = 1; len < sizeof(size_update_only); ++len) {
+            butil::IOBuf part;
+            part.append(size_update_only, len);
+            butil::IOBufBytesIterator it(part);
+            brpc::HPacker::Header h;
+            ASSERT_EQ(0, p.Decode(it, &h)) << "len=" << len;
+            ASSERT_EQ(len, it.bytes_left()) << "len=" << len;
+        }
+        const uint8_t size_update_and_hdr[] = {0x3f, 0xe1, 0x01, 0x82};
+        butil::IOBuf full;
+        full.append(size_update_and_hdr, sizeof(size_update_and_hdr));
+        butil::IOBufBytesIterator it(full);
+        brpc::HPacker::Header h;
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(size_update_and_hdr)),
+                  p.Decode(it, &h));
+        ASSERT_EQ(0u, it.bytes_left());
+        ASSERT_EQ(":method", h.name);
+        ASSERT_EQ("GET", h.value);
+    }
+}

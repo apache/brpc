@@ -4730,6 +4730,39 @@ TEST_F(HttpTest, h2_flood_limits_configurable_and_refill) {
         ExpectGoAwayFrame(sent[2], brpc::H2_ENHANCE_YOUR_CALM);
     }
 
+    // Max uint32 burst/rate after a long idle interval saturates cleanly to a
+    // full bucket without overflow.
+    {
+        const uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        brpc::policy::FLAGS_h2_max_control_frames_burst = max_u32;
+        brpc::policy::FLAGS_h2_max_control_frames_per_sec = max_u32;
+
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf f1;
+        AppendH2Frame(&f1, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f1, h2.sock.get(), false, &_server).error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+
+        h2.ctx->_control_frame_last_us -= 3600LL * 1000000LL;
+        butil::IOBuf f2;
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f2, h2.sock.get(), false, &_server).error());
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+        ASSERT_EQ((static_cast<int64_t>(max_u32) - 1) * 1000000LL,
+                  h2.ctx->_control_frame_tokens);
+    }
+
     {
         brpc::policy::FLAGS_h2_max_control_frames_burst = 100;
         brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
