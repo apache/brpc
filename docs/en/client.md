@@ -304,7 +304,7 @@ There's no lookup table. Traffic strictly follows the weights, and changing weig
 
 `c_maglev` and `c_hrw` tell servers apart by address, which implies:
 
-- Sub channels of [SelectiveChannel](combo_channel.md#selectivechannel) have no address, their tags must be `weight@name`, e.g. `schan.AddChannel(sub_channel, "2@sh001", nullptr)`, where the weight may be omitted. Sub channels are identified by names, which must be unique.
+- Sub channels of [SelectiveChannel](combo_channel.md#selectivechannel) have no address, their tags must be `weight@name`, e.g. `schan.AddChannel(sub_channel, "2@sh001", nullptr)`, where the weight may be omitted. Sub channels are identified by names, which must be unique, remove a sub channel before adding it again with a new weight.
 - In PartitionChannel the tag is the partition rather than the weight, -default_weight_of_wlb needs to be set (servers are not weighted then).
 - request_code may be 64-bit, while `c_murmurhash` and the like only accept 32-bit.
 

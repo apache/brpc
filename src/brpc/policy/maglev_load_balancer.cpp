@@ -154,10 +154,6 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
                               / servers[i].weight, i);
             }
         }
-        // Skip rounds in which no server is due.
-        if (next.empty() && !later.empty()) {
-            round = later.top().first - 1;
-        }
         due.clear();
         while (!later.empty() && later.top().first == round + 1) {
             due.push_back(later.top().second);
@@ -178,7 +174,8 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
             " table_size=" << table_size << " of c_maglev is less than number"
             " of servers=" << n;
     } else if (table->min_slots_per_server < MIN_ACCURATE_SLOTS) {
-        LOG_EVERY_SECOND(WARNING) << "Some servers only have " << table->min_slots_per_server
+        LOG_EVERY_SECOND(WARNING)
+            << "Some servers only have " << table->min_slots_per_server
             << " slots in c_maglev, traffic to them may not match their"
                " weights. Consider increasing table_size=" << table_size;
     }
@@ -323,8 +320,8 @@ int MaglevLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
 }
 
 bool MaglevLoadBalancer::SetParameters(const butil::StringPiece& params) {
-    for (butil::KeyValuePairsSplitter sp(params.begin(), params.end(), ' ', '=');
-         sp; ++sp) {
+    for (butil::KeyValuePairsSplitter sp(
+             params.begin(), params.end(), ' ', '='); sp; ++sp) {
         if (sp.key() != "table_size") {
             LOG(ERROR) << "Unknown parameter " << sp.key_and_value();
             return false;

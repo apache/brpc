@@ -66,7 +66,8 @@ private:
     };
     typedef std::shared_ptr<const Table> TablePtr;
 
-    static TablePtr BuildTable(std::vector<Server> servers, uint32_t table_size);
+    static TablePtr BuildTable(std::vector<Server> servers,
+                               uint32_t table_size);
     static size_t ResetTable(TablePtr& bg, const TablePtr& table);
 
     bool SetParameters(const butil::StringPiece& params);

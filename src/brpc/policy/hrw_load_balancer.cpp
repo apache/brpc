@@ -41,41 +41,56 @@ bool HRWLoadBalancer::MakeServer(const ServerId& id, Server* server) {
     return true;
 }
 
-bool HRWLoadBalancer::Add(Servers& bg, const Server& server) {
-    if (bg.weight_map.seek(server.id) != nullptr) {
-        return false;
-    }
-    if (server.has_name) {
-        // Names must be unique. There're few sub channels, scanning is fine.
-        for (const Group& g : bg.groups) {
-            if (std::find(g.hashes.begin(), g.hashes.end(), server.hash)
-                != g.hashes.end()) {
-                LOG(ERROR) << "Duplicated name of server in c_hrw";
-                return false;
-            }
-        }
-    }
-    bg.weight_map[server.id] = server.weight;
-    // Groups are sorted by weight, there may be many of them.
-    auto group = std::lower_bound(
-        bg.groups.begin(), bg.groups.end(), server.weight,
-        [](const Group& g, uint32_t weight) { return g.weight < weight; });
-    if (group == bg.groups.end() || group->weight != server.weight) {
-        group = bg.groups.emplace(group);
-        group->weight = server.weight;
-    }
-    group->hashes.push_back(server.hash);
-    group->ids.push_back(server.id);
-    return true;
-}
-
 size_t HRWLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<Server>& servers) {
+    // Groups of new weights are appended and merged once at the end, inserting
+    // them one by one is quadratic when there are many distinct weights.
+    const size_t nsorted = bg.groups.size();
+    const auto lighter = [](const Group& g, uint32_t weight) {
+        return g.weight < weight;
+    };
     size_t count = 0;
     for (const Server& server : servers) {
-        count += Add(bg, server);
+        if (bg.weight_map.seek(server.id) != nullptr) {
+            continue;
+        }
+        if (server.has_name && HasName(bg, server.hash)) {
+            LOG(ERROR) << "Duplicated name of server in c_hrw";
+            continue;
+        }
+        bg.weight_map[server.id] = server.weight;
+        const auto end = bg.groups.begin() + nsorted;
+        auto group = std::lower_bound(
+            bg.groups.begin(), end, server.weight, lighter);
+        if (group == end || group->weight != server.weight) {
+            // `servers' are sorted by weight, so servers of a new weight are
+            // adjacent.
+            if (bg.groups.size() == nsorted
+                || bg.groups.back().weight != server.weight) {
+                bg.groups.emplace_back();
+                bg.groups.back().weight = server.weight;
+            }
+            group = bg.groups.end() - 1;
+        }
+        group->hashes.push_back(server.hash);
+        group->ids.push_back(server.id);
+        ++count;
     }
+    std::inplace_merge(
+        bg.groups.begin(), bg.groups.begin() + nsorted, bg.groups.end(),
+        [](const Group& a, const Group& b) { return a.weight < b.weight; });
     return count;
+}
+
+bool HRWLoadBalancer::HasName(const Servers& servers, uint64_t hash) {
+    // There're few sub channels, scanning is fine.
+    for (const Group& g : servers.groups) {
+        if (std::find(g.hashes.begin(), g.hashes.end(), hash)
+            != g.hashes.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t HRWLoadBalancer::BatchRemove(
@@ -111,7 +126,8 @@ size_t HRWLoadBalancer::BatchRemove(
 
 bool HRWLoadBalancer::AddServer(const ServerId& id) {
     Server server;
-    return MakeServer(id, &server) && _db_servers.Modify(Add, server);
+    return MakeServer(id, &server)
+        && _db_servers.Modify(BatchAdd, std::vector<Server>(1, server));
 }
 
 bool HRWLoadBalancer::RemoveServer(const ServerId& id) {
@@ -128,6 +144,10 @@ size_t HRWLoadBalancer::AddServersInBatch(
             valid_servers.push_back(server);
         }
     }
+    std::stable_sort(valid_servers.begin(), valid_servers.end(),
+                     [](const Server& a, const Server& b) {
+        return a.weight < b.weight;
+    });
     const size_t n = _db_servers.Modify(BatchAdd, valid_servers);
     LOG_IF(ERROR, n != servers.size())
         << "Fail to AddServersInBatch, expected " << servers.size()
@@ -236,7 +256,8 @@ void HRWLoadBalancer::Describe(
     } else {
         os << "n=" << s->weight_map.size() << " groups=[";
         for (const Group& group : s->groups) {
-            os << "{weight=" << group.weight << " n=" << group.ids.size() << '}';
+            os << "{weight=" << group.weight
+               << " n=" << group.ids.size() << '}';
         }
         os << ']';
     }

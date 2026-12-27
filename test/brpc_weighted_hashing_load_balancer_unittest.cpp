@@ -39,6 +39,7 @@
 #include "brpc/policy/hrw_load_balancer.h"
 #include "brpc/policy/maglev_load_balancer.h"
 #include "brpc/policy/weighted_hashing.h"
+#include "brpc/selective_channel.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
 #include "echo.pb.h"
@@ -476,7 +477,10 @@ TEST_P(WeightedHashingTest, mapping_is_same_in_all_processes) {
         mapping += std::to_string(indexes[ptr->id()]);
     }
     ASSERT_EQ(std::string(GetParam()) == "c_maglev"
-              ? "2033000641345263312500352055363062605242026134223624212466115513" : "3514113220110265043334132615322141564304055064321562614313126125", mapping);
+              ? "20330006413452633125003520553630"
+                "62605242026134223624212466115513"
+              : "35141132201102650433341326153221"
+                "41564304055064321562614313126125", mapping);
 }
 
 TEST_P(WeightedHashingTest, regular_request_codes_are_spread) {
@@ -727,13 +731,67 @@ TEST_P(WeightedHashingTest, batch_changes_with_many_weights) {
     std::vector<brpc::ServerId> kept;
     for (int i = 0; i < 200; ++i) {
         // Some weights are shared, some are not.
-        ids.push_back(CreateServer(i, std::to_string(i % 2 ? i + 1 : i % 5 + 1)));
+        const int weight = (i % 2 ? i + 1 : i % 5 + 1);
+        ids.push_back(CreateServer(i, std::to_string(weight)));
         (i % 3 ? kept : removed).push_back(ids.back());
     }
     ASSERT_EQ(ids.size(), lb->AddServersInBatch(ids));
     ASSERT_EQ(removed.size(), lb->RemoveServersInBatch(removed));
     ASSERT_EQ(0u, lb->RemoveServersInBatch(removed));
     ASSERT_EQ(kept.size(), expected_lb->AddServersInBatch(kept));
+    ASSERT_EQ(SelectAll(expected_lb.get(), 10000), SelectAll(lb.get(), 10000));
+}
+
+TEST_P(WeightedHashingTest, access_sub_channels_of_selective_channel) {
+    EchoServiceImpl services[2];
+    brpc::Server servers[2];
+    brpc::SelectiveChannel schan;
+    brpc::ChannelOptions options;
+    options.timeout_ms = 5000;
+    ASSERT_EQ(0, schan.Init(GetParam(), &options));
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, servers[i].AddService(
+            &services[i], brpc::SERVER_DOESNT_OWN_SERVICE));
+        ASSERT_EQ(0, servers[i].Start("127.0.0.1:0", nullptr));
+        std::unique_ptr<brpc::Channel> channel(new brpc::Channel);
+        ASSERT_EQ(0, channel->Init(servers[i].listen_address(), nullptr));
+        if (i == 0) {
+            std::unique_ptr<brpc::Channel> unnamed(new brpc::Channel);
+            ASSERT_EQ(0, unnamed->Init(servers[i].listen_address(), nullptr));
+            // The channel is deleted by schan even if adding fails.
+            ASSERT_NE(0, schan.AddChannel(unnamed.release(), "1", nullptr));
+        }
+        ASSERT_EQ(0, schan.AddChannel(channel.release(),
+                                      i == 0 ? "1@a" : "2@b", nullptr));
+    }
+    test::EchoService_Stub stub(&schan);
+    test::EchoRequest req;
+    req.set_message("hello");
+    const int NKEY = 2000;
+    for (int i = 0; i < NKEY; ++i) {
+        brpc::Controller cntl;
+        cntl.set_request_code(i);
+        test::EchoResponse res;
+        stub.Echo(&cntl, &req, &res, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    }
+    EXPECT_NEAR(NKEY / 3, services[0].ncall.load(), NKEY / 10);
+    EXPECT_EQ(NKEY, services[0].ncall.load() + services[1].ncall.load());
+}
+
+TEST_P(WeightedHashingTest, merge_many_weights_into_existing_ones) {
+    LBPtr lb = NewLB(GetParam());
+    LBPtr expected_lb = NewLB(GetParam());
+    std::vector<brpc::ServerId> all;
+    std::vector<brpc::ServerId> batches[2];
+    for (int i = 0; i < 200; ++i) {
+        // Descending weights, and weights of the batches are interleaved.
+        all.push_back(CreateServer(i, std::to_string(200 - i + i % 3)));
+        batches[i % 2].push_back(all.back());
+    }
+    ASSERT_EQ(100u, lb->AddServersInBatch(batches[0]));
+    ASSERT_EQ(100u, lb->AddServersInBatch(batches[1]));
+    ASSERT_EQ(200u, expected_lb->AddServersInBatch(all));
     ASSERT_EQ(SelectAll(expected_lb.get(), 10000), SelectAll(lb.get(), 10000));
 }
 
@@ -832,7 +890,8 @@ TEST_F(HRWTest, grouping_does_not_change_result) {
             const uint64_t hash =
                 butil::fmix64(hashes[i] ^ butil::fmix64(code));
             const double draw =
-                std::log(((hash >> 11) + 0.5) / 9007199254740992.0) / weights[i];
+                std::log(((hash >> 11) + 0.5) / 9007199254740992.0)
+                / weights[i];
             if (draw > best_draw) {
                 best_draw = draw;
                 best_id = ids[i].id;

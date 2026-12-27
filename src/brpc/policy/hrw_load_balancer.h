@@ -67,9 +67,11 @@ private:
     };
 
     static bool MakeServer(const ServerId& id, Server* server);
-    static bool Add(Servers& bg, const Server& server);
+    // `servers' must be sorted by weight.
     static size_t BatchAdd(Servers& bg, const std::vector<Server>& servers);
-    static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
+    static bool HasName(const Servers& servers, uint64_t hash);
+    static size_t BatchRemove(Servers& bg,
+                              const std::vector<ServerId>& servers);
 
     // Get the server with the highest draw among those accepted by `filter'.
     // Returns INVALID_SOCKET_ID if there's none.
