@@ -2131,20 +2131,20 @@ test('persistently stale successful label reads report an affected recovery wind
   assert.match(f.warnings[0], /PR #1.*status\/awaiting-maintainer.*window/);
 });
 
-test('hourly recent-activity sweep selects bounded recently updated active PRs with rotation', async () => {
+test('hourly recent-activity sweep selects bounded recently updated active PRs with fixed-hour buckets', async () => {
   const now = Date.parse('2026-11-28T10:07:00Z');
   const recentSweep = openPrs => fixture({ eventName: 'schedule',
     payload: { schedule: '7 * * * *' }, openPrs });
   const mixed = recentSweep([
     { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:30:00Z' },
-    { number: 2, labels: [{ name: AUTHOR }], updatedAt: '2026-11-28T08:07:00Z' }, // inclusive boundary
-    { number: 3, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-28T08:06:59Z' }, // outside 2h window
+    { number: 2, labels: [{ name: AUTHOR }], updatedAt: '2026-11-28T08:00:00Z' }, // inclusive bucket boundary
+    { number: 3, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-28T07:59:59Z' }, // older than currentHour - 2
     { number: 4, labels: [{ name: BLOCKED }], updatedAt: '2026-11-28T10:00:00Z' },
     { number: 5, labels: [{ name: PROGRESS }], draft: true, updatedAt: '2026-11-28T10:00:00Z' },
     { number: 6, labels: [{ name: 'area/http' }], updatedAt: '2026-11-28T10:00:00Z' },
     { number: 7, labels: [{ name: READY }], updatedAt: '2026-11-28T09:50:00Z' },
   ]);
-  assert.deepEqual(await collect({ ...mixed, now }), [1, 2, 7]);
+  assert.deepEqual(await collect({ ...mixed, now }), [2, 1, 7]);
 
   // Stops paginating once PRs are older than the lookback window.
   const manyOld = recentSweep([
@@ -2164,15 +2164,42 @@ test('hourly recent-activity sweep selects bounded recently updated active PRs w
   assert.equal(batch101.length, 10);
   assert.equal(manyRecent.activeRecentQueries, 2);
 
-  // Rotates bursts larger than the per-run cap across consecutive hourly runs without starvation.
-  const burst = recentSweep(Array.from({ length: 15 }, (_, i) => ({
+  // Covers an isolated burst of up to 20 PRs across its two hourly passes.
+  const burst = recentSweep(Array.from({ length: 20 }, (_, i) => ({
     number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:40:00Z',
   })));
   const slot0 = await collect({ ...burst, now });
   const slot1 = await collect({ ...burst, now: now + 3600 * 1000 });
-  assert.equal(slot0.length, 10);
-  assert.equal(slot1.length, 10);
-  assert.equal(new Set([...slot0, ...slot1]).size, 15);
+  assert.deepEqual(slot0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(slot1, [20, 19, 18, 17, 16, 15, 14, 13, 12, 11]);
+
+  // Adding new candidates in the next hour cannot cause the expiring bucket to repeat the same slice.
+  const changingCount = [
+    ...Array.from({ length: 11 }, (_, i) => ({
+      number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z',
+    })),
+  ];
+  const scan17 = await collect({ ...recentSweep(changingCount), now: Date.parse('2026-11-30T17:07:00Z') });
+  changingCount.push({ number: 12, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T17:40:00Z' });
+  const scan18 = await collect({ ...recentSweep(changingCount), now: Date.parse('2026-11-30T18:07:00Z') });
+  assert.equal(scan17.length, 10);
+  assert.equal(scan18.length, 10);
+  assert.ok(scan18.includes(11));
+  assert.ok(scan18.includes(12));
+  assert.equal(new Set([...scan17, ...scan18]).size, 12);
+
+  // Sustained 10 PRs/hour across consecutive hours covers every PR via the 5+5 split.
+  const sustained = [
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 101 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T15:40:00Z' })),
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 201 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z' })),
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 301 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T17:40:00Z' })),
+  ];
+  const h16 = await collect({ ...recentSweep(sustained.slice(0, 10)), now: Date.parse('2026-11-30T16:07:00Z') });
+  const h17 = await collect({ ...recentSweep(sustained.slice(0, 20)), now: Date.parse('2026-11-30T17:07:00Z') });
+  const h18 = await collect({ ...recentSweep(sustained), now: Date.parse('2026-11-30T18:07:00Z') });
+  const h19 = await collect({ ...recentSweep(sustained), now: Date.parse('2026-11-30T19:07:00Z') });
+  const covered = new Set([...h16, ...h17, ...h18, ...h19]);
+  assert.equal(covered.size, 30);
 
   // Ready/cleanup cron uses the ready/cleanup path and unrecognized legacy crons return empty.
   const readyOnly = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },

@@ -230,10 +230,15 @@ human judgment about which head is being reviewed; the Action does not guess.
 - Full-backlog historical scans are disabled. Two bounded default-branch
   scheduled sweeps handle non-instant transitions without fork approval prompts:
   - An hourly recent-activity sweep (`7 * * * *`, 24 runs/day) selects open
-    non-draft PRs carrying active non-`status/blocked` workflow labels whose
-    `updatedAt` is within the last two hours, capped at 10 PRs per run with
-    hourly rotation (and 0 sync jobs when none match). This reconciles review
-    submissions, review dismissals, and inline review-thread replies.
+    non-draft PRs carrying active non-`status/blocked` workflow labels updated
+    since the start of the UTC hour two hours prior (`currentHour - 2`), capped
+    at 10 PRs per run (and 0 sync jobs when none match). Candidates are grouped
+    by fixed 1-hour UTC buckets: the expiring bucket (`currentHour - 2`) is
+    scanned descending with at least 5 guaranteed slots, while the newer
+    buckets (`currentHour - 1`, then `currentHour`) are scanned ascending in
+    the remaining slots so newly added candidates cannot starve expiring ones.
+    This reconciles review submissions, review dismissals, and inline
+    review-thread replies.
   - A low-frequency sweep every four hours (`17 */4 * * *`, 6 runs/day) checks
     open `status/ready-to-merge` PRs (to catch base-branch conflicts or expired
     confirmation grace windows) and draft/closed/merged PRs still carrying

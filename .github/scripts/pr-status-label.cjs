@@ -51,7 +51,7 @@ const SCHEDULE_INTERVAL_MS = 4 * 3600 * 1000;
 const RECENT_SCHEDULE_CRON = '7 * * * *';
 const READY_SCHEDULE_CRON = '17 */4 * * *';
 const RECENT_SCHEDULE_INTERVAL_MS = 3600 * 1000;
-const RECENT_SCHEDULE_WINDOW_MS = 2 * 3600 * 1000;
+const RECENT_HALF_QUOTA = Math.floor(SCHEDULE_BATCH_LIMIT / 2);
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -340,8 +340,15 @@ async function collect({ github, context, now = Date.now() }) {
   if (context.eventName === 'schedule') {
     const { owner, repo } = context.repo;
     if (event.schedule === RECENT_SCHEDULE_CRON) {
-      const cutoff = now - RECENT_SCHEDULE_WINDOW_MS;
-      const recent = [];
+      // Partition updates by fixed 1-hour UTC buckets so newly updated PRs
+      // cannot shift or starve expiring candidates from earlier hours:
+      // - currentHour - 2 (expiring): scanned descending (tail first), guaranteed >= 5 slots
+      // - currentHour - 1 (previous), then currentHour: scanned ascending, sharing remaining slots
+      // Opposite directions guarantee a bucket of up to 10 PRs/hour sustained
+      // (or up to 20 in an isolated hour) is fully covered across its two passes.
+      const currentHour = Math.floor(now / RECENT_SCHEDULE_INTERVAL_MS);
+      const cutoff = (currentHour - 2) * RECENT_SCHEDULE_INTERVAL_MS;
+      const seen = new Map();
       let cursor = null;
       do {
         const data = await github.graphql(`
@@ -362,16 +369,29 @@ async function collect({ github, context, now = Date.now() }) {
             reachedOlder = true;
             break;
           }
-          if (!pr.isDraft && !Number.isNaN(updatedMs)) recent.push(pr.number);
+          if (!pr.isDraft && !Number.isNaN(updatedMs) && !seen.has(pr.number)) {
+            seen.set(pr.number, updatedMs);
+          }
         }
         cursor = !reachedOlder && page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
       } while (cursor);
-      const uniqueRecent = [...new Set(recent)].sort((a, b) => a - b);
-      if (uniqueRecent.length <= SCHEDULE_BATCH_LIMIT) return uniqueRecent;
-      const start = (Math.floor(now / RECENT_SCHEDULE_INTERVAL_MS) * SCHEDULE_BATCH_LIMIT)
-        % uniqueRecent.length;
-      return [...uniqueRecent.slice(start), ...uniqueRecent.slice(0, start)]
-        .slice(0, SCHEDULE_BATCH_LIMIT);
+      const expiring = [];
+      const previous = [];
+      const current = [];
+      for (const [number, updatedMs] of seen.entries()) {
+        const bucket = Math.floor(updatedMs / RECENT_SCHEDULE_INTERVAL_MS);
+        if (bucket === currentHour - 2) expiring.push(number);
+        else if (bucket === currentHour - 1) previous.push(number);
+        else current.push(number);
+      }
+      expiring.sort((a, b) => b - a);
+      previous.sort((a, b) => a - b);
+      current.sort((a, b) => a - b);
+      const fresh = [...previous, ...current];
+      const expiringQuota = Math.min(expiring.length,
+        Math.max(RECENT_HALF_QUOTA, SCHEDULE_BATCH_LIMIT - fresh.length));
+      const freshQuota = Math.min(fresh.length, SCHEDULE_BATCH_LIMIT - expiringQuota);
+      return [...expiring.slice(0, expiringQuota), ...fresh.slice(0, freshQuota)];
     }
     if (event.schedule && event.schedule !== READY_SCHEDULE_CRON) return [];
     const closedData = await github.graphql(`
