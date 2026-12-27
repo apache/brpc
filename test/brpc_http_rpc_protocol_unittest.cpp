@@ -3583,15 +3583,40 @@ TEST_F(HttpTest, h2_connection_specific_field_resets_stream) {
         stream_id += 2;
     }
 
-    // The only exception, gRPC clients send it.
-    brpc::policy::H2StreamContext sctx(false);
-    sctx.Init(ctx, stream_id);
-    butil::IOBuf payload;
-    AppendLiteralHeader(&payload, "te", "trailers");
-    brpc::policy::H2ParseResult res =
-        ConsumeHeadersBlock(&sctx, payload, stream_id);
-    ASSERT_TRUE(res.is_ok()) << brpc::H2ErrorToString(res.error());
-    ASSERT_TRUE(sctx.header().GetHeader("te") != nullptr);
+    // The only exception, gRPC clients send it. TE is a list, so neither the
+    // number of fields nor the number of members may make a difference.
+    const std::pair<std::vector<std::string>, bool> te_fields[] = {
+        { { "trailers" }, true },
+        { { "TRAILERS" }, true },
+        { { "trailers,trailers" }, true },
+        { { "trailers", "trailers" }, true },
+        { { "trailers, " }, true },
+        { { "", "trailers", "" }, true },
+        { { "trailers", "gzip" }, false },
+    };
+    for (const auto& fields : te_fields) {
+        std::string desc = "te";
+        brpc::policy::H2StreamContext sctx(false);
+        sctx.Init(ctx, stream_id);
+        butil::IOBuf payload;
+        for (const std::string& value : fields.first) {
+            desc += '=' + value;
+            AppendLiteralHeader(&payload, "te", value);
+        }
+        brpc::policy::H2ParseResult res =
+            ConsumeHeadersBlock(&sctx, payload, stream_id);
+        if (fields.second) {
+            ASSERT_TRUE(res.is_ok())
+                << desc << ": " << brpc::H2ErrorToString(res.error());
+            const std::string* te = sctx.header().GetHeader("te");
+            ASSERT_TRUE(te != nullptr) << desc;
+            ASSERT_EQ("trailers", *te) << desc;
+        } else {
+            ASSERT_EQ(brpc::H2_PROTOCOL_ERROR, res.error()) << desc;
+            ASSERT_EQ(stream_id, res.stream_id()) << desc;
+        }
+        stream_id += 2;
+    }
 }
 
 TEST_F(HttpTest, h2_oversized_single_headers_block_rejected) {

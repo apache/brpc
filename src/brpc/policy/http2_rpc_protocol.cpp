@@ -20,6 +20,8 @@
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/server.h"
 #include "butil/base64.h"
+#include "butil/string_splitter.h"
+#include "butil/strings/string_util.h"
 #include "brpc/log.h"
 
 namespace brpc {
@@ -1552,20 +1554,36 @@ static bool IsValidHeaderField(const HPacker::Header& field) {
 }
 
 // RFC 9113 section 8.2.2: these fields describe an HTTP/1 connection and must
-// not appear in HTTP/2 messages, except for "te: trailers".
-static bool IsConnectionSpecificField(const std::string& name,
-                                      const std::string& value) {
-    const char* const s = name.c_str();
-    switch (butil::ascii_tolower(*s)) {
-    case 'c': return strcasecmp(s, "connection") == 0;
-    case 'k': return strcasecmp(s, "keep-alive") == 0;
-    case 'p': return strcasecmp(s, "proxy-connection") == 0;
-    case 't': return strcasecmp(s, "transfer-encoding") == 0 ||
-        (strcasecmp(s, "te") == 0 &&
-         strcasecmp(value.c_str(), "trailers") != 0);
-    case 'u': return strcasecmp(s, "upgrade") == 0;
+// not appear in HTTP/2 messages. TE is left to the callers: only a request may
+// have it, and only with the value "trailers".
+// NOTE: strcasecmp() depends on the locale, LowerCaseEqualsASCII() does not.
+static bool IsConnectionSpecificField(const std::string& name) {
+    switch (butil::ascii_tolower(*name.c_str())) {
+    case 'c': return LowerCaseEqualsASCII(name, "connection");
+    case 'k': return LowerCaseEqualsASCII(name, "keep-alive");
+    case 'p': return LowerCaseEqualsASCII(name, "proxy-connection");
+    case 't': return LowerCaseEqualsASCII(name, "transfer-encoding");
+    case 'u': return LowerCaseEqualsASCII(name, "upgrade");
     }
     return false;
+}
+
+// "trailers" is the only member that the TE list of a request may have in
+// HTTP/2. Returns false if there is another one. Otherwise sets |te| to a single
+// "trailers", or to an empty string if the list has no members.
+static bool NormalizeTE(std::string* te) {
+    bool has_trailers = false;
+    for (butil::StringSplitter sp(*te, ','); sp; ++sp) {
+        butil::StringPiece member = sp.field_sp();
+        butil::TrimWhitespaceASCII(member, butil::TRIM_ALL, &member);
+        if (LowerCaseEqualsASCII(member.begin(), member.end(), "trailers")) {
+            has_trailers = true;
+        } else if (!member.empty()) {
+            return false;
+        }
+    }
+    *te = (has_trailers ? "trailers" : "");
+    return true;
 }
 
 int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
@@ -1611,12 +1629,20 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
         }
         // Responses are not checked: older bRPC servers send every header that
         // the service has set.
-        if (_conn_ctx->is_server_side() &&
-            IsConnectionSpecificField(pair.name, pair.value)) {
-            LOG(ERROR) << "Connection-specific header=`" << pair.name
-                       << "' in request, stream_id=" << _stream_id;
-            _rejected_error = H2_PROTOCOL_ERROR;
-            continue;
+        if (_conn_ctx->is_server_side()) {
+            const bool is_te = (pair.name == "te");
+            if (is_te ? !NormalizeTE(&pair.value)
+                      : IsConnectionSpecificField(pair.name)) {
+                LOG(ERROR) << "Connection-specific header=`" << pair.name
+                           << "' in request, stream_id=" << _stream_id;
+                _rejected_error = H2_PROTOCOL_ERROR;
+                continue;
+            }
+            const std::string* te = (is_te ? h.GetHeader(pair.name) : nullptr);
+            if (te != nullptr && !te->empty()) {
+                // Already "trailers", AppendHeader() would repeat it.
+                continue;
+            }
         }
         if (_in_trailer_section) {
             // RFC 9110 section 6.5.1: a trailer field must not be combined
@@ -1982,6 +2008,17 @@ bool H2Context::FlushPendingData(int stream_id) {
     return rc;
 }
 
+// Whether an HTTP/2 request leaves out this header of the user.
+// The headers named by Connection are sent. If a proxy copies Connection from
+// its client, the client could otherwise remove headers that the proxy has
+// added, such as X-Forwarded-For. Only the proxy can tell them apart.
+static bool IsLeftOutOfRequest(const std::string& name,
+                               const std::string& value) {
+    return IsConnectionSpecificField(name) ||
+        (LowerCaseEqualsASCII(name, "te") &&
+         !LowerCaseEqualsASCII(value, "trailers"));
+}
+
 H2UnsentRequest::H2UnsentRequest(Controller* c)
     : _nref(1)
     , _size(0)
@@ -2200,7 +2237,7 @@ H2UnsentRequest::AppendAndDestroySelf(butil::IOBuf* out, Socket* socket) {
             const HttpHeader& h = _cntl->http_request();
             for (HttpHeader::HeaderIterator it = h.HeaderBegin();
                  it != h.HeaderEnd(); ++it) {
-                if (IsConnectionSpecificField(it->first, it->second)) {
+                if (IsLeftOutOfRequest(it->first, it->second)) {
                     continue;
                 }
                 HPacker::Header header(it->first, it->second);
@@ -2238,7 +2275,7 @@ size_t H2UnsentRequest::EstimatedByteSize() {
         const HttpHeader& h = _cntl->http_request();
         for (HttpHeader::HeaderIterator it = h.HeaderBegin();
              it != h.HeaderEnd(); ++it) {
-            if (IsConnectionSpecificField(it->first, it->second)) {
+            if (IsLeftOutOfRequest(it->first, it->second)) {
                 continue;
             }
             sz += it->first.size() + it->second.size() + 1;
@@ -2261,7 +2298,7 @@ void H2UnsentRequest::Print(std::ostream& os) const {
         const HttpHeader& h = _cntl->http_request();
         for (HttpHeader::HeaderIterator it = h.HeaderBegin();
              it != h.HeaderEnd(); ++it) {
-            if (IsConnectionSpecificField(it->first, it->second)) {
+            if (IsLeftOutOfRequest(it->first, it->second)) {
                 continue;  // not sent
             }
             os << "> " << it->first << " = " << it->second << '\n';
@@ -2287,6 +2324,32 @@ H2UnsentResponse::H2UnsentResponse(Controller* c, int stream_id, bool is_grpc)
     }
 }
 
+// Removes the headers of the user that an HTTP/2 response must not have: the
+// connection-specific ones, those named by Connection (RFC 9110 section 7.6.1)
+// and TE, which is only defined for requests. Unlike in a request, a copied
+// Connection comes from the upstream server here, not from an outside client.
+static void RemoveConnectionSpecificHeaders(HttpHeader* h) {
+    std::vector<std::string> names;
+    for (HttpHeader::HeaderIterator it = h->HeaderBegin();
+         it != h->HeaderEnd(); ++it) {
+        if (!IsConnectionSpecificField(it->first) &&
+            !LowerCaseEqualsASCII(it->first, "te")) {
+            continue;
+        }
+        names.push_back(it->first);
+        if (LowerCaseEqualsASCII(it->first, "connection")) {
+            for (butil::StringSplitter sp(it->second, ','); sp; ++sp) {
+                butil::StringPiece name = sp.field_sp();
+                butil::TrimWhitespaceASCII(name, butil::TRIM_ALL, &name);
+                names.push_back(name.as_string());
+            }
+        }
+    }
+    for (const std::string& name : names) {
+        h->RemoveHeader(name);
+    }
+}
+
 H2UnsentResponse* H2UnsentResponse::New(Controller* c, int stream_id, bool is_grpc) {
     const HttpHeader* const h = &c->http_response();
     const CommonStrings* const common = get_common_strings();
@@ -2306,6 +2369,7 @@ H2UnsentResponse* H2UnsentResponse::New(Controller* c, int stream_id, bool is_gr
     if (need_content_type) {
         msg->push(common->CONTENT_TYPE, h->content_type());
     }
+    RemoveConnectionSpecificHeaders(msg->_http_response.get());
     return msg;
 }
 
@@ -2385,9 +2449,6 @@ H2UnsentResponse::AppendAndDestroySelf(butil::IOBuf* out, Socket* socket) {
             if (_http_response) {
                 for (HttpHeader::HeaderIterator it = _http_response->HeaderBegin();
                      it != _http_response->HeaderEnd(); ++it) {
-                    if (IsConnectionSpecificField(it->first, it->second)) {
-                        continue;
-                    }
                     HPacker::Header header(it->first, it->second);
                     hpacker.Encode(&appender, header, options);
                 }
@@ -2493,9 +2554,6 @@ size_t H2UnsentResponse::EstimatedByteSize() {
     if (_http_response) {
         for (HttpHeader::HeaderIterator it = _http_response->HeaderBegin();
              it != _http_response->HeaderEnd(); ++it) {
-            if (IsConnectionSpecificField(it->first, it->second)) {
-                continue;
-            }
             sz += it->first.size() + it->second.size() + 1;
         }
     }
@@ -2511,9 +2569,6 @@ void H2UnsentResponse::Print(std::ostream& os) const {
     if (_http_response) {
         for (HttpHeader::HeaderIterator it = _http_response->HeaderBegin();
              it != _http_response->HeaderEnd(); ++it) {
-            if (IsConnectionSpecificField(it->first, it->second)) {
-                continue;  // not sent
-            }
             os << "> " << it->first << " = " << it->second << '\n';
         }
     }
