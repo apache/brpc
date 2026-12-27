@@ -601,6 +601,7 @@ function decideNextStatus({
   unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
 }) {
   if (state && !superseded && !needsMaintainer && !fresh.length
+      && !(state !== AUTHOR && unanswered)
       && !approvalWithdrawal && !dismissalWithdrawal
       && !(state === AUTHOR && replyNeedsVerification)) return null;
   if (unanswered) return AUTHOR;
@@ -969,7 +970,10 @@ async function sync({
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (state !== AUTHOR && (!pendingBotSwap || superseded) && review.commit_id !== pr.head.sha) continue;
+    // Preserve unanswered formal requests from the active handoff across a
+    // push when review reconciliation is delayed, while keeping superseded
+    // recorded heads and fresh unlabeled PRs scoped to the current head.
+    if ((superseded || (!state && !pendingBotSwap)) && review.commit_id !== pr.head.sha) continue;
     if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }

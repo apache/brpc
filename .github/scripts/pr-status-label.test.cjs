@@ -2213,6 +2213,48 @@ test('hourly recent-activity sweep selects bounded recently updated active PRs w
   assert.deepEqual(await collect({ ...legacy, now }), []);
 });
 
+test('delayed CHANGES_REQUESTED before a push without reply still transitions to awaiting-author', async () => {
+  for (const state of [MAINTAINER, REVIEWABLE, PROGRESS]) {
+    for (const trigger of [
+      { eventName: 'workflow_run', action: 'synchronize' },
+      { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+    ]) {
+      const f = fixture({ ...trigger, labels: [state],
+        timeline: [labelEvent(state, '01:00')],
+        reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+      assert.deepEqual(await f.run(), [AUTHOR]);
+
+      // Subsequent hourly scans keep awaiting-author until the author replies.
+      const followup = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+        labels: [AUTHOR], timeline: f.timeline, reviews: f.reviews });
+      assert.deepEqual(await followup.run(), [AUTHOR]);
+      assert.equal(followup.writes.length, 0);
+    }
+  }
+
+  // If the author answered before pushing, awaiting-maintainer stays unchanged.
+  const answeredBeforePush = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed in the new commit.',
+      created_at: '2026-11-28T02:05:00Z' }] });
+  assert.deepEqual(await answeredBeforePush.run(), [MAINTAINER]);
+  assert.equal(answeredBeforePush.writes.length, 0);
+
+  // Old-head requests predating the current handoff or from outside reviewers must not trigger awaiting-author.
+  const preHandoff = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '03:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+  assert.deepEqual(await preHandoff.run(), [MAINTAINER]);
+  assert.equal(preHandoff.writes.length, 0);
+
+  const outsideReviewer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], permission: 'none', timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+  assert.deepEqual(await outsideReviewer.run(), [MAINTAINER]);
+  assert.equal(outsideReviewer.writes.length, 0);
+});
+
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {
   const recentPayload = { schedule: '7 * * * *' };
   // Copilot/outside COMMENTED review moves ready-for-review to awaiting-maintainer.

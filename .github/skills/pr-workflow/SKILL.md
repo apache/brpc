@@ -238,7 +238,10 @@ human judgment about which head is being reviewed; the Action does not guess.
     buckets (`currentHour - 1`, then `currentHour`) are scanned ascending in
     the remaining slots so newly added candidates cannot starve expiring ones.
     This reconciles review submissions, review dismissals, and inline
-    review-thread replies.
+    review-thread replies. If a maintainer's formal changes request arrives
+    during the current handoff and the author pushes without replying before
+    the next scan, that unanswered request still transitions the PR to
+    `status/awaiting-author`.
   - A low-frequency sweep every four hours (`17 */4 * * *`, 6 runs/day) checks
     open `status/ready-to-merge` PRs (to catch base-branch conflicts or expired
     confirmation grace windows) and draft/closed/merged PRs still carrying
