@@ -60,9 +60,9 @@ channel.Init("http://...", "c_murmurhash:replicas=150", &options);
 
 | | 选择 | 加入600台server | 新增1台后移动的请求 | 新增30台后移动的请求 |
 |---|---|---|---|---|
-| c_maglev（table_size=65537） | 0.14us | 3.4ms | 0.96% | 7.21% |
+| c_maglev（table_size=65537） | 0.14us | 4ms | 0.96% | 7.21% |
 | c_maglev（table_size=655373） | - | - | 0.40% | 5.48% |
-| c_hrw | 1.4us | 0.4ms | 0.17% | 4.78% |
+| c_hrw | 1.4us | 0.3ms | 0.17% | 4.78% |
 
 ## 如何选择
 
