@@ -173,11 +173,6 @@ friend struct std::default_delete<SrqReceivePool>;
     // Includes allocation/registration backoff and a result not yet adopted.
     // This prevents overlapping allocations or exceeding the capacity limit.
     bool _growing{false};
-    // Immutable allocation/registration retry interval. A running task waits
-    // before notifying the owner on failure.
-    int64_t _growth_retry_us{0};
-    // Optional THP hint. Failure to obtain huge pages keeps ordinary pages.
-    bool _hugepages{false};
     // Registration policy for this pool's PD. Initialization and then the sole
     // growth task access it. Completion publication orders consecutive tasks.
     bool _try_relaxed_order{true};

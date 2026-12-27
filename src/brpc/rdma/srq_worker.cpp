@@ -89,8 +89,6 @@ butil::atomic<int (*)(bool, bthread_t*, const bthread_attr_t*,
 
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
-DECLARE_int32(rdma_srq_pool_grow_blocks);
-DECLARE_int32(rdma_srq_pool_growth_retry_ms);
 
 DEFINE_int32(rdma_srq_workers, 4, "SRQ workers per bthread tag in event mode");
 DEFINE_int32(rdma_srq_window, 512, "Initial and restored virtual SRQ credit window");
@@ -99,7 +97,9 @@ DEFINE_int32(rdma_srq_max_sge, 4, "Maximum SGEs per SRQ-mode send");
 DEFINE_int32(rdma_srq_inline_size, 128, "Requested inline bytes in SRQ mode");
 DEFINE_int32(rdma_srq_depth, 2048, "Posted receives per SRQ worker");
 DEFINE_int32(rdma_srq_pool_blocks, 16384,
-             "Maximum receive blocks per SRQ worker; registered on demand");
+             "Maximum receive blocks per SRQ worker, including blocks posted to "
+             "the SRQ, free blocks, and blocks held by upper layers for zero-copy "
+             "receives. The worker copies data when spare blocks run low.");
 DEFINE_int32(rdma_srq_tx_cq_size, 8192, "Shared TX CQ capacity per SRQ worker");
 DEFINE_int32(rdma_srq_control_reserve, 64, "TX CQ slots reserved for pure grants");
 
@@ -111,6 +111,8 @@ using ProgressQueue = butil::MPSCQueue<
 using SocketFailure = std::function<void()>;
 
 constexpr uint32_t kControlSlots = 2;
+constexpr uint32_t kMinSrqPoolGrowBlocks = 32;
+constexpr uint32_t kDefaultSrqPoolGrowBlocks = 256;
 constexpr int kBatch = 32;
 // Bound detached QPs, including the batch currently inside verbs.
 constexpr size_t kMaxPendingQpDestroys = 32;
@@ -627,12 +629,6 @@ bool ValidateSrqOptions() {
            check(FLAGS_rdma_srq_pool_blocks > FLAGS_rdma_srq_depth,
                  "rdma_srq_pool_blocks", FLAGS_rdma_srq_pool_blocks,
                  "> rdma_srq_depth=" + std::to_string(FLAGS_rdma_srq_depth)) &&
-           check(FLAGS_rdma_srq_pool_grow_blocks > 0,
-                 "rdma_srq_pool_grow_blocks", FLAGS_rdma_srq_pool_grow_blocks, "> 0") &&
-           check(FLAGS_rdma_srq_pool_growth_retry_ms > 0 &&
-                 FLAGS_rdma_srq_pool_growth_retry_ms <= 60000,
-                 "rdma_srq_pool_growth_retry_ms", FLAGS_rdma_srq_pool_growth_retry_ms,
-                 "[1, 60000]") &&
            check(FLAGS_rdma_srq_control_reserve > 0,
                  "rdma_srq_control_reserve", FLAGS_rdma_srq_control_reserve, "> 0") &&
            check(FLAGS_rdma_srq_tx_cq_size > FLAGS_rdma_srq_control_reserve,
@@ -727,12 +723,15 @@ bool SrqWorker::Initialize() {
                            std::min(attr.attr.max_wr,
                                        static_cast<uint32_t>(FLAGS_rdma_srq_depth)));
     uint32_t limit = FLAGS_rdma_srq_pool_blocks;
+    uint32_t max_spare = limit - _rx_capacity;
     uint32_t grow_blocks = std::min(
-        limit, static_cast<uint32_t>(FLAGS_rdma_srq_pool_grow_blocks));
+        max_spare,
+        std::max(kMinSrqPoolGrowBlocks,
+                 std::min(kDefaultSrqPoolGrowBlocks, (max_spare + 3) / 4)));
     // Retain spare blocks beyond the posted depth so the first zero-copy
     // receive need not wait for registration. Initialize with one MR. Runtime
     // growth has its own, smaller granularity.
-    uint32_t spare = std::min(limit - _rx_capacity,
+    uint32_t spare = std::min(max_spare,
                               std::max(grow_blocks, (_rx_capacity + 9) / 10));
     _pool = SrqReceivePool::Create(GetRdmaPd(), GetRdmaBlockSize(), limit,
                                    grow_blocks, _rx_capacity + spare);
