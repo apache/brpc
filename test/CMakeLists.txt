@@ -394,73 +394,85 @@ if(BUILD_FUZZ_TESTS)
         list(APPEND FUZZ_TARGETS fuzz_thrift)
     endif()
 
-    add_library(brpc_fuzz_gperftools INTERFACE)
-    target_link_libraries(brpc_fuzz_gperftools INTERFACE ${GPERFTOOLS_LIBRARIES})
-    # Some static gperftools builds use libunwind for stack traces. A bare
-    # library name may also resolve to a static library, depending on the linker.
-    set(_fuzz_may_need_unwind FALSE)
-    set(_fuzz_unwind_hints "")
-    foreach(_fuzz_gperftools_lib IN LISTS GPERFTOOLS_LIBRARIES)
-        if(_fuzz_gperftools_lib MATCHES "\\.a$")
-            get_filename_component(_fuzz_archive_dir "${_fuzz_gperftools_lib}" DIRECTORY)
-            list(APPEND _fuzz_unwind_hints "${_fuzz_archive_dir}")
-            set(_fuzz_may_need_unwind TRUE)
-        elseif(_fuzz_gperftools_lib MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$")
-            set(_fuzz_may_need_unwind TRUE)
+    set(FUZZ_GPERFTOOLS_LIBRARIES ${GPERFTOOLS_LIBRARIES})
+    # Direct libFuzzer builds can enable ASan without setting WITH_ASAN.
+    set(_asan_flag "(^|[ ;])-fsanitize=([^, ;]+,)*address([, ;]|$)")
+    set(_fuzz_flags "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} ${LIB_FUZZING_ENGINE}")
+    if(_fuzz_flags MATCHES "${_asan_flag}")
+        set(FUZZ_GPERFTOOLS_LIBRARIES "")
+    endif()
+    # Static gperftools can use libunwind, which in turn can use compressed ELF data.
+    # A bare linker name can also select an archive in a static-only prefix.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND FUZZ_GPERFTOOLS_LIBRARIES AND
+       (GPERFTOOLS_LIBRARIES MATCHES "\\.a$" OR
+        GPERFTOOLS_LIBRARIES MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$"))
+        # Recompute derived paths if the selected archive changes on reconfigure.
+        # find_library(NO_CACHE) requires CMake 3.21.
+        function(find_fuzz_dependency result name directory)
+            find_library(_fuzz_dep NAMES ${name} HINTS "${directory}")
+            set(${result} "${_fuzz_dep}" PARENT_SCOPE)
+            unset(_fuzz_dep CACHE)
+        endfunction()
+        if(NOT GPERFTOOLS_UNWIND_LIBRARY)
+            get_filename_component(_gperftools_dir "${GPERFTOOLS_LIBRARIES}" DIRECTORY)
+            if(NOT _gperftools_dir AND Gperftools_ROOT_DIR)
+                set(_gperftools_dir "${Gperftools_ROOT_DIR}/lib")
+            endif()
+            find_fuzz_dependency(GPERFTOOLS_UNWIND_LIBRARY unwind "${_gperftools_dir}")
         endif()
-    endforeach()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _fuzz_may_need_unwind)
-        find_library(GPERFTOOLS_UNWIND_LIBRARY NAMES unwind HINTS ${_fuzz_unwind_hints})
         if(GPERFTOOLS_UNWIND_LIBRARY)
-            target_link_libraries(brpc_fuzz_gperftools INTERFACE
-                ${GPERFTOOLS_UNWIND_LIBRARY})
+            list(APPEND FUZZ_GPERFTOOLS_LIBRARIES "${GPERFTOOLS_UNWIND_LIBRARY}")
         endif()
         if(GPERFTOOLS_UNWIND_LIBRARY MATCHES "\\.a$")
-            # Static libunwind can require compression libraries for ELF
-            # parsing. Keep the selected archive and append Libs.private.
             find_package(PkgConfig QUIET)
             if(PKG_CONFIG_FOUND)
-                # FindPkgConfig caches successful lookups even when the search
-                # path or the selected archive changes between configurations.
                 unset(FUZZ_UNWIND_FOUND CACHE)
                 pkg_check_modules(FUZZ_UNWIND QUIET libunwind)
             endif()
-            # A manually selected archive can come from a different prefix
-            # than the libunwind.pc on the pkg-config search path.
-            get_filename_component(_unwind_archive "${GPERFTOOLS_UNWIND_LIBRARY}" REALPATH)
+            # A system libunwind.pc may describe a different archive.
+            get_filename_component(_archive "${GPERFTOOLS_UNWIND_LIBRARY}" REALPATH)
             get_filename_component(_pc_archive "${FUZZ_UNWIND_LIBDIR}/libunwind.a" REALPATH)
-            if(PKG_CONFIG_FOUND AND FUZZ_UNWIND_FOUND AND
-               _unwind_archive STREQUAL _pc_archive)
+            if(PKG_CONFIG_FOUND AND FUZZ_UNWIND_FOUND AND _archive STREQUAL _pc_archive)
                 list(REMOVE_ITEM FUZZ_UNWIND_STATIC_LDFLAGS "-lunwind")
-                target_link_libraries(brpc_fuzz_gperftools INTERFACE
-                    ${FUZZ_UNWIND_STATIC_LDFLAGS})
+                list(APPEND FUZZ_GPERFTOOLS_LIBRARIES ${FUZZ_UNWIND_STATIC_LDFLAGS})
             else()
-                # No matching metadata. Check for the optional compression libraries.
+                get_filename_component(_unwind_dir "${GPERFTOOLS_UNWIND_LIBRARY}" DIRECTORY)
                 foreach(_lib IN ITEMS lzma z)
-                    find_library(FUZZ_UNWIND_${_lib}_LIBRARY NAMES ${_lib})
-                    if(FUZZ_UNWIND_${_lib}_LIBRARY)
-                        target_link_libraries(brpc_fuzz_gperftools INTERFACE
-                            ${FUZZ_UNWIND_${_lib}_LIBRARY})
+                    find_fuzz_dependency(_compression ${_lib} "${_unwind_dir}")
+                    if(_compression)
+                        list(APPEND FUZZ_GPERFTOOLS_LIBRARIES "${_compression}")
                     endif()
                 endforeach()
             endif()
         endif()
     endif()
 
-    option(BRPC_FUZZ_USE_LEGACY_RPATH
-        "Use transitive legacy RPATH for packaged fuzz targets" OFF)
+    # Keep non-ASan configurations of a multi-config build unchanged.
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        string(TOUPPER "${config}" _config)
+        if("${CMAKE_CXX_FLAGS_${_config}} ${CMAKE_EXE_LINKER_FLAGS_${_config}}" MATCHES "${_asan_flag}")
+            set(FUZZ_GPERFTOOLS_LIBRARIES
+                "$<$<NOT:$<CONFIG:${config}>>:${FUZZ_GPERFTOOLS_LIBRARIES}>")
+        endif()
+    endforeach()
+
     foreach(target ${FUZZ_TARGETS})
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
         target_link_libraries(${target} PRIVATE brpc-static-debug
-            brpc_fuzz_gperftools ${LIB_FUZZING_ENGINE})
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BRPC_FUZZ_USE_LEGACY_RPATH)
-            # Support copying a fuzzer alongside lib/ without losing build paths.
-            set_property(TARGET ${target} PROPERTY BUILD_WITH_INSTALL_RPATH FALSE)
+            "${FUZZ_GPERFTOOLS_LIBRARIES}" ${LIB_FUZZING_ENGINE})
+        set_target_properties(${target} PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "$ORIGIN/lib")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_SKIP_BUILD_RPATH)
+            # Keep custom link directories and support direct copies beside lib/.
+            set_target_properties(${target} PROPERTIES
+                BUILD_WITH_INSTALL_RPATH FALSE INSTALL_RPATH_USE_LINK_PATH FALSE)
             set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN/lib")
         endif()
     endforeach()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BRPC_FUZZ_USE_LEGACY_RPATH)
-        include(fuzzing/FuzzPackaging.cmake)
-        brpc_install_fuzzers(${FUZZ_TARGETS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_custom_target(brpc_fuzzers DEPENDS ${FUZZ_TARGETS})
+        install(TARGETS ${FUZZ_TARGETS} RUNTIME DESTINATION .
+                COMPONENT brpc_fuzzers EXCLUDE_FROM_ALL)
     endif()
 endif()
