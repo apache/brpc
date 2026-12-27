@@ -106,19 +106,10 @@ butil::Status AppendRequest(brpc::Socket* sock, const std::string& uri,
     return request->AppendAndDestroySelf(out, sock);
 }
 
-// RFC 9113 section 8.2.2: an endpoint must not generate a message with these.
-void SetConnectionSpecificHeaders(brpc::HttpHeader* h) {
-    h->SetHeader("Connection", "keep-alive, X-Hop ,x-hop2");
-    h->SetHeader("KEEP-ALIVE", "timeout=5");
-    h->SetHeader("Proxy-Connection", "keep-alive");
-    h->SetHeader("TRANSFER-ENCODING", "chunked");
-    h->SetHeader("upgrade", "h2c");
-}
-
 // Check that |msg| is printed, measured and sent like |expected|. |peer| is the
 // HPACK decoder of the remote side. |headers| is set to what was sent.
-template <typename UnsentMessage>
-void CheckSameMessage(UnsentMessage* expected, UnsentMessage* msg,
+void CheckSameMessage(brpc::policy::H2UnsentRequest* expected,
+                      brpc::policy::H2UnsentRequest* msg,
                       brpc::Socket* sock, brpc::HPacker* peer,
                       std::map<std::string, std::string>* headers) {
     std::ostringstream expected_text;
@@ -427,9 +418,17 @@ TEST(H2UnsentMessage, request_leaves_out_connection_specific_headers) {
     brpc::HPacker peer;
     ASSERT_EQ(0, peer.Init(ctx->_unack_local_settings.header_table_size));
 
-    const std::string te_values[] = { "gzip", "trailers, gzip",
-        std::string("trailers\0gzip", 13), "trailers" };
-    for (const std::string& te : te_values) {
+    // TE is a list. Only "trailers" is sent, and only once.
+    const std::pair<std::string, bool> te_values[] = {
+        { "gzip", false },
+        { "trailers, gzip", false },
+        { std::string("trailers\0gzip", 13), false },
+        { "", false },
+        { "trailers", true },
+        { "TRAILERS", true },
+        { "trailers, trailers", true },
+    };
+    for (const auto& te : te_values) {
         brpc::Controller expected;
         brpc::Controller cntl;
         for (brpc::Controller* c : { &expected, &cntl }) {
@@ -439,11 +438,15 @@ TEST(H2UnsentMessage, request_leaves_out_connection_specific_headers) {
             // added, while Connection comes from the client of the proxy.
             c->http_request().SetHeader("X-Hop", "local");
         }
-        SetConnectionSpecificHeaders(&cntl.http_request());
-        cntl.http_request().SetHeader("TE", te);
-        if (te == "trailers") {
-            // The only exception, gRPC requests carry it.
-            expected.http_request().SetHeader("TE", te);
+        // RFC 9113 section 8.2.2: a request must not have these.
+        cntl.http_request().SetHeader("Connection", "keep-alive, X-Hop");
+        cntl.http_request().SetHeader("KEEP-ALIVE", "timeout=5");
+        cntl.http_request().SetHeader("Proxy-Connection", "keep-alive");
+        cntl.http_request().SetHeader("TRANSFER-ENCODING", "chunked");
+        cntl.http_request().SetHeader("upgrade", "h2c");
+        cntl.http_request().SetHeader("TE", te.first);
+        if (te.second) {
+            expected.http_request().SetHeader("TE", "trailers");
         }
         std::map<std::string, std::string> headers;
         CheckSameMessage(brpc::policy::H2UnsentRequest::New(&expected),
@@ -452,47 +455,9 @@ TEST(H2UnsentMessage, request_leaves_out_connection_specific_headers) {
         // Both messages pass the same filter, so check what was really sent.
         EXPECT_EQ("1", headers["x-kept"]);
         EXPECT_EQ("local", headers["x-hop"]);
-        EXPECT_EQ(te == "trailers" ? te : "", headers["te"]);
+        EXPECT_EQ(te.second ? 1u : 0u, headers.count("te")) << te.first;
+        EXPECT_EQ(te.second ? "trailers" : "", headers["te"]) << te.first;
     }
-}
-
-TEST(H2UnsentMessage, response_leaves_out_connection_specific_headers) {
-    brpc::Server server;
-    brpc::SocketId id;
-    brpc::SocketUniquePtr sock;
-    brpc::SocketOptions options;
-    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
-    ASSERT_EQ(0, brpc::Socket::Address(id, &sock));
-
-    brpc::policy::H2Context* ctx =
-        new brpc::policy::H2Context(sock.get(), &server);
-    ASSERT_EQ(0, ctx->Init());
-    sock->initialize_parsing_context(&ctx);
-    for (int stream_id : { 1, 3 }) {
-        brpc::policy::H2StreamContext* sctx =
-            new brpc::policy::H2StreamContext(false);
-        sctx->Init(ctx, stream_id);
-        ASSERT_EQ(0, ctx->TryToInsertStream(stream_id, sctx));
-        sctx->_remote_ended = true;
-    }
-    brpc::HPacker peer;
-    ASSERT_EQ(0, peer.Init(ctx->_unack_local_settings.header_table_size));
-
-    brpc::Controller expected;
-    expected.http_response().SetHeader("X-Kept", "1");
-    brpc::Controller cntl;
-    cntl.http_response().SetHeader("X-Kept", "1");
-    SetConnectionSpecificHeaders(&cntl.http_response());
-    // Named by Connection.
-    cntl.http_response().SetHeader("X-Hop", "local");
-    cntl.http_response().SetHeader("X-Hop2", "local");
-    // Only allowed in requests.
-    cntl.http_response().SetHeader("TE", "trailers");
-    std::map<std::string, std::string> headers;
-    CheckSameMessage(brpc::policy::H2UnsentResponse::New(&expected, 1, false),
-                     brpc::policy::H2UnsentResponse::New(&cntl, 3, false),
-                     sock.get(), &peer, &headers);
-    EXPECT_EQ("1", headers["x-kept"]);
 }
 
 TEST(H2UnsentMessage, request_throughput) {

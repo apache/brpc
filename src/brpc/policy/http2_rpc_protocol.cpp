@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <set>
 #include "brpc/policy/http2_rpc_protocol.h"
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/server.h"
@@ -2008,15 +2009,22 @@ bool H2Context::FlushPendingData(int stream_id) {
     return rc;
 }
 
-// Whether an HTTP/2 request leaves out this header of the user.
+// Returns the value that an HTTP/2 request sends for this header of the user, or
+// nullptr if the header is left out.
 // The headers named by Connection are sent. If a proxy copies Connection from
 // its client, the client could otherwise remove headers that the proxy has
 // added, such as X-Forwarded-For. Only the proxy can tell them apart.
-static bool IsLeftOutOfRequest(const std::string& name,
-                               const std::string& value) {
-    return IsConnectionSpecificField(name) ||
-        (LowerCaseEqualsASCII(name, "te") &&
-         !LowerCaseEqualsASCII(value, "trailers"));
+static const std::string* GetRequestHeaderValue(const std::string& name,
+                                                const std::string& value) {
+    if (IsConnectionSpecificField(name)) {
+        return nullptr;
+    }
+    if (!LowerCaseEqualsASCII(name, "te")) {
+        return &value;
+    }
+    std::string te = value;
+    return NormalizeTE(&te) && !te.empty() ?
+        &get_common_strings()->TRAILERS : nullptr;
 }
 
 H2UnsentRequest::H2UnsentRequest(Controller* c)
@@ -2237,10 +2245,12 @@ H2UnsentRequest::AppendAndDestroySelf(butil::IOBuf* out, Socket* socket) {
             const HttpHeader& h = _cntl->http_request();
             for (HttpHeader::HeaderIterator it = h.HeaderBegin();
                  it != h.HeaderEnd(); ++it) {
-                if (IsLeftOutOfRequest(it->first, it->second)) {
+                const std::string* value =
+                    GetRequestHeaderValue(it->first, it->second);
+                if (value == nullptr) {
                     continue;
                 }
-                HPacker::Header header(it->first, it->second);
+                HPacker::Header header(it->first, *value);
                 hpacker.Encode(&appender, header, options);
             }
         }
@@ -2275,10 +2285,12 @@ size_t H2UnsentRequest::EstimatedByteSize() {
         const HttpHeader& h = _cntl->http_request();
         for (HttpHeader::HeaderIterator it = h.HeaderBegin();
              it != h.HeaderEnd(); ++it) {
-            if (IsLeftOutOfRequest(it->first, it->second)) {
+            const std::string* value =
+                GetRequestHeaderValue(it->first, it->second);
+            if (value == nullptr) {
                 continue;
             }
-            sz += it->first.size() + it->second.size() + 1;
+            sz += it->first.size() + value->size() + 1;
         }
     }
     sz += _cntl->request_attachment().size();
@@ -2298,10 +2310,12 @@ void H2UnsentRequest::Print(std::ostream& os) const {
         const HttpHeader& h = _cntl->http_request();
         for (HttpHeader::HeaderIterator it = h.HeaderBegin();
              it != h.HeaderEnd(); ++it) {
-            if (IsLeftOutOfRequest(it->first, it->second)) {
+            const std::string* value =
+                GetRequestHeaderValue(it->first, it->second);
+            if (value == nullptr) {
                 continue;  // not sent
             }
-            os << "> " << it->first << " = " << it->second << '\n';
+            os << "> " << it->first << " = " << *value << '\n';
         }
     }
     const butil::IOBuf* body = &_cntl->request_attachment();
@@ -2324,25 +2338,28 @@ H2UnsentResponse::H2UnsentResponse(Controller* c, int stream_id, bool is_grpc)
     }
 }
 
-// Removes the headers of the user that an HTTP/2 response must not have: the
-// connection-specific ones, those named by Connection (RFC 9110 section 7.6.1)
-// and TE, which is only defined for requests. Unlike in a request, a copied
-// Connection comes from the upstream server here, not from an outside client.
-static void RemoveConnectionSpecificHeaders(HttpHeader* h) {
-    std::vector<std::string> names;
+void RemoveConnectionSpecificHeaders(HttpHeader* h) {
+    std::set<std::string> named_by_connection;
     for (HttpHeader::HeaderIterator it = h->HeaderBegin();
          it != h->HeaderEnd(); ++it) {
-        if (!IsConnectionSpecificField(it->first) &&
-            !LowerCaseEqualsASCII(it->first, "te")) {
-            continue;
-        }
-        names.push_back(it->first);
         if (LowerCaseEqualsASCII(it->first, "connection")) {
             for (butil::StringSplitter sp(it->second, ','); sp; ++sp) {
                 butil::StringPiece name = sp.field_sp();
                 butil::TrimWhitespaceASCII(name, butil::TRIM_ALL, &name);
-                names.push_back(name.as_string());
+                named_by_connection.insert(StringToLowerASCII(name.as_string()));
             }
+        }
+    }
+    // Remove by the spelling in |h|. Finding another spelling of the same name
+    // depends on the locale.
+    std::vector<std::string> names;
+    for (HttpHeader::HeaderIterator it = h->HeaderBegin();
+         it != h->HeaderEnd(); ++it) {
+        if (IsConnectionSpecificField(it->first) ||
+            LowerCaseEqualsASCII(it->first, "te") ||
+            (!named_by_connection.empty() &&
+             named_by_connection.count(StringToLowerASCII(it->first)) != 0)) {
+            names.push_back(it->first);
         }
     }
     for (const std::string& name : names) {
@@ -2369,7 +2386,6 @@ H2UnsentResponse* H2UnsentResponse::New(Controller* c, int stream_id, bool is_gr
     if (need_content_type) {
         msg->push(common->CONTENT_TYPE, h->content_type());
     }
-    RemoveConnectionSpecificHeaders(msg->_http_response.get());
     return msg;
 }
 

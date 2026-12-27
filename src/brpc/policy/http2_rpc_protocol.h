@@ -518,6 +518,14 @@ inline bool H2Context::RunOutStreams() const {
     return (_last_sent_stream_id > 0x7FFFFFFF);
 }
 
+// Removes the headers of the user that an HTTP/2 response must not have: the
+// connection-specific ones, those named by Connection (RFC 9110 section 7.6.1)
+// and TE, which is only defined for requests. Unlike in a request, a copied
+// Connection comes from the upstream server here, not from an outside client.
+// Must be called before the framework adds its own headers, such as
+// content-encoding: a copied Connection may name them as well.
+void RemoveConnectionSpecificHeaders(HttpHeader* h);
+
 inline std::ostream& operator<<(std::ostream& os, const H2UnsentRequest& req) {
     req.Print(os);
     return os;

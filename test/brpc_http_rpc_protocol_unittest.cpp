@@ -3619,6 +3619,71 @@ TEST_F(HttpTest, h2_connection_specific_field_resets_stream) {
     }
 }
 
+// Answers like a proxy that copies the headers of an HTTP/1 response.
+class CopiedHeadersService : public ::test::EchoService {
+public:
+    void Echo(::google::protobuf::RpcController* cntl_base,
+              const ::test::EchoRequest*,
+              ::test::EchoResponse* res,
+              ::google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+        brpc::HttpHeader& h = cntl->http_response();
+        h.SetHeader("Connection", "keep-alive, X-ID ,x-hop,Content-Type,"
+                    "Content-Encoding, grpc-encoding");
+        h.SetHeader("KEEP-ALIVE", "timeout=5");
+        h.SetHeader("Proxy-Connection", "keep-alive");
+        h.SetHeader("TRANSFER-ENCODING", "chunked");
+        h.SetHeader("upgrade", "h2c");
+        h.SetHeader("TE", "trailers");
+        h.SetHeader("x-id", "local");
+        h.SetHeader("X-Hop", "local");
+        h.SetHeader("X-Kept", "1");
+        cntl->set_response_compress_type(brpc::COMPRESS_TYPE_GZIP);
+        res->set_message(std::string(4096, 'r'));
+    }
+};
+
+// RFC 9113 section 8.2.2 and RFC 9110 section 7.6.1. The headers that bRPC sets
+// itself are sent even if the copied Connection names them.
+TEST_F(HttpTest, h2_response_leaves_out_connection_specific_headers) {
+    brpc::Server server;
+    CopiedHeadersService svc;
+    ASSERT_EQ(0, server.AddService(&svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+
+    const std::pair<const char*, const char*> protocols[] = {
+        { "h2", "content-encoding" },
+        { "h2:grpc", "grpc-encoding" },
+    };
+    for (const auto& protocol : protocols) {
+        brpc::Channel channel;
+        brpc::ChannelOptions options;
+        options.protocol = protocol.first;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+        test::EchoRequest req;
+        req.set_message(EXP_REQUEST);
+        test::EchoResponse res;
+        brpc::Controller cntl;
+        test::EchoService_Stub(&channel).Echo(&cntl, &req, &res, nullptr);
+        EXPECT_FALSE(cntl.Failed()) << protocol.first << ": " << cntl.ErrorText();
+        EXPECT_EQ(std::string(4096, 'r'), res.message()) << protocol.first;
+
+        // The client does not refuse or remove any of these.
+        const brpc::HttpHeader& h = cntl.http_response();
+        for (const char* name : { "connection", "keep-alive", "proxy-connection",
+                                  "transfer-encoding", "upgrade", "te", "x-id",
+                                  "x-hop" }) {
+            EXPECT_TRUE(h.GetHeader(name) == nullptr)
+                << protocol.first << ": " << name;
+        }
+        EXPECT_TRUE(h.GetHeader("x-kept") != nullptr) << protocol.first;
+        const std::string* encoding = h.GetHeader(protocol.second);
+        EXPECT_TRUE(encoding != nullptr && *encoding == "gzip")
+            << protocol.first << ": " << protocol.second;
+    }
+}
+
 TEST_F(HttpTest, h2_oversized_single_headers_block_rejected) {
     // A single HEADERS frame whose decoded header list exceeds
     // max_header_list_size must be rejected at the block boundary (before
