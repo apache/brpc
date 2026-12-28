@@ -2275,6 +2275,23 @@ test('delayed CHANGES_REQUESTED before a push without reply still transitions to
     reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
   assert.deepEqual(await outsideReviewer.run(), [MAINTAINER]);
   assert.equal(outsideReviewer.writes.length, 0);
+
+  // Late old-head CHANGES_REQUESTED must not overwrite a review-in-progress or
+  // ready-to-merge task explicitly bound to the current head, nor delete its record.
+  for (const [state, record] of [[PROGRESS, progressMarker(HEAD)], [READY, marker(HEAD)]]) {
+    for (const trigger of [
+      { eventName: 'workflow_dispatch' },
+      { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+    ]) {
+      const bound = fixture({ ...trigger, labels: [state],
+        timeline: [labelEvent(state, '01:00')],
+        comments: [botRecord(record)],
+        reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+      assert.deepEqual(await bound.run(), [state]);
+      assert.equal(bound.writes.length, 0);
+      assert.equal(bound.comments[0].body, record);
+    }
+  }
 });
 
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {

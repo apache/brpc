@@ -893,6 +893,7 @@ async function sync({
 
   let boundary = handoff?.created_at || '';
   let superseded = false;
+  let recordedCurrentHead = false;
   let needsMaintainer = false;
   let failedMergeBase = null;
   if (state === READY) {
@@ -901,6 +902,7 @@ async function sync({
     const authorized = Boolean(handoff?.actor?.login === BOT && matching)
       || await canDecide(handoff?.actor?.login);
     superseded = !!matching && TRACKER.exec(matching.body.trim())[1] !== pr.head.sha;
+    recordedCurrentHead = !!matching && !superseded;
     // Fail closed immediately on explicit manual reconciliation, once the grace
     // window expires, or when the PR cannot pass signal-definition verification
     // (e.g. modified/deleted workflow). Unmodified PRs retain the 10-minute
@@ -926,10 +928,11 @@ async function sync({
       if (needsMaintainer) failedMergeBase = readiness.baseTip;
     }
   } else if (state === PROGRESS) {
-    superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
-      const [, sha, id] = PROGRESS_RECORD.exec(comment.body.trim());
-      return Number(id) === handoff?.id && sha !== pr.head.sha;
-    });
+    const matching = (await markerComments(PROGRESS_RECORD)).filter(comment =>
+      Number(PROGRESS_RECORD.exec(comment.body.trim())[2]) === handoff?.id);
+    superseded = matching.some(comment =>
+      PROGRESS_RECORD.exec(comment.body.trim())[1] !== pr.head.sha);
+    recordedCurrentHead = matching.length > 0 && !superseded;
   }
   // Classify existing reviews on the new head before applying a new queue
   // label; otherwise that label's timestamp would hide a completed review.
@@ -996,9 +999,11 @@ async function sync({
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
     // Preserve unanswered formal requests from the active handoff across a
-    // push when review reconciliation is delayed, while keeping superseded
-    // recorded heads and fresh unlabeled PRs scoped to the current head.
-    if ((superseded || (!state && !pendingBotSwap)) && review.commit_id !== pr.head.sha) continue;
+    // push when review reconciliation is delayed, while keeping head-bound
+    // records (current or superseded) and fresh unlabeled PRs scoped to the
+    // current head.
+    if ((superseded || recordedCurrentHead || (!state && !pendingBotSwap))
+        && review.commit_id !== pr.head.sha) continue;
     if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
