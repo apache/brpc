@@ -208,8 +208,10 @@ human judgment about which head is being reviewed; the Action does not guess.
   reply, that single comment does not automatically answer all of them.
   Maintainers can evaluate general responses and hand off explicitly.
 - A withdrawal can return an automated author handoff to maintainer when it
-  removes the corresponding trusted blocking opinion. Dismissing an unrelated
-  approval does not clear feedback; manual author questions still need a reply.
+  removes the corresponding trusted blocking opinion, including when an
+  approval on the requested commit arrives before a subsequent push and is
+  reconciled on the push or hourly sweep. Dismissing an unrelated approval does
+  not clear feedback; manual author questions still need a reply.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
   readiness (GitHub reports BEHIND only when branch protection or a ruleset

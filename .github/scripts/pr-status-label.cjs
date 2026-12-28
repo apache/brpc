@@ -1057,10 +1057,15 @@ async function sync({
     pr.head.sha);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
-    for (const review of fresh) {
-      if (review.state === 'APPROVED'
-          && priorOpinions.get(review.user.login)?.state === 'CHANGES_REQUESTED'
-          && await canDecide(review.user.login)) approvalWithdrawal = true;
+    for (const review of reviews) {
+      if (review.state !== 'APPROVED') continue;
+      if (!afterBoundary(review) && !_racingReviews?.has(review.id)) continue;
+      if (priorOpinions.get(review.user.login)?.state !== 'CHANGES_REQUESTED') continue;
+      // Only count approvals that remain the reviewer's latest formal opinion
+      // (so a stale old-head approval cannot override a current-head request,
+      // while an approval on the requested commit still counts after a push).
+      if (opinions.get(review.user.login)?.id !== review.id) continue;
+      if (await canDecide(review.user.login)) approvalWithdrawal = true;
     }
   }
   let dismissalWithdrawal = false;

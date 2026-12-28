@@ -2294,6 +2294,39 @@ test('delayed CHANGES_REQUESTED before a push without reply still transitions to
   }
 });
 
+test('delayed approval withdrawal before a push clears automated awaiting-author while keeping protections', async () => {
+  const automatedTimeline = [labelEvent(AUTHOR, '02:30', { actor: { login: 'github-actions[bot]' } })];
+  const withdrawnBeforePush = [
+    review('CHANGES_REQUESTED', { id: 10, commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+  ];
+  for (const trigger of [
+    { eventName: 'workflow_run', action: 'synchronize' },
+    { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+  ]) {
+    const f = fixture({ ...trigger, labels: [AUTHOR], timeline: automatedTimeline,
+      reviews: withdrawnBeforePush });
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+  }
+
+  // Another unanswered blocking request still keeps awaiting-author.
+  const otherBlocking = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline, reviews: [
+      ...withdrawnBeforePush,
+      review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: OLD,
+        submitted_at: '2026-11-28T02:10:00Z' }),
+    ] });
+  assert.deepEqual(await otherBlocking.run(), [AUTHOR]);
+  assert.equal(otherBlocking.writes.length, 0);
+
+  // Manual awaiting-author handoffs still require an author reply.
+  const manual = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: [labelEvent(AUTHOR, '02:30')],
+    reviews: withdrawnBeforePush });
+  assert.deepEqual(await manual.run(), [AUTHOR]);
+  assert.equal(manual.writes.length, 0);
+});
+
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {
   const recentPayload = { schedule: '7 * * * *' };
   // Copilot/outside COMMENTED review moves ready-for-review to awaiting-maintainer.
