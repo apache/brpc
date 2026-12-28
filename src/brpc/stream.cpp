@@ -986,7 +986,11 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
-        FailRpcResponse(EPROTO, "Fail to parse rpc response message");
+        if (pr.error() == PARSE_ERROR_NO_RESOURCE) {
+            FailRpcResponse(ENOMEM, "No resource for rpc response message");
+        } else {
+            FailRpcResponse(EPROTO, "Fail to parse rpc response message");
+        }
         return;
     }
     InputMessageBase* msg = pr.message();
