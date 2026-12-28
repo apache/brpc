@@ -1930,6 +1930,14 @@ void* Socket::KeepWrite(void* void_arg) {
             if (ret == 1) {
                 break;
             }
+            // A failed socket keeps its fd open while KeepWrite holds a
+            // reference. If the peer does not read and the queued data is over
+            // the limit, release the queue now instead of holding the memory
+            // until the peer reads or disconnects. A failed but non-overcrowded
+            // socket still drains its queue, e.g. for a half-closed peer.
+            if (s->Failed() && s->is_overcrowded()) {
+                break;
+            }
         }
         if (nullptr == cur_tail) {
             for (cur_tail = req;
