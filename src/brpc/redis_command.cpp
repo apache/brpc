@@ -16,6 +16,7 @@
 // under the License.
 
 #include <cctype>
+#include <cerrno>
 #include <limits>
 #include <vector>
 
@@ -603,13 +604,27 @@ RedisCommandConsumeState RedisCommandParser::ConsumeImpl(butil::IOBuf& buf,
     intbuf[ncopied] = '\0';
     const size_t crlf_pos = butil::StringPiece(intbuf, ncopied).find("\r\n");
     if (crlf_pos == butil::StringPiece::npos) {  // not enough data
-        *err = PARSE_ERROR_NOT_ENOUGH_DATA;
+        if (ncopied == sizeof(intbuf) - 1) {
+            LOG(ERROR) << "Redis command header line is too long for a 64-bit decimal";
+            *err = PARSE_ERROR_ABSOLUTELY_WRONG;
+        } else {
+            *err = PARSE_ERROR_NOT_ENOUGH_DATA;
+        }
+        return CONSUME_STATE_ERROR;
+    }
+    if (crlf_pos == 1 ||
+        (intbuf[1] != '-' && (intbuf[1] < '0' || intbuf[1] > '9'))) {
+        LOG(ERROR) << '`' << butil::StringPiece(intbuf + 1, crlf_pos - 1)
+                   << "' is not a valid 64-bit decimal";
+        *err = PARSE_ERROR_ABSOLUTELY_WRONG;
         return CONSUME_STATE_ERROR;
     }
     char* endptr = nullptr;
+    errno = 0;
     int64_t value = strtoll(intbuf + 1/*skip fc*/, &endptr, 10);
-    if (endptr != intbuf + crlf_pos) {
-        LOG(ERROR) << '`' << intbuf + 1 << "' is not a valid 64-bit decimal";
+    if (errno == ERANGE || endptr != intbuf + crlf_pos) {
+        LOG(ERROR) << '`' << butil::StringPiece(intbuf + 1, crlf_pos - 1)
+                   << "' is not a valid 64-bit decimal";
         *err = PARSE_ERROR_ABSOLUTELY_WRONG;
         return CONSUME_STATE_ERROR;
     }
@@ -619,10 +634,12 @@ RedisCommandConsumeState RedisCommandParser::ConsumeImpl(butil::IOBuf& buf,
         return CONSUME_STATE_ERROR;
     }
     if (!_parsing_array) {
-        if (value > (int64_t)(FLAGS_redis_max_allocation_size / sizeof(butil::StringPiece))) {
+        const int64_t max_count = FLAGS_redis_max_allocation_size < 0
+            ? 0
+            : FLAGS_redis_max_allocation_size / (int64_t)sizeof(butil::StringPiece);
+        if (FLAGS_redis_max_allocation_size < 0 || value > max_count) {
             LOG(ERROR) << "command array size exceeds limit! max="
-                       << (FLAGS_redis_max_allocation_size / sizeof(butil::StringPiece))
-                       << ", actually=" << value;
+                       << max_count << ", actually=" << value;
             *err = PARSE_ERROR_ABSOLUTELY_WRONG;
             return CONSUME_STATE_ERROR;
         }

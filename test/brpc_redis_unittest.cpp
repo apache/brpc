@@ -17,6 +17,7 @@
 
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <butil/endpoint.h>
@@ -2351,6 +2352,90 @@ TEST_F(RedisTest, memory_allocation_limits) {
     }
     
     brpc::FLAGS_redis_max_allocation_size = original_limit;
+}
+
+TEST_F(RedisTest, resp_integer_header_validation) {
+    butil::Arena arena;
+
+    // Overlong integer/length headers without CRLF must fail fast instead of
+    // returning PARSE_ERROR_NOT_ENOUGH_DATA forever and growing IOBuf without bound.
+    for (const char* bad_long : {
+            ":1234567890123456789012345678901",
+            "$1234567890123456789012345678901",
+            "*1234567890123456789012345678901"}) {
+        butil::IOBuf buf;
+        buf.append(bad_long);
+        brpc::RedisReply reply(&arena);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, reply.ConsumePartialIOBuf(buf));
+    }
+    {
+        butil::IOBuf buf;
+        buf.append("*1234567890123456789012345678901");
+        brpc::RedisCommandParser parser;
+        std::vector<butil::StringPiece> args;
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, parser.Consume(buf, &args, &arena));
+    }
+
+    // Empty headers, leading whitespace/plus, and 64-bit integer overflow must be rejected.
+    for (const char* bad_header : {
+            ":\r\n", "*\r\n", "$\r\n",
+            ":-\r\n", ": 42\r\n", ":+42\r\n",
+            ":99999999999999999999\r\n", ":-99999999999999999999\r\n"}) {
+        butil::IOBuf buf;
+        buf.append(bad_header);
+        brpc::RedisReply reply(&arena);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, reply.ConsumePartialIOBuf(buf))
+            << "input=" << bad_header;
+    }
+    for (const char* bad_cmd_header : {
+            "*\r\n", "* 1\r\n", "*+1\r\n", "*99999999999999999999\r\n"}) {
+        butil::IOBuf buf;
+        buf.append(bad_cmd_header);
+        brpc::RedisCommandParser parser;
+        std::vector<butil::StringPiece> args;
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, parser.Consume(buf, &args, &arena))
+            << "input=" << bad_cmd_header;
+    }
+
+    // Valid INT64_MAX / INT64_MIN and fragmented short headers must still succeed.
+    {
+        butil::IOBuf buf;
+        buf.append(":9223372036854775807");
+        brpc::RedisReply reply(&arena);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, reply.ConsumePartialIOBuf(buf));
+        buf.append("\r\n");
+        ASSERT_EQ(brpc::PARSE_OK, reply.ConsumePartialIOBuf(buf));
+        ASSERT_TRUE(reply.is_integer());
+        ASSERT_EQ(std::numeric_limits<int64_t>::max(), reply.integer());
+    }
+    {
+        butil::IOBuf buf;
+        buf.append(":-9223372036854775808\r\n");
+        brpc::RedisReply reply(&arena);
+        ASSERT_EQ(brpc::PARSE_OK, reply.ConsumePartialIOBuf(buf));
+        ASSERT_TRUE(reply.is_integer());
+        ASSERT_EQ(std::numeric_limits<int64_t>::min(), reply.integer());
+    }
+
+    // Negative redis_max_allocation_size must not wrap via unsigned sizeof division.
+    {
+        int32_t original_limit = brpc::FLAGS_redis_max_allocation_size;
+        brpc::FLAGS_redis_max_allocation_size = -1;
+        {
+            butil::IOBuf buf;
+            buf.append("*1\r\n$1\r\na\r\n");
+            brpc::RedisReply reply(&arena);
+            ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, reply.ConsumePartialIOBuf(buf));
+        }
+        {
+            butil::IOBuf buf;
+            buf.append("*1\r\n$1\r\na\r\n");
+            brpc::RedisCommandParser parser;
+            std::vector<butil::StringPiece> args;
+            ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, parser.Consume(buf, &args, &arena));
+        }
+        brpc::FLAGS_redis_max_allocation_size = original_limit;
+    }
 }
 
 } //namespace
