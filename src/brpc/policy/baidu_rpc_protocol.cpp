@@ -141,6 +141,9 @@ ParseResult ParseRpcMessage(butil::IOBuf* source, Socket* socket,
     }
     source->pop_front(sizeof(header_buf));
     MostCommonMessage* msg = MostCommonMessage::Get();
+    if (BAIDU_UNLIKELY(msg == nullptr)) {
+        return MakeParseError(PARSE_ERROR_NO_RESOURCE);
+    }
     source->cutn(&msg->meta, meta_size);
     source->cutn(&msg->payload, body_size - meta_size);
     return MakeMessage(msg);
