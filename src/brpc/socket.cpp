@@ -1934,8 +1934,10 @@ void* Socket::KeepWrite(void* void_arg) {
             // reference. If the peer does not read and the queued data is over
             // the limit, release the queue now instead of holding the memory
             // until the peer reads or disconnects. A failed but non-overcrowded
-            // socket still drains its queue, e.g. for a half-closed peer.
-            if (s->Failed() && s->is_overcrowded()) {
+            // socket still drains its queue, and so does a half-closed peer
+            // (EEOF), which can still read the replies.
+            if (s->Failed() && s->is_overcrowded() &&
+                s->non_zero_error_code() != EEOF) {
                 break;
             }
         }

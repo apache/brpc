@@ -117,14 +117,17 @@ int ConsumeCommand(RedisConnContext* ctx,
 // Replies of pipelined commands are written out each time they reach this size.
 static const size_t REDIS_REPLY_FLUSH_SIZE = 1024 * 1024;
 
-static void WriteRedisReplies(Socket* socket, butil::IOBufAppender* appender) {
+static int WriteRedisReplies(Socket* socket, butil::IOBufAppender* appender) {
     butil::IOBuf sendbuf;
     appender->move_to(sendbuf);
     CHECK(!sendbuf.empty());
     Socket::WriteOptions wopt;
     wopt.ignore_eovercrowded = true;
-    LOG_IF(WARNING, socket->Write(&sendbuf, &wopt) != 0)
-        << "Fail to send redis reply";
+    const int rc = socket->Write(&sendbuf, &wopt);
+    if (rc != 0) {
+        LOG(WARNING) << "Fail to send redis reply to " << *socket;
+    }
+    return rc;
 }
 
 // Release the memory of the commands (and their replies) already processed.
@@ -220,7 +223,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
             // One read may carry a lot of commands. Write the replies in time
             // to make them count as unwritten bytes of the socket.
             if (appender.buf().size() >= REDIS_REPLY_FLUSH_SIZE) {
-                WriteRedisReplies(socket, &appender);
+                if (WriteRedisReplies(socket, &appender) != 0) {
+                    return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                          "Fail to send redis reply");
+                }
                 if (!ReleaseProcessedCommands(ctx, &current_args)) {
                     return MakeParseError(PARSE_ERROR_NO_RESOURCE);
                 }
@@ -234,7 +240,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
                     true /*must be the last message*/, &appender) != 0) {
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
-        WriteRedisReplies(socket, &appender);
+        if (WriteRedisReplies(socket, &appender) != 0) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                  "Fail to send redis reply");
+        }
         // Don't wait for a read that ends exactly at the end of a command,
         // which may never happen when commands are pipelined.
         if (!ReleaseProcessedCommands(ctx, nullptr)) {

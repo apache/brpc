@@ -37,6 +37,8 @@ DECLARE_int32(idle_timeout_second);
 DECLARE_int32(redis_max_allocation_size);
 DECLARE_int32(redis_max_reply_depth);
 DECLARE_int64(socket_max_unwritten_bytes);
+DECLARE_int32(socket_send_buffer_size);
+DECLARE_int32(socket_recv_buffer_size);
 }
 
 int main(int argc, char* argv[]) {
@@ -2153,20 +2155,41 @@ static bool ReadFully(int fd, std::string* out, size_t size) {
     return true;
 }
 
+// Keep the kernel socket buffers small so that the number of replies the
+// server can write before -socket_max_unwritten_bytes is reached does not
+// depend on the host's TCP buffer size.
+static void UseSmallSocketBuffers(int fd) {
+    const int size = 64 * 1024;
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)));
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+}
+
+static void SetSmallServerSocketBufferFlags() {
+    brpc::FLAGS_socket_send_buffer_size = 64 * 1024;
+    brpc::FLAGS_socket_recv_buffer_size = 64 * 1024;
+}
+
 TEST_F(RedisTest, server_closes_connection_when_overcrowded) {
     BigReplyCommandHandler handler;
     brpc::Server server;
     brpc::ServerOptions server_options;
     server_options.redis_service = new brpc::RedisService;
     ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
-
     const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    const int32_t saved_send_buf = brpc::FLAGS_socket_send_buffer_size;
+    const int32_t saved_recv_buf = brpc::FLAGS_socket_recv_buffer_size;
     brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
-    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+    SetSmallServerSocketBufferFlags();
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+        brpc::FLAGS_socket_send_buffer_size = saved_send_buf;
+        brpc::FLAGS_socket_recv_buffer_size = saved_recv_buf;
+    };
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
 
     butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
     ASSERT_GE(fd, 0);
+    UseSmallSocketBuffers(fd);
     // Pipeline commands without reading the replies. Each command is tiny,
     // the SIZE bytes of its reply are what make the connection overcrowded.
     // The server must stop processing and close the connection once the limit
@@ -2189,6 +2212,7 @@ TEST_F(RedisTest, server_closes_connection_when_overcrowded) {
     const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
     ASSERT_GE(ncalled, 8);
     ASSERT_LT(ncalled, N / 2);
+    ASSERT_LE(ncalled, 16);
 
     // The connection is closed after the replies already sent.
     char buf[65536];
@@ -2204,14 +2228,21 @@ TEST_F(RedisTest, server_closes_connection_when_overcrowded_per_read) {
     brpc::ServerOptions server_options;
     server_options.redis_service = new brpc::RedisService;
     ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
-
     const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    const int32_t saved_send_buf = brpc::FLAGS_socket_send_buffer_size;
+    const int32_t saved_recv_buf = brpc::FLAGS_socket_recv_buffer_size;
     brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
-    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+    SetSmallServerSocketBufferFlags();
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+        brpc::FLAGS_socket_send_buffer_size = saved_send_buf;
+        brpc::FLAGS_socket_recv_buffer_size = saved_recv_buf;
+    };
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
 
     butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
     ASSERT_GE(fd, 0);
+    UseSmallSocketBuffers(fd);
     // One complete command per read, replies are never read.
     const int N = 64;
     const std::string cmd = MakeBigReplyCommand(1024 * 1024);
@@ -2225,6 +2256,7 @@ TEST_F(RedisTest, server_closes_connection_when_overcrowded_per_read) {
     const int ncalled = handler.ncalled.load(butil::memory_order_relaxed);
     ASSERT_GE(ncalled, 8);
     ASSERT_LT(ncalled, N / 2);
+    ASSERT_LE(ncalled, 16);
     char buf[65536];
     ssize_t nr = 0;
     while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
@@ -2263,6 +2295,44 @@ TEST_F(RedisTest, server_keeps_args_of_incomplete_command) {
     }
 }
 
+TEST_F(RedisTest, server_finishes_large_reply_after_half_close) {
+    BigReplyCommandHandler handler;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = new brpc::RedisService;
+    server_options.ignore_eovercrowded = true;
+    ASSERT_TRUE(server_options.redis_service->AddCommandHandler("big", &handler));
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    const int32_t saved_send_buf = brpc::FLAGS_socket_send_buffer_size;
+    const int32_t saved_recv_buf = brpc::FLAGS_socket_recv_buffer_size;
+    brpc::FLAGS_socket_max_unwritten_bytes = 64 * 1024;
+    SetSmallServerSocketBufferFlags();
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+        brpc::FLAGS_socket_send_buffer_size = saved_send_buf;
+        brpc::FLAGS_socket_recv_buffer_size = saved_recv_buf;
+    };
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+    UseSmallSocketBuffers(fd);
+    // The client shuts down its sending side but still reads the reply,
+    // which is larger than -socket_max_unwritten_bytes.
+    const size_t SIZE = 1024 * 1024;
+    const std::string cmd = MakeBigReplyCommand(SIZE);
+    ASSERT_EQ((ssize_t)cmd.size(), write(fd, cmd.data(), cmd.size()));
+    ASSERT_EQ(0, shutdown(fd, SHUT_WR));
+    // Give the server time to see the EOF while the reply is still queued.
+    usleep(100 * 1000);
+    std::string buf;
+    const std::string expected = "$" + std::to_string(SIZE) + "\r\n" +
+        std::string(SIZE, 'x') + "\r\n";
+    ASSERT_TRUE(ReadFully(fd, &buf, expected.size()));
+    ASSERT_EQ(expected, buf);
+    ASSERT_EQ(1, handler.ncalled.load(butil::memory_order_relaxed));
+}
+
 class BigReplyTransactionHandler : public brpc::RedisCommandHandler {
 public:
     explicit BigReplyTransactionHandler(butil::atomic<int>* ncalled)
@@ -2295,14 +2365,21 @@ TEST_F(RedisTest, server_closes_overcrowded_open_transaction) {
     brpc::ServerOptions server_options;
     server_options.redis_service = new brpc::RedisService;
     ASSERT_TRUE(server_options.redis_service->AddCommandHandler("multi", &handler));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
-
     const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    const int32_t saved_send_buf = brpc::FLAGS_socket_send_buffer_size;
+    const int32_t saved_recv_buf = brpc::FLAGS_socket_recv_buffer_size;
     brpc::FLAGS_socket_max_unwritten_bytes = 8 * 1024 * 1024;
-    BRPC_SCOPE_EXIT { brpc::FLAGS_socket_max_unwritten_bytes = saved_limit; };
+    SetSmallServerSocketBufferFlags();
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+        brpc::FLAGS_socket_send_buffer_size = saved_send_buf;
+        brpc::FLAGS_socket_recv_buffer_size = saved_recv_buf;
+    };
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
 
     butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
     ASSERT_GE(fd, 0);
+    UseSmallSocketBuffers(fd);
     const std::string multi = "multi\r\n";
     ASSERT_EQ((ssize_t)multi.size(), write(fd, multi.data(), multi.size()));
     // Keep the transaction open and never read the replies.
@@ -2318,6 +2395,7 @@ TEST_F(RedisTest, server_closes_overcrowded_open_transaction) {
     const int n = ncalled.load(butil::memory_order_relaxed);
     ASSERT_GE(n, 8);
     ASSERT_LT(n, N / 2);
+    ASSERT_LE(n, 16);
     char buf[65536];
     ssize_t nr = 0;
     while ((nr = read(fd, buf, sizeof(buf))) > 0) {}
