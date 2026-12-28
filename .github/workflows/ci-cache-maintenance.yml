@@ -1,0 +1,129 @@
+name: CI cache maintenance
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.bazelversion'
+      - '.bazelrc'
+      - 'MODULE.bazel'
+      - 'WORKSPACE'
+      - 'WORKSPACE.bzlmod'
+      - 'BUILD.bazel'
+      - 'test/BUILD.bazel'
+      - 'bazel/**'
+      - 'registry/**'
+      - 'example/build_with_bazel_module/**'
+      - '.github/actions/setup-build-cache/**'
+      - '.github/scripts/bazel_*'
+      - '.github/scripts/ci_cache_gc.py'
+      - '.github/workflows/ci-cache-maintenance.yml'
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cache-maintenance
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'apache/brpc' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      summary: ${{ steps.plan.outputs.summary }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      warmup: ${{ steps.plan.outputs.warmup }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/test_bazel_cache.py
+      - name: Inventory, collect expired entries and reserve upload space
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRICT_GC: ${{ vars.BRPC_CI_CACHE_STRICT_GC == 'true' }}
+        run: python3 .github/scripts/ci_cache_gc.py
+
+  bazel-cache-warmup:
+    needs: plan
+    if: >-
+      github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' &&
+      needs.plan.outputs.warmup == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TEST_PROTOBUF_VERSION: ${{ matrix.protobuf }}
+      USE_BAZEL_VERSION: ${{ matrix.bazel }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Override protobuf version for testing
+        if: matrix.profile == 'new-pb'
+        run: .github/scripts/bazel_new_pb.sh
+      - uses: ./.github/actions/setup-build-cache
+        id: cache
+        with:
+          kind: bazel
+          cache-mode: write
+          profile: ${{ matrix.profile }}
+          layer: ${{ matrix.layer }}
+      - name: Install RDMA headers
+        if: runner.os == 'Linux' && matrix.layer == 'core'
+        run: sudo apt-get update && sudo apt-get install -y libibverbs-dev
+      - name: Prepare and measure ${{ matrix.profile }} ${{ matrix.layer }}
+        id: prepare
+        env:
+          LAYER: ${{ matrix.layer }}
+          BUDGET_MB: ${{ matrix.budget }}
+          BAZELISK_MB: ${{ matrix.bazelisk_mb }}
+          REPO_MB: ${{ matrix.repo_mb }}
+          VENDOR_PREFIX: ${{ steps.cache.outputs.vendor-prefix }}
+          CORE_PREFIX: ${{ steps.cache.outputs.core-prefix }}
+          SOURCE_ID: ${{ steps.cache.outputs.source-id }}
+        run: .github/scripts/bazel_warmup.sh
+      - name: Publish Bazelisk
+        if: steps.prepare.outputs.bazelisk == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/brpc-ci/bazel/bazelisk
+          key: ${{ steps.cache.outputs.bazelisk-key }}
+      - name: Publish repositories and lockfiles
+        if: steps.prepare.outputs.repo == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/bazel-repository
+            ~/.cache/brpc-ci/bazel/locks
+          key: ${{ steps.cache.outputs.repo-key }}
+      - name: Publish ${{ matrix.layer }} snapshot
+        if: steps.prepare.outputs.snapshot == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/brpc-ci/bazel/${{ matrix.layer }}
+          key: ${{ steps.prepare.outputs.key }}
+
+  report:
+    needs: [plan, bazel-cache-warmup]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Summarize cache maintenance
+        env:
+          SUMMARY: ${{ needs.plan.outputs.summary }}
+          PLAN: ${{ needs.plan.result }}
+          WARMUP: ${{ needs.bazel-cache-warmup.result }}
+        run: |
+          echo "### CI cache maintenance" >> "$GITHUB_STEP_SUMMARY"
+          echo "Plan $PLAN. Warmup $WARMUP. $SUMMARY" >> "$GITHUB_STEP_SUMMARY"

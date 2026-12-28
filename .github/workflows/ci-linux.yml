@@ -197,20 +197,18 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Test Bazel cache scripts
+      run: python3 -B .github/scripts/test_bazel_cache.py
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: gcc-ut
     # Install redis-server/mysql-server so the integration tests that fork a
     # real server (e.g. brpc_redis_unittest) actually run under bazel instead
     # of skipping. Same shared action the make-based unittest jobs use.
     - uses: ./.github/actions/install-essential-dependencies
-    - run: |
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --config=rdma \
-                   --config=ubring \
-                   --define=BRPC_WITH_GOOGLE_CRC32C=true \
-                   //test/...
+    - run: .github/scripts/bazel_ci.sh
 
   gcc-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
@@ -219,42 +217,13 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: gcc-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
     - name: root
-      run: |
-        bazel build --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define BRPC_WITH_GOOGLE_CRC32C=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest
+      run: .github/scripts/bazel_ci.sh
     - name: external
-      run: |
-        cd example/build_with_bazel_module
-        bazel build --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define BRPC_WITH_GOOGLE_CRC32C=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //...
+      run: .github/scripts/bazel_ci.sh external
 
   clang-unittest-with-bazel:
     runs-on: ubuntu-22.04
@@ -263,17 +232,12 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: clang-ut
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
-    - run: |
-        # Keep test targets parallel; streamed output forces local serial execution.
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --action_env=CC=clang \
-                   --config=rdma \
-                   --config=ubring \
-                   //test/...
+    - run: .github/scripts/bazel_ci.sh
 
   clang-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
@@ -282,44 +246,13 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: clang-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
     - name: root
-      run: |
-        bazel build --action_env=CC=clang \
-                    --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define BRPC_WITH_GOOGLE_CRC32C=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest
+      run: .github/scripts/bazel_ci.sh
     - name: external
-      run: |
-        cd example/build_with_bazel_module
-        bazel build --action_env=CC=clang \
-                    --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define BRPC_WITH_GOOGLE_CRC32C=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //...
+      run: .github/scripts/bazel_ci.sh external
 
   clang-unittest:
     runs-on: ubuntu-22.04
@@ -394,26 +327,17 @@ jobs:
       USE_BAZEL_VERSION: "8.3.1"
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Override protobuf version for testing
+      run: .github/scripts/bazel_new_pb.sh
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: new-pb
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
-    - name: Override protobuf version for testing
-      run: |
-        sed -i -E "s/(bazel_dep\(name = ['\"]protobuf['\"], version = ['\"])[^'\"]+/\1${TEST_PROTOBUF_VERSION}/" MODULE.bazel
-        echo "After override:"
-        grep -E "bazel_dep\(name = ['\"]protobuf['\"]" MODULE.bazel
-        grep -qE "bazel_dep\(name = ['\"]protobuf['\"], version = ['\"]${TEST_PROTOBUF_VERSION}['\"]" MODULE.bazel \
-          || { echo "ERROR: failed to override protobuf version in MODULE.bazel to ${TEST_PROTOBUF_VERSION}"; exit 1; }
-    - run: | 
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --action_env=CC=clang --config=rdma --config=ubring \
-                   --define with_bthread_tracer=true \
-                   --define with_babylon_counter=true \
-                   //test/...
+    - run: .github/scripts/bazel_ci.sh
 
   rdma-unittest:
     runs-on: ubuntu-22.04
@@ -425,6 +349,8 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: rdma
     - name: Configure core dumps and install gdb
       run: |
         ulimit -c unlimited -S
@@ -436,17 +362,7 @@ jobs:
       with:
         rxe-device: rxe_0
     - name: Build RDMA unit tests
-      run: |
-        bazel build --config=test \
-                    --config=rdma \
-                    --define=BRPC_WITH_FLATBUFFERS=true \
-                    //test:brpc_rdma_unittest \
-                    //test:brpc_rdma_handshake_unittest \
-                    //test:brpc_rdma_handshake_v3_unittest \
-                    //test:brpc_rdma_handshake_retry_unittest \
-                    //test:brpc_rdma_rpc_unittest \
-                    //test:brpc_srq_unittest \
-                    //test:brpc_flatbuffers_rdma_unittest
+      run: .github/scripts/bazel_ci.sh
     - name: Run RDMA unit tests over Soft-RoCE
       run: |
         set -euo pipefail
