@@ -66,10 +66,10 @@ public:
     // Returns false when `arena' fails to allocate, nothing is changed then.
     bool MoveParsedArgsTo(butil::Arena* arena);
 
+private:
     // Reset parser to the initial state.
     void Reset();
 
-private:
     // Consume one arg from `buf'. 
     // Return CONSUME_STATE_CONTINUE if the parser needs more data. 
     // Return CONSUME_STATE_DONE if the parser has parsed a complete command.

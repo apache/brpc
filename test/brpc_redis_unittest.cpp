@@ -2342,11 +2342,11 @@ TEST_F(RedisTest, server_parses_command_across_partial_reads) {
         ASSERT_EQ((ssize_t)part.size(), write(fd, part.data(), part.size()));
         usleep(1000);
     }
-    ASSERT_EQ(1, handler.ncalled.load(butil::memory_order_relaxed));
     std::string buf;
     const std::string expected = "$30000\r\n" + std::string(30000, 'x') + "\r\n";
     ASSERT_TRUE(ReadFully(fd, &buf, expected.size()));
     ASSERT_EQ(expected, buf);
+    ASSERT_EQ(1, handler.ncalled.load(butil::memory_order_relaxed));
 }
 
 TEST_F(RedisTest, command_parser_moves_args_to_another_arena) {

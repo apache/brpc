@@ -134,9 +134,10 @@ static void WriteRedisReplies(Socket* socket, butil::IOBufAppender* appender) {
 static bool ReleaseProcessedCommands(
     RedisConnContext* ctx, std::vector<butil::StringPiece>* next_args) {
     butil::Arena arena;
-    if (!ctx->parser.MoveParsedArgsTo(&arena) ||
-        (next_args != nullptr && !CopyRedisArgs(next_args, &arena))) {
-        ctx->parser.Reset();
+    if (next_args != nullptr && !CopyRedisArgs(next_args, &arena)) {
+        return false;
+    }
+    if (!ctx->parser.MoveParsedArgsTo(&arena)) {
         return false;
     }
     ctx->arena.swap(arena);
