@@ -492,7 +492,8 @@ done
     def test_retries_prebuild_then_uncached_test(self):
         status, commands = self.build("new-pb", RETRY="fetch")
         self.assertEqual(status, 0)
-        self.assertEqual(commands[1:6:2], ["sleep 5", "sleep 15", "sleep 30"])
+        self.assertEqual(commands[1:9:3], ["shutdown", "shutdown", "shutdown"])
+        self.assertEqual(commands[2:9:3], ["sleep 5", "sleep 15", "sleep 30"])
         prebuild, test = commands[-2:]
         self.assertIn("build --config=test", prebuild)
         self.assertIn("--disk_cache=", prebuild)

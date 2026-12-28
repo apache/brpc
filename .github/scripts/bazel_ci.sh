@@ -23,6 +23,10 @@ retry_fetch() {
     local delay
     for delay in 5 15 30; do
         bazel "$@" && return 0
+        # Drop any poisoned Skyframe registry entry before retrying.
+        if [[ ${1:-} != --batch && ${1:-} != --version ]]; then
+            bazel shutdown || true
+        fi
         echo "Retrying Bazel dependency fetch in ${delay}s" >&2
         sleep "$delay"
     done
