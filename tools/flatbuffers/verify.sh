@@ -118,7 +118,6 @@ else
 fi
 printf 'FlatBuffers prefix: %s\n' "$fb"
 "$fb/bin/flatc" --version
-bash "$root/tools/flatbuffers/gen_rpc_meta.sh" --check "$fb/bin/flatc"
 
 runtime_library=
 codegen_tests=(flatbuffers_codegen_acceptance)
@@ -139,7 +138,7 @@ if [[ $runtime == ON ]]; then
         -DBUILD_UNIT_TESTS=ON -DDOWNLOAD_GTEST=OFF \
         -DBRPC_SYSTEM_GTEST_SOURCE_DIR="$gtest" \
         -DWITH_FLATBUFFERS=ON -DFLATBUFFERS_INCLUDE_DIR="$fb/include" \
-        -DFLATBUFFERS_FLATC_EXECUTABLE="$fb/bin/flatc" \
+        -DFLATC_EXECUTABLE="$fb/bin/flatc" \
         -DOPENSSL_ROOT_DIR="${OPENSSL_ROOT_DIR:-}" \
         -DCMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
     "$cmake" --build "$work/brpc" --target brpc_flatbuffers_unittest --parallel "$jobs"

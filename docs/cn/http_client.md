@@ -118,7 +118,7 @@ URL的一般形式如下图：
 
 若用户没有填且URL不包含host，比如"/index.html?name=value"，如果Channel初始化的地址也不包含域名，则框架会以目标server的ip和port为Host，地址为10.46.188.39:8989的http server将会看到"Host: 10.46.188.39:8989"。
 
-对应的字段在h2中叫":authority"。
+对应的字段在h2中叫":authority"。使用h2时同样请设置"host"，框架会将其作为":authority"发送。
 
 # 常见设置
 

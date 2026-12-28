@@ -90,6 +90,15 @@ public:
         return _tagged_normal_concurrency[tag].load(butil::memory_order_acquire);
     }
 
+    // Zero disables lazy growth. Only update under g_task_control_mutex.
+    int lazy_concurrency_limit() const {
+        return _lazy_concurrency_limit.load(butil::memory_order_relaxed);
+    }
+
+    void set_lazy_concurrency_limit(int limit) {
+        _lazy_concurrency_limit.store(limit, butil::memory_order_relaxed);
+    }
+
     // Get # of extra workers reserved for blocking loops, such as event
     // dispatchers and epoll threads. See `add_reserved_workers()`.
     int reserved_concurrency() const {
@@ -210,6 +219,7 @@ private:
     butil::atomic<bool> _init;  // Allow bvar sampling after startup completes.
     bool _stop;
     size_t _runqueue_capacity;
+    butil::atomic<int> _lazy_concurrency_limit{0};
     // Independent normal and reserved counts, globally and per tag.
     // After `init()`, only grow under `g_task_control_mutex`. Derive the total
     // from these two counts instead of maintaining a third set of counters.

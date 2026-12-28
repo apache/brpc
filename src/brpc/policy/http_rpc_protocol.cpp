@@ -1506,14 +1506,11 @@ bool VerifyHttpRequest(const InputMessageBase* msg) {
     }
     const Server::MethodProperty* mp = FindMethodPropertyByURI(
         http_request->header().uri().path(), server, nullptr);
+    // Builtin services are exempt from authentication only on the internal port.
     if (mp != nullptr && mp->is_builtin_service &&
-        mp->service->GetDescriptor() != BadMethodService::descriptor()) {
-        // Builtin services on internal_port doesn't need authentication
-        // Builtin services on the public listener must pass authentication
-        if (server->options().internal_port >= 0 &&
-            socket->local_side().port == server->options().internal_port) {
-            return true;
-        }
+        mp->service->GetDescriptor() != BadMethodService::descriptor() &&
+        IsInternalPort(*server, socket->local_side())) {
+        return true;
     }
 
     const std::string *authorization 

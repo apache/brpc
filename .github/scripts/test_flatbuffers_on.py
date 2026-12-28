@@ -261,6 +261,87 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.Runner(args)
 
+    def test_archive_cache_dir_inside_checkout_rejected(self):
+        source = self.root / "checkout"
+        source.mkdir()
+        args = argparse.Namespace(source=source, work=self.root / "work",
+                                  archive_cache_dir=source / "cache",
+                                  build_system="cmake", dependency_prefix=[])
+        with self.assertRaises(ValueError):
+            gate.Runner(args)
+
+    def test_download_reuses_verified_cached_archive(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(payload.read_bytes())
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(runner, "step") as step:
+            extracted = runner.download("pkg", "1.0", digest)
+        step.assert_not_called()
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+
+    def test_download_replaces_corrupt_cache_and_retries_transient_failure(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(b"corrupt")
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        attempts = []
+
+        def fake_step(name, command, timeout=240):
+            attempts.append((name, command))
+            out = Path(command[command.index("--output") + 1])
+            if len(attempts) <= 2:
+                out.write_bytes(b"partial")
+                raise RuntimeError(name + " failed")
+            out.write_bytes(payload.read_bytes())
+
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=fake_step):
+                extracted = runner.download("pkg", "1.0", digest)
+
+        self.assertEqual(3, len(attempts))
+        self.assertIn("--speed-time", attempts[0][1])
+        self.assertIn("--speed-limit", attempts[0][1])
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+        self.assertEqual(payload.read_bytes(), cached.read_bytes())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_fails_after_exhausting_retries(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=RuntimeError("curl exit 56")) as step:
+                with self.assertRaisesRegex(RuntimeError, "curl exit 56"):
+                    runner.download("pkg", "1.0", "0" * 64)
+        self.assertEqual(gate.DOWNLOAD_MAX_ATTEMPTS, step.call_count)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_cleans_temp_file_on_keyboard_interrupt(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+
+        def fake_step(name, command, timeout=240):
+            out = Path(command[command.index("--output") + 1])
+            out.write_bytes(b"partial")
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(runner, "step", side_effect=fake_step):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.download("pkg", "1.0", "0" * 64)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
     def test_source_directory_link_cannot_escape_checkout(self):
         runner = self.runner()
         outside = self.root / "outside"
@@ -367,6 +448,57 @@ class GateTest(unittest.TestCase):
                 self.assertEqual("configure", name)
                 self.assertEqual(enabled, "-DWITH_GOOGLE_CRC32C=ON" in command)
 
+    def test_flatbuffers_download_selects_release(self):
+        runner = self.runner()
+        runner.args.flatbuffers_prefix = None
+        for requested in (None, "2.0.0", "23.5.26", "25.2.10"):
+            with self.subTest(version=requested):
+                runner.args.flatbuffers_version = requested
+                with mock.patch.object(runner, "download", side_effect=InterruptedError) as download:
+                    self.assertRaises(InterruptedError, runner.prepare_dependencies)
+                version = requested or "25.2.10"
+                download.assert_called_once_with("flatbuffers", version, gate.FLATBUFFERS_RELEASES[version])
+
+    @mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"})
+    @mock.patch.object(gate.Runner, "run", gate.Runner.prepare_dependencies)
+    def test_flatbuffers_prefix_versions(self):
+        prefix = self.root / "provided-fb"
+        base = prefix / "include/flatbuffers/base.h"
+        base.parent.mkdir(parents=True)
+        (prefix / "lib").mkdir()
+        (prefix / "lib/libflatbuffers.a").touch()
+        version = self.root / "version.log"
+        cases = [
+            ("2.0.0", "2.0.0", "2.0.0", None),
+            ("23.5.26", "23.5.26", None, None),
+            ("24.3.25", "24.3.25", None, None),
+            ("1.12.0", "1.12.0", None, "2.0 or later"),
+            ("2.0.0", "2.0.1", None, "do not match"),
+            ("23.5.26", "23.5.26", "25.2.10", "Expected FlatBuffers 25.2.10"),
+        ]
+        for index, (headers, flatc, requested, error) in enumerate(cases):
+            with self.subTest(headers=headers, flatc=flatc, requested=requested):
+                parts = zip(("MAJOR", "MINOR", "REVISION"), headers.split("."))
+                base.write_text("".join(f"#define FLATBUFFERS_VERSION_{part} {number}\n"
+                                        for part, number in parts))
+                version.write_text(f"flatc version {flatc}\n")
+                work = self.root / str(index)
+                argv = [str(SCRIPT), "--build-system", "cmake", "--work", str(work),
+                        "--flatbuffers-prefix", str(prefix), "--gtest-source", str(self.root)]
+                if requested:
+                    argv.extend(["--flatbuffers-version", requested])
+                with mock.patch.object(sys, "argv", argv), mock.patch("sys.stderr"):
+                    with mock.patch.object(gate.Runner, "step", return_value=version):
+                        self.assertEqual(1 if error else 0, gate.main())
+                if error:
+                    self.assertIn(error, (work / "evidence/failure.txt").read_text())
+
+    def test_bazel_rejects_flatbuffers_options(self):
+        argv = [str(SCRIPT), "--build-system", "bazel", "--work", str(self.root / "work")]
+        for option in ("--flatbuffers-prefix", "--flatbuffers-version"):
+            with mock.patch.object(sys, "argv", argv + [option, "25.2.10"]), mock.patch("sys.stderr"):
+                self.assertRaises(SystemExit, gate.main)
+
     def test_make_builds_supplied_gtest_in_private_prefix(self):
         runner = self.runner()
         prefix = self.root / "provided-fb"
@@ -379,6 +511,7 @@ class GateTest(unittest.TestCase):
         source.mkdir()
         runner.args.build_system = "make"
         runner.args.flatbuffers_prefix = prefix
+        runner.args.flatbuffers_version = None
         runner.args.gtest_source = source
         runner.args.jobs = 2
         runner.args.protoc = Path(sys.executable)
@@ -445,10 +578,11 @@ class GateTest(unittest.TestCase):
 
     def test_flatbuffers_pin_matches_both_bazel_definitions(self):
         root = SCRIPT.resolve().parents[2]
+        digest = gate.FLATBUFFERS_RELEASES[gate.FLATBUFFERS_VERSION]
         for filename in ("MODULE.bazel", "WORKSPACE"):
             text = (root / filename).read_text()
-            integrity = "sha256-" + base64.b64encode(bytes.fromhex(gate.FLATBUFFERS_SHA256)).decode()
-            self.assertTrue(gate.FLATBUFFERS_SHA256 in text or integrity in text,
+            integrity = "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode()
+            self.assertTrue(digest in text or integrity in text,
                             filename + ": FlatBuffers checksum differs")
             self.assertTrue("v" + gate.FLATBUFFERS_VERSION + ".tar.gz" in text,
                             filename + ": FlatBuffers version differs")

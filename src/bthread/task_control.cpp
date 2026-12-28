@@ -69,8 +69,6 @@ DEFINE_bool(parking_lot_no_signal_when_no_waiter, false,
             "In busy worker scenarios, signal overhead can be reduced.");
 DEFINE_bool(enable_bthread_priority_queue, false, "Whether to enable priority queue");
 
-DECLARE_int32(bthread_concurrency);
-DECLARE_int32(bthread_min_concurrency);
 DECLARE_int32(bthread_parking_lot_of_each_tag);
 
 extern pthread_mutex_t g_task_control_mutex;
@@ -617,13 +615,21 @@ void TaskControl::stop_and_join() {
     // which cannot be woken up by signal_task below)
     CHECK_EQ(0, stop_and_join_epoll_threads());
 
-    // Stop workers
+    // Published groups may still be referenced outside TaskControl.
+    const bool rollback =
+        _init_started && !_init.load(butil::memory_order_relaxed);
+    std::vector<size_t> rollback_counts(rollback ? tag_count() : 0);
     {
         BAIDU_SCOPED_LOCK(_modify_group_mutex);
         _stop = true;
-        std::for_each(
-            _tagged_ngroup.begin(), _tagged_ngroup.end(),
-            [](butil::atomic<size_t>& index) { index.store(0, butil::memory_order_relaxed); });
+        for (size_t tag = 0; tag < tag_count(); ++tag) {
+            auto& ngroup = _tagged_ngroup[tag];
+            if (rollback) {
+                // steal_task() may still read slots using the old count.
+                rollback_counts[tag] = ngroup.load(butil::memory_order_relaxed);
+            }
+            ngroup.store(0, butil::memory_order_relaxed);
+        }
     }
     for (auto& pl_group : _tagged_pl) {
         for (auto& pl : pl_group) {
@@ -643,18 +649,30 @@ void TaskControl::stop_and_join() {
     for (auto worker : _workers) {
         pthread_join(worker, nullptr);
     }
+    if (rollback) {
+        // Destruction may follow an explicit stop_and_join().
+        _workers.clear();
+        for (size_t tag = 0; tag < tag_count(); ++tag) {
+            auto& groups = _tagged_groups[tag];
+            for (size_t i = 0; i < rollback_counts[tag]; ++i) {
+                TaskGroup* group = groups[i];
+                groups[i] = nullptr;
+                delete group;
+            }
+        }
+    }
 }
 
 TaskControl::~TaskControl() {
     // NOTE: g_task_control is not destructed now because the situation
     //       is extremely racy.
-    delete _pending_time.exchange(nullptr, butil::memory_order_relaxed);
     _worker_usage_second.hide();
     _switch_per_second.hide();
     _signal_per_second.hide();
     _status.hide();
 
     stop_and_join();
+    delete _pending_time.exchange(nullptr, butil::memory_order_relaxed);
 }
 
 int TaskControl::_add_group(TaskGroup* g, bthread_tag_t tag) {
@@ -797,14 +815,11 @@ void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
             start_index = 0;
         }
     }
-    // Lazy growth only uses the normal budget. The unlocked comparison is a
-    // hint. Recheck the normal count under the mutex before creating a worker.
-    if (num_task > 0 &&
-        FLAGS_bthread_min_concurrency > 0 &&    // test min_concurrency for performance
-        normal_concurrency() < FLAGS_bthread_concurrency) {
-        // TODO: Reduce this lock
+    // Both the normal count and the lazy limit can change before we lock.
+    int limit = lazy_concurrency_limit();
+    if (num_task > 0 && normal_concurrency() < limit) {
         BAIDU_SCOPED_LOCK(g_task_control_mutex);
-        if (normal_concurrency() < FLAGS_bthread_concurrency) {
+        if (normal_concurrency() < lazy_concurrency_limit()) {
             add_workers(1, tag, false);
         }
     }

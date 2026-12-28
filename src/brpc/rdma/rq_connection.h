@@ -96,9 +96,10 @@ private:
         std::shared_ptr<RqConnection> connection;
     };
     explicit RqConnection(Socket* socket);
+    static void Destroy(RqConnection* conn);
     void FailFromAsyncEvent();
     int Initialize();
-    void DeallocateResources();
+    bool DeallocateResources();
     // Send Imm data to the remote side
     // Arguments:
     //     imm: imm data in the WR
@@ -158,18 +159,20 @@ private:
     // Set before teardown and never cleared. Deferred async errors read it
     // after acquiring the Socket reference to reject this old generation.
     butil::atomic<bool> _closed{false};
+    // If neither destroy nor RESET stopped DMA, Destroy must retain the buffers.
+    bool _unfenced{false};
     // Private QP/CQs and completion channel, or null after resource retirement.
     RdmaResource* _resource;
     // Received bytes accumulated for one parser dispatch after polling a batch.
     butil::IOBuf _received;
-    // Parser delivery was enabled after the TCP handshake parser exited.
-    bool _receiving_enabled{false};
+    // Only one handshake callback may start CQ delivery.
+    butil::atomic<bool> _receiving_enabled{false};
     // The number of events requiring ack.
     unsigned int _send_cq_events;
     unsigned int _recv_cq_events;
 
-    // The SocketId which wrap the comp channel of CQ.
-    SocketId _cq_sid;
+    // Published after installing the CQ context and enabling receive delivery.
+    butil::atomic<SocketId> _cq_sid{INVALID_SOCKET_ID};
     // Tag used to register private-RQ polling. Close may run under another tag.
     // REMOVE must target the original polling group.
     bthread_tag_t _poller_tag{BTHREAD_TAG_INVALID};

@@ -45,11 +45,23 @@ set(BRPC_DEFINITIONS
 set(BRPC_INCLUDE_DIRS)
 if(WITH_FLATBUFFERS)
     find_path(FLATBUFFERS_INCLUDE_DIR NAMES flatbuffers/flatbuffers.h)
-    if(NOT FLATBUFFERS_INCLUDE_DIR)
+    find_program(FLATC_EXECUTABLE NAMES flatc NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT FLATBUFFERS_INCLUDE_DIR OR NOT FLATC_EXECUTABLE)
         message(FATAL_ERROR
-            "WITH_FLATBUFFERS requires FlatBuffers headers; set FLATBUFFERS_INCLUDE_DIR.")
+            "WITH_FLATBUFFERS requires FLATBUFFERS_INCLUDE_DIR and FLATC_EXECUTABLE.")
     endif()
-    list(APPEND BRPC_INCLUDE_DIRS ${FLATBUFFERS_INCLUDE_DIR})
+    include(CheckFlatBuffers)
+    check_flatbuffers_version()
+
+    set(FB_META_SCHEMA "${CMAKE_CURRENT_SOURCE_DIR}/policy/flatbuffers_rpc_meta.fbs")
+    set(FB_META_DIR "${CMAKE_CURRENT_BINARY_DIR}/brpc/policy")
+    set(FB_META_HEADER "${FB_META_DIR}/flatbuffers_rpc_meta_generated.h")
+    add_custom_command(
+        OUTPUT "${FB_META_HEADER}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${FB_META_DIR}"
+        COMMAND "${FLATC_EXECUTABLE}" --cpp -o "${FB_META_DIR}" "${FB_META_SCHEMA}"
+        DEPENDS "${FB_META_SCHEMA}" "${FLATC_EXECUTABLE}"
+        VERBATIM)
 endif()
 if(WITH_THRIFT)
     list(APPEND BRPC_DEFINITIONS ENABLE_THRIFT_FRAMED_PROTOCOL)
@@ -218,6 +230,11 @@ endif()
 target_include_directories(brpc_build_config BEFORE INTERFACE
     ${CMAKE_CURRENT_BINARY_DIR}
     ${Protobuf_INCLUDE_DIRS})
+if(WITH_FLATBUFFERS)
+    # An imported protobuf::libprotobuf can make its headers SYSTEM. A normal
+    # -I for a shared FlatBuffers prefix would then take precedence over them.
+    target_include_directories(brpc_build_config SYSTEM INTERFACE "${FLATBUFFERS_INCLUDE_DIR}")
+endif()
 target_compile_definitions(brpc_build_config INTERFACE ${BRPC_DEFINITIONS})
 target_include_directories(brpc_build_config INTERFACE ${BRPC_INCLUDE_DIRS})
 
@@ -304,7 +321,7 @@ set(PROTO_FILES brpc/builtin_service.proto
 compile_proto(PROTO_HDRS PROTO_SRCS ${CMAKE_CURRENT_BINARY_DIR}
                                     ${CMAKE_CURRENT_SOURCE_DIR}/..
                                     "${PROTO_FILES}")
-add_library(PROTO_LIB OBJECT ${PROTO_SRCS} ${PROTO_HDRS})
+add_library(PROTO_LIB OBJECT ${PROTO_SRCS} ${PROTO_HDRS} ${FB_META_HEADER})
 set_property(TARGET PROTO_LIB PROPERTY POSITION_INDEPENDENT_CODE 1)
 target_link_libraries(PROTO_LIB PRIVATE brpc_build_config)
 
@@ -382,4 +399,4 @@ set_property(TARGET BRPC_LIB PROPERTY BRPC_PRIVATE_SYSTEM_LIBS "-lz")
 add_dependencies(BRPC_LIB PROTO_LIB)
 
 brpc_install_module_headers()
-brpc_install_headers(${CMAKE_CURRENT_BINARY_DIR} ${PROTO_HDRS})
+brpc_install_headers(${CMAKE_CURRENT_BINARY_DIR} ${PROTO_HDRS} ${FB_META_HEADER})

@@ -288,20 +288,15 @@ endforeach()
 
 # FlatBuffers tests use the release library, independently of the debug suite.
 if(WITH_FLATBUFFERS)
-    find_program(FLATBUFFERS_FLATC_EXECUTABLE NAMES flatc)
-    if(NOT FLATBUFFERS_FLATC_EXECUTABLE)
-        message(FATAL_ERROR
-            "FlatBuffers tests require an installed flatc; set FLATBUFFERS_FLATC_EXECUTABLE.")
-    endif()
     set(FLATBUFFERS_TEST_HEADER
         "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers_message_generated.h")
     add_custom_command(
         OUTPUT "${FLATBUFFERS_TEST_HEADER}"
-        COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --cpp
+        COMMAND "${FLATC_EXECUTABLE}" --cpp
                 -o "${CMAKE_CURRENT_BINARY_DIR}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers_message.fbs"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers_message.fbs"
-                "${FLATBUFFERS_FLATC_EXECUTABLE}"
+                "${FLATC_EXECUTABLE}"
         COMMENT "Generating FlatBuffers test messages"
         VERBATIM)
     foreach(FB_TEST brpc_flatbuffers_unittest brpc_flatbuffers_protocol_unittest)
@@ -312,6 +307,8 @@ if(WITH_FLATBUFFERS)
             brpc-static brpc_test_config gtest_main ${DYNAMIC_LIB})
         add_test(NAME ${FB_TEST} COMMAND ${FB_TEST})
     endforeach()
+
+    add_dependencies(brpc_flatbuffers_protocol_unittest PROTO_LIB)
 
     if(WITH_RDMA)
         # Requires real RDMA hardware; build and run explicitly, outside CTest.
