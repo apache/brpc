@@ -17,6 +17,7 @@
 
 
 #include <stdio.h>
+#include <sys/stat.h>
 #include <thread>
 #include <gflags/gflags.h>
 #include "butil/files/file_enumerator.h"
@@ -260,9 +261,31 @@ static const char* GetBaseName(const char* full_base_name) {
 // system related functions (popen/system/exec ...) to avoid potential
 // injections from URL and other user inputs.
 static bool ValidProfilePath(const butil::StringPiece& path) {
-    if (!path.starts_with(FLAGS_rpc_profiling_dir)) {
+    const butil::StringPiece prefix(FLAGS_rpc_profiling_dir);
+    if (!path.starts_with(prefix)) {
         // Must be under the directory.
         return false;
+    }
+    const butil::StringPiece rel = path.substr(prefix.size());
+    if (rel.empty() ||
+        (rel[0] != '/' && (prefix.empty() || prefix[prefix.size() - 1] != '/'))) {
+        // Must refer to an entry strictly beneath rpc_profiling_dir.
+        return false;
+    }
+    // Reject single-dot path components ("/./", "/.") after the prefix so
+    // callers cannot pad paths into truncation or target directories.
+    size_t seg_start = 0;
+    while (seg_start <= rel.size()) {
+        const size_t slash = rel.find('/', seg_start);
+        const size_t seg_end = (slash == butil::StringPiece::npos) ? rel.size() : slash;
+        const butil::StringPiece seg = rel.substr(seg_start, seg_end - seg_start);
+        if (seg == ".") {
+            return false;
+        }
+        if (slash == butil::StringPiece::npos) {
+            break;
+        }
+        seg_start = slash + 1;
     }
     int consecutive_dot_count = 0;
     for (size_t i = 0; i < path.size(); ++i) {
@@ -286,22 +309,27 @@ static bool ValidProfilePath(const butil::StringPiece& path) {
     return true;
 }
 
-static int MakeCacheName(char* cache_name, size_t len,
-                         const char* prof_name,
-                         const char* base_name,
-                         DisplayType display_type,
-                         bool show_ccount) {
-    if (base_name) {
-        return snprintf(cache_name, len, "%s.cache/base_%s.%s%s", prof_name,
-                        base_name,
-                        DisplayTypeToString(display_type),
-                        (show_ccount ? ".ccount" : ""));
-    } else {
-        return snprintf(cache_name, len, "%s.cache/%s%s", prof_name,
-                        DisplayTypeToString(display_type),
-                        (show_ccount ? ".ccount" : ""));
+static bool IsRegularProfileFile(const std::string& path) {
+    struct stat st;
+    return lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
 
+static std::string MakeCacheName(const char* prof_name,
+                                 const char* base_name,
+                                 DisplayType display_type,
+                                 bool show_ccount) {
+    std::string cache_name(prof_name);
+    cache_name.append(".cache/");
+    if (base_name) {
+        cache_name.append("base_");
+        cache_name.append(base_name);
+        cache_name.push_back('.');
     }
+    cache_name.append(DisplayTypeToString(display_type));
+    if (show_ccount) {
+        cache_name.append(".ccount");
+    }
+    return cache_name;
 }
 
 static int MakeProfName(ProfilingType type, char* buf, size_t buf_len) {
@@ -432,19 +460,18 @@ static void DisplayResult(Controller* cntl,
         if (!ValidProfilePath(*base_name)) {
             return cntl->SetFailed(EINVAL, "Invalid query `base'");
         }
-        if (!butil::PathExists(butil::FilePath(*base_name))) {
+        if (!IsRegularProfileFile(*base_name)) {
             return cntl->SetFailed(
                 EINVAL, "The profile denoted by `base' does not exist");
         }
     }
     butil::IOBufBuilder os;
     os << result_prefix;
-    char expected_result_name[256];
-    MakeCacheName(expected_result_name, sizeof(expected_result_name),
-                  prof_name, GetBaseName(base_name),
-                  display_type, show_ccount);
+    const std::string expected_result_name =
+        MakeCacheName(prof_name, GetBaseName(base_name),
+                      display_type, show_ccount);
     // Try to read cache first.
-    FILE* fp = fopen(expected_result_name, "r");
+    FILE* fp = fopen(expected_result_name.c_str(), "r");
     if (fp != nullptr) {
         bool succ = false;
         char buffer[1024];
@@ -550,9 +577,9 @@ static void DisplayResult(Controller* cntl,
         }
         pprof_output.move_to(prof_result);
         // Cache result in file.
-        char result_name[256];
-        MakeCacheName(result_name, sizeof(result_name), prof_name,
-                      GetBaseName(base_name), display_type, show_ccount);
+        const std::string result_name =
+            MakeCacheName(prof_name, GetBaseName(base_name),
+                          display_type, show_ccount);
 
         // Append the profile name as the visual reminder for what
         // current profile is.
@@ -586,9 +613,10 @@ static void DisplayResult(Controller* cntl,
             tmp.swap(prof_result);
         }
         
-        if (!WriteSmallFile(result_name, prof_result)) {
+        if (!WriteSmallFile(result_name.c_str(), prof_result)) {
             LOG(ERROR) << "Fail to write " << result_name;
-            CHECK(butil::DeleteFile(butil::FilePath(result_name), false));
+            LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(result_name), false))
+                << "Fail to remove " << result_name;
         }
         break;
     }
@@ -632,7 +660,7 @@ static void DoProfiling(ProfilingType type,
         if (!ValidProfilePath(*view)) {
             return cntl->SetFailed(EINVAL, "Invalid query `view'");
         }
-        if (!butil::PathExists(butil::FilePath(*view))) {
+        if (!IsRegularProfileFile(*view)) {
             return cntl->SetFailed(
                 EINVAL, "The profile denoted by `view' does not exist");
         }
@@ -1079,12 +1107,14 @@ static void StartProfiling(ProfilingType type,
             TRACEPRINTF("Remove %lu profiles",
                         past_profs.size() - (size_t)max_profiles);
             for (size_t i = max_profiles; i < past_profs.size(); ++i) {
-                CHECK(butil::DeleteFile(butil::FilePath(past_profs[i]), false));
+                LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(past_profs[i]), false))
+                    << "Fail to remove " << past_profs[i];
                 std::string cache_path;
                 cache_path.reserve(past_profs[i].size() + 7);
                 cache_path += past_profs[i];
                 cache_path += ".cache";
-                CHECK(butil::DeleteFile(butil::FilePath(cache_path), true));
+                LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(cache_path), true))
+                    << "Fail to remove " << cache_path;
             }
             past_profs.resize(max_profiles);
         }
