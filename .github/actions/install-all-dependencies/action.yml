@@ -1,18 +1,18 @@
+name: Install Linux build dependencies
+description: Install the packages required by the Make and CMake matrix
+
+inputs:
+  all-options:
+    description: Install Thrift and the bthread tracer dependencies
+    required: true
 runs:
   using: "composite"
   steps:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: >-
-          ccache libunwind-dev libgoogle-glog-dev automake bison flex
-          libboost-all-dev libevent-dev libtool pkg-config
-    - run: | 
-        wget https://archive.apache.org/dist/thrift/0.11.0/thrift-0.11.0.tar.gz && tar -xf thrift-0.11.0.tar.gz && cd thrift-0.11.0/
-        ./configure --prefix=/usr --disable-tests --with-rs=no --with-ruby=no --with-python=no --with-java=no --with-go=no --with-perl=no --with-php=no --with-csharp=no --with-erlang=no --with-lua=no --with-nodejs=no --with-haskell=no --with-dotnetcore=no CXXFLAGS="-Wno-unused-variable"
-        make -j ${{env.proc_num}} && sudo make install
-      shell: bash
-    - run: |
-        git clone https://github.com/abseil/abseil-cpp.git && cd abseil-cpp && git checkout lts_2022_06_23
-        cmake -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_POLICY_VERSION_MINIMUM=3.5 .
-        make -j ${{env.proc_num}} && sudo make install
-      shell: bash
+          ccache ${{ inputs.all-options == 'true' && 'libunwind-dev libgoogle-glog-dev automake bison flex libboost-all-dev libevent-dev libtool pkg-config' || '' }}
+    - uses: ./.github/actions/setup-fixed-deps
+      if: inputs.all-options == 'true'
+      with:
+        profile: linux-common

@@ -28,41 +28,48 @@ jobs:
       matrix:
         include:
           - name: gcc-default
-            make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=gcc --cxx=g++ --werror
+            cc: gcc
+            cxx: g++
+            make-options: --werror
           - name: gcc-all-options
+            cc: gcc
+            cxx: g++
             make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=gcc --cxx=g++ --werror --with-thrift --with-glog
+              --werror --with-thrift --with-glog
               --with-rdma --with-debug-bthread-sche-safety --with-debug-lock
               --with-bthread-tracer --with-asan
           - name: clang-default
-            make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=clang --cxx=clang++ --werror
+            cc: clang
+            cxx: clang++
+            make-options: --werror
           - name: clang-all-options
+            cc: clang
+            cxx: clang++
             make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=clang --cxx=clang++ --werror --with-thrift --with-glog
+              --werror --with-thrift --with-glog
               --with-rdma --with-debug-bthread-sche-safety --with-debug-lock
               --with-bthread-tracer --with-asan
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/install-all-dependencies
+      with:
+        all-options: ${{ endsWith(matrix.name, '-all-options') }}
     - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: ${{ matrix.cc }}
+        CXX: ${{ matrix.cxx }}
       with:
         kind: ccache
         cache-key: make-${{ matrix.name }}
+        ccache-options: ${{ matrix.make-options }}
 
     - name: Build
       uses: ./.github/actions/compile-with-make
       with:
-        options: ${{ matrix.make-options }}
+        options: --cc=${{ matrix.cc }} --cxx=${{ matrix.cxx }} ${{ matrix.make-options }}
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   compile-with-cmake:
     name: compile-with-cmake (${{ matrix.name }})
@@ -99,26 +106,36 @@ jobs:
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/install-all-dependencies
-    - uses: ./.github/actions/setup-build-cache
       with:
-        kind: ccache
-        cache-key: cmake-${{ matrix.name }}
-
-    - name: Build
+        all-options: ${{ endsWith(matrix.name, '-all-options') }}
+    - uses: ./.github/actions/setup-build-cache
       env:
         CC: ${{ matrix.cc }}
         CXX: ${{ matrix.cxx }}
+      with:
+        kind: ccache
+        cache-key: cmake-${{ matrix.name }}
+        ccache-options: ${{ matrix.cmake-options }}
+        cmake-launcher: 'true'
+
+    - name: Build
+      env:
         CMAKE_OPTIONS: ${{ matrix.cmake-options }}
       run: |
-        read -r -a cmake_options <<< "${CMAKE_OPTIONS}"
+        read -r -a flags <<< "$CMAKE_OPTIONS"
+        if [[ -n "$BRPC_DEPS_PREFIX" ]]; then
+          # BTHREAD_LIB uses Abseil headers without linking the imported targets.
+          flags+=("-DCMAKE_PREFIX_PATH=$BRPC_DEPS_PREFIX" "-DCMAKE_CXX_FLAGS=-I$BRPC_DEPS_PREFIX/include")
+        fi
         cmake -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-          "${cmake_options[@]}"
+          -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          "${flags[@]}"
         cmake --build build -j ${{env.proc_num}}
         cmake --build build --target cmake_link_checks -j ${{env.proc_num}}
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   compile-with-make-protobuf:
     name: compile-with-make-protobuf (${{ matrix.compiler }}-${{ matrix.name }})
@@ -132,42 +149,36 @@ jobs:
             name: protobuf-3.5.1
             protobuf-version: 3.5.1
             protobuf-cpp-version: 3.5.1
-            protobuf-install-dir: /protobuf-3.5.1
             cc: gcc
             cxx: g++
           - compiler: gcc
             name: protobuf-3.12.4
             protobuf-version: 3.12.4
             protobuf-cpp-version: 3.12.4
-            protobuf-install-dir: /protobuf-3.12.4
             cc: gcc
             cxx: g++
           - compiler: gcc
             name: protobuf-21.12
             protobuf-version: '21.12'
             protobuf-cpp-version: 3.21.12
-            protobuf-install-dir: /protobuf-3.21.12
             cc: gcc
             cxx: g++
           - compiler: clang
             name: protobuf-3.5.1
             protobuf-version: 3.5.1
             protobuf-cpp-version: 3.5.1
-            protobuf-install-dir: /protobuf-3.5.1
             cc: clang
             cxx: clang++
           - compiler: clang
             name: protobuf-3.12.4
             protobuf-version: 3.12.4
             protobuf-cpp-version: 3.12.4
-            protobuf-install-dir: /protobuf-3.12.4
             cc: clang
             cxx: clang++
           - compiler: clang
             name: protobuf-21.12
             protobuf-version: '21.12'
             protobuf-cpp-version: 3.21.12
-            protobuf-install-dir: /protobuf-3.21.12
             cc: clang
             cxx: clang++
     steps:
@@ -175,23 +186,20 @@ jobs:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
-        cache-key: ${{ matrix.compiler }}-make-${{ matrix.name }}
 
     - name: Build
       uses: ./.github/actions/compile-with-make-protobuf
+      env:
+        BRPC_CCACHE_EXTRA_PROFILES: ${{ vars.BRPC_CCACHE_EXTRA_PROFILES }}
+        CC: ${{ matrix.cc }}
+        CXX: ${{ matrix.cxx }}
       with:
+        compiler: ${{ matrix.compiler }}
         protobuf-version: ${{ matrix.protobuf-version }}
         protobuf-cpp-version: ${{ matrix.protobuf-cpp-version }}
-        protobuf-install-dir: ${{ matrix.protobuf-install-dir }}
-        config-brpc-options: >-
-          --cc=${{ matrix.cc }} --cxx=${{ matrix.cxx }} --werror
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   gcc-unittest-with-bazel:
     runs-on: ubuntu-22.04
@@ -325,15 +333,20 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Test CI cache policies
+      run: python3 -B .github/scripts/test_ccache_control.py
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
     - uses: ./.github/actions/init-ut-make-config
       with:
         options: --with-bthread-tracer --with-rdma
+    - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: clang-12
+        CXX: clang++-12
+      with:
+        kind: ccache
     - name: compile tests
       run: |
         cat config.mk
@@ -343,9 +356,8 @@ jobs:
       run: |
         cd test
         sh ./run_tests.sh
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   clang-unittest-asan:
     runs-on: ubuntu-22.04
@@ -354,16 +366,20 @@ jobs:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
     - uses: ./.github/actions/init-ut-make-config
       with:
         options: --with-bthread-tracer --with-asan
+    - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: clang-12
+        CXX: clang++-12
+      with:
+        kind: ccache
     - name: Test C++14 optional with sanitizers
       run: |
         clang++-12 -std=c++14 -DBRPC_TEST_OPTIONAL_CXX14 \
           -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
+          -I "$BRPC_DEPS_PREFIX/include" -L "$BRPC_DEPS_PREFIX/lib" \
           test/optional_unittest.cpp -lgtest_main -lgtest -pthread \
           -o "$RUNNER_TEMP/optional-cxx14-unittest"
         "$RUNNER_TEMP/optional-cxx14-unittest"
@@ -380,9 +396,8 @@ jobs:
         # too slowly, so they flake here (connection refused). Skip just those under ASan; the
         # redis codec/server tests still run, and the full suite runs in clang-unittest.
         GTEST_FILTER='-RedisTest.sanity:RedisTest.keys_with_spaces:RedisTest.incr_and_decr:RedisTest.by_components:RedisTest.auth' sh ./run_tests.sh
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   clang-unittest-bazel-with-babylon-and-new-pb:
     runs-on: ubuntu-22.04
