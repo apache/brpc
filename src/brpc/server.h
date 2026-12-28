@@ -203,7 +203,8 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this option is nullptr, brpc::thread_local_data() is always nullptr.
-    // NOT owned by Server and must be valid when Server is running.
+    // NOT owned by Server. The caller must keep it valid until the matching
+    // Join() completes or a failed Start() returns.
     // Default: nullptr
     const DataFactory* thread_local_data_factory;
 
@@ -712,6 +713,12 @@ friend struct RevertServerStatus;
     // Destroy pooled keytables before deleting the server's TLS key.
     void DestroyThreadLocalResources();
 
+#ifdef UNIT_TEST
+    using TLSDestructor = void (*)(void*, const void*);
+    static TLSDestructor TLSDestructorForTest();
+    butil::atomic<int>* TLSGateStateForTest() const;
+#endif
+
     int AddServiceInternal(google::protobuf::Service* service,
                            bool is_builtin_service,
                            const ServiceOptions& options);
@@ -908,6 +915,8 @@ friend struct RevertServerStatus;
     bthread_t _derivative_thread;
 
     bthread_keytable_pool_t* _keytable_pool;
+    struct ServerTLSGate;
+    ServerTLSGate* _tls_gate;
 
     // mutable is required for `ServerPrivateAccessor' to change this bvar
     mutable bvar::Adder<int64_t> _nerror_bvar;

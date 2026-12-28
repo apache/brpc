@@ -25,6 +25,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <gtest/gtest.h>
 #include <google/protobuf/descriptor.h>
 #include "butil/time.h"
@@ -32,6 +33,8 @@
 #include "butil/fd_guard.h"
 #include "butil/logging.h"
 #include "butil/files/scoped_file.h"
+#include "butil/memory/scope_guard.h"
+#include "bthread/butex.h"
 #include "bthread/countdown_event.h"
 #include "brpc/socket.h"
 #include "butil/object_pool.h"
@@ -344,6 +347,162 @@ TEST_F(ServerTest, sanity) {
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
 }
+
+#if defined(UNIT_TEST)
+// A skipped destructor leaves no allocation behind.
+class SentinelTLSDataFactory : public brpc::DataFactory {
+public:
+    explicit SentinelTLSDataFactory(int* sentinel) : _sentinel(sentinel) {}
+    void* CreateData() const override { return _sentinel; }
+    void DestroyData(void* data) const override { ++*static_cast<int*>(data); }
+
+private:
+    int* _sentinel;
+};
+
+TEST_F(ServerTest, tls_gate_skips_late_callback_after_join) {
+    int destroyed = 0;
+    auto factory = std::make_unique<SentinelTLSDataFactory>(&destroyed);
+    brpc::ServerOptions options;
+    options.thread_local_data_factory = factory.get();
+    brpc::Server server;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+
+    // Model a KeyTable that copied the callback and argument before key
+    // deletion, but did not call the destructor until after Join().
+    bthread::CountdownEvent resume;
+    std::thread late([&resume, destroy = server.TLSDestructorForTest(),
+                      gate = server._tls_gate, data = factory->CreateData()] {
+        EXPECT_EQ(0, resume.wait());
+        destroy(data, gate);
+    });
+    EXPECT_EQ(0, server.Stop(0));
+    EXPECT_EQ(0, server.Join());
+    factory.reset();
+    resume.signal();
+    late.join();
+    EXPECT_EQ(0, destroyed);
+}
+
+class BlockingTLSDataFactory : public CountingTLSDataFactory {
+public:
+    void DestroyData(void* data) const override {
+        entered.signal();
+        EXPECT_EQ(0, release.wait());
+        CountingTLSDataFactory::DestroyData(data);
+    }
+
+    mutable bthread::CountdownEvent entered;
+    mutable bthread::CountdownEvent release;
+};
+
+// Only Join() waits on this butex. A successful wake proves it was queued.
+static bool WakeTLSGateWaiter(butil::atomic<int>* state) {
+    const int64_t deadline = butil::cpuwide_time_us() + 5000000;
+    while (bthread::butex_wake(state) == 0) {
+        if (butil::cpuwide_time_us() >= deadline) {
+            return false;
+        }
+        bthread_yield();
+    }
+    return true;
+}
+
+TEST_F(ServerTest, tls_gate_drains_callbacks_despite_bthread_stop) {
+    BlockingTLSDataFactory factory;
+    brpc::ServerOptions options;
+    options.thread_local_data_factory = &factory;
+    brpc::Server server;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    auto* const state = server.TLSGateStateForTest();
+
+    // Without a pool, the bthread destroys its KeyTable on exit.
+    auto exit_with_tls = [](void* arg) -> void* {
+        const auto& tls = static_cast<brpc::Server*>(arg)->thread_local_options();
+        void* data = tls.thread_local_data_factory->CreateData();
+        EXPECT_EQ(0, bthread_setspecific(tls.tls_key, data));
+        return nullptr;
+    };
+    bthread_t worker;
+    bthread_t joiner;
+    ASSERT_EQ(0, bthread_start_background(
+                     &worker, nullptr, exit_with_tls, &server));
+    {
+        BRPC_SCOPE_EXIT {
+            factory.release.signal();
+            EXPECT_EQ(0, bthread_join(worker, nullptr));
+        };
+        ASSERT_EQ(0, factory.entered.timed_wait(butil::seconds_from_now(5)));
+        ASSERT_EQ(0, server.Stop(0));
+        auto join_server = [](void* arg) -> void* {
+            auto* server = static_cast<brpc::Server*>(arg);
+            const auto* factory = static_cast<const BlockingTLSDataFactory*>(
+                server->thread_local_options().thread_local_data_factory);
+            EXPECT_EQ(0, server->Join());
+            EXPECT_EQ(1u, factory->destroyed.load());
+            return nullptr;
+        };
+        ASSERT_EQ(0, bthread_start_background(
+                         &joiner, nullptr, join_server, &server));
+        // Observe closure without waking Join() before the interruption.
+        const int64_t deadline = butil::cpuwide_time_us() + 5000000;
+        while (state->load(butil::memory_order_acquire) >= 0 &&
+               butil::cpuwide_time_us() < deadline) {
+            bthread_yield();
+        }
+        EXPECT_LT(state->load(butil::memory_order_acquire), 0);
+        EXPECT_EQ(0, bthread_stop(joiner));
+        // Join() must wait again after EINTR while DestroyData() is blocked.
+        EXPECT_TRUE(WakeTLSGateWaiter(state));
+    }
+    ASSERT_EQ(0, bthread_join(joiner, nullptr));
+}
+
+TEST_F(ServerTest, tls_gate_isolated_across_failed_start_and_restart) {
+    int destroyed = 0;
+    SentinelTLSDataFactory factory(&destroyed);
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.thread_local_data_factory = &factory;
+    options.reserved_thread_local_data = 1;
+    struct InitArgs {
+        brpc::Server* server;
+        const void* gate;
+    } args = {&server, nullptr};
+    options.bthread_init_count = 1;
+    options.bthread_init_args = &args;
+    options.bthread_init_fn = [](void* arg) {
+        auto* args = static_cast<InitArgs*>(arg);
+        args->gate = args->server->_tls_gate;
+        return false;
+    };
+    ASSERT_EQ(-1, server.Start("127.0.0.1:0", &options));
+    ASSERT_NE(nullptr, args.gate);
+    EXPECT_EQ(1, destroyed);
+    EXPECT_EQ(nullptr, server._tls_gate);
+    EXPECT_EQ(nullptr, server.thread_local_options().thread_local_data_factory);
+    server.DestroyThreadLocalResources();
+
+    options.bthread_init_count = 0;
+    const auto destroy = server.TLSDestructorForTest();
+    const void* old_gate = args.gate;
+    for (int run = 1; run <= 2; ++run) {
+        ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+        ASSERT_NE(nullptr, server._tls_gate);
+        EXPECT_NE(old_gate, server._tls_gate);
+        destroy(factory.CreateData(), old_gate);
+        EXPECT_EQ(run, destroyed);
+        old_gate = server._tls_gate;
+        ASSERT_EQ(0, server.Stop(0));
+        ASSERT_EQ(0, server.Join());
+        EXPECT_EQ(nullptr, server._tls_gate);
+        EXPECT_EQ(INVALID_BTHREAD_KEY, server.thread_local_options().tls_key);
+        EXPECT_EQ(nullptr, server.thread_local_options().thread_local_data_factory);
+        server.DestroyThreadLocalResources();
+        EXPECT_EQ(run + 1, destroyed);
+    }
+}
+#endif  // UNIT_TEST
 
 TEST_F(ServerTest, failed_start_cleans_reserved_thread_local_data) {
     CountingTLSDataFactory factory;

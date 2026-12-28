@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <climits>
 #include <iomanip>
 #include <unordered_set>
 #include <arpa/inet.h>                              // inet_aton
@@ -24,11 +25,13 @@
 #include <gflags/gflags.h>
 #include <google/protobuf/descriptor.h>             // ServiceDescriptor
 #include "idl_options.pb.h"                         // option(idl_support)
+#include "bthread/butex.h"
 #include "bthread/unstable.h"                       // bthread_keytable_pool_init
 #include "butil/atomicops.h"                        // butil::atomic
 #include "butil/macros.h"                           // ARRAY_SIZE
 #include "butil/fd_guard.h"                         // fd_guard
 #include "butil/logging.h"                          // CHECK
+#include "butil/memory/scope_guard.h"               // BRPC_SCOPE_EXIT
 #include "butil/time.h"
 #include "butil/class_name.h"
 #include "butil/string_printf.h"
@@ -516,6 +519,7 @@ Server::Server(ProfilerLinker)
     , _last_start_time(0)
     , _derivative_thread(INVALID_BTHREAD)
     , _keytable_pool(nullptr)
+    , _tls_gate(nullptr)
     , _eps_bvar(&_nerror_bvar)
     , _concurrency(0)
     , _concurrency_bvar(cast_no_barrier_int, &_concurrency)
@@ -913,9 +917,82 @@ int Server::InitALPNOptions(const ServerSSLOptions* options,
 static void* CreateServerTLS(const void* args) {
     return static_cast<const DataFactory*>(args)->CreateData();
 }
-static void DestroyServerTLS(void* data, const void* void_factory) {
-    static_cast<const DataFactory*>(void_factory)->DestroyData(data);
+
+// A KeyTable may have copied the destructor and its argument before key
+// deletion. Close admission and count active callbacks in the same word.
+struct Server::ServerTLSGate {
+    // The state is the active count while open, or kClosed + count when closed.
+    static constexpr int kClosed = INT_MIN;
+
+    explicit ServerTLSGate(const DataFactory* f)
+        : state(bthread::butex_create_checked<butil::atomic<int>>())
+        , factory(f) {
+        if (state != nullptr) {
+            state->store(0, butil::memory_order_relaxed);
+        }
+    }
+
+    ~ServerTLSGate() { bthread::butex_destroy(state); }
+
+    bool TryEnter() const {
+        int s = state->load(butil::memory_order_relaxed);
+        while (s >= 0 && s < INT_MAX) {
+            if (state->compare_exchange_weak(s, s + 1, butil::memory_order_acq_rel,
+                                             butil::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Leave() const {
+        const int old = state->fetch_sub(1, butil::memory_order_acq_rel);
+        if (old == kClosed + 1) {
+            bthread::butex_wake_all(state);
+        }
+    }
+
+    void CloseAndDrain() {
+        int s = state->load(butil::memory_order_relaxed);
+        while (s >= 0) {
+            if (state->compare_exchange_weak(s, s + kClosed,
+                                             butil::memory_order_acq_rel,
+                                             butil::memory_order_relaxed)) {
+                break;
+            }
+        }
+        while ((s = state->load(butil::memory_order_acquire)) != kClosed) {
+            if (bthread::butex_wait(state, s, nullptr) != 0 &&
+                errno != EWOULDBLOCK && errno != EINTR) {
+                PLOG(ERROR) << "Fail to wait for server TLS destructors";
+            }
+        }
+        // No callback can still read factory. Don't keep it reachable by LSan.
+        factory = nullptr;
+    }
+
+    static void DestroyServerTLS(void* data, const void* arg) {
+        const auto* gate = static_cast<const ServerTLSGate*>(arg);
+        if (!gate->TryEnter()) {
+            return;
+        }
+        BRPC_SCOPE_EXIT { gate->Leave(); };
+        gate->factory->DestroyData(data);
+    }
+
+    butil::atomic<int>* state;
+    const DataFactory* factory;
+};
+
+#ifdef UNIT_TEST
+Server::TLSDestructor Server::TLSDestructorForTest() {
+    return ServerTLSGate::DestroyServerTLS;
 }
+
+butil::atomic<int>* Server::TLSGateStateForTest() const {
+    return _tls_gate->state;
+}
+#endif
 
 struct BthreadInitArgs {
     bool (*bthread_init_fn)(void* args); // default: nullptr (do nothing)
@@ -1184,22 +1261,28 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
         }
     }
 
-    if (_options.thread_local_data_factory) {
-        _tl_options.thread_local_data_factory = _options.thread_local_data_factory;
-        if (bthread_key_create2(&_tl_options.tls_key, DestroyServerTLS,
-                                _options.thread_local_data_factory) != 0) {
+    if (const DataFactory* factory = _options.thread_local_data_factory) {
+        std::unique_ptr<ServerTLSGate> gate(new ServerTLSGate(factory));
+        if (gate->state == nullptr) {
+            LOG(ERROR) << "Fail to create server TLS gate butex";
+            return -1;
+        }
+        if (bthread_key_create2(&_tl_options.tls_key,
+                                ServerTLSGate::DestroyServerTLS, gate.get()) != 0) {
             LOG(ERROR) << "Fail to create thread-local key";
             return -1;
         }
+        // Like _keytable_pool, a registered gate and its butex must outlive
+        // the server since a late destructor may still call TryEnter().
+        _tls_gate = gate.release();
+        ANNOTATE_LEAKING_OBJECT_PTR(_tls_gate);
+        _tl_options.thread_local_data_factory = factory;
         if (_options.reserved_thread_local_data) {
             bthread_keytable_pool_reserve(_keytable_pool,
                                           _options.reserved_thread_local_data,
                                           _tl_options.tls_key,
-                                          CreateServerTLS,
-                                          _options.thread_local_data_factory);
+                                          CreateServerTLS, factory);
         }
-    } else {
-        _tl_options = ThreadLocalOptions();
     }
 
     if (_options.bthread_init_count != 0 &&
@@ -1630,8 +1713,12 @@ void Server::DestroyThreadLocalResources() {
     // Delete tls_key created in StartInternal().
     if (_tl_options.tls_key != INVALID_BTHREAD_KEY) {
         CHECK_EQ(0, bthread_key_delete(_tl_options.tls_key));
-        _tl_options.tls_key = INVALID_BTHREAD_KEY;
     }
+    if (_tls_gate != nullptr) {
+        _tls_gate->CloseAndDrain();
+        _tls_gate = nullptr;
+    }
+    _tl_options = ThreadLocalOptions();
 }
 
 int Server::AddServiceInternal(google::protobuf::Service* service,
