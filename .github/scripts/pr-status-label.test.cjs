@@ -200,6 +200,7 @@ function fixture(options = {}) {
         return { repository: { pullRequests: {
           nodes: recent.slice(start, start + 100).map(pr => ({
             number: pr.number, isDraft: !!pr.draft, updatedAt: pr.updatedAt || pr.updated_at || null,
+            timelineItems: { nodes: pr.lastLabel ? [pr.lastLabel] : [] },
           })),
           pageInfo: { hasNextPage: recent.length > start + 100, endCursor: String(start + 100) },
         } } };
@@ -2200,6 +2201,27 @@ test('hourly recent-activity sweep selects bounded recently updated active PRs w
   const h19 = await collect({ ...recentSweep(sustained), now: Date.parse('2026-11-30T19:07:00Z') });
   const covered = new Set([...h16, ...h17, ...h18, ...h19]);
   assert.equal(covered.size, 30);
+
+  // Bot label writes from run 1 move updatedAt into a newer bucket, but must not
+  // starve remaining expiring PRs (e.g. PR 11 out of 16) in run 2.
+  const afterWrites = Array.from({ length: 16 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T05:40:00Z',
+  }));
+  const run06 = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T06:07:00Z') });
+  assert.deepEqual(run06, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  for (const pr of afterWrites.slice(0, 10)) {
+    pr.labels = [{ name: MAINTAINER }];
+    pr.updatedAt = '2026-11-30T06:08:00Z';
+    pr.lastLabel = { createdAt: '2026-11-30T06:08:00Z', actor: { login: 'github-actions' }, label: { name: MAINTAINER } };
+  }
+  const run07 = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T07:07:00Z') });
+  assert.deepEqual(run07.slice(0, 6), [16, 15, 14, 13, 12, 11]);
+  assert.equal(new Set([...run06, ...run07]).size, 16);
+
+  // A subsequent non-bot update after the bot label write restores normal fresh priority.
+  afterWrites[0].updatedAt = '2026-11-30T06:20:00Z';
+  const run07WithNewActivity = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T07:07:00Z') });
+  assert.deepEqual(run07WithNewActivity.slice(0, 7), [16, 15, 14, 13, 12, 11, 1]);
 
   // Ready/cleanup cron uses the ready/cleanup path and unrecognized legacy crons return empty.
   const readyOnly = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },

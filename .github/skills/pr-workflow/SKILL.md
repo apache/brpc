@@ -237,6 +237,9 @@ human judgment about which head is being reviewed; the Action does not guess.
     scanned descending with at least 5 guaranteed slots, while the newer
     buckets (`currentHour - 1`, then `currentHour`) are scanned ascending in
     the remaining slots so newly added candidates cannot starve expiring ones.
+    Candidates whose `updatedAt` matches only a bot status-label write are
+    placed in a lowest-priority tier so label writes from an earlier sweep do
+    not displace expiring unprocessed PRs.
     This reconciles review submissions, review dismissals, and inline
     review-thread replies. If a maintainer's formal changes request arrives
     during the current handoff and the author pushes without replying before

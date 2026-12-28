@@ -22,6 +22,7 @@ const { join } = require('node:path');
 const { createHash } = require('node:crypto');
 
 const BOT = 'github-actions[bot]';
+const BOT_GRAPHQL_LOGINS = ['github-actions', BOT];
 const LABEL_WORKFLOW = '.github/workflows/pr-label-signal.yml';
 const ACTIVITY_WORKFLOW = '.github/workflows/pr-review-signal.yml';
 const LABEL_SIGNAL = /^PR label #(\d+) (status\/(?:ready-to-merge|review-in-progress)) sha=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/;
@@ -344,8 +345,8 @@ async function collect({ github, context, now = Date.now() }) {
       // cannot shift or starve expiring candidates from earlier hours:
       // - currentHour - 2 (expiring): scanned descending (tail first), guaranteed >= 5 slots
       // - currentHour - 1 (previous), then currentHour: scanned ascending, sharing remaining slots
-      // Opposite directions guarantee a bucket of up to 10 PRs/hour sustained
-      // (or up to 20 in an isolated hour) is fully covered across its two passes.
+      // - bot-handoff-only updates (updatedAt === last bot status label): lowest priority
+      //   so labels written by an earlier sweep cannot displace expiring unprocessed PRs.
       const currentHour = Math.floor(now / RECENT_SCHEDULE_INTERVAL_MS);
       const cutoff = (currentHour - 2) * RECENT_SCHEDULE_INTERVAL_MS;
       const seen = new Map();
@@ -356,7 +357,12 @@ async function collect({ github, context, now = Date.now() }) {
             repository(owner:$owner, name:$repo) {
               pullRequests(states:OPEN, labels:$active, first:100, after:$cursor,
                 orderBy:{field:UPDATED_AT, direction:DESC}) {
-                nodes { number isDraft updatedAt }
+                nodes {
+                  number isDraft updatedAt
+                  timelineItems(last:1, itemTypes:[LABELED_EVENT]) {
+                    nodes { ... on LabeledEvent { createdAt actor { login } label { name } } }
+                  }
+                }
                 pageInfo { hasNextPage endCursor }
               }
             }
@@ -370,7 +376,14 @@ async function collect({ github, context, now = Date.now() }) {
             break;
           }
           if (!pr.isDraft && !Number.isNaN(updatedMs) && !seen.has(pr.number)) {
-            seen.set(pr.number, updatedMs);
+            const lastLabel = pr.timelineItems?.nodes?.[0];
+            const labeledMs = Date.parse(lastLabel?.createdAt);
+            const botOnly = Boolean(lastLabel
+              && STATUS.includes(lastLabel.label?.name)
+              && BOT_GRAPHQL_LOGINS.includes(lastLabel.actor?.login)
+              && !Number.isNaN(labeledMs)
+              && labeledMs >= updatedMs);
+            seen.set(pr.number, { updatedMs, botOnly });
           }
         }
         cursor = !reachedOlder && page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
@@ -378,8 +391,13 @@ async function collect({ github, context, now = Date.now() }) {
       const expiring = [];
       const previous = [];
       const current = [];
-      for (const [number, updatedMs] of seen.entries()) {
-        const bucket = Math.floor(updatedMs / RECENT_SCHEDULE_INTERVAL_MS);
+      const botOnly = [];
+      for (const [number, entry] of seen.entries()) {
+        if (entry.botOnly) {
+          botOnly.push(number);
+          continue;
+        }
+        const bucket = Math.floor(entry.updatedMs / RECENT_SCHEDULE_INTERVAL_MS);
         if (bucket === currentHour - 2) expiring.push(number);
         else if (bucket === currentHour - 1) previous.push(number);
         else current.push(number);
@@ -387,11 +405,18 @@ async function collect({ github, context, now = Date.now() }) {
       expiring.sort((a, b) => b - a);
       previous.sort((a, b) => a - b);
       current.sort((a, b) => a - b);
+      botOnly.sort((a, b) => a - b);
       const fresh = [...previous, ...current];
       const expiringQuota = Math.min(expiring.length,
         Math.max(RECENT_HALF_QUOTA, SCHEDULE_BATCH_LIMIT - fresh.length));
       const freshQuota = Math.min(fresh.length, SCHEDULE_BATCH_LIMIT - expiringQuota);
-      return [...expiring.slice(0, expiringQuota), ...fresh.slice(0, freshQuota)];
+      const botQuota = Math.min(botOnly.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota - freshQuota);
+      return [
+        ...expiring.slice(0, expiringQuota),
+        ...fresh.slice(0, freshQuota),
+        ...botOnly.slice(0, botQuota),
+      ];
     }
     if (event.schedule && event.schedule !== READY_SCHEDULE_CRON) return [];
     const closedData = await github.graphql(`
