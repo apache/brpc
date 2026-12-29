@@ -1168,9 +1168,11 @@ async function sync({
         { owner, repo, pull_number: number, per_page: 100 });
       const latestReplies = await readAuthorReplies(latestReviews);
       const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
+      const requestReviewers = new Set(requests.map(request => request.user?.login).filter(Boolean));
       const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
         && review.state === 'APPROVED' && review.user?.login && review.user.login !== pr.user?.login
-        && review.commit_id === pr.head.sha && review.submitted_at).map(r => r.id));
+        && (review.commit_id === pr.head.sha || requestReviewers.has(review.user.login))
+        && review.submitted_at).map(r => r.id));
       const racingDismissals = new Set((await timeline(true))
         .filter(item => item.event === 'review_dismissed'
           && item.dismissed_review?.state?.toUpperCase() === 'CHANGES_REQUESTED'

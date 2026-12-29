@@ -2404,6 +2404,33 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
       review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
     ] });
   assert.deepEqual(await newerCommitWithdrawal.run(), [MAINTAINER]);
+
+  // Post-write recheck catches a racing approval on the original old-head request commit
+  // submitted just before addLabels(AUTHOR), while rejecting a stale earlier-commit approval.
+  let injected = false;
+  const racingOldHeadApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { id: 10, commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })],
+    onAdd(_pr, { reviews }) {
+      if (!injected) {
+        injected = true;
+        reviews.push(review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    } });
+  assert.deepEqual(await racingOldHeadApproval.run(), [MAINTAINER]);
+
+  let staleInjected = false;
+  const racingStaleEarlierApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    reviews: [review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' })],
+    onAdd(_pr, { reviews }) {
+      if (!staleInjected) {
+        staleInjected = true;
+        reviews.push(review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    } });
+  assert.deepEqual(await racingStaleEarlierApproval.run(), [AUTHOR]);
 });
 
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {
