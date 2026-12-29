@@ -955,7 +955,18 @@ async function sync({
       Number(PROGRESS_RECORD.exec(comment.body.trim())[2]) === handoff?.id);
     superseded = matching.some(comment =>
       PROGRESS_RECORD.exec(comment.body.trim())[1] !== pr.head.sha);
-    currentHeadBound = matching.length > 0 && !superseded;
+    // Defer late non-current-head change requests while a newly applied
+    // review-in-progress label awaits its trusted confirmation signal.
+    const pendingProgress = !matching.length
+      && Boolean(handoff?.actor?.login && handoff.actor.login !== BOT)
+      && context.eventName !== 'workflow_dispatch'
+      && now - Date.parse(boundary) < 10 * 60 * 1000
+      && await verifySignalDefinition({
+        github, owner, repo, pr,
+        run: { head_sha: pr.head.sha, created_at: boundary },
+        defaultBranch: event.repository?.default_branch,
+      });
+    currentHeadBound = (matching.length > 0 && !superseded) || pendingProgress;
   }
   // Classify existing reviews on the new head before applying a new queue
   // label; otherwise that label's timestamp would hide a completed review.

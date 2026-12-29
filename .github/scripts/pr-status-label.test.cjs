@@ -2332,6 +2332,25 @@ test('delayed CHANGES_REQUESTED before a push without reply still transitions to
     timeline: [labelEvent(READY, '04:00')],
     reviews: [review('CHANGES_REQUESTED', { commit_id: HEAD, submitted_at: '2026-11-28T04:00:30Z' })] });
   assert.deepEqual(await pendingCurrentHeadFeedback.run(), [AUTHOR]);
+
+  // Same pending grace protection for review-in-progress awaiting PR label signal.
+  const pendingProgress = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [PROGRESS], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingProgress.run(), [PROGRESS]);
+  assert.equal(pendingProgress.writes.length, 0);
+  const confirmProgress = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS,
+    eventAt: '2026-11-28T04:00:00Z', now: Date.parse('2026-11-28T04:02:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')], reviews: pendingProgress.reviews });
+  assert.deepEqual(await confirmProgress.run(), [PROGRESS]);
+  assert.equal(confirmProgress.comments[0].body, progressMarker(HEAD));
+
+  const pendingProgressCurrentHead = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [PROGRESS], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: HEAD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingProgressCurrentHead.run(), [AUTHOR]);
 });
 
 test('delayed approval withdrawal before a push clears automated awaiting-author while keeping protections', async () => {
