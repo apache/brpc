@@ -40,6 +40,11 @@ on:
       - 'config_brpc.sh'
       - 'BUILD.bazel'
       - 'MODULE.bazel'
+      - '.bazelrc'
+      - '.bazelversion'
+      - '.github/scripts/bazel_ci.sh'
+      - '.github/scripts/bazel_snapshot.py'
+      - '.github/scripts/bazel_cache_policy.py'
       - 'WORKSPACE'
       - 'homebrew-formula/protobuf@21.rb'
       - '.github/actions/setup-build-cache/**'
@@ -85,6 +90,11 @@ on:
       - 'config_brpc.sh'
       - 'BUILD.bazel'
       - 'MODULE.bazel'
+      - '.bazelrc'
+      - '.bazelversion'
+      - '.github/scripts/bazel_ci.sh'
+      - '.github/scripts/bazel_snapshot.py'
+      - '.github/scripts/bazel_cache_policy.py'
       - 'WORKSPACE'
       - 'homebrew-formula/protobuf@21.rb'
       - '.github/actions/setup-build-cache/**'
@@ -158,7 +168,6 @@ jobs:
           - {os: ubuntu-22.04, system: cmake, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10'}
           - {os: ubuntu-22.04, system: make, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10'}
           - {os: ubuntu-22.04, system: make, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10'}
-          - {os: ubuntu-22.04, system: bazel, compiler: gcc, cc: gcc, cxx: g++, cache: bazel, fb: bazel}
           - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@29, protobuf_tag: pb29, cache: ccache, fb: '25.2.10'}
           - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@21, protobuf_tag: pb21, cache: ccache, fb: '25.2.10'}
     env:
@@ -347,5 +356,41 @@ jobs:
         with:
           name: flatbuffers-on-${{ matrix.os }}-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
           path: ${{ env.FB_WORK }}/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  bazel-build-test:
+    needs: check-schedule
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name != 'schedule' ||
+        (github.repository == 'apache/brpc' &&
+         needs.check-schedule.result == 'success' &&
+         needs.check-schedule.outputs.should_run == 'true')
+      ) }}
+    name: FB ON (ubuntu-22.04, bazel, gcc, bazel)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the gate's report checks
+        run: python3 .github/scripts/test_flatbuffers_on.py
+      - uses: ./.github/actions/setup-build-cache
+        with:
+          kind: bazel
+          cache-mode: read
+          profile: flatbuffers
+      - name: Build and run the FB ON gates
+        env:
+          FB_WORK: ${{ runner.temp }}/brpc-fb-bazel-gcc-bazel
+        run: .github/scripts/bazel_ci.sh
+      - name: Upload commands, logs and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatbuffers-on-ubuntu-22.04-bazel-gcc-bazel
+          path: ${{ runner.temp }}/brpc-fb-bazel-gcc-bazel/evidence/
           if-no-files-found: warn
           retention-days: 14

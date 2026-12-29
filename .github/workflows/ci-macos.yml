@@ -99,4 +99,6 @@ jobs:
       - uses: ./.github/actions/setup-build-cache
         with:
           kind: bazel
-      - run: bazel build --verbose_failures -- //:brpc -//example/...
+          cache-mode: read
+          profile: macos
+      - run: .github/scripts/bazel_ci.sh
