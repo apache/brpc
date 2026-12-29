@@ -8,6 +8,13 @@ inputs:
   cache-key:
     description: Cache namespace override for matrix jobs
     required: false
+  cmake-launcher:
+    description: Use ccache as the CMake launcher instead of adding compiler wrappers
+    required: false
+    default: 'false'
+  ccache-options:
+    description: Build options that distinguish the ccache recipe
+    required: false
   cache-mode:
     description: Bazel cache access (none, read or write)
     required: false
@@ -43,44 +50,63 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Restore ccache
-      if: inputs.kind == 'ccache' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--
+    - name: Identify ccache profile
+      if: inputs.kind == 'ccache'
+      id: plan
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.cache-key || github.job }}
+        BUILD_OPTIONS: ${{ inputs.ccache-options }}
+        CMAKE_LAUNCHER: ${{ inputs.cmake-launcher }}
+      run: python3 .github/scripts/ccache_control.py plan >> "$GITHUB_OUTPUT"
 
-    - name: Restore ccache (read-only on pull requests)
-      if: inputs.kind == 'ccache' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+    - name: Restore ccache
+      if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'
+      id: restore
       uses: actions/cache/restore@v6
+      continue-on-error: true
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
 
     - name: Configure ccache
       if: inputs.kind == 'ccache'
       shell: bash
+      env:
+        BRPC_CCACHE_LIMIT: ${{ steps.plan.outputs.limit }}
+        RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        SAVE_KEY: >-
+          ${{ github.repository == 'apache/brpc' && github.event_name == 'push' &&
+              github.ref == 'refs/heads/master' && steps.plan.outputs.persist == 'true' &&
+              steps.restore.outputs.cache-hit != 'true' && steps.plan.outputs.key || '' }}
       run: |
-        if [[ "${{ runner.os }}" == "macOS" ]]; then
-          brew install ccache
+        export CCACHE_DIR="$HOME/.cache/ccache"
+        mkdir -p "$CCACHE_DIR"
+        python3 .github/scripts/ccache_control.py start
+        if [[ "${{ inputs.cmake-launcher }}" == true ]]; then
+          {
+            echo "CC=$(command -v "$CC")"
+            echo "CXX=$(command -v "$CXX")"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+        else
+          mkdir -p "$HOME/.cache/ccache-bin"
+          for compiler in cc c++ "${CC:-clang}" "${CXX:-clang++}"; do
+            if [[ "$compiler" == */* ]]; then echo "ccache PATH wrappers require bare compiler names: $compiler" >&2; exit 1; fi
+            ln -sf "$(command -v ccache)" "$HOME/.cache/ccache-bin/$compiler"
+          done
+          echo "$HOME/.cache/ccache-bin" >> "$GITHUB_PATH"
         fi
-
-        mkdir -p "${HOME}/.cache/ccache" "${HOME}/.cache/ccache-bin"
-        for compiler in cc c++ gcc g++ clang clang++ clang-12 clang++-12; do
-          ln -sf "$(command -v ccache)" "${HOME}/.cache/ccache-bin/${compiler}"
-        done
-        CCACHE_DIR="${HOME}/.cache/ccache" ccache --max-size=2G
-        CCACHE_DIR="${HOME}/.cache/ccache" ccache --zero-stats
-
-        echo "${HOME}/.cache/ccache-bin" >> "${GITHUB_PATH}"
-        echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "${GITHUB_ENV}"
-        echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
-        echo "CCACHE_COMPILERCHECK=content" >> "${GITHUB_ENV}"
-        echo "CCACHE_NOHASHDIR=true" >> "${GITHUB_ENV}"
+        {
+          echo "CCACHE_DIR=$CCACHE_DIR"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "BRPC_CCACHE_LIMIT=$BRPC_CCACHE_LIMIT"
+          echo "BRPC_CCACHE_RESTORED=$RESTORED_KEY"
+          echo "BRPC_CCACHE_KEY=$SAVE_KEY"
+        } >> "$GITHUB_ENV"
 
     - name: Configure Bazel downloads and toolchain
       if: inputs.kind == 'bazel'
