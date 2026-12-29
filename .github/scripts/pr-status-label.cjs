@@ -1069,6 +1069,7 @@ async function sync({
     }
   }
   const opinions = latestFormalOpinions(reviews, pr.head.sha, parentsBySha);
+  const oldHeadRequestsAllowed = !superseded && !currentHeadBound && Boolean(state || pendingBotSwap);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
@@ -1076,8 +1077,7 @@ async function sync({
     // push when review reconciliation is delayed, while keeping head-bound
     // records (current, pending readiness, or superseded) and fresh unlabeled
     // PRs scoped to the current head.
-    if ((superseded || currentHeadBound || (!state && !pendingBotSwap))
-        && review.commit_id !== pr.head.sha) continue;
+    if (!oldHeadRequestsAllowed && review.commit_id !== pr.head.sha) continue;
     if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
@@ -1193,8 +1193,11 @@ async function sync({
         { owner, repo, pull_number: number, per_page: 100 });
       const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
         && review.user?.login && review.user.login !== pr.user?.login
-        && review.commit_id === pr.head.sha && review.submitted_at
-        && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
+        && review.submitted_at
+        && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED'
+        && (review.commit_id === pr.head.sha
+          || (next === MAINTAINER && oldHeadRequestsAllowed
+            && review.state === 'CHANGES_REQUESTED'))).map(r => r.id));
       if (racingReviews.size) {
         await sync({ github, context, core, number, now,
           _expected: written, _depth: _depth + 1, _racingReviews: racingReviews });

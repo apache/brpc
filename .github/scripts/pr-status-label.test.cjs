@@ -2354,7 +2354,7 @@ test('delayed CHANGES_REQUESTED before a push without reply still transitions to
 });
 
 test('delayed approval withdrawal before a push clears automated awaiting-author while keeping protections', async () => {
-  const automatedTimeline = [labelEvent(AUTHOR, '02:30', { actor: { login: 'github-actions[bot]' } })];
+  const automatedTimeline = () => [labelEvent(AUTHOR, '02:30', { actor: { login: 'github-actions[bot]' } })];
   const withdrawnBeforePush = [
     review('CHANGES_REQUESTED', { id: 10, commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' }),
     review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
@@ -2363,14 +2363,14 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
     { eventName: 'workflow_run', action: 'synchronize' },
     { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
   ]) {
-    const f = fixture({ ...trigger, labels: [AUTHOR], timeline: automatedTimeline,
+    const f = fixture({ ...trigger, labels: [AUTHOR], timeline: automatedTimeline(),
       reviews: withdrawnBeforePush });
     assert.deepEqual(await f.run(), [MAINTAINER]);
   }
 
   // Another unanswered blocking request still keeps awaiting-author.
   const otherBlocking = fixture({ eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: automatedTimeline, reviews: [
+    labels: [AUTHOR], timeline: automatedTimeline(), reviews: [
       ...withdrawnBeforePush,
       review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: OLD,
         submitted_at: '2026-11-28T02:10:00Z' }),
@@ -2401,7 +2401,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   ];
   for (const commits of [linearCommits, [{ sha: HEAD, parents: [{ sha: COMMIT_BASE }] }]]) {
     const staleAfterPush = fixture({ eventName: 'workflow_run', action: 'synchronize',
-      labels: [AUTHOR], timeline: automatedTimeline, reviews: staleApprovalReviews,
+      labels: [AUTHOR], timeline: automatedTimeline(), reviews: staleApprovalReviews,
       commitsByPr: { 1: commits } });
     assert.deepEqual(await staleAfterPush.run(), [AUTHOR]);
     assert.equal(staleAfterPush.writes.length, 0);
@@ -2410,7 +2410,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   // A second reviewer's valid withdrawal must not clear the PR when the first reviewer's
   // CR(B) only received a stale late APPROVED(A) before pushing C.
   const twoReviewerStale = fixture({ eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: automatedTimeline,
+    labels: [AUTHOR], timeline: automatedTimeline(),
     commitsByPr: { 1: linearCommits },
     reviews: [
       ...staleApprovalReviews,
@@ -2422,7 +2422,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
 
   // An approval on a proven descendant commit B after CR(A) still withdraws once C is pushed.
   const newerCommitWithdrawal = fixture({ eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: automatedTimeline,
+    labels: [AUTHOR], timeline: automatedTimeline(),
     commitsByPr: { 1: linearCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -2438,7 +2438,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
     { sha: HEAD, parents: [{ sha: COMMIT_A }, { sha: COMMIT_B }] },
   ];
   const siblingBranchApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: automatedTimeline,
+    labels: [AUTHOR], timeline: automatedTimeline(),
     commitsByPr: { 1: mergeDiamondCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -2508,10 +2508,70 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
     } });
   assert.deepEqual(await racingStaleEarlierApproval.run(), [AUTHOR]);
 
+  // Post-write recheck after AUTHOR -> MAINTAINER catches a racing old-head
+  // CHANGES_REQUESTED from another maintainer, while rejecting a stale ancestor CR
+  // and keeping head-bound READY -> MAINTAINER scoped to the current head.
+  let racingOldCrInjected = false;
+  const racingOldHeadCrOnMaintainer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    reviews: withdrawnBeforePush,
+    onAdd(_pr, { reviews }) {
+      if (!racingOldCrInjected) {
+        racingOldCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 12, user: { login: 'other' }, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    } });
+  assert.deepEqual(await racingOldHeadCrOnMaintainer.run(), [AUTHOR]);
+  assert.equal(racingOldCrInjected, true);
+
+  let staleOldCrInjected = false;
+  const racingStaleAncestorCrOnMaintainer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 12, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:05:00Z' }),
+    ],
+    onAdd(_pr, { reviews }) {
+      if (!staleOldCrInjected) {
+        staleOldCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 13, user: { login: 'other' }, commit_id: COMMIT_A, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    } });
+  assert.deepEqual(await racingStaleAncestorCrOnMaintainer.run(), [MAINTAINER]);
+  assert.equal(staleOldCrInjected, true);
+
+  let headBoundCrInjected = false;
+  const racingOldCrOnReadyRevocation = fixture({
+    eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    labels: [READY],
+    timeline: [labelEvent(READY, '01:00', { id: 1 })],
+    comments: [{
+      id: 99, user: { login: 'github-actions[bot]' },
+      body: `<!-- pr-status-label:ready-to-merge sha=${HEAD} label=1 -->`,
+    }],
+    merge: { mergeStateStatus: 'DIRTY' },
+    onAdd(_pr, { reviews }) {
+      if (!headBoundCrInjected) {
+        headBoundCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 12, user: { login: 'other' }, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    },
+  });
+  assert.deepEqual(await racingOldCrOnReadyRevocation.run(), [MAINTAINER]);
+  assert.equal(headBoundCrInjected, true);
+
   // Multi-review sequence between scans: CR1 -> APPROVED -> CR2 -> DISMISSED(CR2)
   // still clears automated awaiting-author (both on HEAD and after a push).
-  const dismissedSecondRequestTimeline = [
-    ...automatedTimeline,
+  const dismissedSecondRequestTimeline = () => [
+    ...automatedTimeline(),
     { id: 20, event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
       dismissed_review: { review_id: 12, state: 'changes_requested' } },
   ];
@@ -2521,7 +2581,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   ]) {
     const multiStepCleared = fixture({
       eventName, action, payload: eventName === 'schedule' ? { schedule: '7 * * * *' } : undefined,
-      labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+      labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
       reviews: [
         review('CHANGES_REQUESTED', { id: 10, commit_id: commitId, submitted_at: '2026-11-28T02:00:00Z' }),
         review('APPROVED', { id: 11, commit_id: commitId, submitted_at: '2026-11-28T03:00:00Z' }),
@@ -2534,7 +2594,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   // If the follow-up CR2 after APPROVED is still active, awaiting-author remains.
   const multiStepActiveCr2 = fixture({
     eventName: 'schedule', payload: { schedule: '7 * * * *' },
-    labels: [AUTHOR], timeline: automatedTimeline,
+    labels: [AUTHOR], timeline: automatedTimeline(),
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
       review('APPROVED', { id: 11, commit_id: HEAD, submitted_at: '2026-11-28T03:00:00Z' }),
@@ -2548,7 +2608,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   // a later CR2 is submitted and dismissed.
   const staleBeforeDismissedCr2 = fixture({
     eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
     commitsByPr: { 1: linearCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -2561,7 +2621,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
 
   const staleAfterDismissedCr2 = fixture({
     eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
     commitsByPr: { 1: linearCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
@@ -2574,7 +2634,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
 
   const siblingAfterDismissedCr2 = fixture({
     eventName: 'workflow_run', action: 'synchronize',
-    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
     commitsByPr: { 1: mergeDiamondCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
