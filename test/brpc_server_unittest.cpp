@@ -32,6 +32,7 @@
 #include "butil/fd_guard.h"
 #include "butil/logging.h"
 #include "butil/files/scoped_file.h"
+#include "butil/memory/scope_guard.h"
 #include "bthread/countdown_event.h"
 #include "brpc/socket.h"
 #include "butil/object_pool.h"
@@ -1706,13 +1707,18 @@ TEST_F(ServerTest, restful_mapping) {
 }
 
 TEST_F(ServerTest, http_error_code) {
+    const bool saved_use_http_error_code =
+        brpc::policy::FLAGS_use_http_error_code;
+    BRPC_SCOPE_EXIT {
+        brpc::policy::FLAGS_use_http_error_code = saved_use_http_error_code;
+    };
     brpc::policy::FLAGS_use_http_error_code = true;
 
     const int port = 9200;
     // missing_required_fields -> brpc::EREQUEST
     {
-        brpc::Server server1;
         EchoServiceV1 service_v1;
+        brpc::Server server1;
         ASSERT_EQ(0, server1.AddService(&service_v1, brpc::SERVER_DOESNT_OWN_SERVICE));
         ASSERT_EQ(0, server1.Start(port, nullptr));
 
@@ -1732,8 +1738,8 @@ TEST_F(ServerTest, http_error_code) {
 
     // disallow_http_body_to_pb -> brpc::ERESPONSE
     {
-        brpc::Server server1;
         EchoServiceV1 service_v1;
+        brpc::Server server1;
         brpc::ServiceOptions svc_opt;
         svc_opt.allow_http_body_to_pb = false;
         svc_opt.restful_mappings = "/access_echo1=>Echo";
@@ -1755,8 +1761,8 @@ TEST_F(ServerTest, http_error_code) {
 
     // restful_mapping -> brpc::ENOMETHOD
     {
-        brpc::Server server1;
         EchoServiceV1 service_v1;
+        brpc::Server server1;
         ASSERT_EQ(0u, server1.service_count());
         ASSERT_EQ(0, server1.AddService(
             &service_v1,
@@ -1805,8 +1811,8 @@ TEST_F(ServerTest, http_error_code) {
 
     // max_concurrency -> brpc::ELIMIT
     {
-        brpc::Server server1;
         EchoServiceImpl service1;
+        brpc::Server server1;
         ASSERT_EQ(0, server1.AddService(&service1, brpc::SERVER_DOESNT_OWN_SERVICE));
         server1.MaxConcurrencyOf("test.EchoService.Echo") = 1;
         ASSERT_EQ(1, server1.MaxConcurrencyOf("test.EchoService.Echo"));
@@ -1836,25 +1842,27 @@ TEST_F(ServerTest, http_error_code) {
         req.set_sleep_us(100000);
         stub.Echo(&cntl2, &req, &res, brpc::DoNothing());
 
-        bthread_usleep(20000);
-        LOG(INFO) << "Send other requests";
+        {
+            BRPC_SCOPE_EXIT {
+                brpc::Join(cntl1.call_id());
+                brpc::Join(cntl2.call_id());
+            };
+            bthread_usleep(20000);
+            LOG(INFO) << "Send other requests";
 
-        brpc::Controller cntl3;
-        cntl3.http_request().uri() = "/EchoService/Echo";
-        cntl3.http_request().set_method(brpc::HTTP_METHOD_POST);
-        cntl3.request_attachment().append("{\"message\":\"hello\"}");
-        http_channel.CallMethod(nullptr, &cntl3, nullptr, nullptr, nullptr);
-        ASSERT_TRUE(cntl3.Failed());
-        ASSERT_EQ(brpc::ELIMIT, cntl3.ErrorCode());
-        ASSERT_EQ(brpc::HTTP_STATUS_SERVICE_UNAVAILABLE, cntl3.http_response().status_code());
-
-        brpc::Join(cntl1.call_id());
-        brpc::Join(cntl2.call_id());
+            brpc::Controller cntl3;
+            cntl3.http_request().uri() = "/EchoService/Echo";
+            cntl3.http_request().set_method(brpc::HTTP_METHOD_POST);
+            cntl3.request_attachment().append("{\"message\":\"hello\"}");
+            http_channel.CallMethod(nullptr, &cntl3, nullptr, nullptr, nullptr);
+            ASSERT_TRUE(cntl3.Failed());
+            ASSERT_EQ(brpc::ELIMIT, cntl3.ErrorCode());
+            ASSERT_EQ(brpc::HTTP_STATUS_SERVICE_UNAVAILABLE,
+                      cntl3.http_response().status_code());
+        }
         ASSERT_FALSE(cntl1.Failed()) << cntl1.ErrorText();
         ASSERT_FALSE(cntl2.Failed()) << cntl2.ErrorText();
     }
-
-    brpc::policy::FLAGS_use_http_error_code = false;
 }
 
 TEST_F(ServerTest, conflict_name_between_restful_mapping_and_builtin) {
@@ -2409,8 +2417,8 @@ TEST_F(ServerTest, connection_limit_socket_recycled_before_registration) {
     socket_opt.user = acceptor;
     brpc::SocketId id;
     ASSERT_EQ(0, brpc::Socket::Create(socket_opt, &id));
-    // Exercise a socket recycled after successful creation, before the accept
-    // loop can address it and insert it into the connection map.
+    // The ID-only overload allows recycling without registration. The
+    // caller still owns the connection slot in this case.
     ASSERT_EQ(0, brpc::Socket::SetFailed(id));
     brpc::SocketUniquePtr socket;
     ASSERT_EQ(-1, brpc::Socket::AddressFailedAsWell(id, &socket));
@@ -2935,20 +2943,21 @@ TEST_F(ServerTest, nshead_service_rejects_request_on_concurrency_limit) {
     brpc::NsheadMessage blocking_res;
     brpc::Controller blocking_cntl;
     blocking_req.body.append(BLOCK_REQUEST);
-    chan.CallMethod(nullptr, &blocking_cntl, &blocking_req,
-                    &blocking_res, brpc::DoNothing());
-    ASSERT_EQ(0, nshead_service->_entered.wait());
 
     brpc::NsheadMessage req;
     brpc::NsheadMessage res;
     brpc::Controller cntl;
     req.body.append(EXP_REQUEST);
-    chan.CallMethod(nullptr, &cntl, &req, &res, nullptr);
-
-    // Release the slot before checking the result, otherwise failures below
-    // would leave the blocking request hanging in the server.
-    nshead_service->_release.signal();
-    brpc::Join(blocking_cntl.call_id());
+    {
+        chan.CallMethod(nullptr, &blocking_cntl, &blocking_req,
+                        &blocking_res, brpc::DoNothing());
+        BRPC_SCOPE_EXIT {
+            nshead_service->_release.signal();
+            brpc::Join(blocking_cntl.call_id());
+        };
+        ASSERT_EQ(0, nshead_service->_entered.wait());
+        chan.CallMethod(nullptr, &cntl, &req, &res, nullptr);
+    }
     ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
     EXPECT_EQ(butil::string_printf("%d", brpc::ELIMIT), res.body.to_string());
     ASSERT_FALSE(blocking_cntl.Failed()) << blocking_cntl.ErrorText();
@@ -2994,8 +3003,8 @@ public:
 // Same as nshead_service_rejects_request_on_concurrency_limit, for a pb service
 // serving through the nshead adaptor: the limit is checked against the method.
 TEST_F(ServerTest, nshead_adaptor_rejects_request_on_method_concurrency_limit) {
-    brpc::Server server;
     BlockingEchoService service;
+    brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
     brpc::ServerOptions opt;
     opt.nshead_service = new brpc::policy::PublicPbrpcServiceAdaptor;
@@ -3015,19 +3024,21 @@ TEST_F(ServerTest, nshead_adaptor_rejects_request_on_method_concurrency_limit) {
     test::EchoResponse blocking_res;
     brpc::Controller blocking_cntl;
     blocking_req.set_message(BLOCK_REQUEST);
-    stub.Echo(&blocking_cntl, &blocking_req, &blocking_res, brpc::DoNothing());
-    ASSERT_EQ(0, service._entered.wait());
 
     test::EchoRequest req;
     test::EchoResponse res;
     brpc::Controller cntl;
     req.set_message(EXP_REQUEST);
-    stub.Echo(&cntl, &req, &res, nullptr);
-
-    // Release the slot before checking the result, otherwise failures below
-    // would leave the blocking request hanging in the server.
-    service._release.signal();
-    brpc::Join(blocking_cntl.call_id());
+    {
+        stub.Echo(&blocking_cntl, &blocking_req, &blocking_res,
+                  brpc::DoNothing());
+        BRPC_SCOPE_EXIT {
+            service._release.signal();
+            brpc::Join(blocking_cntl.call_id());
+        };
+        ASSERT_EQ(0, service._entered.wait());
+        stub.Echo(&cntl, &req, &res, nullptr);
+    }
     ASSERT_EQ(brpc::ELIMIT, cntl.ErrorCode()) << cntl.ErrorText();
     ASSERT_FALSE(blocking_cntl.Failed()) << blocking_cntl.ErrorText();
     ASSERT_EQ(BLOCK_REQUEST, blocking_res.message());
@@ -3282,9 +3293,16 @@ TEST_F(ServerTest, too_big_message) {
 }
 
 TEST_F(ServerTest, max_concurrency) {
+    const bool saved_use_http_error_code =
+        brpc::policy::FLAGS_use_http_error_code;
+    BRPC_SCOPE_EXIT {
+        brpc::policy::FLAGS_use_http_error_code = saved_use_http_error_code;
+    };
+    brpc::policy::FLAGS_use_http_error_code = false;
+
     const int port = 9200;
-    brpc::Server server1;
     EchoServiceImpl service1;
+    brpc::Server server1;
     ASSERT_EQ(0, server1.AddService(&service1, brpc::SERVER_DOESNT_OWN_SERVICE));
     server1.MaxConcurrencyOf("test.EchoService.Echo") = 1;
     ASSERT_EQ(1, server1.MaxConcurrencyOf("test.EchoService.Echo"));
@@ -3314,26 +3332,30 @@ TEST_F(ServerTest, max_concurrency) {
     req.set_sleep_us(100000);
     stub.Echo(&cntl2, &req, &res, brpc::DoNothing());
 
-    bthread_usleep(20000);
-    LOG(INFO) << "Send other requests";
-    
     brpc::Controller cntl3;
-    cntl3.http_request().uri() = "/EchoService/Echo";
-    cntl3.http_request().set_method(brpc::HTTP_METHOD_POST);
-    cntl3.request_attachment().append("{\"message\":\"hello\"}");
-    http_channel.CallMethod(nullptr, &cntl3, nullptr, nullptr, nullptr);
-    ASSERT_TRUE(cntl3.Failed());
-    ASSERT_EQ(brpc::EHTTP, cntl3.ErrorCode());
-    ASSERT_EQ(brpc::HTTP_STATUS_SERVICE_UNAVAILABLE, cntl3.http_response().status_code());
-
     brpc::Controller cntl4;
-    req.clear_sleep_us();
-    stub.Echo(&cntl4, &req, nullptr, nullptr);
-    ASSERT_TRUE(cntl4.Failed());
-    ASSERT_EQ(brpc::ELIMIT, cntl4.ErrorCode());
-    
-    brpc::Join(cntl1.call_id());
-    brpc::Join(cntl2.call_id());
+    {
+        BRPC_SCOPE_EXIT {
+            brpc::Join(cntl1.call_id());
+            brpc::Join(cntl2.call_id());
+        };
+        bthread_usleep(20000);
+        LOG(INFO) << "Send other requests";
+
+        cntl3.http_request().uri() = "/EchoService/Echo";
+        cntl3.http_request().set_method(brpc::HTTP_METHOD_POST);
+        cntl3.request_attachment().append("{\"message\":\"hello\"}");
+        http_channel.CallMethod(nullptr, &cntl3, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(cntl3.Failed());
+        ASSERT_EQ(brpc::EHTTP, cntl3.ErrorCode());
+        ASSERT_EQ(brpc::HTTP_STATUS_SERVICE_UNAVAILABLE,
+                  cntl3.http_response().status_code());
+
+        req.clear_sleep_us();
+        stub.Echo(&cntl4, &req, nullptr, nullptr);
+        ASSERT_TRUE(cntl4.Failed());
+        ASSERT_EQ(brpc::ELIMIT, cntl4.ErrorCode());
+    }
     ASSERT_FALSE(cntl1.Failed()) << cntl1.ErrorText();
     ASSERT_FALSE(cntl2.Failed()) << cntl2.ErrorText();
 

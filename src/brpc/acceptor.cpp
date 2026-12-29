@@ -341,49 +341,39 @@ void Acceptor::OnNewConnectionsUntilEAGAIN(Socket* acception) {
         options.initial_ssl_ctx = am->_ssl_ctx;
         options.socket_mode = am->_socket_mode;
         options.bthread_tag = am->_bthread_tag;
-        if (Socket::Create(options, &socket_id) != 0) {
+
+        // Input events can fail the Socket during Create(). Keep the creation
+        // reference until the Socket is registered so Join() waits for its
+        // BeforeRecycle() even if the peer disconnects immediately.
+        SocketUniquePtr sock;
+        if (Socket::Create(options, &socket_id, &sock) != 0) {
             am->ReleaseConnectionSlot();
             LOG(ERROR) << "Fail to create Socket";
             continue;
         }
         in_fd.release(); // transfer ownership to socket_id
 
-        // Socket::Create() may start processing messages immediately. The
-        // connection is already counted, but this loop owns its slot until
-        // the socket is pinned and inserted into _socket_map below.
-
-        SocketUniquePtr sock;
-        if (Socket::AddressFailedAsWell(socket_id, &sock) >= 0) {
-            bool is_running = true;
-            bool registered = false;
-            {
-                BAIDU_SCOPED_LOCK(am->_map_mutex);
-                is_running = (am->status() == RUNNING);
-                // Always add this socket into `_socket_map' whether it
-                // has been `SetFailed' or not, whether `Acceptor' is
-                // running or not. Otherwise, `Acceptor::BeforeRecycle'
-                // may be called (inside Socket::BeforeRecycled) after `Acceptor'
-                // has been destroyed
-                registered = (am->_socket_map.insert(
-                    socket_id, ConnectStatistics()) != nullptr);
-            }
-            if (!registered) {
-                am->ReleaseConnectionSlot();
-                sock->SetFailed(ENOMEM, "Fail to register accepted Socket");
-                continue;
-            }
-            if (!is_running) {
-                LOG(WARNING) << "Acceptor on fd=" << acception->fd()
-                    << " has been stopped, discard newly created " << *sock;
-                sock->SetFailed(ELOGOFF, "Acceptor on fd=%d has been stopped, "
-                        "discard newly created %s", acception->fd(),
-                        sock->description().c_str());
-                return;
-            }
-        } else {
-            // The socket was recycled before insertion. BeforeRecycle() did
-            // not release its slot, which is still owned by this accept loop.
+        bool is_running;
+        bool registered;
+        {
+            BAIDU_SCOPED_LOCK(am->_map_mutex);
+            is_running = (am->status() == RUNNING);
+            // Register even if StopAccept() has already run.
+            registered = (am->_socket_map.insert(
+                socket_id, ConnectStatistics()) != nullptr);
+        }
+        if (!registered) {
             am->ReleaseConnectionSlot();
+            sock->SetFailed(ENOMEM, "Fail to register accepted Socket");
+            continue;
+        }
+        if (!is_running) {
+            LOG(WARNING) << "Acceptor on fd=" << acception->fd()
+                << " has been stopped, discard newly created " << *sock;
+            sock->SetFailed(ELOGOFF, "Acceptor on fd=%d has been stopped, "
+                    "discard newly created %s", acception->fd(),
+                    sock->description().c_str());
+            return;
         }
     }
 }
@@ -408,8 +398,7 @@ void Acceptor::BeforeRecycle(Socket* sock) {
         _empty_cond.Broadcast();
         return;
     }
-    // Socket::Create() can fail or the socket can be recycled before it is
-    // inserted into the map. In those cases the accept loop releases the slot.
+    // The accept loop releases the slot if creation or registration fails.
     if (_socket_map.erase(sock->id()) != 0) {
         ReleaseConnectionSlot();
     }
