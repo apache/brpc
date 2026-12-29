@@ -53,6 +53,7 @@ function fixture(options = {}) {
   let reads = 0;
   let reviewReads = 0;
   let checkPages = 0;
+  let activeRecentQueries = 0;
   const checkShas = [];
   const labelRunName = `PR label #1 ${options.eventLabel || 'area/http'} sha=${options.eventHead || HEAD} at=${options.eventAt
     || options.timeline?.filter(item => item.event === 'labeled'
@@ -190,6 +191,20 @@ function fixture(options = {}) {
           .slice(0, 5).map(pr => ({ number: pr.number }));
         return { repository: { pullRequests: { nodes: closed } } };
       }
+      if (query.includes('states:OPEN, labels:$active')) {
+        activeRecentQueries += 1;
+        const recent = (options.openPrs || []).filter(pr => pr.state !== 'closed'
+          && pr.labels?.some(label => variables.active.includes(label.name)))
+          .sort((a, b) => (b.updatedAt || b.updated_at || '').localeCompare(a.updatedAt || a.updated_at || ''));
+        const start = Number(variables.cursor || 0);
+        return { repository: { pullRequests: {
+          nodes: recent.slice(start, start + 100).map(pr => ({
+            number: pr.number, isDraft: !!pr.draft, updatedAt: pr.updatedAt || pr.updated_at || null,
+            timelineItems: { nodes: pr.lastLabel ? [pr.lastLabel] : [] },
+          })),
+          pageInfo: { hasNextPage: recent.length > start + 100, endCursor: String(start + 100) },
+        } } };
+      }
       if (query.includes('states:OPEN, labels:$all')) {
         const enrolled = (options.openPrs || []).filter(pr => pr.state !== 'closed'
           && pr.labels?.some(label => variables.all.includes(label.name)));
@@ -224,6 +239,7 @@ function fixture(options = {}) {
     },
   };
   return { pr, github, context, comments, reviews, timeline, writes, warnings, checkShas,
+    get activeRecentQueries() { return activeRecentQueries; },
     async run() {
       await sync({ github, context, core: { info() {}, warning(msg) { warnings.push(msg); } },
         number: 1, now: options.now });
@@ -234,7 +250,7 @@ function fixture(options = {}) {
 function signalOptions(reviews, extra = {}) {
   return { labels: [PROGRESS], reviews, eventName: 'workflow_run',
     payload: { workflow_run: { name: 'PR activity signal',
-      event: 'pull_request_review', head_sha: HEAD,
+      event: 'pull_request', head_sha: HEAD,
       pull_requests: [{ number: 1, head: { sha: HEAD }, base: { repo: { full_name: 'apache/brpc' } } }],
       display_title: `PR review signal #1 review #${reviews[reviews.length - 1].id}` } }, ...extra };
 }
@@ -535,20 +551,22 @@ test('collection ignores issues and accepts PR comments without slash commands',
 
 test('relay collection ignores titles and uses only GitHub PR associations', async () => {
   const f = fixture({ eventName: 'workflow_run', payload: { pull_request: undefined,
-    workflow_run: { name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD,
+    workflow_run: { name: 'PR activity signal', event: 'pull_request', head_sha: HEAD,
       display_title: 'PR review signal #999 review #10',
       pull_requests: [{ number: 1, base: { repo: { full_name: 'apache/brpc' } } }] } } });
   assert.deepEqual(await collect(f), [1]);
-  f.context.payload.workflow_run.event = 'push';
-  assert.deepEqual(await collect(f), []);
-  f.context.payload.workflow_run.event = 'pull_request_review_comment';
+  for (const rejected of ['push', 'pull_request_review', 'pull_request_review_comment']) {
+    f.context.payload.workflow_run.event = rejected;
+    assert.deepEqual(await collect(f), []);
+  }
+  f.context.payload.workflow_run.event = 'pull_request';
   f.context.payload.workflow_run.pull_requests = [];
   assert.deepEqual(await collect(f), []); // A forged title cannot fill a missing association.
   const fallback = fixture({ eventName: 'workflow_run', associatedPrs: [
     { number: 2, base: { repo: { full_name: 'apache/brpc' } } },
     { number: 3, base: { repo: { full_name: 'other/brpc' } } },
   ], payload: { pull_request: undefined, workflow_run: {
-    name: 'PR activity signal', event: 'pull_request_review', head_sha: HEAD } } });
+    name: 'PR activity signal', event: 'pull_request', head_sha: HEAD } } });
   assert.deepEqual(await collect(fallback), [2]);
   f.context.payload.repository.id = 123;
   f.context.payload.workflow_run.pull_requests = [
@@ -1199,7 +1217,8 @@ test('fork workflow_run collection verifies commit associations and search candi
     { number: 40, state: 'open', head: { sha: HEAD } },
     { number: 41, state: 'open', head: { sha: OLD } },
   ], payload: { pull_request: undefined, workflow_run: {
-    name: 'PR activity signal', event: 'pull_request_review',
+    name: 'PR activity signal', event: 'pull_request',
+    path: '.github/workflows/pr-review-signal.yml',
     head_sha: HEAD, head_branch: 'fix', head_repository: { owner: { login: 'apache' } },
     pull_requests: [],
   } } });
@@ -1214,7 +1233,8 @@ test('fork workflow_run collection verifies commit associations and search candi
     },
     commitsByPr: { 51: [{ sha: HEAD }] },
     payload: { pull_request: undefined, workflow_run: {
-      name: 'PR activity signal', event: 'pull_request_review',
+      name: 'PR activity signal', event: 'pull_request',
+      path: '.github/workflows/pr-review-signal.yml',
       head_sha: OLD, pull_requests: [],
     } } });
   assert.deepEqual(await collect(searchActivity), [50]);
@@ -2110,4 +2130,577 @@ test('persistently stale successful label reads report an affected recovery wind
   assert.deepEqual(await f.run(), [MAINTAINER]);
   assert.equal(f.warnings.length, 1);
   assert.match(f.warnings[0], /PR #1.*status\/awaiting-maintainer.*window/);
+});
+
+test('hourly recent-activity sweep selects bounded recently updated active PRs with fixed-hour buckets', async () => {
+  const now = Date.parse('2026-11-28T10:07:00Z');
+  const recentSweep = openPrs => fixture({ eventName: 'schedule',
+    payload: { schedule: '7 * * * *' }, openPrs });
+  const mixed = recentSweep([
+    { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:30:00Z' },
+    { number: 2, labels: [{ name: AUTHOR }], updatedAt: '2026-11-28T08:00:00Z' }, // inclusive bucket boundary
+    { number: 3, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-28T07:59:59Z' }, // older than currentHour - 2
+    { number: 4, labels: [{ name: BLOCKED }], updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 5, labels: [{ name: PROGRESS }], draft: true, updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 6, labels: [{ name: 'area/http' }], updatedAt: '2026-11-28T10:00:00Z' },
+    { number: 7, labels: [{ name: READY }], updatedAt: '2026-11-28T09:50:00Z' },
+  ]);
+  assert.deepEqual(await collect({ ...mixed, now }), [2, 1, 7]);
+
+  // Stops paginating once PRs are older than the lookback window.
+  const manyOld = recentSweep([
+    { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:50:00Z' },
+    ...Array.from({ length: 150 }, (_, i) => ({
+      number: 10 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T05:00:00Z',
+    })),
+  ]);
+  assert.deepEqual(await collect({ ...manyOld, now }), [1]);
+  assert.equal(manyOld.activeRecentQueries, 1);
+
+  // Paginates beyond 100 recent PRs when all fall inside the lookback window.
+  const manyRecent = recentSweep(Array.from({ length: 101 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:50:00Z',
+  })));
+  const batch101 = await collect({ ...manyRecent, now });
+  assert.equal(batch101.length, 10);
+  assert.equal(manyRecent.activeRecentQueries, 2);
+
+  // Covers an isolated burst of up to 20 PRs across its two hourly passes.
+  const burst = recentSweep(Array.from({ length: 20 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T09:40:00Z',
+  })));
+  const slot0 = await collect({ ...burst, now });
+  const slot1 = await collect({ ...burst, now: now + 3600 * 1000 });
+  assert.deepEqual(slot0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(slot1, [20, 19, 18, 17, 16, 15, 14, 13, 12, 11]);
+
+  // Adding new candidates in the next hour cannot cause the expiring bucket to repeat the same slice.
+  const changingCount = [
+    ...Array.from({ length: 11 }, (_, i) => ({
+      number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z',
+    })),
+  ];
+  const scan17 = await collect({ ...recentSweep(changingCount), now: Date.parse('2026-11-30T17:07:00Z') });
+  changingCount.push({ number: 12, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T17:40:00Z' });
+  const scan18 = await collect({ ...recentSweep(changingCount), now: Date.parse('2026-11-30T18:07:00Z') });
+  assert.equal(scan17.length, 10);
+  assert.equal(scan18.length, 10);
+  assert.ok(scan18.includes(11));
+  assert.ok(scan18.includes(12));
+  assert.equal(new Set([...scan17, ...scan18]).size, 12);
+
+  // Sustained 10 PRs/hour across consecutive hours covers every PR via the 5+5 split.
+  const sustained = [
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 101 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T15:40:00Z' })),
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 201 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z' })),
+    ...Array.from({ length: 10 }, (_, i) => ({ number: 301 + i, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T17:40:00Z' })),
+  ];
+  const h16 = await collect({ ...recentSweep(sustained.slice(0, 10)), now: Date.parse('2026-11-30T16:07:00Z') });
+  const h17 = await collect({ ...recentSweep(sustained.slice(0, 20)), now: Date.parse('2026-11-30T17:07:00Z') });
+  const h18 = await collect({ ...recentSweep(sustained), now: Date.parse('2026-11-30T18:07:00Z') });
+  const h19 = await collect({ ...recentSweep(sustained), now: Date.parse('2026-11-30T19:07:00Z') });
+  const covered = new Set([...h16, ...h17, ...h18, ...h19]);
+  assert.equal(covered.size, 30);
+
+  // Bot label writes from run 1 move updatedAt into a newer bucket, but must not
+  // starve remaining expiring PRs (e.g. PR 11 out of 16) in run 2.
+  const afterWrites = Array.from({ length: 16 }, (_, i) => ({
+    number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T05:40:00Z',
+  }));
+  const run06 = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T06:07:00Z') });
+  assert.deepEqual(run06, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  for (const pr of afterWrites.slice(0, 10)) {
+    pr.labels = [{ name: MAINTAINER }];
+    pr.updatedAt = '2026-11-30T06:08:00Z';
+    pr.lastLabel = { createdAt: '2026-11-30T06:08:00Z', actor: { login: 'github-actions' }, label: { name: MAINTAINER } };
+  }
+  const run07 = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T07:07:00Z') });
+  assert.deepEqual(run07.slice(0, 6), [16, 15, 14, 13, 12, 11]);
+  assert.equal(new Set([...run06, ...run07]).size, 16);
+
+  // A subsequent non-bot update after the bot label write restores normal fresh priority.
+  afterWrites[0].updatedAt = '2026-11-30T06:20:00Z';
+  const run07WithNewActivity = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T07:07:00Z') });
+  assert.deepEqual(run07WithNewActivity.slice(0, 7), [16, 15, 14, 13, 12, 11, 1]);
+
+  // Current-hour updates (which still have two future scans) must not steal slots
+  // from expiring candidates: 6 expiring PRs (11..16) + 5 current-hour PRs (1..5)
+  // selects all 6 expiring PRs and defers one current-hour PR to the next hour.
+  const currentVsExpiring = [
+    ...Array.from({ length: 5 }, (_, i) => ({
+      number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T18:03:00Z',
+    })),
+    ...Array.from({ length: 5 }, (_, i) => ({
+      number: i + 6, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-30T17:08:00Z',
+      lastLabel: { createdAt: '2026-11-30T17:08:00Z', actor: { login: 'github-actions' }, label: { name: MAINTAINER } },
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      number: i + 11, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z',
+    })),
+  ];
+  const run18 = await collect({ ...recentSweep(currentVsExpiring), now: Date.parse('2026-11-30T18:07:00Z') });
+  assert.deepEqual(run18, [16, 15, 14, 13, 12, 11, 1, 2, 3, 4]);
+  const run19 = await collect({ ...recentSweep(currentVsExpiring), now: Date.parse('2026-11-30T19:07:00Z') });
+  assert.ok(run19.includes(5));
+
+  // Ready/cleanup cron uses the ready/cleanup path and unrecognized legacy crons return empty.
+  const readyOnly = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    openPrs: [
+      { number: 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-28T10:00:00Z' },
+      { number: 2, labels: [{ name: READY }], updatedAt: '2026-11-28T01:00:00Z' },
+    ] });
+  assert.deepEqual(await collect({ ...readyOnly, now }), [2]);
+  const legacy = fixture({ eventName: 'schedule', payload: { schedule: '17,47 * * * *' },
+    openPrs: [{ number: 2, labels: [{ name: READY }], updatedAt: '2026-11-28T10:00:00Z' }] });
+  assert.deepEqual(await collect({ ...legacy, now }), []);
+});
+
+test('delayed CHANGES_REQUESTED before a push without reply still transitions to awaiting-author', async () => {
+  for (const state of [MAINTAINER, REVIEWABLE, PROGRESS]) {
+    for (const trigger of [
+      { eventName: 'workflow_run', action: 'synchronize' },
+      { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+    ]) {
+      const f = fixture({ ...trigger, labels: [state],
+        timeline: [labelEvent(state, '01:00')],
+        reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+      assert.deepEqual(await f.run(), [AUTHOR]);
+
+      // Subsequent hourly scans keep awaiting-author until the author replies.
+      const followup = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+        labels: [AUTHOR], timeline: f.timeline, reviews: f.reviews });
+      assert.deepEqual(await followup.run(), [AUTHOR]);
+      assert.equal(followup.writes.length, 0);
+    }
+  }
+
+  // If the author answered before pushing, awaiting-maintainer stays unchanged.
+  const answeredBeforePush = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })],
+    comments: [{ id: 50, user: { login: 'author' }, body: 'Fixed in the new commit.',
+      created_at: '2026-11-28T02:05:00Z' }] });
+  assert.deepEqual(await answeredBeforePush.run(), [MAINTAINER]);
+  assert.equal(answeredBeforePush.writes.length, 0);
+
+  // Old-head requests predating the current handoff or from outside reviewers must not trigger awaiting-author.
+  const preHandoff = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '03:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+  assert.deepEqual(await preHandoff.run(), [MAINTAINER]);
+  assert.equal(preHandoff.writes.length, 0);
+
+  const outsideReviewer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], permission: 'none', timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+  assert.deepEqual(await outsideReviewer.run(), [MAINTAINER]);
+  assert.equal(outsideReviewer.writes.length, 0);
+
+  // Late old-head CHANGES_REQUESTED must not overwrite a review-in-progress or
+  // ready-to-merge task explicitly bound to the current head, nor delete its record.
+  for (const [state, record] of [[PROGRESS, progressMarker(HEAD)], [READY, marker(HEAD)]]) {
+    for (const trigger of [
+      { eventName: 'workflow_dispatch' },
+      { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+    ]) {
+      const bound = fixture({ ...trigger, labels: [state],
+        timeline: [labelEvent(state, '01:00')],
+        comments: [botRecord(record)],
+        reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })] });
+      assert.deepEqual(await bound.run(), [state]);
+      assert.equal(bound.writes.length, 0);
+      assert.equal(bound.comments[0].body, record);
+    }
+  }
+
+  // During a trusted pending ready-to-merge grace window, defer late old-head
+  // CHANGES_REQUESTED so confirmation can still land, while acting on current-head feedback.
+  const pendingGrace = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(READY, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingGrace.run(), [READY]);
+  assert.equal(pendingGrace.writes.length, 0);
+  const confirmAfterGrace = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T04:00:00Z', now: Date.parse('2026-11-28T04:02:00Z'),
+    timeline: [labelEvent(READY, '04:00')], reviews: pendingGrace.reviews });
+  assert.deepEqual(await confirmAfterGrace.run(), [READY]);
+  assert.equal(confirmAfterGrace.comments[0].body, marker(HEAD));
+
+  const pendingCurrentHeadFeedback = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(READY, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: HEAD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingCurrentHeadFeedback.run(), [AUTHOR]);
+
+  // Same pending grace protection for review-in-progress awaiting PR label signal.
+  const pendingProgress = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [PROGRESS], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingProgress.run(), [PROGRESS]);
+  assert.equal(pendingProgress.writes.length, 0);
+  const confirmProgress = fixture({ labels: [PROGRESS], action: 'labeled', eventLabel: PROGRESS,
+    eventAt: '2026-11-28T04:00:00Z', now: Date.parse('2026-11-28T04:02:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')], reviews: pendingProgress.reviews });
+  assert.deepEqual(await confirmProgress.run(), [PROGRESS]);
+  assert.equal(confirmProgress.comments[0].body, progressMarker(HEAD));
+
+  const pendingProgressCurrentHead = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [PROGRESS], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(PROGRESS, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: HEAD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingProgressCurrentHead.run(), [AUTHOR]);
+});
+
+test('delayed approval withdrawal before a push clears automated awaiting-author while keeping protections', async () => {
+  const automatedTimeline = () => [labelEvent(AUTHOR, '02:30', { actor: { login: 'github-actions[bot]' } })];
+  const withdrawnBeforePush = [
+    review('CHANGES_REQUESTED', { id: 10, commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T03:00:00Z' }),
+  ];
+  for (const trigger of [
+    { eventName: 'workflow_run', action: 'synchronize' },
+    { eventName: 'schedule', payload: { schedule: '7 * * * *' } },
+  ]) {
+    const f = fixture({ ...trigger, labels: [AUTHOR], timeline: automatedTimeline(),
+      reviews: withdrawnBeforePush });
+    assert.deepEqual(await f.run(), [MAINTAINER]);
+  }
+
+  // Another unanswered blocking request still keeps awaiting-author.
+  const otherBlocking = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(), reviews: [
+      ...withdrawnBeforePush,
+      review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: OLD,
+        submitted_at: '2026-11-28T02:10:00Z' }),
+    ] });
+  assert.deepEqual(await otherBlocking.run(), [AUTHOR]);
+  assert.equal(otherBlocking.writes.length, 0);
+
+  // Manual awaiting-author handoffs still require an author reply.
+  const manual = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: [labelEvent(AUTHOR, '02:30')],
+    reviews: withdrawnBeforePush });
+  assert.deepEqual(await manual.run(), [AUTHOR]);
+  assert.equal(manual.writes.length, 0);
+
+  // Late approval on earlier commit A cannot clear a CHANGES_REQUESTED on commit B
+  // even after a subsequent push to commit C (both with PR commit history and after force-push).
+  const COMMIT_BASE = '0'.repeat(40);
+  const COMMIT_A = '1'.repeat(40);
+  const COMMIT_B = '2'.repeat(40);
+  const linearCommits = [
+    { sha: COMMIT_A, parents: [{ sha: COMMIT_BASE }] },
+    { sha: COMMIT_B, parents: [{ sha: COMMIT_A }] },
+    { sha: HEAD, parents: [{ sha: COMMIT_B }] },
+  ];
+  const staleApprovalReviews = [
+    review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+  ];
+  for (const commits of [linearCommits, [{ sha: HEAD, parents: [{ sha: COMMIT_BASE }] }]]) {
+    const staleAfterPush = fixture({ eventName: 'workflow_run', action: 'synchronize',
+      labels: [AUTHOR], timeline: automatedTimeline(), reviews: staleApprovalReviews,
+      commitsByPr: { 1: commits } });
+    assert.deepEqual(await staleAfterPush.run(), [AUTHOR]);
+    assert.equal(staleAfterPush.writes.length, 0);
+  }
+
+  // A second reviewer's valid withdrawal must not clear the PR when the first reviewer's
+  // CR(B) only received a stale late APPROVED(A) before pushing C.
+  const twoReviewerStale = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      ...staleApprovalReviews,
+      review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:10:00Z' }),
+      review('APPROVED', { id: 13, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:10:00Z' }),
+    ] });
+  assert.deepEqual(await twoReviewerStale.run(), [AUTHOR]);
+  assert.equal(twoReviewerStale.writes.length, 0);
+
+  // An approval on a proven descendant commit B after CR(A) still withdraws once C is pushed.
+  const newerCommitWithdrawal = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await newerCommitWithdrawal.run(), [MAINTAINER]);
+
+  // Sibling commits A and B merged into C do NOT make B a descendant of A;
+  // APPROVED(B) must not withdraw CR(A) even though B follows A in the commit list.
+  const mergeDiamondCommits = [
+    { sha: COMMIT_A, parents: [{ sha: COMMIT_BASE }] },
+    { sha: COMMIT_B, parents: [{ sha: COMMIT_BASE }] },
+    { sha: HEAD, parents: [{ sha: COMMIT_A }, { sha: COMMIT_B }] },
+  ];
+  const siblingBranchApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    commitsByPr: { 1: mergeDiamondCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await siblingBranchApproval.run(), [AUTHOR]);
+  assert.equal(siblingBranchApproval.writes.length, 0);
+
+  // Dismissing a sibling or force-pushed non-HEAD review must not erase CR(A),
+  // whereas dismissing a review on a proven descendant commit B still supersedes CR(A).
+  for (const commits of [mergeDiamondCommits, [{ sha: HEAD, parents: [{ sha: COMMIT_BASE }] }]]) {
+    const dismissedSibling = fixture({ eventName: 'workflow_run', action: 'synchronize',
+      labels: [REVIEWABLE], timeline: [labelEvent(REVIEWABLE, '01:00')],
+      commitsByPr: { 1: commits },
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+        review('DISMISSED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      ] });
+    assert.deepEqual(await dismissedSibling.run(), [AUTHOR]);
+  }
+  const dismissedDescendant = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [REVIEWABLE], timeline: [labelEvent(REVIEWABLE, '01:00')],
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await dismissedDescendant.run(), [REVIEWABLE]);
+  assert.equal(dismissedDescendant.writes.length, 0);
+
+  // Symmetric check: a late CHANGES_REQUESTED on ancestor commit A cannot override
+  // an APPROVED on descendant commit B after pushing commit C.
+  const lateCrOverApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('APPROVED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await lateCrOverApproval.run(), [MAINTAINER]);
+  assert.equal(lateCrOverApproval.writes.length, 0);
+
+  // Post-write recheck catches a racing approval on the original old-head request commit
+  // submitted just before addLabels(AUTHOR), while rejecting a stale earlier-commit approval.
+  let injected = false;
+  const racingOldHeadApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    reviews: [review('CHANGES_REQUESTED', { id: 10, commit_id: OLD, submitted_at: '2026-11-28T02:00:00Z' })],
+    onAdd(_pr, { reviews }) {
+      if (!injected) {
+        injected = true;
+        reviews.push(review('APPROVED', { id: 11, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    } });
+  assert.deepEqual(await racingOldHeadApproval.run(), [MAINTAINER]);
+
+  let staleInjected = false;
+  const racingStaleEarlierApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    commitsByPr: { 1: linearCommits },
+    reviews: [review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' })],
+    onAdd(_pr, { reviews }) {
+      if (!staleInjected) {
+        staleInjected = true;
+        reviews.push(review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T05:59:59Z' }));
+      }
+    } });
+  assert.deepEqual(await racingStaleEarlierApproval.run(), [AUTHOR]);
+
+  // Post-write recheck after AUTHOR -> MAINTAINER catches a racing old-head
+  // CHANGES_REQUESTED from another maintainer, while rejecting a stale ancestor CR
+  // and keeping head-bound READY -> MAINTAINER scoped to the current head.
+  let racingOldCrInjected = false;
+  const racingOldHeadCrOnMaintainer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    reviews: withdrawnBeforePush,
+    onAdd(_pr, { reviews }) {
+      if (!racingOldCrInjected) {
+        racingOldCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 12, user: { login: 'other' }, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    } });
+  assert.deepEqual(await racingOldHeadCrOnMaintainer.run(), [AUTHOR]);
+  assert.equal(racingOldCrInjected, true);
+
+  let staleOldCrInjected = false;
+  const racingStaleAncestorCrOnMaintainer = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 12, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:05:00Z' }),
+    ],
+    onAdd(_pr, { reviews }) {
+      if (!staleOldCrInjected) {
+        staleOldCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 13, user: { login: 'other' }, commit_id: COMMIT_A, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    } });
+  assert.deepEqual(await racingStaleAncestorCrOnMaintainer.run(), [MAINTAINER]);
+  assert.equal(staleOldCrInjected, true);
+
+  let headBoundCrInjected = false;
+  const racingOldCrOnReadyRevocation = fixture({
+    eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    labels: [READY],
+    timeline: [labelEvent(READY, '01:00', { id: 1 })],
+    comments: [{
+      id: 99, user: { login: 'github-actions[bot]' },
+      body: `<!-- pr-status-label:ready-to-merge sha=${HEAD} label=1 -->`,
+    }],
+    merge: { mergeStateStatus: 'DIRTY' },
+    onAdd(_pr, { reviews }) {
+      if (!headBoundCrInjected) {
+        headBoundCrInjected = true;
+        reviews.push(review('CHANGES_REQUESTED', {
+          id: 12, user: { login: 'other' }, commit_id: OLD, submitted_at: '2026-11-28T05:59:59Z',
+        }));
+      }
+    },
+  });
+  assert.deepEqual(await racingOldCrOnReadyRevocation.run(), [MAINTAINER]);
+  assert.equal(headBoundCrInjected, true);
+
+  // Multi-review sequence between scans: CR1 -> APPROVED -> CR2 -> DISMISSED(CR2)
+  // still clears automated awaiting-author (both on HEAD and after a push).
+  const dismissedSecondRequestTimeline = () => [
+    ...automatedTimeline(),
+    { id: 20, event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+      dismissed_review: { review_id: 12, state: 'changes_requested' } },
+  ];
+  for (const [eventName, action, commitId] of [
+    ['schedule', undefined, HEAD],
+    ['workflow_run', 'synchronize', OLD],
+  ]) {
+    const multiStepCleared = fixture({
+      eventName, action, payload: eventName === 'schedule' ? { schedule: '7 * * * *' } : undefined,
+      labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, commit_id: commitId, submitted_at: '2026-11-28T02:00:00Z' }),
+        review('APPROVED', { id: 11, commit_id: commitId, submitted_at: '2026-11-28T03:00:00Z' }),
+        review('DISMISSED', { id: 12, commit_id: commitId, submitted_at: '2026-11-28T03:30:00Z' }),
+      ],
+    });
+    assert.deepEqual(await multiStepCleared.run(), [MAINTAINER]);
+  }
+
+  // If the follow-up CR2 after APPROVED is still active, awaiting-author remains.
+  const multiStepActiveCr2 = fixture({
+    eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [AUTHOR], timeline: automatedTimeline(),
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: HEAD, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 12, commit_id: HEAD, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await multiStepActiveCr2.run(), [AUTHOR]);
+  assert.equal(multiStepActiveCr2.writes.length, 0);
+
+  // Stale earlier-commit or sibling approvals still cannot withdraw CR1 even if
+  // a later CR2 is submitted and dismissed.
+  const staleBeforeDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await staleBeforeDismissedCr2.run(), [AUTHOR]);
+  assert.equal(staleBeforeDismissedCr2.writes.length, 0);
+
+  const staleAfterDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await staleAfterDismissedCr2.run(), [AUTHOR]);
+  assert.equal(staleAfterDismissedCr2.writes.length, 0);
+
+  const siblingAfterDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline(),
+    commitsByPr: { 1: mergeDiamondCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await siblingAfterDismissedCr2.run(), [AUTHOR]);
+  assert.equal(siblingAfterDismissedCr2.writes.length, 0);
+});
+
+test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {
+  const recentPayload = { schedule: '7 * * * *' };
+  // Copilot/outside COMMENTED review moves ready-for-review to awaiting-maintainer.
+  const copilotReview = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [REVIEWABLE], permission: 'none',
+    reviews: [review('COMMENTED', { user: { login: 'copilot-pull-request-reviewer[bot]' } })] });
+  assert.deepEqual(await copilotReview.run(), [MAINTAINER]);
+
+  // Maintainer CHANGES_REQUESTED moves review-in-progress to awaiting-author.
+  const changesRequested = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [PROGRESS], reviews: [review('CHANGES_REQUESTED')] });
+  assert.deepEqual(await changesRequested.run(), [AUTHOR]);
+
+  // Author review-thread reply moves awaiting-author to awaiting-maintainer.
+  const threadReply = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [AUTHOR], reviews: [review('CHANGES_REQUESTED')], threadReplies: [
+      { id: 123, user: { login: 'reviewer' }, pull_request_review_id: 10, body: 'Fix this.' },
+      { id: 124, user: { login: 'author' }, body: 'Fixed.', in_reply_to_id: 123,
+        created_at: '2026-11-28T04:00:00Z' },
+    ] });
+  assert.deepEqual(await threadReply.run(), [MAINTAINER]);
+
+  // Review dismissal withdraws an automated awaiting-author handoff.
+  const dismissed = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [AUTHOR], reviews: [review('DISMISSED')], timeline: [
+      labelEvent(AUTHOR, '03:00', { actor: { login: 'github-actions[bot]' } }),
+      { id: 2, event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+        dismissed_review: { review_id: 10, state: 'changes_requested' } },
+    ] });
+  assert.deepEqual(await dismissed.run(), [MAINTAINER]);
+
+  // Blocked and unlabeled PRs remain untouched on the recent-activity sweep.
+  const blocked = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [BLOCKED], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await blocked.run(), [BLOCKED]);
+  assert.equal(blocked.writes.length, 0);
+
+  const unlabeled = fixture({ eventName: 'schedule', payload: recentPayload,
+    labels: [], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await unlabeled.run(), []);
+  assert.equal(unlabeled.writes.length, 0);
+
+  // Ready/cleanup sweep still skips active non-ready PRs.
+  const readySweep = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
+    labels: [PROGRESS], reviews: [review('COMMENTED')] });
+  assert.deepEqual(await readySweep.run(), [PROGRESS]);
+  assert.equal(readySweep.writes.length, 0);
+});
+
+test('workflow definitions exclude fork review triggers and match scheduled sweep crons', () => {
+  const activityWorkflow = readFileSync(join(__dirname, '../workflows/pr-review-signal.yml'), 'utf8');
+  assert.doesNotMatch(activityWorkflow, /\bpull_request_review(?:_comment)?:/);
+  const statusWorkflow = readFileSync(join(__dirname, '../workflows/pr-status-label.yml'), 'utf8');
+  assert.match(statusWorkflow, /cron:\s*'7 \* \* \* \*'/);
+  assert.match(statusWorkflow, /cron:\s*'17 \*\/4 \* \* \*'/);
+  assert.match(statusWorkflow, /github\.event\.workflow_run\.event == 'pull_request'/);
+  assert.doesNotMatch(statusWorkflow, /pull_request_review(?:_comment)?/);
 });

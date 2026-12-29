@@ -31,9 +31,12 @@ on:
       - License Check
       - PR workflow checks
     types: [completed]
-  # Low-frequency targeted sweep (6 runs/day) only checks ready-to-merge PRs
-  # and draft/closed PRs carrying status labels, capped at 10 PRs per run.
+  # Hourly bounded sweep (24 runs/day) reconciles recently updated open labeled
+  # PRs (review and review-thread transitions), capped at 10 PRs per run.
+  # Low-frequency targeted sweep (6 runs/day) checks ready-to-merge PRs and
+  # draft/closed PRs carrying status labels, capped at 10 PRs per run.
   schedule:
+    - cron: '7 * * * *'
     - cron: '17 */4 * * *'
   workflow_dispatch:
     inputs:
@@ -56,7 +59,7 @@ jobs:
           (github.event.issue.pull_request &&
            github.event.comment.user.login == github.event.issue.user.login)) &&
         (github.event_name != 'workflow_run' ||
-          (contains(fromJSON('["pull_request","pull_request_review","pull_request_review_comment"]'), github.event.workflow_run.event) &&
+          (github.event.workflow_run.event == 'pull_request' &&
            !(github.event.workflow_run.conclusion == 'skipped' &&
              (github.event.workflow_run.path == '.github/workflows/pr-label-signal.yml' ||
               github.event.workflow_run.path == '.github/workflows/pr-review-signal.yml'))))

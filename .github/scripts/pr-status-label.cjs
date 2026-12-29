@@ -22,6 +22,7 @@ const { join } = require('node:path');
 const { createHash } = require('node:crypto');
 
 const BOT = 'github-actions[bot]';
+const BOT_GRAPHQL_LOGINS = ['github-actions', BOT];
 const LABEL_WORKFLOW = '.github/workflows/pr-label-signal.yml';
 const ACTIVITY_WORKFLOW = '.github/workflows/pr-review-signal.yml';
 const LABEL_SIGNAL = /^PR label #(\d+) (status\/(?:ready-to-merge|review-in-progress)) sha=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/;
@@ -35,10 +36,11 @@ const STATUS = [REVIEWABLE, PROGRESS, AUTHOR, MAINTAINER, READY, BLOCKED];
 const TRACKER = /^<!-- pr-status-label:ready-to-merge sha=([0-9a-f]{40})(?: label=(\d+))? -->$/;
 const PROGRESS_RECORD = /^<!-- pr-status-label:review-in-progress sha=([0-9a-f]{40}) label=(\d+) -->$/;
 const WARNING = '<!-- pr-status-label -->';
-const SIGNAL_EVENTS = ['pull_request', 'pull_request_review', 'pull_request_review_comment'];
+const SIGNAL_EVENTS = ['pull_request'];
 const REVIEW_STATES = ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 const FORMAL_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 
+const ACTIVE_STATUS = STATUS.filter(name => name !== BLOCKED);
 const statusOf = pr => pr.labels.map(label => label.name)
   .filter(name => STATUS.includes(name)).sort();
 const active = pr => pr.state === 'open' && !pr.draft;
@@ -47,6 +49,10 @@ const unchanged = (a, b) => a.head.sha === b.head.sha && a.state === b.state
 const SCHEDULE_BATCH_LIMIT = 10;
 const SCHEDULE_CLEANUP_LIMIT = 5;
 const SCHEDULE_INTERVAL_MS = 4 * 3600 * 1000;
+const RECENT_SCHEDULE_CRON = '7 * * * *';
+const READY_SCHEDULE_CRON = '17 */4 * * *';
+const RECENT_SCHEDULE_INTERVAL_MS = 3600 * 1000;
+const RECENT_HALF_QUOTA = Math.floor(SCHEDULE_BATCH_LIMIT / 2);
 const numberOf = value => /^\d+$/.test(String(value || '')) && Number(value) > 0
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 
@@ -202,7 +208,8 @@ function replayHandoffHistory(timelineEvents, handoff) {
   return { boundary: carriedBoundary, pendingBotSwap: false };
 }
 
-function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha, dismissedAt = new Map()) {
+function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha,
+  dismissedAt = new Map(), parentsBySha = null) {
   const stateAt = (review, at) => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > at
     ? 'CHANGES_REQUESTED' : review.state);
   const replies = [...allAuthorReplies]
@@ -223,7 +230,7 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
       const priorReviews = trustedFormalReviews
         .filter(review => review.submitted_at < reply.created_at)
         .map(review => ({ ...review, state: stateAt(review, reply.created_at) }));
-      const atReply = latestFormalOpinions(priorReviews, headSha);
+      const atReply = latestFormalOpinions(priorReviews, headSha, parentsBySha);
       const pending = [...atReply.values()].filter(review =>
         review.state === 'CHANGES_REQUESTED' && !answered.has(review.id));
       if (pending.length === 1) answered.add(pending[0].id);
@@ -232,12 +239,44 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
   return requests.some(review => !answered.has(review.id));
 }
 
-function latestFormalOpinions(reviews, headSha) {
+function isCommitAncestor(ancestorSha, descendantSha, parentsBySha) {
+  if (!ancestorSha || !descendantSha || !parentsBySha?.has(descendantSha)) return false;
+  if (ancestorSha === descendantSha) return true;
+  const visited = new Set([descendantSha]);
+  const stack = [descendantSha];
+  while (stack.length) {
+    const sha = stack.pop();
+    for (const parentSha of parentsBySha.get(sha) || []) {
+      if (parentSha === ancestorSha) return true;
+      if (!visited.has(parentSha) && parentsBySha.has(parentSha)) {
+        visited.add(parentSha);
+        stack.push(parentSha);
+      }
+    }
+  }
+  return false;
+}
+
+function formalReviewSupersedes(prev, review, headSha, parentsBySha) {
+  if (!prev) return true;
+  if (review.commit_id === headSha) return true;
+  if (prev.commit_id === headSha) return false;
+  if (review.commit_id && prev.commit_id && review.commit_id !== prev.commit_id) {
+    if (isCommitAncestor(review.commit_id, prev.commit_id, parentsBySha)) return false;
+  }
+  if (['APPROVED', 'DISMISSED'].includes(review.state) && prev.state === 'CHANGES_REQUESTED'
+      && (!review.commit_id || review.commit_id !== prev.commit_id)) {
+    return isCommitAncestor(prev.commit_id, review.commit_id, parentsBySha);
+  }
+  return true;
+}
+
+function latestFormalOpinions(reviews, headSha, parentsBySha = null) {
   const opinions = new Map();
   for (const review of reviews) {
     if (!FORMAL_STATES.includes(review.state)) continue;
     const prev = opinions.get(review.user.login);
-    if (prev?.commit_id === headSha && review.commit_id !== headSha) continue;
+    if (!formalReviewSupersedes(prev, review, headSha, parentsBySha)) continue;
     opinions.set(review.user.login, review);
   }
   return opinions;
@@ -327,11 +366,95 @@ async function resolveWorkflowRunPrs({ github, context }) {
 
 async function collect({ github, context, now = Date.now() }) {
   const event = context.payload;
-  // Low-frequency scheduled sweeps only check open ready-to-merge PRs (for
-  // base-branch conflicts or expired confirmation grace) and inactive PRs
-  // carrying workflow labels, hard-capped to avoid scanning the full backlog.
+  // Scheduled sweeps avoid full-backlog scans:
+  // - Hourly recent-activity sweep checks recently updated active labeled PRs
+  //   (reconciling reviews and review-thread replies without fork review triggers).
+  // - 4-hour targeted sweep checks open ready-to-merge PRs (for base-branch
+  //   conflicts or expired confirmation grace) and inactive labeled PRs.
   if (context.eventName === 'schedule') {
     const { owner, repo } = context.repo;
+    if (event.schedule === RECENT_SCHEDULE_CRON) {
+      // Partition updates by fixed 1-hour UTC buckets so newly updated PRs
+      // cannot shift or starve expiring candidates from earlier hours:
+      // - currentHour - 2 (expiring): scanned descending (tail first), guaranteed >= 5 slots
+      // - currentHour - 1 (previous), then currentHour: scanned ascending, sharing remaining slots
+      // - bot-handoff-only updates (updatedAt === last bot status label): lowest priority
+      //   so labels written by an earlier sweep cannot displace expiring unprocessed PRs.
+      const currentHour = Math.floor(now / RECENT_SCHEDULE_INTERVAL_MS);
+      const cutoff = (currentHour - 2) * RECENT_SCHEDULE_INTERVAL_MS;
+      const seen = new Map();
+      let cursor = null;
+      do {
+        const data = await github.graphql(`
+          query($owner:String!, $repo:String!, $active:[String!], $cursor:String) {
+            repository(owner:$owner, name:$repo) {
+              pullRequests(states:OPEN, labels:$active, first:100, after:$cursor,
+                orderBy:{field:UPDATED_AT, direction:DESC}) {
+                nodes {
+                  number isDraft updatedAt
+                  timelineItems(last:1, itemTypes:[LABELED_EVENT]) {
+                    nodes { ... on LabeledEvent { createdAt actor { login } label { name } } }
+                  }
+                }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }`, { owner, repo, active: ACTIVE_STATUS, cursor });
+        const page = data?.repository?.pullRequests;
+        let reachedOlder = false;
+        for (const pr of page?.nodes || []) {
+          const updatedMs = Date.parse(pr.updatedAt);
+          if (!Number.isNaN(updatedMs) && updatedMs < cutoff) {
+            reachedOlder = true;
+            break;
+          }
+          if (!pr.isDraft && !Number.isNaN(updatedMs) && !seen.has(pr.number)) {
+            const lastLabel = pr.timelineItems?.nodes?.[0];
+            const labeledMs = Date.parse(lastLabel?.createdAt);
+            const botOnly = Boolean(lastLabel
+              && STATUS.includes(lastLabel.label?.name)
+              && BOT_GRAPHQL_LOGINS.includes(lastLabel.actor?.login)
+              && !Number.isNaN(labeledMs)
+              && labeledMs >= updatedMs);
+            seen.set(pr.number, { updatedMs, botOnly });
+          }
+        }
+        cursor = !reachedOlder && page?.pageInfo?.hasNextPage ? page.pageInfo.endCursor : null;
+      } while (cursor);
+      const expiring = [];
+      const previous = [];
+      const current = [];
+      const botOnly = [];
+      for (const [number, entry] of seen.entries()) {
+        if (entry.botOnly) {
+          botOnly.push(number);
+          continue;
+        }
+        const bucket = Math.floor(entry.updatedMs / RECENT_SCHEDULE_INTERVAL_MS);
+        if (bucket === currentHour - 2) expiring.push(number);
+        else if (bucket === currentHour - 1) previous.push(number);
+        else current.push(number);
+      }
+      expiring.sort((a, b) => b - a);
+      previous.sort((a, b) => a - b);
+      current.sort((a, b) => a - b);
+      botOnly.sort((a, b) => a - b);
+      const expiringQuota = Math.min(expiring.length,
+        Math.max(RECENT_HALF_QUOTA, SCHEDULE_BATCH_LIMIT - previous.length));
+      const previousQuota = Math.min(previous.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota);
+      const currentQuota = Math.min(current.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota - previousQuota);
+      const botQuota = Math.min(botOnly.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota - previousQuota - currentQuota);
+      return [
+        ...expiring.slice(0, expiringQuota),
+        ...previous.slice(0, previousQuota),
+        ...current.slice(0, currentQuota),
+        ...botOnly.slice(0, botQuota),
+      ];
+    }
+    if (event.schedule && event.schedule !== READY_SCHEDULE_CRON) return [];
     const closedData = await github.graphql(`
       query($owner:String!, $repo:String!, $all:[String!]) {
         repository(owner:$owner, name:$repo) {
@@ -539,6 +662,7 @@ function decideNextStatus({
   unanswered, replyNeedsVerification, approvalWithdrawal, dismissalWithdrawal,
 }) {
   if (state && !superseded && !needsMaintainer && !fresh.length
+      && !(state !== AUTHOR && unanswered)
       && !approvalWithdrawal && !dismissalWithdrawal
       && !(state === AUTHOR && replyNeedsVerification)) return null;
   if (unanswered) return AUTHOR;
@@ -619,11 +743,12 @@ async function sync({
   };
 
   const pr = await readPr();
-  // Scheduled sweeps only recheck ready-to-merge PRs, clean up inactive PRs,
-  // and repair unlabeled PRs only after an interrupted bot swap. Skip legacy
-  // non-ready jobs without blocking post-write rechecks; unlabeled jobs are
-  // checked against swap history below.
+  // Ready/cleanup scheduled sweeps only recheck ready-to-merge PRs, clean up
+  // inactive PRs, and repair unlabeled PRs only after an interrupted bot swap.
+  // Recent-activity scheduled sweeps reconcile all active labeled PRs; unlabeled
+  // jobs are still checked against swap history below.
   if (context.eventName === 'schedule' && !_expected
+      && event.schedule !== RECENT_SCHEDULE_CRON
       && active(pr) && statusOf(pr).length && !statusOf(pr).includes(READY)) return;
   if (!active(pr)) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -804,6 +929,7 @@ async function sync({
 
   let boundary = handoff?.created_at || '';
   let superseded = false;
+  let currentHeadBound = false;
   let needsMaintainer = false;
   let failedMergeBase = null;
   if (state === READY) {
@@ -825,6 +951,7 @@ async function sync({
         run: { head_sha: pr.head.sha, created_at: boundary },
         defaultBranch: event.repository?.default_branch,
       });
+    currentHeadBound = (!!matching && !superseded) || pending;
     needsMaintainer = !authorized || (!matching && !pending);
     if (!superseded && !needsMaintainer) {
       const readiness = await checkMergeReadiness({
@@ -837,10 +964,22 @@ async function sync({
       if (needsMaintainer) failedMergeBase = readiness.baseTip;
     }
   } else if (state === PROGRESS) {
-    superseded = (await markerComments(PROGRESS_RECORD)).some(comment => {
-      const [, sha, id] = PROGRESS_RECORD.exec(comment.body.trim());
-      return Number(id) === handoff?.id && sha !== pr.head.sha;
-    });
+    const matching = (await markerComments(PROGRESS_RECORD)).filter(comment =>
+      Number(PROGRESS_RECORD.exec(comment.body.trim())[2]) === handoff?.id);
+    superseded = matching.some(comment =>
+      PROGRESS_RECORD.exec(comment.body.trim())[1] !== pr.head.sha);
+    // Defer late non-current-head change requests while a newly applied
+    // review-in-progress label awaits its trusted confirmation signal.
+    const pendingProgress = !matching.length
+      && Boolean(handoff?.actor?.login && handoff.actor.login !== BOT)
+      && context.eventName !== 'workflow_dispatch'
+      && now - Date.parse(boundary) < 10 * 60 * 1000
+      && await verifySignalDefinition({
+        github, owner, repo, pr,
+        run: { head_sha: pr.head.sha, created_at: boundary },
+        defaultBranch: event.repository?.default_branch,
+      });
+    currentHeadBound = (matching.length > 0 && !superseded) || pendingProgress;
   }
   // Classify existing reviews on the new head before applying a new queue
   // label; otherwise that label's timestamp would hide a completed review.
@@ -902,11 +1041,43 @@ async function sync({
   const afterExplicitBoundary = review => superseded || (state === AUTHOR || !state
     ? afterPrevState(review)
     : afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
-  const opinions = latestFormalOpinions(reviews, pr.head.sha);
+  const needsCommitOrder = (() => {
+    const seenCommits = new Map();
+    for (const review of reviews) {
+      if (!FORMAL_STATES.includes(review.state) || !review.commit_id) continue;
+      const priorCommits = seenCommits.get(review.user.login);
+      if (review.commit_id !== pr.head.sha && priorCommits
+          && [...priorCommits].some(sha => sha !== review.commit_id)) {
+        return true;
+      }
+      if (!priorCommits) seenCommits.set(review.user.login, new Set());
+      seenCommits.get(review.user.login).add(review.commit_id);
+    }
+    return false;
+  })();
+  let parentsBySha = null;
+  if (needsCommitOrder) {
+    try {
+      const commits = await github.paginate(github.rest.pulls.listCommits,
+        { owner, repo, pull_number: number, per_page: 100 });
+      parentsBySha = new Map(commits.map(commit => [
+        commit.sha, (commit.parents || []).map(parent => parent.sha).filter(Boolean),
+      ]));
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      parentsBySha = new Map();
+    }
+  }
+  const opinions = latestFormalOpinions(reviews, pr.head.sha, parentsBySha);
+  const oldHeadRequestsAllowed = !superseded && !currentHeadBound && Boolean(state || pendingBotSwap);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
-    if (state !== AUTHOR && (!pendingBotSwap || superseded) && review.commit_id !== pr.head.sha) continue;
+    // Preserve unanswered formal requests from the active handoff across a
+    // push when review reconciliation is delayed, while keeping head-bound
+    // records (current, pending readiness, or superseded) and fresh unlabeled
+    // PRs scoped to the current head.
+    if (!oldHeadRequestsAllowed && review.commit_id !== pr.head.sha) continue;
     if (!afterExplicitBoundary(review)) continue;
     if (await canDecide(review.user.login)) requests.push(review);
   }
@@ -945,7 +1116,8 @@ async function sync({
         }
       }
     }
-    unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, pr.head.sha, dismissedAt);
+    unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews,
+      pr.head.sha, dismissedAt, parentsBySha);
   }
   const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   const replyNeedsVerification = allAuthorReplies.some(reply => {
@@ -957,13 +1129,26 @@ async function sync({
 
   const priorOpinions = latestFormalOpinions(
     reviews.filter(review => !afterBoundary(review) && !_racingReviews?.has(review.id)),
-    pr.head.sha);
+    pr.head.sha, parentsBySha);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
-    for (const review of fresh) {
-      if (review.state === 'APPROVED'
-          && priorOpinions.get(review.user.login)?.state === 'CHANGES_REQUESTED'
-          && await canDecide(review.user.login)) approvalWithdrawal = true;
+    const evolvingOpinions = new Map(priorOpinions);
+    for (const review of reviews) {
+      if (!FORMAL_STATES.includes(review.state)) continue;
+      if (!afterBoundary(review) && !_racingReviews?.has(review.id)) continue;
+      const login = review.user.login;
+      const current = evolvingOpinions.get(login);
+      if (!formalReviewSupersedes(current, review, pr.head.sha, parentsBySha)) continue;
+      evolvingOpinions.set(login, review);
+      if (review.state !== 'APPROVED') continue;
+      const prior = priorOpinions.get(login);
+      if (prior?.state !== 'CHANGES_REQUESTED') continue;
+      // Separate checking whether this approval withdrew the pre-handoff
+      // request from whether later requests remain unanswered (handled via
+      // `unanswered`), so CR1 -> APPROVED -> CR2 -> DISMISSED(CR2) still clears
+      // the automated author handoff while stale non-HEAD approvals do not.
+      if (!formalReviewSupersedes(prior, review, pr.head.sha, parentsBySha)) continue;
+      if (await canDecide(login)) approvalWithdrawal = true;
     }
   }
   let dismissalWithdrawal = false;
@@ -1008,8 +1193,11 @@ async function sync({
         { owner, repo, pull_number: number, per_page: 100 });
       const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
         && review.user?.login && review.user.login !== pr.user?.login
-        && review.commit_id === pr.head.sha && review.submitted_at
-        && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED').map(r => r.id));
+        && review.submitted_at
+        && REVIEW_STATES.includes(review.state) && review.state !== 'DISMISSED'
+        && (review.commit_id === pr.head.sha
+          || (next === MAINTAINER && oldHeadRequestsAllowed
+            && review.state === 'CHANGES_REQUESTED'))).map(r => r.id));
       if (racingReviews.size) {
         await sync({ github, context, core, number, now,
           _expected: written, _depth: _depth + 1, _racingReviews: racingReviews });
@@ -1020,9 +1208,11 @@ async function sync({
         { owner, repo, pull_number: number, per_page: 100 });
       const latestReplies = await readAuthorReplies(latestReviews);
       const racingReplies = new Set(latestReplies.map(replyKey).filter(key => !seenReplies.has(key)));
+      const requestReviewers = new Set(requests.map(request => request.user?.login).filter(Boolean));
       const racingReviews = new Set(latestReviews.filter(review => !seenReviews.has(review.id)
         && review.state === 'APPROVED' && review.user?.login && review.user.login !== pr.user?.login
-        && review.commit_id === pr.head.sha && review.submitted_at).map(r => r.id));
+        && (review.commit_id === pr.head.sha || requestReviewers.has(review.user.login))
+        && review.submitted_at).map(r => r.id));
       const racingDismissals = new Set((await timeline(true))
         .filter(item => item.event === 'review_dismissed'
           && item.dismissed_review?.state?.toUpperCase() === 'CHANGES_REQUESTED'
