@@ -17,6 +17,7 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <thread>
 #include <gflags/gflags.h>
@@ -262,13 +263,12 @@ static const char* GetBaseName(const char* full_base_name) {
 // injections from URL and other user inputs.
 static bool ValidProfilePath(const butil::StringPiece& path) {
     const butil::StringPiece prefix(FLAGS_rpc_profiling_dir);
-    if (!path.starts_with(prefix)) {
+    if (prefix.empty() || !path.starts_with(prefix)) {
         // Must be under the directory.
         return false;
     }
     const butil::StringPiece rel = path.substr(prefix.size());
-    if (rel.empty() ||
-        (rel[0] != '/' && (prefix.empty() || prefix[prefix.size() - 1] != '/'))) {
+    if (rel.empty() || (rel[0] != '/' && prefix[prefix.size() - 1] != '/')) {
         // Must refer to an entry strictly beneath rpc_profiling_dir.
         return false;
     }
@@ -311,7 +311,28 @@ static bool ValidProfilePath(const butil::StringPiece& path) {
 
 static bool IsRegularProfileFile(const std::string& path) {
     struct stat st;
-    return lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    // Follow symlinks and ensure the file really resides beneath
+    // rpc_profiling_dir.
+    char* resolved_path = realpath(path.c_str(), nullptr);
+    if (resolved_path == nullptr) {
+        return false;
+    }
+    const std::string real_path(resolved_path);
+    free(resolved_path);
+    char* resolved_dir = realpath(FLAGS_rpc_profiling_dir.c_str(), nullptr);
+    if (resolved_dir == nullptr) {
+        return false;
+    }
+    const std::string real_dir(resolved_dir);
+    free(resolved_dir);
+    if (real_path.size() <= real_dir.size() ||
+        real_path.compare(0, real_dir.size(), real_dir) != 0) {
+        return false;
+    }
+    return real_dir == "/" || real_path[real_dir.size()] == '/';
 }
 
 static std::string MakeCacheName(const char* prof_name,

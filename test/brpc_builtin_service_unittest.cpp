@@ -906,12 +906,21 @@ TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
     }
     const std::string dot_file = temp_dir.path().value() + "/./" +
         brpc::GetProgramChecksum() + "/selected.cpu";
+    // A symlink inside the profiling directory must not escape it.
+    butil::ScopedTempDir outside_dir;
+    ASSERT_TRUE(outside_dir.CreateUniqueTempDir());
+    const butil::FilePath outside_file = outside_dir.path().Append("outside.cpu");
+    ASSERT_EQ(0, butil::WriteFile(outside_file, "", 0));
+    const butil::FilePath escape_link = profile_dir.Append("escape");
+    ASSERT_TRUE(butil::CreateSymbolicLink(outside_dir.path(), escape_link));
+    const std::string symlink_path = escape_link.Append("outside.cpu").value();
 
     const std::string bad_paths[] = {
         temp_dir.path().value(),
         profile_dir.value(),
         padded_dir,
         dot_file,
+        symlink_path,
     };
     brpc::HotspotsService service;
     for (const auto& bad : bad_paths) {
@@ -967,6 +976,20 @@ TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
                   cntl.http_response().status_code());
     }
     EXPECT_TRUE(server.IsRunning());
+
+    // An empty profiling directory must not accept arbitrary absolute paths.
+    brpc::FLAGS_rpc_profiling_dir = "";
+    {
+        ClosureChecker done;
+        brpc::Controller cntl;
+        brpc::HotspotsRequest req;
+        brpc::HotspotsResponse res;
+        SetUpController(&cntl, true);
+        cntl.http_request().uri().SetQuery("view", outside_file.value());
+        service.contention_non_responsive(&cntl, &req, &res, &done);
+        EXPECT_TRUE(cntl.Failed());
+        EXPECT_EQ(EINVAL, cntl.ErrorCode());
+    }
 }
 
 TEST_F(BuiltinServiceTest, hotspots_non_responsive_raw_profile_paths) {
