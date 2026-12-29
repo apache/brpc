@@ -461,14 +461,21 @@ TEST_F(RdmaRpcTest, server_stop_during_rpc) {
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
     }
 
-    for (int i = 0; i < RPC_NUM; ++i) {
+    bthread_id_join(cntl[0].call_id());
+    EXPECT_EQ(0, cntl[0].ErrorCode()) << cntl[0].ErrorText();
+    StopServer();
+
+    for (int i = 1; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
-        if (i == 0) StopServer();
-        int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
+        const int error_code = cntl[i].ErrorCode();
+        // Socket::non_zero_error_code() may return EFAILEDSOCKET between
+        // marking the Socket failed and storing _error_code = EEOF.
+        EXPECT_TRUE(error_code == 0 ||
                     error_code == EEOF ||
                     error_code == ELOGOFF ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+                    error_code == EFAILEDSOCKET ||
+                    error_code == EHOSTDOWN)
+            << "req[" << i << "]: " << error_code << ", " << cntl[i].ErrorText();
     }
 }
 
