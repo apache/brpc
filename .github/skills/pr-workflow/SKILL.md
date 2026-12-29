@@ -236,12 +236,13 @@ human judgment about which head is being reviewed; the Action does not guess.
     since the start of the UTC hour two hours prior (`currentHour - 2`), capped
     at 10 PRs per run (and 0 sync jobs when none match). Candidates are grouped
     by fixed 1-hour UTC buckets: the expiring bucket (`currentHour - 2`) is
-    scanned descending with at least 5 guaranteed slots, while the newer
-    buckets (`currentHour - 1`, then `currentHour`) are scanned ascending in
-    the remaining slots so newly added candidates cannot starve expiring ones.
-    Candidates whose `updatedAt` matches only a bot status-label write are
-    placed in a lowest-priority tier so label writes from an earlier sweep do
-    not displace expiring unprocessed PRs.
+    scanned descending with at least 5 guaranteed slots, the previous completed
+    hour (`currentHour - 1`) is scanned ascending in the remaining slots, and
+    current-hour updates (`currentHour`, which still have two future scans)
+    only use slots left over after both earlier buckets so they cannot displace
+    expiring PRs. Candidates whose `updatedAt` matches only a bot status-label
+    write are placed in a lowest-priority tier so label writes from an earlier
+    sweep do not displace expiring unprocessed PRs.
     This reconciles review submissions, review dismissals, and inline
     review-thread replies. If a maintainer's formal changes request arrives
     during the current handoff and the author pushes without replying before

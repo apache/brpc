@@ -2223,6 +2223,26 @@ test('hourly recent-activity sweep selects bounded recently updated active PRs w
   const run07WithNewActivity = await collect({ ...recentSweep(afterWrites), now: Date.parse('2026-11-30T07:07:00Z') });
   assert.deepEqual(run07WithNewActivity.slice(0, 7), [16, 15, 14, 13, 12, 11, 1]);
 
+  // Current-hour updates (which still have two future scans) must not steal slots
+  // from expiring candidates: 6 expiring PRs (11..16) + 5 current-hour PRs (1..5)
+  // selects all 6 expiring PRs and defers one current-hour PR to the next hour.
+  const currentVsExpiring = [
+    ...Array.from({ length: 5 }, (_, i) => ({
+      number: i + 1, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T18:03:00Z',
+    })),
+    ...Array.from({ length: 5 }, (_, i) => ({
+      number: i + 6, labels: [{ name: MAINTAINER }], updatedAt: '2026-11-30T17:08:00Z',
+      lastLabel: { createdAt: '2026-11-30T17:08:00Z', actor: { login: 'github-actions' }, label: { name: MAINTAINER } },
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      number: i + 11, labels: [{ name: REVIEWABLE }], updatedAt: '2026-11-30T16:40:00Z',
+    })),
+  ];
+  const run18 = await collect({ ...recentSweep(currentVsExpiring), now: Date.parse('2026-11-30T18:07:00Z') });
+  assert.deepEqual(run18, [16, 15, 14, 13, 12, 11, 1, 2, 3, 4]);
+  const run19 = await collect({ ...recentSweep(currentVsExpiring), now: Date.parse('2026-11-30T19:07:00Z') });
+  assert.ok(run19.includes(5));
+
   // Ready/cleanup cron uses the ready/cleanup path and unrecognized legacy crons return empty.
   const readyOnly = fixture({ eventName: 'schedule', payload: { schedule: '17 */4 * * *' },
     openPrs: [

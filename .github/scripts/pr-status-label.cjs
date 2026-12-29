@@ -406,15 +406,18 @@ async function collect({ github, context, now = Date.now() }) {
       previous.sort((a, b) => a - b);
       current.sort((a, b) => a - b);
       botOnly.sort((a, b) => a - b);
-      const fresh = [...previous, ...current];
       const expiringQuota = Math.min(expiring.length,
-        Math.max(RECENT_HALF_QUOTA, SCHEDULE_BATCH_LIMIT - fresh.length));
-      const freshQuota = Math.min(fresh.length, SCHEDULE_BATCH_LIMIT - expiringQuota);
+        Math.max(RECENT_HALF_QUOTA, SCHEDULE_BATCH_LIMIT - previous.length));
+      const previousQuota = Math.min(previous.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota);
+      const currentQuota = Math.min(current.length,
+        SCHEDULE_BATCH_LIMIT - expiringQuota - previousQuota);
       const botQuota = Math.min(botOnly.length,
-        SCHEDULE_BATCH_LIMIT - expiringQuota - freshQuota);
+        SCHEDULE_BATCH_LIMIT - expiringQuota - previousQuota - currentQuota);
       return [
         ...expiring.slice(0, expiringQuota),
-        ...fresh.slice(0, freshQuota),
+        ...previous.slice(0, previousQuota),
+        ...current.slice(0, currentQuota),
         ...botOnly.slice(0, botQuota),
       ];
     }
