@@ -362,8 +362,8 @@ protected:
         rdma::IbvPostSrqRecv = PostReceive;
         rdma::IbvPollSrqCq = Poll;
         rdma::IbvReqNotifySrqCq = Arm;
-        g_previous_deallocate = butil::iobuf::blockmem_deallocate;
-        butil::iobuf::blockmem_deallocate = Deallocate;
+        g_previous_deallocate = butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire);
+        butil::iobuf::blockmem_deallocate.store(Deallocate, butil::memory_order_release);
         rdma::FLAGS_rdma_recv_zerocopy = false;
         _verbs.tx.cqe = 256;
         _worker = rdma::CreateSrqWorkerForTest();
@@ -388,7 +388,7 @@ protected:
         _sockets.clear();
         _worker.reset();
         EXPECT_TRUE(WaitFor([] { return rdma::SrqReceivePool::LivePools() == 0; }));
-        butil::iobuf::blockmem_deallocate = g_previous_deallocate;
+        butil::iobuf::blockmem_deallocate.store(g_previous_deallocate, butil::memory_order_release);
         rdma::IbvRegMr = _reg;
         rdma::IbvDeregMr = _dereg;
         rdma::IbvCreateQp = _create_qp;

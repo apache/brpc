@@ -44,13 +44,12 @@
 #include "butil/iobuf_profiler.h"
 
 namespace butil {
-static size_t default_block_size = 8192;
+static butil::static_atomic<size_t> default_block_size = BUTIL_STATIC_ATOMIC_INIT(8192);
 
 size_t GetDefaultBlockSize() {
-    return default_block_size;
+    return default_block_size.load(butil::memory_order_relaxed);
 }
 
-// This is not thread safe
 void SetDefaultBlockSize(size_t block_size) {
     if (block_size <= 0) {
         LOG(FATAL) << "block_size " << block_size << " should be bigger than 0!!!";
@@ -58,8 +57,9 @@ void SetDefaultBlockSize(size_t block_size) {
     if (block_size / 4096 * 4096 != block_size) {
         LOG(FATAL) << "block_size " << block_size << " should be multiply of 4096!!!";
     }
-    LOG(INFO) << "Update default_block_size from " << default_block_size << " to " << block_size;
-    default_block_size = block_size;
+    LOG(INFO) << "Update default_block_size from " << GetDefaultBlockSize()
+              << " to " << block_size;
+    default_block_size.store(block_size, butil::memory_order_release);
 }
 
 namespace iobuf {
@@ -213,9 +213,11 @@ void* cp(void *__restrict dest, const void *__restrict src, size_t n) {
 #endif
 }
 
-// Function pointers to allocate or deallocate memory for a IOBuf::Block
-void* (*blockmem_allocate)(size_t) = ::malloc;
-void  (*blockmem_deallocate)(void*) = ::free;
+// Allocation hooks for IOBuf::Block.
+butil::static_atomic<void* (*)(size_t)> blockmem_allocate =
+    BUTIL_STATIC_ATOMIC_INIT(::malloc);
+butil::static_atomic<void (*)(void*)> blockmem_deallocate =
+    BUTIL_STATIC_ATOMIC_INIT(::free);
 
 void remove_tls_block_chain();
 
@@ -224,8 +226,8 @@ void reset_blockmem_allocate_and_deallocate() {
     // There maybe block allocated by previous hooks, it's wrong to free them using
     // mismatched hook.
     remove_tls_block_chain();
-    blockmem_allocate = ::malloc;
-    blockmem_deallocate = ::free;
+    blockmem_allocate.store(::malloc, butil::memory_order_release);
+    blockmem_deallocate.store(::free, butil::memory_order_release);
 }
 
 butil::static_atomic<size_t> g_nblock = BUTIL_STATIC_ATOMIC_INIT(0);
@@ -282,7 +284,8 @@ inline IOBuf::Block* create_block_aligned(size_t block_size, size_t alignment) {
         LOG(FATAL) << "block_size=" << block_size << " is too large";
         return nullptr;
     }
-    char* mem = (char*)iobuf::blockmem_allocate(block_size);
+    auto allocate = iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    char* mem = static_cast<char*>(allocate(block_size));
     if (mem == nullptr) {
         return nullptr;
     }

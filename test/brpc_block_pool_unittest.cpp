@@ -53,6 +53,7 @@ extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
 extern size_t GetRegionNum();
+void InstallIOBufHooksForTest();
 }
 }
 
@@ -790,14 +791,44 @@ TEST_F(BlockPoolTest, recycle_prefetched_tls_blocks_on_alloc_only_thread_exit) {
     expect_dump_idle_size(GetGlobalLen(0));
 }
 
-static void (*g_saved_iobuf_dealloc)(void*) = nullptr;
-static void TestIobufDealloc(void* buf) {
-    int saved_errno = errno;
-    if (DeallocBlock(buf) != 0 && errno == ERANGE &&
-        g_saved_iobuf_dealloc != nullptr) {
-        g_saved_iobuf_dealloc(buf);
-        errno = saved_errno;
-    }
+static auto SaveIOBufHooks() {
+    const auto alloc = butil::iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    const auto dealloc = butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire);
+    return butil::MakeScopeGuard([alloc, dealloc] {
+        butil::iobuf::blockmem_allocate.store(alloc, butil::memory_order_release);
+        butil::iobuf::blockmem_deallocate.store(dealloc, butil::memory_order_release);
+    });
+}
+
+TEST_F(BlockPoolTest, rdma_hooks_release_preexisting_iobuf_block) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    FLAGS_rdma_memory_pool_user_specified_memory = true;
+    // Allocate a block with a single reference, outside the IOBuf TLS cache.
+    auto* block = butil::iobuf::create_block();
+    ASSERT_NE(nullptr, block);
+    ASSERT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
+    BUTIL_SCOPE_EXIT { DestroyBlockPool(); };
+    auto restore_hooks = SaveIOBufHooks();
+
+    static thread_local void* tracked;
+    static thread_local int releases;
+    tracked = block;
+    releases = 0;
+    const auto track_free = +[](void* buf) {
+        if (buf == tracked) {
+            ++releases;
+            errno = EBADF;
+        }
+        ::free(buf);
+    };
+    butil::iobuf::blockmem_deallocate.store(track_free, butil::memory_order_release);
+    InstallIOBufHooksForTest();
+    EXPECT_NE(track_free, butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire));
+    errno = EAGAIN;
+    block->dec_ref();
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(1, releases);
+    tracked = nullptr;
 }
 
 TEST_F(BlockPoolTest, iobuf_tls_exit_after_recycle_all) {
@@ -810,16 +841,9 @@ TEST_F(BlockPoolTest, iobuf_tls_exit_after_recycle_all) {
     FLAGS_rdma_memory_pool_buckets = 1;
     FLAGS_rdma_memory_pool_tls_cache_num = 16;
     ASSERT_TRUE(InitBlockPool(DummyCallback, RdmaAccess::LOCAL_ONLY));
-    auto saved_alloc = butil::iobuf::blockmem_allocate;
-    g_saved_iobuf_dealloc = butil::iobuf::blockmem_deallocate;
-    butil::iobuf::blockmem_allocate = AllocBlock;
-    butil::iobuf::blockmem_deallocate = TestIobufDealloc;
-    BUTIL_SCOPE_EXIT {
-        butil::iobuf::blockmem_allocate = saved_alloc;
-        butil::iobuf::blockmem_deallocate = g_saved_iobuf_dealloc;
-        g_saved_iobuf_dealloc = nullptr;
-        DestroyBlockPool();
-    };
+    BUTIL_SCOPE_EXIT { DestroyBlockPool(); };
+    auto restore_hooks = SaveIOBufHooks();
+    InstallIOBufHooksForTest();
 
     // share_tls_block() registers remove_tls_block_chain before block_pool
     // registers its thread_atexit hook. LIFO teardown runs RecycleAll first and
