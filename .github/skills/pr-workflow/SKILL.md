@@ -209,11 +209,12 @@ human judgment about which head is being reviewed; the Action does not guess.
   Maintainers can evaluate general responses and hand off explicitly.
 - A withdrawal can return an automated author handoff to maintainer when it
   removes the corresponding trusted blocking opinion, including when an
-  approval on the requested commit (or a proven later commit in PR history)
-  arrives before a subsequent push and is reconciled on the push or hourly
-  sweep. A late approval on an earlier commit (or with unknown order after a
-  force-push) does not clear a newer changes request. Dismissing an unrelated
-  approval does not clear feedback; manual author questions still need a reply.
+  approval on the requested commit (or a proven descendant commit via PR
+  commit ancestry) arrives before a subsequent push and is reconciled on the
+  push or hourly sweep. An approval on an ancestor or unrelated sibling commit
+  (or when ancestry cannot be confirmed after a force-push) does not clear a
+  changes request. Dismissing an unrelated approval does not clear feedback;
+  manual author questions still need a reply.
 - CI completion checks whether an existing ready-to-merge state still satisfies
   GitHub's merge requirements. BEHIND and UNKNOWN mergeability do not confirm
   readiness (GitHub reports BEHIND only when branch protection or a ruleset

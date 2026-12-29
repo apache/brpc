@@ -209,7 +209,7 @@ function replayHandoffHistory(timelineEvents, handoff) {
 }
 
 function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha,
-  dismissedAt = new Map(), commitIndex = null) {
+  dismissedAt = new Map(), parentsBySha = null) {
   const stateAt = (review, at) => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > at
     ? 'CHANGES_REQUESTED' : review.state);
   const replies = [...allAuthorReplies]
@@ -230,7 +230,7 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
       const priorReviews = trustedFormalReviews
         .filter(review => review.submitted_at < reply.created_at)
         .map(review => ({ ...review, state: stateAt(review, reply.created_at) }));
-      const atReply = latestFormalOpinions(priorReviews, headSha, commitIndex);
+      const atReply = latestFormalOpinions(priorReviews, headSha, parentsBySha);
       const pending = [...atReply.values()].filter(review =>
         review.state === 'CHANGES_REQUESTED' && !answered.has(review.id));
       if (pending.length === 1) answered.add(pending[0].id);
@@ -239,31 +239,44 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
   return requests.some(review => !answered.has(review.id));
 }
 
-function formalReviewSupersedes(prev, review, headSha, commitIndex) {
+function isCommitAncestor(ancestorSha, descendantSha, parentsBySha) {
+  if (!ancestorSha || !descendantSha || !parentsBySha?.has(descendantSha)) return false;
+  if (ancestorSha === descendantSha) return true;
+  const visited = new Set([descendantSha]);
+  const stack = [descendantSha];
+  while (stack.length) {
+    const sha = stack.pop();
+    for (const parentSha of parentsBySha.get(sha) || []) {
+      if (parentSha === ancestorSha) return true;
+      if (!visited.has(parentSha) && parentsBySha.has(parentSha)) {
+        visited.add(parentSha);
+        stack.push(parentSha);
+      }
+    }
+  }
+  return false;
+}
+
+function formalReviewSupersedes(prev, review, headSha, parentsBySha) {
   if (!prev) return true;
   if (review.commit_id === headSha) return true;
   if (prev.commit_id === headSha) return false;
   if (review.commit_id && prev.commit_id && review.commit_id !== prev.commit_id) {
-    const prevIndex = commitIndex?.get(prev.commit_id);
-    const nextIndex = commitIndex?.get(review.commit_id);
-    if (prevIndex !== undefined && nextIndex !== undefined && nextIndex < prevIndex) return false;
+    if (isCommitAncestor(review.commit_id, prev.commit_id, parentsBySha)) return false;
   }
   if (review.state === 'APPROVED' && prev.state === 'CHANGES_REQUESTED'
       && (!review.commit_id || review.commit_id !== prev.commit_id)) {
-    if (!commitIndex) return false;
-    const prevIndex = commitIndex.get(prev.commit_id);
-    const nextIndex = commitIndex.get(review.commit_id);
-    return prevIndex !== undefined && nextIndex !== undefined && nextIndex > prevIndex;
+    return isCommitAncestor(prev.commit_id, review.commit_id, parentsBySha);
   }
   return true;
 }
 
-function latestFormalOpinions(reviews, headSha, commitIndex = null) {
+function latestFormalOpinions(reviews, headSha, parentsBySha = null) {
   const opinions = new Map();
   for (const review of reviews) {
     if (!FORMAL_STATES.includes(review.state)) continue;
     const prev = opinions.get(review.user.login);
-    if (!formalReviewSupersedes(prev, review, headSha, commitIndex)) continue;
+    if (!formalReviewSupersedes(prev, review, headSha, parentsBySha)) continue;
     opinions.set(review.user.login, review);
   }
   return opinions;
@@ -1042,18 +1055,20 @@ async function sync({
     }
     return false;
   })();
-  let commitIndex = null;
+  let parentsBySha = null;
   if (needsCommitOrder) {
     try {
       const commits = await github.paginate(github.rest.pulls.listCommits,
         { owner, repo, pull_number: number, per_page: 100 });
-      commitIndex = new Map(commits.map((commit, index) => [commit.sha, index]));
+      parentsBySha = new Map(commits.map(commit => [
+        commit.sha, (commit.parents || []).map(parent => parent.sha).filter(Boolean),
+      ]));
     } catch (error) {
       if (error.status !== 404) throw error;
-      commitIndex = new Map();
+      parentsBySha = new Map();
     }
   }
-  const opinions = latestFormalOpinions(reviews, pr.head.sha, commitIndex);
+  const opinions = latestFormalOpinions(reviews, pr.head.sha, parentsBySha);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
@@ -1102,7 +1117,7 @@ async function sync({
       }
     }
     unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews,
-      pr.head.sha, dismissedAt, commitIndex);
+      pr.head.sha, dismissedAt, parentsBySha);
   }
   const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   const replyNeedsVerification = allAuthorReplies.some(reply => {
@@ -1114,7 +1129,7 @@ async function sync({
 
   const priorOpinions = latestFormalOpinions(
     reviews.filter(review => !afterBoundary(review) && !_racingReviews?.has(review.id)),
-    pr.head.sha, commitIndex);
+    pr.head.sha, parentsBySha);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
     for (const review of reviews) {

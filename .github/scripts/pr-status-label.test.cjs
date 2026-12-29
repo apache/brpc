@@ -2387,13 +2387,19 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
 
   // Late approval on earlier commit A cannot clear a CHANGES_REQUESTED on commit B
   // even after a subsequent push to commit C (both with PR commit history and after force-push).
+  const COMMIT_BASE = '0'.repeat(40);
   const COMMIT_A = '1'.repeat(40);
   const COMMIT_B = '2'.repeat(40);
+  const linearCommits = [
+    { sha: COMMIT_A, parents: [{ sha: COMMIT_BASE }] },
+    { sha: COMMIT_B, parents: [{ sha: COMMIT_A }] },
+    { sha: HEAD, parents: [{ sha: COMMIT_B }] },
+  ];
   const staleApprovalReviews = [
     review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
     review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
   ];
-  for (const commits of [[{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }], [{ sha: HEAD }]]) {
+  for (const commits of [linearCommits, [{ sha: HEAD, parents: [{ sha: COMMIT_BASE }] }]]) {
     const staleAfterPush = fixture({ eventName: 'workflow_run', action: 'synchronize',
       labels: [AUTHOR], timeline: automatedTimeline, reviews: staleApprovalReviews,
       commitsByPr: { 1: commits } });
@@ -2405,7 +2411,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   // CR(B) only received a stale late APPROVED(A) before pushing C.
   const twoReviewerStale = fixture({ eventName: 'workflow_run', action: 'synchronize',
     labels: [AUTHOR], timeline: automatedTimeline,
-    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    commitsByPr: { 1: linearCommits },
     reviews: [
       ...staleApprovalReviews,
       review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:10:00Z' }),
@@ -2414,21 +2420,38 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   assert.deepEqual(await twoReviewerStale.run(), [AUTHOR]);
   assert.equal(twoReviewerStale.writes.length, 0);
 
-  // An approval on a proven later commit B after CR(A) still withdraws once C is pushed.
+  // An approval on a proven descendant commit B after CR(A) still withdraws once C is pushed.
   const newerCommitWithdrawal = fixture({ eventName: 'workflow_run', action: 'synchronize',
     labels: [AUTHOR], timeline: automatedTimeline,
-    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    commitsByPr: { 1: linearCommits },
     reviews: [
       review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
       review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
     ] });
   assert.deepEqual(await newerCommitWithdrawal.run(), [MAINTAINER]);
 
-  // Symmetric check: a late CHANGES_REQUESTED on earlier commit A cannot override
-  // an APPROVED on later commit B after pushing commit C.
+  // Sibling commits A and B merged into C do NOT make B a descendant of A;
+  // APPROVED(B) must not withdraw CR(A) even though B follows A in the commit list.
+  const mergeDiamondCommits = [
+    { sha: COMMIT_A, parents: [{ sha: COMMIT_BASE }] },
+    { sha: COMMIT_B, parents: [{ sha: COMMIT_BASE }] },
+    { sha: HEAD, parents: [{ sha: COMMIT_A }, { sha: COMMIT_B }] },
+  ];
+  const siblingBranchApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline,
+    commitsByPr: { 1: mergeDiamondCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await siblingBranchApproval.run(), [AUTHOR]);
+  assert.equal(siblingBranchApproval.writes.length, 0);
+
+  // Symmetric check: a late CHANGES_REQUESTED on ancestor commit A cannot override
+  // an APPROVED on descendant commit B after pushing commit C.
   const lateCrOverApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
     labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
-    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    commitsByPr: { 1: linearCommits },
     reviews: [
       review('APPROVED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
       review('CHANGES_REQUESTED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
@@ -2453,7 +2476,7 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   let staleInjected = false;
   const racingStaleEarlierApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
     labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
-    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    commitsByPr: { 1: linearCommits },
     reviews: [review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' })],
     onAdd(_pr, { reviews }) {
       if (!staleInjected) {
