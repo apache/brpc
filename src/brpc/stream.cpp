@@ -1009,7 +1009,7 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
         return;
     }
     const uint64_t call_id = _rpc_call_id.load(butil::memory_order_acquire);
-    if (call_id != 0 &&
+    if (call_id == 0 || !meta.has_correlation_id() ||
         static_cast<uint64_t>(meta.correlation_id()) != call_id) {
         msg->Destroy();
         FailRpcResponse(EPROTO, "Unmatched correlation id in rpc response");

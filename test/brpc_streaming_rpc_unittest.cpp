@@ -46,6 +46,7 @@
 #include "brpc/socket.h"
 #include "brpc/stream_impl.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"
+#include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "echo.pb.h"
 
@@ -629,6 +630,75 @@ TEST_F(StreamingRpcTest, reject_malformed_rpc_response) {
     malformed_meta_rpc.append(&malformed_meta_size, sizeof(malformed_meta_size));
     malformed_meta_rpc.append(malformed_meta, sizeof(malformed_meta));
     check_malformed_response(malformed_meta_rpc);
+
+    // A valid PRPC envelope received by a stream without a bound RPC must be
+    // rejected instead of being handed to ProcessRpcResponse().
+    const uint32_t zero = 0;
+    butil::IOBuf unbound_meta_rpc;
+    unbound_meta_rpc.append("PRPC", 4);
+    unbound_meta_rpc.append(&zero, sizeof(zero));
+    unbound_meta_rpc.append(&zero, sizeof(zero));
+    check_malformed_response(unbound_meta_rpc);
+}
+
+TEST_F(StreamingRpcTest, bind_request_streams_to_sending_socket) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard local_fd(fds[0]);
+    butil::fd_guard peer_fd(fds[1]);
+    brpc::SocketOptions socket_options;
+    socket_options.fd = local_fd;
+    brpc::SocketId sending_id;
+    ASSERT_EQ(0, brpc::Socket::Create(socket_options, &sending_id));
+    local_fd.release();
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(sending_id); };
+
+    int foreign_fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, foreign_fds));
+    butil::fd_guard foreign_local_fd(foreign_fds[0]);
+    butil::fd_guard foreign_peer_fd(foreign_fds[1]);
+    brpc::SocketOptions foreign_options;
+    foreign_options.fd = foreign_local_fd;
+    brpc::SocketId foreign_id;
+    ASSERT_EQ(0, brpc::Socket::Create(foreign_options, &foreign_id));
+    foreign_local_fd.release();
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(foreign_id); };
+
+    brpc::SocketUniquePtr sending_sock;
+    ASSERT_EQ(0, brpc::Socket::Address(sending_id, &sending_sock));
+    brpc::SocketUniquePtr foreign_sock;
+    ASSERT_EQ(0, brpc::Socket::Address(foreign_id, &foreign_sock));
+
+    brpc::Controller cntl;
+    brpc::StreamId request_stream;
+    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, nullptr));
+    BRPC_SCOPE_EXIT { brpc::StreamClose(request_stream); };
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(request_stream, &stream));
+
+    cntl._current_call.sending_sock.reset(sending_sock.release());
+    butil::IOBuf req_buf;
+    const google::protobuf::MethodDescriptor* method =
+        test::EchoService::descriptor()->FindMethodByName("Echo");
+    ASSERT_NE(nullptr, method);
+    const uint64_t call_id = 12345;
+    brpc::policy::PackRpcRequest(&req_buf, nullptr, call_id, method, &cntl,
+                                 butil::IOBuf(), nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_NE(nullptr, stream->_host_socket);
+    ASSERT_EQ(sending_id, stream->_host_socket->id());
+    ASSERT_EQ(call_id, stream->_rpc_call_id.load(butil::memory_order_acquire));
+
+    // A frame from another connection must be dropped instead of being taken
+    // as the RPC response of this stream.
+    brpc::StreamFrameMeta fm;
+    fm.set_stream_id(request_stream);
+    fm.set_frame_type(brpc::FRAME_TYPE_DATA);
+    fm.set_has_continuation(false);
+    butil::IOBuf payload;
+    payload.append("data");
+    ASSERT_EQ(-1, stream->OnReceived(fm, &payload, foreign_sock.get()));
+    ASSERT_FALSE(stream->Failed());
 }
 
 TEST_F(StreamingRpcTest, fail_rpc_on_malformed_stream_response) {

@@ -1155,14 +1155,26 @@ void PackRpcRequest(butil::IOBuf* req_buf,
     meta.set_correlation_id(correlation_id);
     StreamIds request_stream_ids = accessor.request_streams();
     if (!request_stream_ids.empty()) {
-        StreamSettings* stream_settings = meta.mutable_stream_settings();
-        StreamId request_stream_id = request_stream_ids[0];
-        StreamUniquePtr ptr;
-        if (Stream::Address(request_stream_id, &ptr) != 0) {
-            return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
-                                   request_stream_id);
+        // Bind the whole batch to the sending socket before advertising any
+        // stream IDs, so that frames from other connections cannot be taken
+        // as responses of this RPC.
+        Socket* sending_sock = accessor.get_sending_socket();
+        std::vector<StreamUniquePtr> stream_ptrs(request_stream_ids.size());
+        for (size_t i = 0; i < request_stream_ids.size(); ++i) {
+            if (Stream::Address(request_stream_ids[i], &stream_ptrs[i]) != 0) {
+                return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
+                                       request_stream_ids[i]);
+            }
+            if (sending_sock != nullptr &&
+                stream_ptrs[i]->SetHostSocket(sending_sock) != 0) {
+                const int err = sending_sock->Failed() ? EFAILEDSOCKET : EREQUEST;
+                return cntl->SetFailed(err, "Fail to bind stream=%" PRIu64 " to %s",
+                                       request_stream_ids[i],
+                                       sending_sock->description().c_str());
+            }
         }
-        Stream* s = ptr.get();
+        StreamSettings* stream_settings = meta.mutable_stream_settings();
+        Stream* s = stream_ptrs[0].get();
         s->FillSettings(stream_settings);
         // The first request stream carries the RPC response on the wire.
         s->SetRpcCallId({correlation_id});
