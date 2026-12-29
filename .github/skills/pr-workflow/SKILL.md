@@ -249,7 +249,8 @@ human judgment about which head is being reviewed; the Action does not guess.
     the next scan, that unanswered request still transitions the PR to
     `status/awaiting-author` unless the active handoff is explicitly bound to
     the current head (a recorded `status/review-in-progress` or
-    `status/ready-to-merge` head).
+    `status/ready-to-merge` head, or a trusted `status/ready-to-merge`
+    confirmation still within its grace window).
   - A low-frequency sweep every four hours (`17 */4 * * *`, 6 runs/day) checks
     open `status/ready-to-merge` PRs (to catch base-branch conflicts or expired
     confirmation grace windows) and draft/closed/merged PRs still carrying

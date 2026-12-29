@@ -2312,6 +2312,26 @@ test('delayed CHANGES_REQUESTED before a push without reply still transitions to
       assert.equal(bound.comments[0].body, record);
     }
   }
+
+  // During a trusted pending ready-to-merge grace window, defer late old-head
+  // CHANGES_REQUESTED so confirmation can still land, while acting on current-head feedback.
+  const pendingGrace = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(READY, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: OLD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingGrace.run(), [READY]);
+  assert.equal(pendingGrace.writes.length, 0);
+  const confirmAfterGrace = fixture({ labels: [READY], action: 'labeled', eventLabel: READY,
+    eventAt: '2026-11-28T04:00:00Z', now: Date.parse('2026-11-28T04:02:00Z'),
+    timeline: [labelEvent(READY, '04:00')], reviews: pendingGrace.reviews });
+  assert.deepEqual(await confirmAfterGrace.run(), [READY]);
+  assert.equal(confirmAfterGrace.comments[0].body, marker(HEAD));
+
+  const pendingCurrentHeadFeedback = fixture({ eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [READY], now: Date.parse('2026-11-28T04:01:00Z'),
+    timeline: [labelEvent(READY, '04:00')],
+    reviews: [review('CHANGES_REQUESTED', { commit_id: HEAD, submitted_at: '2026-11-28T04:00:30Z' })] });
+  assert.deepEqual(await pendingCurrentHeadFeedback.run(), [AUTHOR]);
 });
 
 test('delayed approval withdrawal before a push clears automated awaiting-author while keeping protections', async () => {
