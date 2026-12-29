@@ -2365,6 +2365,45 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
     reviews: withdrawnBeforePush });
   assert.deepEqual(await manual.run(), [AUTHOR]);
   assert.equal(manual.writes.length, 0);
+
+  // Late approval on earlier commit A cannot clear a CHANGES_REQUESTED on commit B
+  // even after a subsequent push to commit C (both with PR commit history and after force-push).
+  const COMMIT_A = '1'.repeat(40);
+  const COMMIT_B = '2'.repeat(40);
+  const staleApprovalReviews = [
+    review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+    review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+  ];
+  for (const commits of [[{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }], [{ sha: HEAD }]]) {
+    const staleAfterPush = fixture({ eventName: 'workflow_run', action: 'synchronize',
+      labels: [AUTHOR], timeline: automatedTimeline, reviews: staleApprovalReviews,
+      commitsByPr: { 1: commits } });
+    assert.deepEqual(await staleAfterPush.run(), [AUTHOR]);
+    assert.equal(staleAfterPush.writes.length, 0);
+  }
+
+  // A second reviewer's valid withdrawal must not clear the PR when the first reviewer's
+  // CR(B) only received a stale late APPROVED(A) before pushing C.
+  const twoReviewerStale = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline,
+    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    reviews: [
+      ...staleApprovalReviews,
+      review('CHANGES_REQUESTED', { id: 12, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:10:00Z' }),
+      review('APPROVED', { id: 13, user: { login: 'other' }, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:10:00Z' }),
+    ] });
+  assert.deepEqual(await twoReviewerStale.run(), [AUTHOR]);
+  assert.equal(twoReviewerStale.writes.length, 0);
+
+  // An approval on a proven later commit B after CR(A) still withdraws once C is pushed.
+  const newerCommitWithdrawal = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: automatedTimeline,
+    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await newerCommitWithdrawal.run(), [MAINTAINER]);
 });
 
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {

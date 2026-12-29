@@ -208,7 +208,8 @@ function replayHandoffHistory(timelineEvents, handoff) {
   return { boundary: carriedBoundary, pendingBotSwap: false };
 }
 
-function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha, dismissedAt = new Map()) {
+function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, headSha,
+  dismissedAt = new Map(), commitIndex = null) {
   const stateAt = (review, at) => (review.state === 'DISMISSED' && dismissedAt.get(review.id) > at
     ? 'CHANGES_REQUESTED' : review.state);
   const replies = [...allAuthorReplies]
@@ -229,7 +230,7 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
       const priorReviews = trustedFormalReviews
         .filter(review => review.submitted_at < reply.created_at)
         .map(review => ({ ...review, state: stateAt(review, reply.created_at) }));
-      const atReply = latestFormalOpinions(priorReviews, headSha);
+      const atReply = latestFormalOpinions(priorReviews, headSha, commitIndex);
       const pending = [...atReply.values()].filter(review =>
         review.state === 'CHANGES_REQUESTED' && !answered.has(review.id));
       if (pending.length === 1) answered.add(pending[0].id);
@@ -238,12 +239,26 @@ function hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, 
   return requests.some(review => !answered.has(review.id));
 }
 
-function latestFormalOpinions(reviews, headSha) {
+function formalReviewSupersedes(prev, review, headSha, commitIndex) {
+  if (!prev) return true;
+  if (review.commit_id === headSha) return true;
+  if (prev.commit_id === headSha) return false;
+  if (review.state === 'APPROVED' && prev.state === 'CHANGES_REQUESTED'
+      && (!review.commit_id || review.commit_id !== prev.commit_id)) {
+    if (!commitIndex) return false;
+    const prevIndex = commitIndex.get(prev.commit_id);
+    const nextIndex = commitIndex.get(review.commit_id);
+    return prevIndex !== undefined && nextIndex !== undefined && nextIndex > prevIndex;
+  }
+  return true;
+}
+
+function latestFormalOpinions(reviews, headSha, commitIndex = null) {
   const opinions = new Map();
   for (const review of reviews) {
     if (!FORMAL_STATES.includes(review.state)) continue;
     const prev = opinions.get(review.user.login);
-    if (prev?.commit_id === headSha && review.commit_id !== headSha) continue;
+    if (!formalReviewSupersedes(prev, review, headSha, commitIndex)) continue;
     opinions.set(review.user.login, review);
   }
   return opinions;
@@ -997,7 +1012,34 @@ async function sync({
   const afterExplicitBoundary = review => superseded || (state === AUTHOR || !state
     ? afterPrevState(review)
     : afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
-  const opinions = latestFormalOpinions(reviews, pr.head.sha);
+  const needsCommitOrder = (() => {
+    const crCommits = new Map();
+    for (const review of reviews) {
+      if (review.state === 'CHANGES_REQUESTED' && review.commit_id) {
+        if (!crCommits.has(review.user.login)) crCommits.set(review.user.login, new Set());
+        crCommits.get(review.user.login).add(review.commit_id);
+      } else if (review.state === 'APPROVED' && review.commit_id
+          && review.commit_id !== pr.head.sha) {
+        const priorCommits = crCommits.get(review.user.login);
+        if (priorCommits && [...priorCommits].some(sha => sha !== review.commit_id)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  })();
+  let commitIndex = null;
+  if (needsCommitOrder) {
+    try {
+      const commits = await github.paginate(github.rest.pulls.listCommits,
+        { owner, repo, pull_number: number, per_page: 100 });
+      commitIndex = new Map(commits.map((commit, index) => [commit.sha, index]));
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      commitIndex = new Map();
+    }
+  }
+  const opinions = latestFormalOpinions(reviews, pr.head.sha, commitIndex);
   const requests = [];
   for (const review of opinions.values()) {
     if (review.state !== 'CHANGES_REQUESTED') continue;
@@ -1045,7 +1087,8 @@ async function sync({
         }
       }
     }
-    unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews, pr.head.sha, dismissedAt);
+    unanswered = hasUnansweredRequest(requests, allAuthorReplies, trustedFormalReviews,
+      pr.head.sha, dismissedAt, commitIndex);
   }
   const automatedAuthorHandoff = state === AUTHOR && handoff?.actor?.login === BOT;
   const replyNeedsVerification = allAuthorReplies.some(reply => {
@@ -1057,7 +1100,7 @@ async function sync({
 
   const priorOpinions = latestFormalOpinions(
     reviews.filter(review => !afterBoundary(review) && !_racingReviews?.has(review.id)),
-    pr.head.sha);
+    pr.head.sha, commitIndex);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
     for (const review of reviews) {
