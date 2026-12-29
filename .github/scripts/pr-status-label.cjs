@@ -264,7 +264,7 @@ function formalReviewSupersedes(prev, review, headSha, parentsBySha) {
   if (review.commit_id && prev.commit_id && review.commit_id !== prev.commit_id) {
     if (isCommitAncestor(review.commit_id, prev.commit_id, parentsBySha)) return false;
   }
-  if (review.state === 'APPROVED' && prev.state === 'CHANGES_REQUESTED'
+  if (['APPROVED', 'DISMISSED'].includes(review.state) && prev.state === 'CHANGES_REQUESTED'
       && (!review.commit_id || review.commit_id !== prev.commit_id)) {
     return isCommitAncestor(prev.commit_id, review.commit_id, parentsBySha);
   }

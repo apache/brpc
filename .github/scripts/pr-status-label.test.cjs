@@ -2447,6 +2447,28 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
   assert.deepEqual(await siblingBranchApproval.run(), [AUTHOR]);
   assert.equal(siblingBranchApproval.writes.length, 0);
 
+  // Dismissing a sibling or force-pushed non-HEAD review must not erase CR(A),
+  // whereas dismissing a review on a proven descendant commit B still supersedes CR(A).
+  for (const commits of [mergeDiamondCommits, [{ sha: HEAD, parents: [{ sha: COMMIT_BASE }] }]]) {
+    const dismissedSibling = fixture({ eventName: 'workflow_run', action: 'synchronize',
+      labels: [REVIEWABLE], timeline: [labelEvent(REVIEWABLE, '01:00')],
+      commitsByPr: { 1: commits },
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+        review('DISMISSED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      ] });
+    assert.deepEqual(await dismissedSibling.run(), [AUTHOR]);
+  }
+  const dismissedDescendant = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [REVIEWABLE], timeline: [labelEvent(REVIEWABLE, '01:00')],
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await dismissedDescendant.run(), [REVIEWABLE]);
+  assert.equal(dismissedDescendant.writes.length, 0);
+
   // Symmetric check: a late CHANGES_REQUESTED on ancestor commit A cannot override
   // an APPROVED on descendant commit B after pushing commit C.
   const lateCrOverApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
