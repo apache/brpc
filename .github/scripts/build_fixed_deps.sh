@@ -84,4 +84,5 @@ case "$profile" in
         unpack "protobuf-$3"
         install_autotools "protobuf-$3" --with-pic CXXFLAGS="-O2 -g0 -std=c++14 -DNDEBUG"
         ;;
+    *) echo "Unknown profile: $profile" >&2; exit 1 ;;
 esac

@@ -67,10 +67,10 @@ def cache_plan(env):
     system = env["RUNNER_OS"].lower()
     arch = env["RUNNER_ARCH"].lower()
     limit, persist = policy(profile, env.get("BRPC_CCACHE_EXTRA_PROFILES", ""))
-    toolchain = [command(env.get("CC", "clang"), "--version"),
-                 command(env.get("CXX", "clang++"), "--version"),
+    toolchain = [command(env.get("CC") or "clang", "--version"),
+                 command(env.get("CXX") or "clang++", "--version"),
                  command("ccache", "--version"),
-                 command(env.get("PROTOC", "protoc"), "--version")]
+                 command(env.get("PROTOC") or "protoc", "--version")]
     if system == "macos":
         toolchain.append(command("xcrun", "--show-sdk-version"))
     else:
@@ -84,7 +84,7 @@ def cache_plan(env):
 
 
 def inventory(root):
-    """Track nonempty ccache 4 Result entries, but charge every file to the budget."""
+    """Index Results by digest across directory depths and count bytes for all files."""
     results = {}
     total = 0
     for directory, _, files in os.walk(root):
@@ -93,10 +93,16 @@ def inventory(root):
             size = path.stat().st_size
             total += size
             relative = path.relative_to(root).as_posix()
-            # Directory depth may change for the same hash. Exclude manifests
-            # (*M), statistics and temporary files from the result set.
-            if size and re.fullmatch(r"(?:[0-9a-f]/){2,}[0-9a-z]+R", relative):
-                results[relative.replace("/", "")] = size
+            if not size or not re.fullmatch(r"(?:[0-9a-f]/){2,}(?:[0-9a-z]+R|[0-9a-f]+)", relative):
+                continue
+            # Before 4.13 the R suffix identifies Results. Hex entries use
+            # a two-byte magic, a format version and an entry type (0 = Result).
+            if not name.endswith("R"):
+                with path.open("rb") as f:
+                    header = f.read(4)
+                if len(header) != 4 or header[:2] != b"\xcc\xac" or header[3] != 0:
+                    continue
+            results[relative.replace("/", "")] = size
     return results, total
 
 

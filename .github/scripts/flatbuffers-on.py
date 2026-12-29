@@ -318,7 +318,7 @@ class Runner:
         if self.args.flatbuffers_prefix:
             self.fb = self.args.flatbuffers_prefix.resolve(strict=True)
         else:
-            self.fb = Path(self.env.get("FB_INSTALL_PREFIX", self.work / "dependencies")).resolve()
+            self.fb = Path(self.env.get("FB_INSTALL_PREFIX") or (self.work / "dependencies")).resolve()
             if self.fb == self.source or self.source in self.fb.parents:
                 raise ValueError("FlatBuffers must be installed outside the source checkout")
             expected = expected or FLATBUFFERS_VERSION

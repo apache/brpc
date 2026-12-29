@@ -20,6 +20,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -69,6 +70,8 @@ class ProfileTest(unittest.TestCase):
         self.assertRegex(plan["prefix"], r"^brpc-ci-v2-cc-linux-x64-cmake-gcc-default-[0-9a-f]{16}-[0-9a-f]{16}-$")
         self.assertEqual(plan["key"], plan["prefix"] + "abc")
         self.assertEqual(cc.cache_plan(dict(env, GITHUB_SHA="def"))["key"], plan["prefix"] + "def")
+        self.assertEqual(cc.cache_plan(dict(env, CC="", CXX="", PROTOC="")),
+                         cc.cache_plan(dict(env, CC="clang", CXX="clang++", PROTOC="protoc")))
         for name, value in (("CXX", "clang++"), ("BUILD_OPTIONS", "-DWITH_ASAN=ON"),
                             ("BRPC_DEPS_KEY", "new-installation"), ("CMAKE_LAUNCHER", "false")):
             with self.subTest(name=name):
@@ -100,10 +103,11 @@ class ResultTest(unittest.TestCase):
         self.stats = stack.enter_context(mock.patch.object(cc, "command", return_value="cache_miss\t1\n"))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
-    def entry(self, name, size=1):
+    def entry(self, name, size=1, header=b""):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("wb") as f:
+            f.write(header)
             f.truncate(size)
         return path
 
@@ -155,6 +159,35 @@ class ResultTest(unittest.TestCase):
         self.assertTrue(self.save(restored=False))
         self.assertFalse(self.save(restored=True))
 
+    def test_hex_inventory_counts_only_results_but_charges_all_files(self):
+        result = b"\xcc\xac\x01\x00"
+        self.entry("a/b/01", 4, result)
+        self.entry("a/b/c/02", 4, b"\xcc\xac\x00\x00")
+        self.entry("a/b/03", 4, b"\xcc\xac\x01\x01")
+        self.entry("a/b/04", 3, result)
+        self.entry("a/b/05", 4, b"bad\x00")
+        ignored = ("a/b/01_00", "a/b/010W", "a/b/stats", "a/b/CACHEDIR.TAG", "a/b/01.tmp")
+        for name in ignored:
+            self.entry(name, 4, result)
+        results, total = cc.inventory(self.root)
+        self.assertEqual(results, {"ab01": 4, "abc02": 4})
+        self.assertEqual(total, 4 * (4 + len(ignored)) + 3)
+
+    def test_hex_first_install_requires_a_result(self):
+        self.entry("1/2/abc", 4, b"\xcc\xac\x01\x01")
+        self.assertFalse(self.save(restored=""))
+        self.entry("1/2/def", 4, b"\xcc\xac\x01\x00")
+        self.assertTrue(self.save(restored=""))
+
+    def test_hex_directory_depth_change_is_not_an_addition(self):
+        old = self.entry("1/2/abc", 8 * cc.MIB, b"\xcc\xac\x01\x00")
+        cc.start(self.root, self.snapshot, 16, save_key="new-generation")
+        self.assertEqual(self.snapshot.read_text(), "12abc")
+        (old.parent / "a").mkdir()
+        old.rename(old.parent / "a/bc")
+        self.assertEqual(cc.inventory(self.root), ({"12abc": 8 * cc.MIB}, 8 * cc.MIB))
+        self.assertFalse(self.save())
+
     def test_exact_file_threshold_after_eviction(self):
         self.entry("a/b/originalR", 9 * cc.MIB)
         cc.start(self.root, self.snapshot, 16, save_key="new-generation")
@@ -173,6 +206,23 @@ class ResultTest(unittest.TestCase):
         self.entry("a/b/otherM")
         self.assertFalse(self.save(limit=8))
         self.assertFalse(self.save(restored=False, limit=8))
+
+
+class CcacheSmokeTest(unittest.TestCase):
+    def test_first_compile_can_be_saved(self):
+        compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not shutil.which("ccache") or not compiler:
+            self.skipTest("ccache and a C compiler are required")
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            root = work / "cache"
+            snapshot = work / "before"
+            source = work / "smoke.c"
+            source.write_text("int answer(void) { return 42; }\n")
+            with mock.patch.dict(os.environ, CCACHE_DIR=str(root)):
+                cc.start(root, snapshot, 16, save_key="smoke")
+                subprocess.run(["ccache", compiler, "-c", source, "-o", work / "smoke.o"], check=True)
+                self.assertTrue(cc.finish(root, snapshot, 16, restored=""))
 
 
 class ManifestTest(unittest.TestCase):

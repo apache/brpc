@@ -63,6 +63,7 @@ runs:
         else
           mkdir -p "$HOME/.cache/ccache-bin"
           for compiler in cc c++ "${CC:-clang}" "${CXX:-clang++}"; do
+            if [[ "$compiler" == */* ]]; then echo "ccache PATH wrappers require bare compiler names: $compiler" >&2; exit 1; fi
             ln -sf "$(command -v ccache)" "$HOME/.cache/ccache-bin/$compiler"
           done
           echo "$HOME/.cache/ccache-bin" >> "$GITHUB_PATH"

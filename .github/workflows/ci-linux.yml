@@ -333,11 +333,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
-    - name: Test CI cache policies
-      run: python3 -B .github/scripts/test_ccache_control.py
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
+    - name: Verify ccache policy
+      run: python3 -B .github/scripts/test_ccache_control.py
     - uses: ./.github/actions/init-ut-make-config
       with:
         options: --with-bthread-tracer --with-rdma

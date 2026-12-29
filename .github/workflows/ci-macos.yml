@@ -68,6 +68,9 @@ jobs:
           brew install ccache openssl gnu-getopt coreutils gflags leveldb protobuf@29
           echo "PROTOC=$(brew --prefix protobuf@29)/bin/protoc" >> "$GITHUB_ENV"
 
+      - name: Verify ccache policy
+        run: python3 -B .github/scripts/test_ccache_control.py
+
       - uses: ./.github/actions/setup-build-cache
         with:
           kind: ccache

@@ -451,6 +451,7 @@ class GateTest(unittest.TestCase):
     def test_flatbuffers_download_selects_release(self):
         runner = self.runner()
         runner.args.flatbuffers_prefix = None
+        runner.env["FB_INSTALL_PREFIX"] = ""
         for requested in (None, "2.0.0", "23.5.26", "25.2.10"):
             with self.subTest(version=requested):
                 runner.args.flatbuffers_version = requested
@@ -458,6 +459,7 @@ class GateTest(unittest.TestCase):
                     self.assertRaises(InterruptedError, runner.prepare_dependencies)
                 version = requested or "25.2.10"
                 download.assert_called_once_with("flatbuffers", version, gate.FLATBUFFERS_RELEASES[version])
+                self.assertEqual(runner.fb, runner.work / "dependencies")
 
     def test_flatbuffers_installs_at_cache_prefix_without_ccache(self):
         runner = self.runner()
