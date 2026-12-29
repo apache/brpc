@@ -21,6 +21,9 @@ inputs:
     required: false
 
 outputs:
+  cache-mode:
+    description: Bazel cache access mode for the warmup step
+    value: ${{ inputs.cache-mode }}
   bazelisk-key:
     description: Bazelisk binary key
     value: ${{ steps.keys.outputs.bazelisk-key }}
@@ -80,16 +83,19 @@ runs:
         echo "CCACHE_NOHASHDIR=true" >> "${GITHUB_ENV}"
 
     - name: Configure Bazel downloads and toolchain
-      if: inputs.kind == 'bazel' && inputs.cache-mode != 'none'
+      if: inputs.kind == 'bazel'
       id: keys
       shell: bash
       env:
         PROFILE: ${{ inputs.profile }}
+        CACHE_MODE: ${{ inputs.cache-mode }}
       run: |
-        python3 .github/scripts/bazel_cache_policy.py configure "$PROFILE"
-        mkdir -p "$HOME/.cache/bazel-repository"
+        python3 .github/scripts/bazel_cache_policy.py configure "$PROFILE" "$CACHE_MODE"
+        if [[ "$CACHE_MODE" != none ]]; then
+          mkdir -p "$HOME/.cache/bazel-repository"
+          echo "common --repository_cache=$HOME/.cache/bazel-repository" >> "$HOME/.bazelrc"
+        fi
         cat >> "$HOME/.bazelrc" <<EOF
-        common --repository_cache=${HOME}/.cache/bazel-repository
         common --experimental_repository_downloader_retries=5
         common --http_connector_attempts=10
         test --cache_test_results=no
@@ -171,13 +177,14 @@ runs:
       run: python3 .github/scripts/bazel_snapshot.py restore core "$MATCHED_KEY" "$PREFIX"
 
     - name: Select the working disk cache
-      if: inputs.kind == 'bazel' && inputs.cache-mode != 'none'
+      if: inputs.kind == 'bazel'
       shell: bash
       env:
         USE_DISK: >-
-          ${{ (inputs.cache-mode == 'read' && steps.parent.outputs.id != '') ||
-              (inputs.layer == 'vendor' && steps.vendor-space.outputs.available == 'true') ||
-              (inputs.layer == 'core' && steps.core-space.outputs.available == 'true') }}
+          ${{ inputs.cache-mode != 'none' &&
+              ((inputs.cache-mode == 'read' && steps.parent.outputs.id != '') ||
+               (inputs.layer == 'vendor' && steps.vendor-space.outputs.available == 'true') ||
+               (inputs.layer == 'core' && steps.core-space.outputs.available == 'true')) }}
       run: |
         disk=
         if [[ "$USE_DISK" == true ]]; then

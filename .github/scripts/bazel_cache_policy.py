@@ -110,6 +110,10 @@ class Keys:
         return f"{self.core_base}{vendor_id}-{self.profile}-"
 
 
+def compiler_for(profile):
+    return "clang" if profile.startswith("clang") or profile in ("new-pb", "macos") else "gcc"
+
+
 def keys(profile, os_name, arch, bazel="", protobuf=""):
     bazel = bazel or Path(".bazelversion").read_text().strip()
     override_pb = profile == "new-pb" and bool(protobuf)
@@ -118,7 +122,7 @@ def keys(profile, os_name, arch, bazel="", protobuf=""):
         protobuf = node.value if node else "default"
     deps = deps_hash(Path("."), bazel, protobuf, override_pb=override_pb)
     platform = f"{os_name}-{arch}"
-    compiler = "clang" if profile.startswith("clang") or profile in ("new-pb", "macos") else "gcc"
+    compiler = compiler_for(profile)
     versions = f"b{bazel}-pb{protobuf}"
     # All profiles of a compiler share its external libraries.
     recipe = digest(deps.encode() + Path(".github/scripts/bazel_ci.sh").read_bytes())
@@ -139,14 +143,9 @@ def planned_keys():
             yield keys(profile, "Linux", "X64")
 
 
-def configure(profile):
+def configure(profile, cache_mode="read"):
     bazel = os.getenv("USE_BAZEL_VERSION")
-    k = keys(profile, os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"],
-             bazel, os.getenv("TEST_PROTOBUF_VERSION"))
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print(f"bazelisk-key={k.bazelisk}\nrepo-prefix={k.repo_prefix}\nrepo-key={k.repo}", file=out)
-        print(f"vendor-prefix={k.vendor_prefix}\nsource-id={k.source}\ncore-base={k.core_base}", file=out)
-
+    compiler = compiler_for(profile)
     # .bazelrc passes these through to actions. Exclude runner-specific
     # tool directories while keeping the installed Bazelisk on PATH.
     dirs = [str(Path(shutil.which("bazel")).parent), "/usr/local/bin", "/usr/bin",
@@ -155,17 +154,26 @@ def configure(profile):
         dirs.insert(0, "/opt/homebrew/bin")
     with open(os.environ["GITHUB_ENV"], "a") as env:
         print(f"PATH={os.pathsep.join(dict.fromkeys(dirs))}", file=env)
-        print(f"CC={k.compiler}\nCXX={'clang++' if k.compiler == 'clang' else 'g++'}", file=env)
+        print(f"CC={compiler}\nCXX={'clang++' if compiler == 'clang' else 'g++'}", file=env)
         print(f"BRPC_BAZEL_PROFILE={profile}", file=env)
         if bazel:
             print(f"USE_BAZEL_VERSION={bazel}", file=env)
+        if cache_mode == "none":
+            return
         for suffix in ("", "_LINUX", "_DARWIN"):
             print(f"BAZELISK_HOME{suffix}={Path.home()}/.cache/brpc-ci/bazel/bazelisk", file=env)
+
+    k = keys(profile, os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"],
+             bazel, os.getenv("TEST_PROTOBUF_VERSION"))
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"bazelisk-key={k.bazelisk}\nrepo-prefix={k.repo_prefix}\nrepo-key={k.repo}", file=out)
+        print(f"vendor-prefix={k.vendor_prefix}\nsource-id={k.source}\ncore-base={k.core_base}", file=out)
 
 
 def locks(save):
     directory = Path.home() / ".cache/brpc-ci/bazel/locks"
-    for root in (Path("."), EXAMPLE):
+    roots = (Path("."),) if os.getenv("BRPC_BAZEL_PROFILE") in ("new-pb", "macos") else (Path("."), EXAMPLE)
+    for root in roots:
         workspace = root / "MODULE.bazel.lock"
         cached = directory / workspace
         if save:
@@ -181,6 +189,6 @@ if __name__ == "__main__":
         module = Path("MODULE.bazel")
         module.write_text(override(module.read_text(), os.environ["TEST_PROTOBUF_VERSION"]))
     elif command == "configure":
-        configure(sys.argv[2])
+        configure(*sys.argv[2:])
     elif command in ("save-locks", "restore-locks"):
         locks(command == "save-locks")

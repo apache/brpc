@@ -85,6 +85,7 @@ jobs:
       - name: Prepare and measure ${{ matrix.profile }} ${{ matrix.layer }}
         id: prepare
         env:
+          CACHE_MODE: ${{ steps.cache.outputs.cache-mode }}
           LAYER: ${{ matrix.layer }}
           BUDGET_MB: ${{ matrix.budget }}
           BAZELISK_MB: ${{ matrix.bazelisk_mb }}

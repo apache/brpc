@@ -46,7 +46,7 @@ if [[ ${0##*/} == bazel ]]; then
     fi
     # --batch --output_user_root=... test <options and targets>
     retry_fetch "$1" "$2" fetch "${@:4}"
-    if [[ -n $BRPC_BAZEL_DISK_CACHE ]]; then
+    if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
         set -- "$@" --disk_cache="$BRPC_BAZEL_DISK_CACHE" --build_event_json_file="$RUNNER_TEMP/flatbuffers.bep"
     fi
     exec bazel "$@"
@@ -78,10 +78,9 @@ all_flags=(
 all_targets=(//:brpc //example/... //test:brpc_flatbuffers_rdma_unittest)
 
 # fetch inherits test --config=test, undefined in the example's rc.
-fetch_example() {
-    cd example/build_with_bazel_module
-    retry_fetch build --nobuild "$@" -- //...
-}
+fetch_example() (
+    cd example/build_with_bazel_module && retry_fetch build --nobuild "$@" -- //...
+)
 
 prebuild=(//:brpc @com_google_googletest//:gtest)
 case "$profile" in
@@ -98,6 +97,7 @@ case "$profile" in
         flags=("${all_flags[@]}")
         if [[ $stage == external ]]; then
             fetch_example "${flags[@]}"
+            cd example/build_with_bazel_module
             exec bazel build "${flags[@]}" -- //...
         fi
         targets=("${all_targets[@]}")
@@ -123,10 +123,10 @@ case "$profile" in
         if [[ $stage == run ]]; then
             retry_fetch --version
             mkdir -p "$RUNNER_TEMP/fb-bin"
-            ln -s "$GITHUB_WORKSPACE/.github/scripts/bazel_ci.sh" "$RUNNER_TEMP/fb-bin/bazel"
+            ln -sf "$GITHUB_WORKSPACE/.github/scripts/bazel_ci.sh" "$RUNNER_TEMP/fb-bin/bazel"
             PATH="$RUNNER_TEMP/fb-bin:$PATH" python3 .github/scripts/flatbuffers-on.py \
                 --build-system bazel --work "$FB_WORK" --jobs 2
-            if [[ -n $BRPC_BAZEL_DISK_CACHE ]]; then
+            if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
                 python3 .github/scripts/bazel_snapshot.py bep "$RUNNER_TEMP/flatbuffers.bep"
             fi
             exit
@@ -147,8 +147,6 @@ if [[ $stage == downloads ]]; then
     if [[ $profile != macos && $profile != new-pb ]]; then
         retry_fetch build --nobuild "${all_flags[@]}" -- "${all_targets[@]}"
         fetch_example "${all_flags[@]}"
-    else
-        fetch_example
     fi
     exit
 fi
@@ -171,7 +169,7 @@ if [[ $stage != run ]]; then
 fi
 
 retry_fetch fetch "${flags[@]}" -- "${targets[@]}"
-if [[ -n $BRPC_BAZEL_DISK_CACHE ]]; then
+if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
     # Bazel 7/8 still write local results to a disk-only cache. Limit this
     # invocation to the reusable targets, then free the disk cache while
     # retaining Bazel's output base for the full build/test.

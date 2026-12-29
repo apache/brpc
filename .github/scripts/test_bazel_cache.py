@@ -17,6 +17,7 @@
 # under the License.
 
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -26,6 +27,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -125,15 +127,12 @@ class SnapshotTest(TemporaryTest):
 
     def test_cross_device_failure_leaves_no_partial_layer(self):
         key = snapshot.pack(self.base, "vendor", VENDOR)
-        rename = os.rename
-
-        def move(src, dst):
-            if dst == self.cas:
-                raise OSError(errno.EXDEV, "cross-device rename")
-            rename(src, dst)
-
-        with mock.patch.object(os, "rename", side_effect=move), self.assertRaises(OSError):
-            snapshot.restore(self.base, "vendor", key, VENDOR)
+        moves = [mock.DEFAULT, OSError(errno.EXDEV, "cross-device rename")]
+        with mock.patch.object(os, "rename", wraps=os.rename, side_effect=moves) as rename:
+            with self.assertRaises(OSError) as error:
+                snapshot.restore(self.base, "vendor", key, VENDOR)
+        self.assertEqual(error.exception.errno, errno.EXDEV)
+        self.assertEqual(rename.call_count, 2)
         self.assertEqual(snapshot.inventory(self.disk), {})
 
     def test_reject_unexpected_matched_key_and_modified_ac(self):
@@ -163,6 +162,8 @@ class SnapshotTest(TemporaryTest):
         result = snapshot.bep_summary(path)
         for text in ("9 disk cache hits", "3 local", "14 total", "700 ms"):
             self.assertIn(text, result)
+        path.write_text('{"buildMetrics": {"timingMetrics": {}}}')
+        self.assertEqual(snapshot.bep_summary(path), "`test` has no build metrics")
 
 
 class PolicyTest(TemporaryTest):
@@ -176,7 +177,7 @@ class PolicyTest(TemporaryTest):
         self.addCleanup(os.chdir, old)
         os.chdir(self.base)
         policy.EXAMPLE.mkdir(parents=True)
-        with mock.patch.dict(os.environ, HOME=str(self.base)):
+        with mock.patch.dict(os.environ, HOME=str(self.base), BRPC_BAZEL_PROFILE="gcc-ut"):
             files = (Path("MODULE.bazel.lock"), policy.EXAMPLE / "MODULE.bazel.lock")
             for path in files:
                 path.write_text(str(path))
@@ -186,6 +187,22 @@ class PolicyTest(TemporaryTest):
             policy.locks(save=False)
             for path in files:
                 self.assertEqual(path.read_text(), str(path))
+            files[1].unlink()
+            for profile in ("new-pb", "macos"):
+                with self.subTest(profile=profile), mock.patch.dict(os.environ, BRPC_BAZEL_PROFILE=profile):
+                    files[0].write_text(profile)
+                    policy.locks(save=True)
+                    files[0].unlink()
+                    policy.locks(save=False)
+                    self.assertEqual(files[0].read_text(), profile)
+                    self.assertFalse(files[1].exists())
+            files[0].unlink()
+            for profile in ("gcc-ut", "new-pb", "macos"):
+                with self.subTest(profile=profile), mock.patch.dict(os.environ, BRPC_BAZEL_PROFILE=profile):
+                    with self.assertRaises(FileNotFoundError) as error:
+                        policy.locks(save=True)
+                    self.assertEqual(Path(error.exception.filename), files[0])
+                    self.assertFalse(files[0].exists())
 
     def test_dependencies_and_effective_versions(self):
         module = self.base / "MODULE.bazel"
@@ -310,20 +327,46 @@ class PlannerTest(TemporaryTest):
         self.assertCountEqual([e["id"] for e in kept], [4, 5, 8, 9, 12, 13, 99])
 
     def test_api_deletes_only_by_exact_id(self):
-        entries = [self.cache("Linux-bazel-disk-x", age=8, cache_id=88),
-                   self.cache("brpc-ci-v2-cc-x", age=8, cache_id=37)]
+        entries = [self.cache("Linux-bazel-disk-x", 1000, age=8, cache_id=88),
+                   self.cache("macOS-bazel-disk-y", 1000, age=9, cache_id=89),
+                   self.cache("brpc-ci-v2-cc-x", 6000, age=8, cache_id=37)]
+        missing = subprocess.CalledProcessError(1, "gh", output="HTTP/1.1 404 Not Found\r\n\r\n")
+        removed = subprocess.CompletedProcess("gh", 0, stdout="HTTP/2 204\n")
         with mock.patch.dict(os.environ, GITHUB_REPOSITORY="apache/brpc", GITHUB_SHA="a" * 40,
-                             STRICT_GC="false", GITHUB_OUTPUT=str(self.base / "out"),
+                             GITHUB_RUN_NUMBER="0", STRICT_GC="false",
+                             GITHUB_OUTPUT=str(self.base / "out"),
                              GITHUB_STEP_SUMMARY=str(self.base / "report")), \
-                mock.patch.object(gc, "planned_keys", return_value=[]), \
+                mock.patch.object(gc, "planned_keys", return_value=[self.gcc]), \
                 mock.patch.object(subprocess, "check_output",
                                   side_effect=["a" * 40 + "\n", "\n".join(map(json.dumps, entries))]) as api, \
-                mock.patch.object(subprocess, "run") as delete:
+                mock.patch.object(subprocess, "run", side_effect=[missing, removed]) as delete:
             gc.main()
         self.assertIn("--paginate", api.call_args_list[1].args[0])
-        delete.assert_called_once_with(
-            ["gh", "api", "--method", "DELETE", "repos/apache/brpc/actions/caches/88"], check=True)
-        self.assertIn("warmup=false", (self.base / "out").read_text())
+        self.assertEqual(delete.call_args_list, [
+            mock.call(["gh", "api", "--include", "--silent", "--method", "DELETE",
+                       f"repos/apache/brpc/actions/caches/{cache_id}"],
+                      stdout=subprocess.PIPE, text=True, check=True) for cache_id in (88, 89)])
+        out = dict(line.split("=", 1) for line in (self.base / "out").read_text().splitlines())
+        self.assertEqual(out["warmup"], "true")
+        matrix = json.loads(out["matrix"])["include"]
+        self.assertEqual([row["layer"] for row in matrix], ["downloads"])
+        self.assertIn("Removed 1, not found (404) 1, dry-run 1", out["summary"])
+        report = (self.base / "report").read_text()
+        self.assertIn(out["summary"], report)
+        self.assertIn("Removed IDs [89]", report)
+        self.assertIn("Not found (404) IDs [88]", report)
+
+    def test_delete_propagates_other_failures(self):
+        for code, output in [(1, "HTTP/2 401"), (1, "HTTP/2 429"),
+                             (1, "HTTP/2 403 Forbidden\nX-Request-ID: 404"),
+                             (1, "HTTP/1.1 500 Internal Server Error\nHTTP/2 404"),
+                             (1, ""), (1, None), (2, "HTTP/2 404")]:
+            error = subprocess.CalledProcessError(code, "gh", output=output, stderr="network 404")
+            with self.subTest(code=code, output=output), \
+                    mock.patch.object(subprocess, "run", side_effect=error):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    gc.delete_cache("caches", 404)
+                self.assertIs(raised.exception, error)
 
     def test_stale_master_rerun_skips_gc_and_warmup(self):
         with mock.patch.dict(os.environ, GITHUB_REPOSITORY="apache/brpc", GITHUB_SHA="a" * 40,
@@ -365,16 +408,38 @@ class PlannerTest(TemporaryTest):
                 self.assertEqual((deleted, dry), ([7], []))
                 self.assertEqual(gc.matched_vendor(gc.master_caches(kept), k.vendor_prefix), parent)
 
+    def recipe_generations(self):
+        digest = hashlib.sha256(b"library").hexdigest()
+        entry = self.base / "work/disk/cas" / digest[:2] / digest
+        entry.parent.mkdir(parents=True)
+        entry.write_bytes(b"library")
+        for k in (self.gcc, replace(self.gcc, recipe="f" * 24)):
+            key = snapshot.pack(self.base, "vendor", k.vendor_prefix)
+            yield k, snapshot.restore(self.base, "vendor", key, k.vendor_prefix)
+
+    def test_recipe_change_rebuilds_core_for_identical_vendor_files(self):
+        (r1, v1), (r2, v2) = self.recipe_generations()
+        self.assertNotEqual(v1, v2)
+        self.assertNotEqual(r1.core_prefix(v1), r2.core_prefix(v2))
+        core1 = r1.core_prefix(v1) + r1.source
+        core2 = r2.core_prefix(v2) + r2.source
+        self.assertEqual(gc.slot(core1), gc.slot(core2))
+        entries = [self.cache(r1.bazelisk), self.cache(r1.repo),
+                   self.cache(r1.vendor_prefix + v1), self.cache(core1),
+                   self.cache(r2.vendor_prefix + v2)]
+        self.assertEqual([row["layer"] for row in gc.plan(entries, [r2])], ["core"])
+        self.assertEqual(gc.plan(entries + [self.cache(core2)], [r2]), [])
+
     def test_rollback_keeps_exact_core_then_latest_matching_fallback(self):
-        k = self.gcc
-        prefix = k.core_prefix(SOURCE)
+        (k, v1), (r2, v2) = self.recipe_generations()
+        prefix = k.core_prefix(v1)
         entries = [
-            self.cache(k.vendor_prefix + SOURCE, age=10, cache_id=1),
+            self.cache(k.vendor_prefix + v1, age=10, cache_id=1),
             self.cache(prefix + k.source, age=9, cache_id=2),
             self.cache(prefix + "d" * 24, age=8, cache_id=3),
             self.cache(prefix + "e" * 24, age=7, cache_id=4),
-            self.cache(k.vendor_prefix.replace(k.recipe, "f" * 24) + "c" * 24, age=2, cache_id=5),
-            self.cache(k.core_prefix("c" * 24) + k.source, age=2, cache_id=6),
+            self.cache(r2.vendor_prefix + v2, age=2, cache_id=5),
+            self.cache(r2.core_prefix(v2) + r2.source, age=2, cache_id=6),
         ]
         for expected in (2, 4):
             kept, deleted, _ = gc.collect(entries, self.now, False, [k])
@@ -383,7 +448,7 @@ class PlannerTest(TemporaryTest):
             entries = [e for e in entries if e["id"] != expected]
 
     def test_rollback_quota_uses_the_restored_generation(self):
-        k = self.gcc
+        (k, v1), (r2, v2) = self.recipe_generations()
         rdma = next(p for p in self.profiles if p.profile == "rdma")
         # Either add RDMA alongside the exact core, or replace a 50 MB
         # fallback. Both reservations land at 7500 MB resident, 1500 MB rotating.
@@ -391,11 +456,11 @@ class PlannerTest(TemporaryTest):
                 (k.source, [k, rdma], "rdma", 0), ("d" * 24, [k], "gcc-ut", 50)):
             entries = [
                 self.cache(k.bazelisk), self.cache(k.repo, age=8),
-                self.cache(k.vendor_prefix + SOURCE, 100, age=8),
-                self.cache(k.core_prefix(SOURCE) + source, 50, age=8),
+                self.cache(k.vendor_prefix + v1, 100, age=8),
+                self.cache(k.core_prefix(v1) + source, 50, age=8),
                 self.cache(k.repo_prefix + "f" * 64, 550 - replaced),
-                self.cache(k.vendor_prefix.replace(k.recipe, "f" * 24) + "c" * 24, 650),
-                self.cache(k.core_prefix("c" * 24) + k.source, 300),
+                self.cache(r2.vendor_prefix + v2, 650),
+                self.cache(r2.core_prefix(v2) + r2.source, 300),
                 self.cache("unrelated", 6980 + replaced),
             ]
             self.assertEqual([row["profile"] for row in gc.plan(entries, profiles)], [target])
@@ -463,14 +528,19 @@ class ConsumerTest(TemporaryTest):
         super().setUp()
         self.disk = self.base / "work/disk"
         self.disk.mkdir(parents=True)
+        self.env = dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}", RUNNER_TEMP=str(self.base),
+                        BRPC_BAZEL_DISK_CACHE=str(self.disk), GITHUB_STEP_SUMMARY=str(self.base / "report"))
         for name, script in {
             "sleep": 'echo "sleep $1" >> "$RUNNER_TEMP/log"',
             "bazel": """
 echo "$@" >> "$RUNNER_TEMP/log"
-if [[ $1 == "$RETRY" && $(grep -c "^$1" "$RUNNER_TEMP/log") -lt 4 ]]; then
+pwd >> "$RUNNER_TEMP/cwd"
+cmd=$1
+if [[ $1 == --batch ]]; then cmd=$3; fi
+if [[ $cmd == "$RETRY" && $(grep -Fxc -- "$*" "$RUNNER_TEMP/log") -lt 4 ]]; then
     exit 1
 fi
-if [[ $1 == "$FAIL" ]]; then exit 42; fi
+if [[ $cmd == "$FAIL" ]]; then exit 42; fi
 if [[ $1 == test && -d $BRPC_BAZEL_DISK_CACHE ]]; then exit 43; fi
 for arg; do
     if [[ $arg == --build_event_json_file=* ]]; then touch "${arg#*=}"; fi
@@ -484,10 +554,43 @@ done
     def build(self, profile, *args, **env):
         result = subprocess.run(
             [SCRIPTS / "bazel_ci.sh", *args], cwd=ROOT, capture_output=True, text=True,
-            env=dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}", RUNNER_TEMP=str(self.base),
-                     BRPC_BAZEL_PROFILE=profile, BRPC_BAZEL_DISK_CACHE=str(self.disk),
-                     GITHUB_STEP_SUMMARY=str(self.base / "report"), **env))
+            env=dict(self.env, BRPC_BAZEL_PROFILE=profile, **env))
         return result.returncode, (self.base / "log").read_text().splitlines()
+
+    def test_none_configures_toolchain_and_clears_disk(self):
+        action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
+        steps = {step.splitlines()[0]: step for step in action.split("    - name: ")[1:]}
+        setup = steps["Configure Bazel downloads and toolchain"]
+        disk = steps["Select the working disk cache"]
+        for name in ("Restore Bazelisk", "Restore Bazel repositories", "Check vendor space"):
+            self.assertIn("inputs.cache-mode != 'none'", steps[name])
+        self.assertIn("CACHE_MODE: ${{ inputs.cache-mode }}", setup)
+        self.assertIn("${{ inputs.cache-mode != 'none' &&", disk)
+        env = dict(self.env, HOME=str(self.base), RUNNER_OS="Linux", PROFILE="new-pb",
+                   CACHE_MODE="none", USE_DISK="false", USE_BAZEL_VERSION="8.3.1",
+                   GITHUB_ENV=str(self.base / "env"), GITHUB_OUTPUT=str(self.base / "out"))
+        for step in (setup, disk):
+            self.assertIn("if: inputs.kind == 'bazel'\n", step)
+            script = textwrap.dedent(step.split("run: |\n")[1])
+            subprocess.run(["bash", "-e", "-c", script], cwd=ROOT, env=env, check=True)
+        settings = dict(s.split("=", 1) for s in (self.base / "env").read_text().splitlines())
+        self.assertEqual(settings["BRPC_BAZEL_PROFILE"], "new-pb")
+        self.assertEqual((settings["CC"], settings["CXX"]), ("clang", "clang++"))
+        self.assertEqual(settings["USE_BAZEL_VERSION"], "8.3.1")
+        self.assertEqual(settings["PATH"].split(os.pathsep)[0], str(self.base))
+        self.assertEqual(settings["BRPC_BAZEL_DISK_CACHE"], "")
+        self.assertFalse(any(name.startswith("BAZELISK_HOME") for name in settings))
+        self.assertFalse((self.base / "out").exists())
+        self.assertEqual((self.base / ".bazelrc").read_text().splitlines(), [
+            "common --experimental_repository_downloader_retries=5", "common --http_connector_attempts=10",
+            "test --cache_test_results=no", "build --remote_download_outputs=all"])
+
+    def test_unset_disk_runs_without_prebuild(self):
+        del self.env["BRPC_BAZEL_DISK_CACHE"]
+        status, commands = self.build("gcc-ut")
+        self.assertEqual(status, 0)
+        self.assertEqual([cmd.split()[0] for cmd in commands], ["fetch", "test"])
+        self.assertNotIn("--disk_cache", " ".join(commands))
 
     def test_retries_prebuild_then_uncached_test(self):
         status, commands = self.build("new-pb", RETRY="fetch")
@@ -531,6 +634,13 @@ done
         self.assertIn("--define with_asan=true", full)
         self.assertIn("-- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest", full)
 
+    def test_external_fetch_and_build_use_example_workspace(self):
+        status, commands = self.build("gcc-all", "external")
+        self.assertEqual(status, 0)
+        self.assertTrue(commands[0].startswith("build --nobuild "))
+        self.assertEqual(commands[0].replace(" --nobuild", "", 1), commands[1])
+        self.assertEqual((self.base / "cwd").read_text().splitlines(), [str(ROOT / policy.EXAMPLE)] * 2)
+
     def test_linux_downloads_analyze_conditional_dependencies(self):
         status, commands = self.build("gcc-ut", "downloads")
         self.assertEqual(status, 0)
@@ -546,16 +656,52 @@ done
     def test_new_pb_downloads_use_test_flags(self):
         status, commands = self.build("new-pb", "downloads")
         self.assertEqual(status, 0)
+        self.assertEqual(len(commands), 2)
         test_fetch = next(cmd for cmd in commands if "//test/..." in cmd)
         for flag in ("--config=rdma", "--config=ubring", "with_babylon_counter=true", "with_bthread_tracer=true"):
             self.assertIn(flag, test_fetch)
         self.assertNotIn("with_glog=true", " ".join(commands))
+
+    def test_macos_downloads_skip_example(self):
+        status, commands = self.build("macos", "downloads")
+        self.assertEqual(status, 0)
+        self.assertEqual(len(commands), 2)
+        self.assertTrue(commands[-1].endswith(" //:brpc"))
 
     def test_flatbuffers_retries_version_before_starting_gate(self):
         status, commands = self.build("flatbuffers", FAIL="--version")
         self.assertEqual(status, 42)
         self.assertEqual(commands[::2], ["--version"] * 4)
         self.assertEqual(commands[1::2], ["sleep 5", "sleep 15", "sleep 30"])
+
+    def test_flatbuffers_batch_retries_fetch_and_caches_only_test(self):
+        wrapper = self.base / "fb-bin/bazel"
+        wrapper.parent.mkdir()
+        wrapper.symlink_to(SCRIPTS / "bazel_ci.sh")
+        (self.base / "MODULE.bazel.lock").write_text("root lock")
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        startup = ["--batch", f"--output_user_root={self.base}/output"]
+        args = ["--define=BRPC_WITH_FLATBUFFERS=true", "//test:brpc_flatbuffers_unittest"]
+        env = dict(self.env, PATH=f"{wrapper.parent}:{self.env['PATH']}",
+                   GITHUB_WORKSPACE=str(self.base), RETRY="fetch")
+        subprocess.run(["bazel", *startup, "test", *args], cwd=checkout, env=env,
+                       check=True, capture_output=True, timeout=10)
+        self.assertEqual((checkout / "MODULE.bazel.lock").read_text(), "root lock")
+        fetch = " ".join([*startup, "fetch", *args])
+        test = " ".join([*startup, "test", *args, f"--disk_cache={self.disk}",
+                         f"--build_event_json_file={self.base}/flatbuffers.bep"])
+        self.assertEqual((self.base / "log").read_text().splitlines(),
+                         [fetch, "sleep 5", fetch, "sleep 15", fetch, "sleep 30", fetch, test])
+
+    def test_non_write_modes_skip_download_publication(self):
+        for mode in ("none", "read"):
+            with self.subTest(mode=mode):
+                env = dict(self.env, HOME=str(self.base), CACHE_MODE=mode, LAYER="downloads",
+                           REPO_MB="610", BAZELISK_MB="90", GITHUB_OUTPUT=str(self.base / "out"))
+                subprocess.run([SCRIPTS / "bazel_warmup.sh"], cwd=ROOT, env=env, check=True)
+                self.assertFalse((self.base / "log").exists())
+                self.assertFalse((self.base / "out").exists())
 
     def test_over_budget_download_is_not_admitted(self):
         cache = self.base / ".cache/brpc-ci/bazel/bazelisk"
@@ -565,9 +711,8 @@ done
         output.touch()
         for limit, expected in ((1, ""), (90, "bazelisk=true\n")):
             subprocess.run([SCRIPTS / "bazel_warmup.sh"], cwd=ROOT, check=True, capture_output=True,
-                           env=dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}",
-                                    HOME=str(self.base), RUNNER_TEMP=str(self.base), LAYER="downloads",
-                                    GITHUB_STEP_SUMMARY=str(self.base / "report"), GITHUB_OUTPUT=str(output),
+                           env=dict(self.env, HOME=str(self.base), CACHE_MODE="write", LAYER="downloads",
+                                    GITHUB_OUTPUT=str(output),
                                     REPO_MB="0", BAZELISK_MB=str(limit), RETRY="--version"))
             self.assertEqual(output.read_text(), expected)
         self.assertEqual((self.base / "log").read_text().splitlines()[1:6:2],

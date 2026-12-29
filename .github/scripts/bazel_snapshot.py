@@ -62,15 +62,18 @@ def delta(vendor, current):
     return {name: current[name] for name in current.keys() - vendor.keys()}
 
 
-def vendor_id(files):
-    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:24]
+def vendor_id(prefix, files):
+    data = prefix.encode() + b"\0" + json.dumps(files, sort_keys=True).encode()
+    return hashlib.sha256(data).hexdigest()[:24]
 
 
 def parent(base, prefix):
     manifest = json.loads((base / "vendor" / "manifest").read_text())
-    namespace, _, identity = manifest["key"].rsplit("-", 2)
+    vendor_prefix, identity = manifest["key"].rsplit("-", 1)
+    namespace = vendor_prefix.rsplit("-", 1)[0]
     core = namespace.replace("brpc-ci-v2-bz-v-", "brpc-ci-v2-bz-c-", 1)
-    if identity != vendor_id(manifest["files"]) or not prefix.startswith(f"{core}-{identity}-"):
+    if (identity != vendor_id(vendor_prefix + "-", manifest["files"])
+            or not prefix.startswith(f"{core}-{identity}-")):
         raise ValueError("Core prefix does not match its vendor")
     return manifest
 
@@ -97,7 +100,7 @@ def pack(base, layer, prefix, source_id=None):
     files = inventory(disk)
     manifest = {}
     if layer == "vendor":
-        identity = vendor_id(files)
+        identity = vendor_id(prefix, files)
     else:
         vendor = parent(base, prefix)
         files = delta(vendor["files"], files)
@@ -123,7 +126,7 @@ def restore(base, layer, matched_key, prefix):
     if not files or files != manifest["files"]:
         raise ValueError("Snapshot inventory mismatch")
     if layer == "vendor":
-        if identity != vendor_id(files):
+        if identity != vendor_id(prefix, files):
             raise ValueError("Vendor digest mismatch")
     elif manifest["vendor"] != parent(base, prefix)["key"]:
         raise ValueError("Core belongs to another vendor")
@@ -136,7 +139,9 @@ def bep_summary(path):
         for line in stream:
             metrics = json.loads(line).get("buildMetrics")
             if metrics:
-                actions = metrics["actionSummary"]
+                actions = metrics.get("actionSummary")
+                if actions is None:
+                    continue
                 runners = actions.get("runnerCount", [])
                 counts = {r["name"]: int(r.get("count", 0)) for r in runners}
                 hits = counts.get("disk cache hit", 0)

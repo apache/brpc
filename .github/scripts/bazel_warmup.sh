@@ -18,6 +18,8 @@
 
 set -euo pipefail
 
+[[ ${CACHE_MODE:-} == write ]] || exit 0
+
 # Measure a streaming archive without keeping a second copy on the runner.
 # Allow for tar headers and differences from actions/cache's compressor.
 admit() {

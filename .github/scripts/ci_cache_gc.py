@@ -202,6 +202,20 @@ def plan(entries, profiles):
     return matrix
 
 
+def delete_cache(endpoint, cache_id):
+    """Return False if LRU eviction already removed this cache."""
+    try:
+        subprocess.run(["gh", "api", "--include", "--silent", "--method", "DELETE",
+                        f"{endpoint}/{cache_id}"], stdout=subprocess.PIPE, text=True, check=True)
+    except subprocess.CalledProcessError as error:
+        status = (error.stdout or "").partition("\n")[0].rstrip("\r")
+        if error.returncode == 1 and re.fullmatch(
+                r"HTTP/\d+(?:\.\d+)?[ \t]+404(?:[ \t].*)?", status):
+            return False
+        raise
+    return True
+
+
 def main():
     repo = os.environ["GITHUB_REPOSITORY"]
     head = subprocess.check_output(
@@ -224,22 +238,27 @@ def main():
     entries = [json.loads(line) for line in response.splitlines()]
     strict = os.getenv("STRICT_GC") == "true"
     profiles = list(planned_keys())
-    retained, deleted, dry = collect(entries, datetime.now(timezone.utc), strict, profiles)
-    for cache_id in deleted:
-        subprocess.run(["gh", "api", "--method", "DELETE", f"{endpoint}/{cache_id}"], check=True)
+    retained, pending, dry = collect(entries, datetime.now(timezone.utc), strict, profiles)
+    removed, not_found = [], []
+    for cache_id in pending:
+        if delete_cache(endpoint, cache_id):
+            removed.append(cache_id)
+        else:
+            not_found.append(cache_id)
     matrix = plan(retained, profiles)
 
     sizes = inventory(entries)
     total = RESIDENT_MB + ROTATION_MB + HEADROOM_MB
     summary = (f"{sum(sizes.values()) / MB:.1f} of {total} MB used before GC. "
                f"{RESIDENT_MB} MB resident, {ROTATION_MB} MB rotation, {HEADROOM_MB} MB headroom. "
-               f"Deleted {len(deleted)}, dry-run {len(dry)}. Reserved "
-               f"{sum(row['budget'] for row in matrix)} MB for {len(matrix)} jobs.")
+               f"Removed {len(removed)}, not found (404) {len(not_found)}, dry-run {len(dry)}. "
+               f"Reserved {sum(row['budget'] for row in matrix)} MB for {len(matrix)} jobs.")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print(f"### Cache inventory\n\n{summary}\n\nFamily | MB\n---|---:", file=out)
         for kind, size in sorted(sizes.items()):
             print(f"{kind} | {size / MB:.1f}", file=out)
-        print(f"\nDeleted IDs {deleted}\n\nDry-run IDs {dry}", file=out)
+        print(f"\nRemoved IDs {removed}\n\nNot found (404) IDs {not_found}\n\nDry-run IDs {dry}",
+              file=out)
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print(f"summary={summary}", file=out)
         print("matrix=" + json.dumps({"include": matrix}), file=out)
