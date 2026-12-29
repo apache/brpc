@@ -2485,6 +2485,83 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
       }
     } });
   assert.deepEqual(await racingStaleEarlierApproval.run(), [AUTHOR]);
+
+  // Multi-review sequence between scans: CR1 -> APPROVED -> CR2 -> DISMISSED(CR2)
+  // still clears automated awaiting-author (both on HEAD and after a push).
+  const dismissedSecondRequestTimeline = [
+    ...automatedTimeline,
+    { id: 20, event: 'review_dismissed', created_at: '2026-11-28T04:00:00Z',
+      dismissed_review: { review_id: 12, state: 'changes_requested' } },
+  ];
+  for (const [eventName, action, commitId] of [
+    ['schedule', undefined, HEAD],
+    ['workflow_run', 'synchronize', OLD],
+  ]) {
+    const multiStepCleared = fixture({
+      eventName, action, payload: eventName === 'schedule' ? { schedule: '7 * * * *' } : undefined,
+      labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+      reviews: [
+        review('CHANGES_REQUESTED', { id: 10, commit_id: commitId, submitted_at: '2026-11-28T02:00:00Z' }),
+        review('APPROVED', { id: 11, commit_id: commitId, submitted_at: '2026-11-28T03:00:00Z' }),
+        review('DISMISSED', { id: 12, commit_id: commitId, submitted_at: '2026-11-28T03:30:00Z' }),
+      ],
+    });
+    assert.deepEqual(await multiStepCleared.run(), [MAINTAINER]);
+  }
+
+  // If the follow-up CR2 after APPROVED is still active, awaiting-author remains.
+  const multiStepActiveCr2 = fixture({
+    eventName: 'schedule', payload: { schedule: '7 * * * *' },
+    labels: [AUTHOR], timeline: automatedTimeline,
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: HEAD, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: HEAD, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 12, commit_id: HEAD, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await multiStepActiveCr2.run(), [AUTHOR]);
+  assert.equal(multiStepActiveCr2.writes.length, 0);
+
+  // Stale earlier-commit or sibling approvals still cannot withdraw CR1 even if
+  // a later CR2 is submitted and dismissed.
+  const staleBeforeDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await staleBeforeDismissedCr2.run(), [AUTHOR]);
+  assert.equal(staleBeforeDismissedCr2.writes.length, 0);
+
+  const staleAfterDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    commitsByPr: { 1: linearCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await staleAfterDismissedCr2.run(), [AUTHOR]);
+  assert.equal(staleAfterDismissedCr2.writes.length, 0);
+
+  const siblingAfterDismissedCr2 = fixture({
+    eventName: 'workflow_run', action: 'synchronize',
+    labels: [AUTHOR], timeline: dismissedSecondRequestTimeline,
+    commitsByPr: { 1: mergeDiamondCommits },
+    reviews: [
+      review('CHANGES_REQUESTED', { id: 10, commit_id: COMMIT_A, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('DISMISSED', { id: 12, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:00:00Z' }),
+      review('APPROVED', { id: 11, commit_id: COMMIT_B, submitted_at: '2026-11-28T03:30:00Z' }),
+    ],
+  });
+  assert.deepEqual(await siblingAfterDismissedCr2.run(), [AUTHOR]);
+  assert.equal(siblingAfterDismissedCr2.writes.length, 0);
 });
 
 test('hourly recent-activity sweep reconciles reviews and thread replies while keeping blocked and unlabeled guards', async () => {

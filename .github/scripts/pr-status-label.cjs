@@ -1132,15 +1132,23 @@ async function sync({
     pr.head.sha, parentsBySha);
   let approvalWithdrawal = false;
   if (automatedAuthorHandoff) {
+    const evolvingOpinions = new Map(priorOpinions);
     for (const review of reviews) {
-      if (review.state !== 'APPROVED') continue;
+      if (!FORMAL_STATES.includes(review.state)) continue;
       if (!afterBoundary(review) && !_racingReviews?.has(review.id)) continue;
-      if (priorOpinions.get(review.user.login)?.state !== 'CHANGES_REQUESTED') continue;
-      // Only count approvals that remain the reviewer's latest formal opinion
-      // (so a stale old-head approval cannot override a current-head request,
-      // while an approval on the requested commit still counts after a push).
-      if (opinions.get(review.user.login)?.id !== review.id) continue;
-      if (await canDecide(review.user.login)) approvalWithdrawal = true;
+      const login = review.user.login;
+      const current = evolvingOpinions.get(login);
+      if (!formalReviewSupersedes(current, review, pr.head.sha, parentsBySha)) continue;
+      evolvingOpinions.set(login, review);
+      if (review.state !== 'APPROVED') continue;
+      const prior = priorOpinions.get(login);
+      if (prior?.state !== 'CHANGES_REQUESTED') continue;
+      // Separate checking whether this approval withdrew the pre-handoff
+      // request from whether later requests remain unanswered (handled via
+      // `unanswered`), so CR1 -> APPROVED -> CR2 -> DISMISSED(CR2) still clears
+      // the automated author handoff while stale non-HEAD approvals do not.
+      if (!formalReviewSupersedes(prior, review, pr.head.sha, parentsBySha)) continue;
+      if (await canDecide(login)) approvalWithdrawal = true;
     }
   }
   let dismissalWithdrawal = false;
