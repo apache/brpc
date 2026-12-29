@@ -243,6 +243,11 @@ function formalReviewSupersedes(prev, review, headSha, commitIndex) {
   if (!prev) return true;
   if (review.commit_id === headSha) return true;
   if (prev.commit_id === headSha) return false;
+  if (review.commit_id && prev.commit_id && review.commit_id !== prev.commit_id) {
+    const prevIndex = commitIndex?.get(prev.commit_id);
+    const nextIndex = commitIndex?.get(review.commit_id);
+    if (prevIndex !== undefined && nextIndex !== undefined && nextIndex < prevIndex) return false;
+  }
   if (review.state === 'APPROVED' && prev.state === 'CHANGES_REQUESTED'
       && (!review.commit_id || review.commit_id !== prev.commit_id)) {
     if (!commitIndex) return false;
@@ -1013,18 +1018,16 @@ async function sync({
     ? afterPrevState(review)
     : afterBoundary(review) || Boolean(_racingReviews?.has(review.id)));
   const needsCommitOrder = (() => {
-    const crCommits = new Map();
+    const seenCommits = new Map();
     for (const review of reviews) {
-      if (review.state === 'CHANGES_REQUESTED' && review.commit_id) {
-        if (!crCommits.has(review.user.login)) crCommits.set(review.user.login, new Set());
-        crCommits.get(review.user.login).add(review.commit_id);
-      } else if (review.state === 'APPROVED' && review.commit_id
-          && review.commit_id !== pr.head.sha) {
-        const priorCommits = crCommits.get(review.user.login);
-        if (priorCommits && [...priorCommits].some(sha => sha !== review.commit_id)) {
-          return true;
-        }
+      if (!FORMAL_STATES.includes(review.state) || !review.commit_id) continue;
+      const priorCommits = seenCommits.get(review.user.login);
+      if (review.commit_id !== pr.head.sha && priorCommits
+          && [...priorCommits].some(sha => sha !== review.commit_id)) {
+        return true;
       }
+      if (!priorCommits) seenCommits.set(review.user.login, new Set());
+      seenCommits.get(review.user.login).add(review.commit_id);
     }
     return false;
   })();

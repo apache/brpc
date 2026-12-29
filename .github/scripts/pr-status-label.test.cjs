@@ -2405,6 +2405,18 @@ test('delayed approval withdrawal before a push clears automated awaiting-author
     ] });
   assert.deepEqual(await newerCommitWithdrawal.run(), [MAINTAINER]);
 
+  // Symmetric check: a late CHANGES_REQUESTED on earlier commit A cannot override
+  // an APPROVED on later commit B after pushing commit C.
+  const lateCrOverApproval = fixture({ eventName: 'workflow_run', action: 'synchronize',
+    labels: [MAINTAINER], timeline: [labelEvent(MAINTAINER, '01:00')],
+    commitsByPr: { 1: [{ sha: COMMIT_A }, { sha: COMMIT_B }, { sha: HEAD }] },
+    reviews: [
+      review('APPROVED', { id: 10, commit_id: COMMIT_B, submitted_at: '2026-11-28T02:00:00Z' }),
+      review('CHANGES_REQUESTED', { id: 11, commit_id: COMMIT_A, submitted_at: '2026-11-28T03:00:00Z' }),
+    ] });
+  assert.deepEqual(await lateCrOverApproval.run(), [MAINTAINER]);
+  assert.equal(lateCrOverApproval.writes.length, 0);
+
   // Post-write recheck catches a racing approval on the original old-head request commit
   // submitted just before addLabels(AUTHOR), while rejecting a stale earlier-commit approval.
   let injected = false;
