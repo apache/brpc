@@ -314,12 +314,15 @@ class Runner:
 
     def prepare_dependencies(self):
         expected = self.args.flatbuffers_version
+        deps_env = dict(self.env, CCACHE_DISABLE="1")
         if self.args.flatbuffers_prefix:
             self.fb = self.args.flatbuffers_prefix.resolve(strict=True)
         else:
+            self.fb = Path(self.env.get("FB_INSTALL_PREFIX") or (self.work / "dependencies")).resolve()
+            if self.fb == self.source or self.source in self.fb.parents:
+                raise ValueError("FlatBuffers must be installed outside the source checkout")
             expected = expected or FLATBUFFERS_VERSION
             source = self.download("flatbuffers", expected, FLATBUFFERS_RELEASES[expected])
-            self.fb = self.work / "dependencies"
             build = self.work / "flatbuffers-build"
             configure = ["cmake", "-S", source, "-B", build, "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
@@ -330,9 +333,9 @@ class Runner:
             if expected == "2.0.0":
                 # This flag is appended after the release's own -Werror.
                 configure.append("-DFLATBUFFERS_CXX_FLAGS=-Wno-error")
-            self.step("flatbuffers-configure", configure)
-            self.step("flatbuffers-build", ["cmake", "--build", build, "--parallel", self.args.jobs])
-            self.step("flatbuffers-install", ["cmake", "--install", build])
+            self.step("flatbuffers-configure", configure, env=deps_env)
+            self.step("flatbuffers-build", ["cmake", "--build", build, "--parallel", self.args.jobs], env=deps_env)
+            self.step("flatbuffers-install", ["cmake", "--install", build], env=deps_env)
         self.flatc = self.fb / "bin/flatc"
         version = self.step("flatc-version", [self.flatc, "--version"], timeout=10).read_text().strip()
         base = (self.fb / "include/flatbuffers/base.h").read_text()
@@ -356,9 +359,9 @@ class Runner:
             gtest_prefix = self.work / "gtest-prefix"
             self.step("gtest-configure", ["cmake", "-S", self.gtest, "-B", build,
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_LIBDIR=lib",
-                "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_INSTALL_PREFIX=" + str(gtest_prefix)])
-            self.step("gtest-build", ["cmake", "--build", build, "--parallel", self.args.jobs])
-            self.step("gtest-install", ["cmake", "--install", build])
+                "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_INSTALL_PREFIX=" + str(gtest_prefix)], env=deps_env)
+            self.step("gtest-build", ["cmake", "--build", build, "--parallel", self.args.jobs], env=deps_env)
+            self.step("gtest-install", ["cmake", "--install", build], env=deps_env)
             self.prefixes.insert(0, gtest_prefix)
         self.env["PATH"] = os.pathsep.join(str(prefix / "bin") for prefix in self.prefixes) + os.pathsep + self.env.get("PATH", "")
         self.step("protoc-version", [self.args.protoc or shutil.which("protoc", path=self.env["PATH"]), "--version"], timeout=10)

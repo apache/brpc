@@ -1,0 +1,67 @@
+name: Set up fixed Linux dependencies
+description: Restore an exact installation or build it outside the compiler cache
+
+inputs:
+  profile:
+    description: ut-clang12, linux-common or protobuf
+    required: true
+  compiler:
+    description: Compiler for a Protobuf installation
+    required: false
+  version:
+    description: Protobuf release tag without the v prefix
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Identify the installation
+      id: deps
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        COMPILER: ${{ inputs.compiler }}
+        VERSION: ${{ inputs.version }}
+      run: python3 .github/scripts/fixed_deps_manifest.py "$PROFILE" "$COMPILER" "$VERSION" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache/restore@v6
+      id: restore
+      continue-on-error: true
+      with:
+        path: ${{ steps.deps.outputs.prefix }}
+        key: ${{ steps.deps.outputs.key }}
+
+    - name: Build fixed dependencies
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CC: ${{ steps.deps.outputs.cc }}
+        CXX: ${{ steps.deps.outputs.cxx }}
+        PREFIX: ${{ steps.deps.outputs.prefix }}
+        PROFILE: ${{ inputs.profile }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        # A failed restore can leave a partial installation.
+        rm -rf "$PREFIX"
+        bash .github/scripts/build_fixed_deps.sh "$PROFILE" "$PREFIX" "$VERSION"
+
+    - uses: actions/cache/save@v6
+      if: >-
+        steps.restore.outputs.cache-hit != 'true' && github.repository == 'apache/brpc' &&
+        github.event_name == 'push' && github.ref == 'refs/heads/master'
+      continue-on-error: true
+      with:
+        path: ${{ steps.deps.outputs.prefix }}
+        key: ${{ steps.deps.outputs.key }}
+
+    - name: Use the installed dependencies
+      shell: bash
+      env:
+        PREFIX: ${{ steps.deps.outputs.prefix }}
+      run: |
+        echo "$PREFIX/bin" >> "$GITHUB_PATH"
+        {
+          echo "BRPC_DEPS_PREFIX=$PREFIX"
+          echo "BRPC_DEPS_KEY=${{ steps.deps.outputs.key }}"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        } >> "$GITHUB_ENV"
