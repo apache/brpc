@@ -95,6 +95,9 @@ void SetSocketBufferOptions(int fd);
 class SocketUser {
 public:
     virtual ~SocketUser() {}
+
+    // Called after the Socket has closed its fd (fd() == -1) and released
+    // its internal resources, just before it is recycled.
     virtual void BeforeRecycle(Socket*) {}
 
     // Will be periodically called in a dedicated thread to check the
@@ -531,6 +534,11 @@ public:
     // Create a Socket according to `options', put the identifier into `id'.
     // Returns 0 on success, -1 otherwise.
     static int Create(const SocketOptions& options, SocketId* id);
+
+    // On success, transfer the creation reference to `ptr' even if the
+    // Socket has already failed.
+    static int Create(const SocketOptions& options, SocketId* id,
+                      SocketUniquePtr* ptr);
 
     // Mark this Socket or the Socket associated with `id' as failed.
     // Any later Address() of the identifier shall return nullptr unless the

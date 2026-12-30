@@ -255,7 +255,16 @@ public:
     // `args' will be passed to OnCreated() directly.
     // Returns 0 on success, -1 otherwise.
     template<typename... Args>
-    static int Create(VRefId* id, Args&&... args);
+    static int Create(VRefId* id, Args&&... args) {
+        VersionedRefWithIdUniquePtr<T>* ptr = nullptr;
+        return Create(id, ptr, std::forward<Args>(args)...);
+    }
+
+    // On success, transfer the reference held during OnCreated() to `ptr'
+    // so the caller can keep T alive even if it has already failed.
+    template<typename... Args>
+    static int Create(VRefId* id, VersionedRefWithIdUniquePtr<T>* ptr,
+                      Args&&... args);
 
     // Place the VersionedRefWithId associated with identifier `id' into
     // unique_ptr `ptr', which will be released automatically when out
@@ -405,7 +414,8 @@ void DereferenceVersionedRefWithId(T* r) {
 
 template <typename T>
 template<typename... Args>
-int VersionedRefWithId<T>::Create(VRefId* id, Args&&... args) {
+int VersionedRefWithId<T>::Create(VRefId* id, VersionedRefWithIdUniquePtr<T>* ptr,
+                                  Args&&... args) {
     resource_id_t slot;
     T* const t = butil::get_resource(&slot, Forbidden());
     if (t == nullptr) {
@@ -426,13 +436,17 @@ int VersionedRefWithId<T>::Create(VRefId* id, Args&&... args) {
     BAIDU_CASSERT((butil::is_result_int<decltype(&T::OnCreated), T, Args...>::value),
                   "T::OnCreated must accept Args params and return int");
     // OnCreated() can expose T to another thread, which may fail and recycle
-    // it before Create() returns. Pin it until we have copied its id.
+    // it before Create() returns. Pin it until we return its id and reference.
     vref_with_id->AddReference();
     const int rc = t->OnCreated(std::forward<Args>(args)...);
     if (rc != 0) {
         vref_with_id->SetFailed();
     } else {
         *id = vref_with_id->_this_id;
+        if (ptr) {
+            ptr->reset(t);
+            return 0;
+        }
     }
     vref_with_id->Dereference(); // May recycle T; do not touch it afterward.
     return rc == 0 ? 0 : -1;

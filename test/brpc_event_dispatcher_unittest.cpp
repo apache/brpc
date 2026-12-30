@@ -319,12 +319,13 @@ struct BAIDU_CACHELINE_ALIGNMENT ClientMeta {
 };
 
 struct BAIDU_CACHELINE_ALIGNMENT SocketExtra : public brpc::SocketUser {
+    const int original_fd;
     char* buf;
     size_t buf_cap;
     size_t bytes;
     size_t times;
 
-    SocketExtra() {
+    explicit SocketExtra(int fd) : original_fd(fd) {
         buf_cap = 32768;
         buf = (char*)malloc(buf_cap);
         bytes = 0;
@@ -336,8 +337,9 @@ struct BAIDU_CACHELINE_ALIGNMENT SocketExtra : public brpc::SocketUser {
     }
 
     void BeforeRecycle(brpc::Socket* m) override {
+        EXPECT_EQ(-1, m->fd());
         pthread_mutex_lock(&rel_fd_mutex);
-        rel_fd.push_back(m->fd());
+        rel_fd.push_back(original_fd);
         pthread_mutex_unlock(&rel_fd_mutex);
         delete this;
     }
@@ -458,9 +460,8 @@ TEST_F(EventDispatcherTest, dispatch_tasks) {
 
     for (size_t i = 0; i < NCLIENT; ++i) {
         ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds + 2 * i));
-        sm[i] = new SocketExtra;
-
         const int fd = fds[i * 2];
+        sm[i] = new SocketExtra(fd);
         butil::make_non_blocking(fd);
         brpc::SocketId socket_id;
         brpc::SocketOptions options;

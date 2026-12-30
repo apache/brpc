@@ -167,6 +167,20 @@ TEST_F(SocketTest, create_keeps_reference_until_id_is_returned) {
     EXPECT_EQ(0, CreateRaceObject::SetFailedById(ctx.replacement));
 }
 
+TEST_F(SocketTest, create_transfers_reference_when_failed_in_on_created) {
+    CreateRaceContext ctx;
+    brpc::VRefId id;
+    brpc::VersionedRefWithIdUniquePtr<CreateRaceObject> ptr;
+    ASSERT_EQ(0, CreateRaceObject::Create(&id, &ptr, &ctx));
+    EXPECT_EQ(0, CreateRaceObject::SetFailedById(ctx.replacement));
+    ASSERT_TRUE(ptr);
+    EXPECT_EQ(id, ptr->id());
+    EXPECT_TRUE(ptr->Failed());
+    EXPECT_EQ(0, ctx.recycles);
+    ptr.reset();
+    EXPECT_EQ(1, ctx.recycles);
+}
+
 brpc::Socket* global_sock = nullptr;
 
 class CheckRecycle : public brpc::SocketUser {
@@ -178,9 +192,8 @@ class CheckRecycle : public brpc::SocketUser {
     }
 };
 
-// Acceptor::Join() returns as soon as Acceptor::BeforeRecycle() cleared
-// _listened_fd, which Socket::BeforeRecycled() calls several statements before
-// it closes the fd, so the fd may still be open when Join() returns.
+// A failed client Socket may be recycled asynchronously after the test
+// releases its reference.
 void WaitForClosedFd(int fd) {
     for (int i = 0; i < 100 && fcntl(fd, F_GETFD) != -1; ++i) {
         bthread_usleep(10000);
@@ -205,6 +218,120 @@ void ListenOnFreePort(butil::EndPoint* point, butil::fd_guard* listening_fd) {
 void PickUnusedEndPoint(butil::EndPoint* point) {
     butil::fd_guard listening_fd;
     ASSERT_NO_FATAL_FAILURE(ListenOnFreePort(point, &listening_fd));
+}
+
+class BlockingAcceptor : public brpc::Acceptor {
+public:
+    void BeforeRecycle(brpc::Socket* sock) override {
+        const bool listening = sock->id() == _acception_id;
+        brpc::Acceptor::BeforeRecycle(sock);
+        if (listening) {
+            notified.signal();
+            resume.wait();
+        }
+    }
+
+    bthread::CountdownEvent notified;
+    bthread::CountdownEvent resume;
+};
+
+TEST_F(SocketTest, acceptor_join_closes_listening_fd_before_returning) {
+    butil::EndPoint point;
+    butil::fd_guard fd;
+    ASSERT_NO_FATAL_FAILURE(ListenOnFreePort(&point, &fd));
+    BlockingAcceptor acceptor;
+    ASSERT_EQ(0, acceptor.StartAccept(fd, -1, nullptr, false));
+    const int listening_fd = fd.release();
+
+    // Keep the listener alive across StopAccept so the worker recycles it.
+    brpc::SocketUniquePtr listener;
+    ASSERT_EQ(0, brpc::Socket::Address(acceptor._acception_id, &listener));
+    acceptor.StopAccept(0);
+    std::thread worker([&listener] { listener.reset(); });
+    BRPC_SCOPE_EXIT {
+        acceptor.resume.signal();
+        worker.join();
+    };
+
+    // Hold the worker inside BeforeRecycle until both checks are complete.
+    ASSERT_EQ(0, acceptor.notified.timed_wait(butil::seconds_from_now(5)));
+    acceptor.Join();
+    ASSERT_EQ(-1, fcntl(listening_fd, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
+    butil::fd_guard rebound(tcp_listen(point));
+    ASSERT_GE(rebound, 0) << berror();
+}
+
+class DisconnectAcceptor : public brpc::Acceptor {
+public:
+    static brpc::ParseResult FailOnEOF(butil::IOBuf*, brpc::Socket* sock,
+                                       bool, const void*) {
+        sock->SetFailed();
+        static_cast<DisconnectAcceptor*>(sock->user())->failed.signal();
+        return brpc::MakeParseError(brpc::PARSE_ERROR_NOT_ENOUGH_DATA);
+    }
+
+    void BeforeRecycle(brpc::Socket* sock) override {
+        if (sock->id() != _acception_id) {
+            recycling.signal();
+            resume.wait();
+        }
+        brpc::Acceptor::BeforeRecycle(sock);
+    }
+
+    bthread::CountdownEvent failed;
+    bthread::CountdownEvent recycling;
+    bthread::CountdownEvent resume;
+};
+
+TEST_F(SocketTest, acceptor_join_waits_for_connection_failed_before_registration) {
+    butil::EndPoint point;
+    butil::fd_guard fd;
+    ASSERT_NO_FATAL_FAILURE(ListenOnFreePort(&point, &fd));
+    DisconnectAcceptor acceptor;
+    ASSERT_EQ(0, acceptor.AddNonProtocolHandler({
+        DisconnectAcceptor::FailOnEOF, [](brpc::InputMessageBase*) {},
+        nullptr, nullptr, "fail_on_eof"}));
+    ASSERT_EQ(0, acceptor.StartAccept(fd, -1, nullptr, false));
+    fd.release();
+
+    // Prevent registration until the input worker has failed the connection.
+    {
+        BAIDU_SCOPED_LOCK(acceptor._map_mutex);
+        butil::fd_guard client(tcp_connect(point, nullptr));
+        ASSERT_GE(client, 0);
+        client.reset(-1);
+        EXPECT_EQ(0, acceptor.failed.timed_wait(butil::seconds_from_now(5)));
+    }
+    {
+        butil::atomic<bool> joined(false);
+        std::thread joiner;
+        BRPC_SCOPE_EXIT {
+            acceptor.resume.signal();
+            if (joiner.joinable()) {
+                joiner.join();
+            } else {
+                // The wait for recycling timed out before the joiner started.
+                acceptor.StopAccept(0);
+                acceptor.Join();
+            }
+        };
+
+        // Wait for the worker to enter BeforeRecycle() so StopAccept() cannot
+        // drop the last reference and block this thread in resume.wait().
+        ASSERT_EQ(0, acceptor.recycling.timed_wait(butil::seconds_from_now(5)));
+        acceptor.StopAccept(0);
+        joiner = std::thread([&] {
+            acceptor.Join();
+            joined.store(true);
+        });
+
+        std::vector<brpc::SocketId> connections;
+        acceptor.ListConnections(&connections);
+        EXPECT_EQ(1u, connections.size());
+        EXPECT_FALSE(joined.load());
+    }
+    EXPECT_EQ(0u, acceptor.ConnectionCount());
 }
 
 TEST_F(SocketTest, not_recycle_until_zero_nref) {
@@ -704,7 +831,8 @@ TEST_F(SocketTest, single_threaded_connect_and_write) {
     messenger->StopAccept(0);
     messenger->Join();
     ASSERT_EQ(-1, messenger->listened_fd());
-    ASSERT_NO_FATAL_FAILURE(WaitForClosedFd(listening_fd));
+    ASSERT_EQ(-1, fcntl(listening_fd, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
 
     // The socket object is likely to be reused,
     // and the local side should be initialized.
@@ -1167,7 +1295,8 @@ TEST_F(SocketTest, health_check) {
     messenger->StopAccept(0);
     messenger->Join();
     ASSERT_EQ(-1, messenger->listened_fd());
-    ASSERT_NO_FATAL_FAILURE(WaitForClosedFd(listening_fd));
+    ASSERT_EQ(-1, fcntl(listening_fd, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
 
     ASSERT_EQ(0, brpc::Socket::SetFailed(id));
     // StartHealthCheck is possibly still addressing the Socket.
@@ -2476,7 +2605,8 @@ TEST_F(SocketTest, keepalive_input_message) {
     messenger->StopAccept(0);
     messenger->Join();
     ASSERT_EQ(-1, messenger->listened_fd());
-    ASSERT_NO_FATAL_FAILURE(WaitForClosedFd(listening_fd));
+    ASSERT_EQ(-1, fcntl(listening_fd, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
 }
 
 TEST_F(SocketTest, socket_buffer_options_before_connect) {
@@ -2649,7 +2779,8 @@ TEST_F(SocketTest, tcp_user_timeout) {
     messenger->StopAccept(0);
     messenger->Join();
     ASSERT_EQ(-1, messenger->listened_fd());
-    ASSERT_NO_FATAL_FAILURE(WaitForClosedFd(listening_fd));
+    ASSERT_EQ(-1, fcntl(listening_fd, F_GETFD));
+    ASSERT_EQ(EBADF, errno);
 }
 #endif
 
