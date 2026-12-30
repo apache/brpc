@@ -32,6 +32,7 @@ DECLARE_bool(allow_chunked_length);
 DECLARE_bool(allow_http_1_1_request_without_host);
 DECLARE_bool(http_allow_obs_fold);
 DECLARE_bool(http_strict_header_token);
+DECLARE_bool(http_allow_multiple_host_headers);
 DECLARE_uint32(http_max_header_count);
 
 int main(int argc, char* argv[]) {
@@ -517,6 +518,36 @@ TEST(HttpMessageTest, strict_header_token) {
                                            "Host: a.com\r\nX-Foo: bar\r\n"
                                            "Content-Length: 5\r\n\r\n"
                                            "hello"));
+}
+
+TEST(HttpMessageTest, reject_multiple_host_headers) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+
+    // RFC 9112 3.2: a request carrying more than one Host header field line
+    // must be answered with 400. Both lines used to be folded into one
+    // `host: public.example.com,internal.example.com' value.
+    ASSERT_EQ(brpc::HPE_CB_header_value, ParseHttpErrno(
+        "GET /admin HTTP/1.1\r\nHost: public.example.com\r\n"
+        "Host: internal.example.com\r\n\r\n"));
+    // Header names are case-insensitive.
+    ASSERT_EQ(brpc::HPE_CB_header_value, ParseHttpErrno(
+        "GET / HTTP/1.1\r\nhost: a.com\r\nHOST: b.com\r\n\r\n"));
+    // An empty first value is still a Host line.
+    ASSERT_EQ(brpc::HPE_CB_header_value, ParseHttpErrno(
+        "GET / HTTP/1.1\r\nHost:\r\nHost: b.com\r\n\r\n"));
+
+    // One Host line is unaffected, and so is a repeated header that really is
+    // a comma-separated list.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno(
+        "GET / HTTP/1.1\r\nHost: a.com\r\nX-Foo: 1\r\nX-Foo: 2\r\n\r\n"));
+    // Responses keep folding, clients talk to servers bRPC does not control.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno(
+        "HTTP/1.1 200 OK\r\nHost: a.com\r\nHost: b.com\r\n"
+        "Content-Length: 0\r\n\r\n"));
+
+    brpc::FLAGS_http_allow_multiple_host_headers = true;
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno(
+        "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"));
 }
 
 TEST(HttpMessageTest, transfer_encoding_list_with_space_after_comma) {

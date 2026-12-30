@@ -40,6 +40,11 @@ DEFINE_bool(http_strict_header_token, false,
             "Reject a space inside any header field name (RFC 7230 3.2.6), "
             "not just inside the names that decide framing. Names carrying no "
             "framing semantics are accepted by default for compatibility.");
+DEFINE_bool(http_allow_multiple_host_headers, false,
+            "Accept an http request carrying more than one Host header field "
+            "line, which RFC 9112 3.2 requires to be answered with 400. The "
+            "lines are folded into a single `host: a.com,b.com' value, so the "
+            "authority resolved from it matches neither of them.");
 DEFINE_bool(allow_http_1_1_request_without_host, true,
             "Allow HTTP/1.1 request without host which violates the HTTP/1.1 specification.");
 DEFINE_bool(http_verbose, false,
@@ -127,6 +132,20 @@ int HttpMessage::on_header_value(http_parser *parser,
             return -1;
         }
         HttpHeader& header = http_message->header();
+        // RFC 9112 section 3.2: a server MUST respond with 400 to a request
+        // message that contains more than one Host header field line. Host is
+        // not a comma-separated list, so the folding below merges a second
+        // line into `host: a.com,b.com' and ParseHttpMessage() then resolves
+        // an authority that matches neither value, while a front proxy that
+        // read only one of the lines routed the request as that one.
+        if (!FLAGS_http_allow_multiple_host_headers &&
+            parser->type == HTTP_REQUEST &&
+            http_message->_cur_header.size() == 4 &&
+            butil::CaseIgnoredEqual()(http_message->_cur_header, "host") &&
+            header.GetHeader(http_message->_cur_header) != nullptr) {
+            LOG(ERROR) << "Duplicated Host header";
+            return -1;
+        }
         if (header.CanFoldedInLine(http_message->_cur_header)) {
             http_message->_cur_value =
                 &header.GetOrAddHeader(http_message->_cur_header);
