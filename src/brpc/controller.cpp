@@ -878,7 +878,7 @@ void Controller::OnVersionedRPCReturned(const CompletionInfo& info,
         (_error_code != EBACKUPREQUEST && retry_limit_reached)) {
         goto END_OF_RPC;
     }
-    if (_error_code == EBACKUPREQUEST) {
+    if (_error_code == EBACKUPREQUEST && !info.responded) {
         if (!retry_limit_reached && nullptr != _backup_request_policy &&
             !_backup_request_policy->DoBackup(this)) {
             // No need to do backup request.

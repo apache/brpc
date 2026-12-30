@@ -795,14 +795,25 @@ int Stream::Consume(void *meta, bthread::TaskIterator<butil::IOBuf*>& iter) {
         // user callbacks, then release the reference held by the queue (which
         // was added in OnCreated). This may recycle the instance via
         // BeforeRecycled(), so do not touch `s' afterwards.
+        int error_code;
+        std::string error_text;
+        {
+            BAIDU_SCOPED_LOCK(s->_connect_mutex);
+            error_code = s->_error_code;
+            error_text = s->_error_text;
+        }
+        const uint64_t call_id =
+            s->_rpc_call_id.load(butil::memory_order_acquire);
+        if (s->_parse_rpc_response && call_id != 0) {
+            // The stream closed before its RPC response was processed. Fail
+            // the RPC waiting for it instead of letting it wait for timeout.
+            const std::string reason = error_text.empty() ?
+                "Stream closed before rpc response" : error_text;
+            const bthread_id_t id = { call_id };
+            bthread_id_error2(id, error_code != 0 ? error_code : EPROTO,
+                              reason);
+        }
         if (s->_options.handler != nullptr) {
-            int error_code;
-            std::string error_text;
-            {
-                BAIDU_SCOPED_LOCK(s->_connect_mutex);
-                error_code = s->_error_code;
-                error_text = s->_error_text;
-            }
             if (error_code != 0) {
                 // The stream is closed abnormally.
                 s->_options.handler->on_failed(s->id(), error_code, error_text);
@@ -981,7 +992,16 @@ int Stream::SetFailed(const StreamIds& ids, int error_code, const char* reason_f
 }
 
 void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
-    CHECK(!_remote_settings.IsInitialized());
+    bool already_connected = false;
+    {
+        BAIDU_SCOPED_LOCK(_connect_mutex);
+        already_connected = _remote_settings.IsInitialized();
+    }
+    if (already_connected) {
+        // The response already established this stream; fail the frame.
+        FailRpcResponse(EPROTO, "Rpc response is received on a connected stream");
+        return;
+    }
     CHECK(_host_socket != nullptr);
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
@@ -1019,8 +1039,20 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     _host_socket->ReAddress(&msg->_socket);
     msg->_received_us = butil::gettimeofday_us(); 
     msg->_base_real_us = butil::gettimeofday_us();
-    msg->_arg = nullptr; // ProcessRpcResponse() don't need arg
-    policy::ProcessRpcResponse(msg);
+    msg->_arg = nullptr; // ProcessStreamRpcResponse() don't need arg
+    policy::ProcessStreamRpcResponse(msg);
+    bool connected = false;
+    {
+        BAIDU_SCOPED_LOCK(_connect_mutex);
+        connected = _remote_settings.IsInitialized() &&
+                    _connected.load(butil::memory_order_relaxed) &&
+                    !Failed();
+    }
+    if (!connected) {
+        // The RPC response did not connect the stream, e.g. the RPC failed or
+        // the response was dropped. Discard frames queued behind it.
+        FailRpcResponse(EPROTO, "Rpc response did not establish the stream");
+    }
 }
 
 void Stream::FailRpcResponse(int error_code, const char* reason) {

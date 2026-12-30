@@ -939,7 +939,8 @@ bool VerifyRpcRequest(const InputMessageBase* msg_base) {
     return false;
 }
 
-void ProcessRpcResponse(InputMessageBase* msg_base) {
+static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
+                                   bool from_stream) {
     const int64_t start_parse_us = butil::cpuwide_time_us();
     DestroyingPtr<MostCommonMessage> msg(static_cast<MostCommonMessage*>(msg_base));
     RpcMeta meta;
@@ -1011,6 +1012,14 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
                                   "%s", response_meta.error_text().c_str());
             break;
         } 
+        if (!from_stream && !accessor.request_streams().empty() &&
+            remote_stream_id != INVALID_STREAM_ID) {
+            // A successful response of a streaming RPC is carried by a DATA
+            // frame of its first request stream.
+            cntl->SetFailed(EPROTO,
+                            "Streaming RPC response must be sent in stream data");
+            break;
+        }
         // Parse response message iff error code from meta is 0
         butil::IOBuf res_buf;
         const int res_size = msg->payload.length();
@@ -1067,6 +1076,14 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     // error code if it version check of `cid' fails
     msg.reset();  // optional, just release resource ASAP
     accessor.OnResponse(cid, saved_error);
+}
+
+void ProcessRpcResponse(InputMessageBase* msg) {
+    ProcessRpcResponseImpl(msg, false);
+}
+
+void ProcessStreamRpcResponse(InputMessageBase* msg) {
+    ProcessRpcResponseImpl(msg, true);
 }
 
 void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
@@ -1155,9 +1172,6 @@ void PackRpcRequest(butil::IOBuf* req_buf,
     meta.set_correlation_id(correlation_id);
     StreamIds request_stream_ids = accessor.request_streams();
     if (!request_stream_ids.empty()) {
-        // Bind the whole batch to the sending socket before advertising any
-        // stream IDs, so that frames from other connections cannot be taken
-        // as responses of this RPC.
         Socket* sending_sock = accessor.get_sending_socket();
         std::vector<StreamUniquePtr> stream_ptrs(request_stream_ids.size());
         for (size_t i = 0; i < request_stream_ids.size(); ++i) {
@@ -1165,6 +1179,16 @@ void PackRpcRequest(butil::IOBuf* req_buf,
                 return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
                                        request_stream_ids[i]);
             }
+        }
+        // The first request stream carries the RPC response on the wire. Bind
+        // its CallId before the streams become visible on the socket, so that
+        // an early frame can fail this RPC as well.
+        Stream* s = stream_ptrs[0].get();
+        s->SetRpcCallId({correlation_id});
+        // Bind the whole batch to the sending socket before advertising any
+        // stream IDs, so that frames from other connections cannot be taken
+        // as responses of this RPC.
+        for (size_t i = 0; i < request_stream_ids.size(); ++i) {
             if (sending_sock != nullptr &&
                 stream_ptrs[i]->SetHostSocket(sending_sock) != 0) {
                 const int err = sending_sock->Failed() ? EFAILEDSOCKET : EREQUEST;
@@ -1174,10 +1198,7 @@ void PackRpcRequest(butil::IOBuf* req_buf,
             }
         }
         StreamSettings* stream_settings = meta.mutable_stream_settings();
-        Stream* s = stream_ptrs[0].get();
         s->FillSettings(stream_settings);
-        // The first request stream carries the RPC response on the wire.
-        s->SetRpcCallId({correlation_id});
         for (size_t i = 1; i < request_stream_ids.size(); ++i) {
             stream_settings->mutable_extra_stream_ids()->Add(request_stream_ids[i]);
         }

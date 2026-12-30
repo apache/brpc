@@ -394,6 +394,148 @@ static bool WaitForTrue(const std::atomic<bool>& f, int timeout_ms) {
     return WaitForTrue([&f]() { return f.load(std::memory_order_acquire); }, timeout_ms);
 }
 
+static void WriteAll(int fd, const butil::IOBuf& buf) {
+    const std::string data = buf.to_string();
+    size_t written = 0;
+    while (written < data.size()) {
+        ssize_t r = write(fd, data.data() + written, data.size() - written);
+        if (r <= 0) {
+            return;
+        }
+        written += r;
+    }
+}
+
+static void SendStreamFrame(int fd, int64_t stream_id, brpc::FrameType type,
+                            const butil::IOBuf* payload = nullptr) {
+    brpc::StreamFrameMeta fm;
+    fm.set_stream_id(stream_id);
+    fm.set_frame_type(type);
+    fm.set_has_continuation(false);
+    butil::IOBuf frame;
+    brpc::policy::PackStreamMessage(&frame, fm, payload);
+    WriteAll(fd, frame);
+}
+
+static butil::IOBuf PackRpcResponse(const brpc::policy::RpcMeta& meta,
+                                    const butil::IOBuf& body) {
+    std::string meta_str;
+    CHECK(meta.SerializeToString(&meta_str));
+    char header[12];
+    memcpy(header, "PRPC", 4);
+    butil::RawPacker(header + 4)
+        .pack32(meta_str.size() + body.size())
+        .pack32(meta_str.size());
+    butil::IOBuf out;
+    out.append(header, sizeof(header));
+    out.append(meta_str);
+    out.append(body);
+    return out;
+}
+
+// A fake baidu_std peer which reads one request and calls
+// `respond(conn_fd, request_meta)' to write arbitrary bytes back. The
+// connection is kept open until Stop() so that the client observes the bytes
+// written by the test instead of a socket error.
+class FakeRpcPeer {
+public:
+    ~FakeRpcPeer() { Stop(); }
+
+    bool Start() {
+        _listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (_listen_fd < 0) {
+            return false;
+        }
+        const int on = 1;
+        setsockopt(_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(_listen_fd, reinterpret_cast<sockaddr*>(&addr),
+                 sizeof(addr)) != 0 ||
+            listen(_listen_fd, 1) != 0) {
+            return false;
+        }
+        socklen_t addr_size = sizeof(addr);
+        if (getsockname(_listen_fd, reinterpret_cast<sockaddr*>(&addr),
+                        &addr_size) != 0) {
+            return false;
+        }
+        _address = butil::string_printf("127.0.0.1:%d", ntohs(addr.sin_port));
+        return true;
+    }
+
+    const std::string& address() const { return _address; }
+
+    void Serve(
+        std::function<void(int, const brpc::policy::RpcMeta&)> respond) {
+        _thread = std::thread([this, respond]() {
+            while (!_stop.load(std::memory_order_acquire)) {
+                pollfd pfd = {_listen_fd, POLLIN, 0};
+                if (poll(&pfd, 1, 100) <= 0) {
+                    continue;
+                }
+                int conn_fd = accept(_listen_fd, nullptr, nullptr);
+                if (conn_fd < 0) {
+                    return;
+                }
+                butil::fd_guard conn_guard(conn_fd);
+                char header[12];
+                size_t n = 0;
+                while (n < sizeof(header)) {
+                    ssize_t r = read(conn_fd, header + n, sizeof(header) - n);
+                    if (r <= 0) {
+                        return;
+                    }
+                    n += r;
+                }
+                uint32_t body_size = 0;
+                uint32_t meta_size = 0;
+                butil::RawUnpacker(header + 4)
+                    .unpack32(body_size).unpack32(meta_size);
+                std::string body(body_size, '\0');
+                n = 0;
+                while (n < body.size()) {
+                    ssize_t r = read(conn_fd, &body[n], body.size() - n);
+                    if (r <= 0) {
+                        return;
+                    }
+                    n += r;
+                }
+                brpc::policy::RpcMeta meta;
+                butil::IOBuf meta_buf;
+                meta_buf.append(body.data(), meta_size);
+                if (!brpc::ParsePbFromIOBuf(&meta, meta_buf)) {
+                    return;
+                }
+                respond(conn_fd, meta);
+                while (!_stop.load(std::memory_order_acquire)) {
+                    usleep(1000);
+                }
+                return;
+            }
+        });
+    }
+
+    void Stop() {
+        _stop.store(true, std::memory_order_release);
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+        if (_listen_fd >= 0) {
+            close(_listen_fd);
+            _listen_fd = -1;
+        }
+    }
+
+private:
+    int _listen_fd = -1;
+    std::string _address;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+};
+
 class ReassemblyLimitHandler : public brpc::StreamInputHandler {
 public:
     int on_received_messages(brpc::StreamId,
@@ -430,8 +572,8 @@ public:
 
     void on_idle_timeout(brpc::StreamId) override {}
     void on_closed(brpc::StreamId) override {
-        closed.store(true, std::memory_order_release);
         closed_count.fetch_add(1, std::memory_order_release);
+        closed.store(true, std::memory_order_release);
     }
     void on_failed(brpc::StreamId, int error_code,
                    const std::string&) override {
@@ -708,103 +850,25 @@ TEST_F(StreamingRpcTest, fail_rpc_on_malformed_stream_response) {
         "crash_on_fatal_log", "true").empty());
 #endif
     auto check_malformed_response = [&](const butil::IOBuf& response_payload) {
-        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-        ASSERT_GE(listen_fd, 0);
-        butil::fd_guard listen_guard(listen_fd);
-        const int on = 1;
-        ASSERT_EQ(0, setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
-                                &on, sizeof(on)));
-        sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        ASSERT_EQ(0, bind(listen_fd, reinterpret_cast<sockaddr*>(&addr),
-                          sizeof(addr)));
-        ASSERT_EQ(0, listen(listen_fd, 1));
-        socklen_t addr_size = sizeof(addr);
-        ASSERT_EQ(0, getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr),
-                                 &addr_size));
-
-        std::atomic<bool> stop_server{false};
-        std::thread fake_server([&]() {
-            while (!stop_server.load(std::memory_order_acquire)) {
-                pollfd pfd = {listen_fd, POLLIN, 0};
-                if (poll(&pfd, 1, 100) <= 0) {
-                    continue;
-                }
-                int conn_fd = accept(listen_fd, nullptr, nullptr);
-                if (conn_fd < 0) {
-                    return;
-                }
-                butil::fd_guard conn_guard(conn_fd);
-                char header[12];
-                size_t n = 0;
-                while (n < sizeof(header)) {
-                    ssize_t r = read(conn_fd, header + n, sizeof(header) - n);
-                    if (r <= 0) {
-                        return;
-                    }
-                    n += r;
-                }
-                uint32_t body_size = 0;
-                uint32_t meta_size = 0;
-                butil::RawUnpacker(header + 4).unpack32(body_size).unpack32(meta_size);
-                std::string body(body_size, '\0');
-                n = 0;
-                while (n < body.size()) {
-                    ssize_t r = read(conn_fd, &body[n], body.size() - n);
-                    if (r <= 0) {
-                        return;
-                    }
-                    n += r;
-                }
-                brpc::policy::RpcMeta meta;
-                butil::IOBuf meta_buf;
-                meta_buf.append(body.data(), meta_size);
-                if (!brpc::ParsePbFromIOBuf(&meta, meta_buf)) {
-                    return;
-                }
-                brpc::StreamFrameMeta fm;
-                fm.set_stream_id(meta.stream_settings().stream_id());
-                fm.set_frame_type(brpc::FRAME_TYPE_DATA);
-                fm.set_has_continuation(false);
-                butil::IOBuf frame;
-                butil::IOBuf payload(response_payload);
-                brpc::policy::PackStreamMessage(&frame, fm, &payload);
-                // Also send a DATA frame right after the malformed response:
-                // it must be discarded instead of reaching the user handler.
-                butil::IOBuf late_data;
-                late_data.append("late data");
-                brpc::policy::PackStreamMessage(&frame, fm, &late_data);
-                std::string data = frame.to_string();
-                size_t written = 0;
-                while (written < data.size()) {
-                    ssize_t r = write(conn_fd, data.data() + written,
-                                      data.size() - written);
-                    if (r <= 0) {
-                        return;
-                    }
-                    written += r;
-                }
-                // Keep the connection open until the client finishes so that
-                // it observes EPROTO instead of a socket error.
-                while (!stop_server.load(std::memory_order_acquire)) {
-                    usleep(1000);
-                }
-                return;
-            }
+        FakeRpcPeer peer;
+        ASSERT_TRUE(peer.Start());
+        peer.Serve([&](int conn_fd, const brpc::policy::RpcMeta& request_meta) {
+            const int64_t stream_id =
+                request_meta.stream_settings().stream_id();
+            SendStreamFrame(conn_fd, stream_id, brpc::FRAME_TYPE_DATA,
+                            &response_payload);
+            // A DATA frame right after the malformed response must be
+            // discarded instead of reaching the user handler.
+            butil::IOBuf late_data;
+            late_data.append("late data");
+            SendStreamFrame(conn_fd, stream_id, brpc::FRAME_TYPE_DATA,
+                            &late_data);
         });
-        BRPC_SCOPE_EXIT {
-            stop_server.store(true, std::memory_order_release);
-            fake_server.join();
-        };
 
         brpc::ChannelOptions channel_options;
         channel_options.max_retry = 0;
         brpc::Channel channel;
-        ASSERT_EQ(0, channel.Init(
-            butil::string_printf("127.0.0.1:%d", ntohs(addr.sin_port)).c_str(),
-            &channel_options));
+        ASSERT_EQ(0, channel.Init(peer.address().c_str(), &channel_options));
 
         StreamFailureRecorder handler;
         brpc::StreamOptions stream_options;
@@ -870,6 +934,193 @@ TEST_F(StreamingRpcTest, fail_rpc_on_malformed_stream_response) {
     empty_meta_response.append(&zero, sizeof(zero));
     empty_meta_response.append(&zero, sizeof(zero));
     check_malformed_response(empty_meta_response);
+}
+
+TEST_F(StreamingRpcTest, reject_raw_rpc_response_for_streaming_rpc) {
+#if !BRPC_WITH_GLOG
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "crash_on_fatal_log", "true").empty());
+#endif
+    FakeRpcPeer peer;
+    ASSERT_TRUE(peer.Start());
+    peer.Serve([](int conn_fd, const brpc::policy::RpcMeta& request_meta) {
+        const int64_t client_stream_id =
+            request_meta.stream_settings().stream_id();
+        brpc::policy::RpcMeta response_meta;
+        response_meta.set_correlation_id(request_meta.correlation_id());
+        response_meta.mutable_response()->set_error_code(0);
+        response_meta.mutable_stream_settings()->set_stream_id(1001);
+        WriteAll(conn_fd, PackRpcResponse(response_meta, butil::IOBuf()));
+        // A trailing DATA frame on the request stream must not be processed as
+        // the RPC response.
+        butil::IOBuf data;
+        data.append("late data");
+        SendStreamFrame(conn_fd, client_stream_id, brpc::FRAME_TYPE_DATA, &data);
+    });
+
+    brpc::ChannelOptions channel_options;
+    channel_options.max_retry = 0;
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(peer.address().c_str(), &channel_options));
+
+    StreamFailureRecorder handler;
+    brpc::StreamOptions stream_options;
+    stream_options.handler = &handler;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(5000);
+    brpc::StreamId request_stream;
+    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &stream_options));
+    BRPC_SCOPE_EXIT {
+        brpc::StreamClose(request_stream);
+        EXPECT_TRUE(WaitForTrue(handler.closed, 2000));
+    };
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_EQ(EPROTO, cntl.ErrorCode()) << cntl.ErrorText();
+    ASSERT_TRUE(WaitForTrue(handler.closed, 2000));
+    ASSERT_EQ(0u, handler.received_messages.load(std::memory_order_relaxed));
+}
+
+TEST_F(StreamingRpcTest, fail_rpc_on_backup_request_error_code) {
+    FakeRpcPeer peer;
+    ASSERT_TRUE(peer.Start());
+    peer.Serve([](int conn_fd, const brpc::policy::RpcMeta& request_meta) {
+        brpc::policy::RpcMeta response_meta;
+        response_meta.set_correlation_id(request_meta.correlation_id());
+        response_meta.mutable_response()->set_error_code(brpc::EBACKUPREQUEST);
+        response_meta.mutable_response()->set_error_text("fake backup");
+        butil::IOBuf payload =
+            PackRpcResponse(response_meta, butil::IOBuf());
+        SendStreamFrame(conn_fd, request_meta.stream_settings().stream_id(),
+                        brpc::FRAME_TYPE_DATA, &payload);
+    });
+
+    brpc::ChannelOptions channel_options;
+    channel_options.max_retry = 0;
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(peer.address().c_str(), &channel_options));
+
+    StreamFailureRecorder handler;
+    brpc::StreamOptions stream_options;
+    stream_options.handler = &handler;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(5000);
+    brpc::StreamIds request_streams;
+    ASSERT_EQ(0, brpc::StreamCreate(request_streams, 2, cntl, &stream_options));
+    BRPC_SCOPE_EXIT {
+        for (auto id : request_streams) {
+            brpc::StreamClose(id);
+        }
+        EXPECT_TRUE(WaitForTrue([&handler, &request_streams]() {
+            return handler.closed_count.load(std::memory_order_acquire) ==
+                   static_cast<int>(request_streams.size());
+        }, 2000));
+    };
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_EQ(brpc::EBACKUPREQUEST, cntl.ErrorCode()) << cntl.ErrorText();
+    ASSERT_TRUE(WaitForTrue([&handler, &request_streams]() {
+        return handler.closed_count.load(std::memory_order_acquire) ==
+               static_cast<int>(request_streams.size());
+    }, 2000));
+    ASSERT_EQ(0u, handler.received_messages.load(std::memory_order_relaxed));
+}
+
+TEST_F(StreamingRpcTest, drop_queued_frames_after_failed_rpc_response) {
+    FakeRpcPeer peer;
+    ASSERT_TRUE(peer.Start());
+    peer.Serve([](int conn_fd, const brpc::policy::RpcMeta& request_meta) {
+        brpc::policy::RpcMeta response_meta;
+        response_meta.set_correlation_id(request_meta.correlation_id());
+        response_meta.mutable_response()->set_error_code(EIO);
+        response_meta.mutable_response()->set_error_text("server error");
+        butil::IOBuf payload =
+            PackRpcResponse(response_meta, butil::IOBuf());
+        const int64_t stream_id = request_meta.stream_settings().stream_id();
+        brpc::StreamFrameMeta fm;
+        fm.set_stream_id(stream_id);
+        fm.set_frame_type(brpc::FRAME_TYPE_DATA);
+        fm.set_has_continuation(false);
+        // Send the failed response and a trailing DATA frame in one buffer so
+        // that they are parsed in the same read batch.
+        butil::IOBuf out;
+        brpc::policy::PackStreamMessage(&out, fm, &payload);
+        butil::IOBuf late_data;
+        late_data.append("late data");
+        brpc::policy::PackStreamMessage(&out, fm, &late_data);
+        WriteAll(conn_fd, out);
+    });
+
+    brpc::ChannelOptions channel_options;
+    channel_options.max_retry = 0;
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(peer.address().c_str(), &channel_options));
+
+    StreamFailureRecorder handler;
+    brpc::StreamOptions stream_options;
+    stream_options.handler = &handler;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(5000);
+    brpc::StreamId request_stream;
+    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &stream_options));
+    BRPC_SCOPE_EXIT {
+        brpc::StreamClose(request_stream);
+        EXPECT_TRUE(WaitForTrue(handler.closed, 2000));
+    };
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_EQ(EIO, cntl.ErrorCode()) << cntl.ErrorText();
+    ASSERT_TRUE(WaitForTrue(handler.closed, 2000));
+    ASSERT_EQ(EIO, handler.failure_code.load(std::memory_order_relaxed));
+    ASSERT_EQ(0u, handler.received_messages.load(std::memory_order_relaxed));
+}
+
+TEST_F(StreamingRpcTest, fail_rpc_on_stream_rst_before_response) {
+    FakeRpcPeer peer;
+    ASSERT_TRUE(peer.Start());
+    peer.Serve([](int conn_fd, const brpc::policy::RpcMeta& request_meta) {
+        SendStreamFrame(conn_fd, request_meta.stream_settings().stream_id(),
+                        brpc::FRAME_TYPE_RST);
+    });
+
+    brpc::ChannelOptions channel_options;
+    channel_options.max_retry = 0;
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(peer.address().c_str(), &channel_options));
+
+    StreamFailureRecorder handler;
+    brpc::StreamOptions stream_options;
+    stream_options.handler = &handler;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(5000);
+    brpc::StreamIds request_streams;
+    ASSERT_EQ(0, brpc::StreamCreate(request_streams, 2, cntl, &stream_options));
+    BRPC_SCOPE_EXIT {
+        for (auto id : request_streams) {
+            brpc::StreamClose(id);
+        }
+        EXPECT_TRUE(WaitForTrue([&handler, &request_streams]() {
+            return handler.closed_count.load(std::memory_order_acquire) ==
+                   static_cast<int>(request_streams.size());
+        }, 2000));
+    };
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_EQ(ECONNRESET, cntl.ErrorCode()) << cntl.ErrorText();
+    for (auto id : request_streams) {
+        brpc::StreamUniquePtr stream;
+        ASSERT_NE(0, brpc::Stream::Address(id, &stream));
+    }
+    ASSERT_TRUE(WaitForTrue([&handler, &request_streams]() {
+        return handler.closed_count.load(std::memory_order_acquire) ==
+               static_cast<int>(request_streams.size());
+    }, 2000));
+    ASSERT_EQ(0u, handler.received_messages.load(std::memory_order_relaxed));
 }
 
 TEST_F(StreamingRpcTest, ignore_data_frame_after_stream_closed) {
