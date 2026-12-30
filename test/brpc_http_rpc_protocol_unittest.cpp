@@ -4018,6 +4018,33 @@ TEST_F(HttpTest, h2_early_hints_do_not_carry_over_to_final_response) {
     EXPECT_EQ("0", *response.GetHeader("grpc-status"));
 }
 
+TEST_F(HttpTest, h2_missing_final_status_after_early_hints) {
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+    brpc::Controller cntl;
+    butil::IOBuf request;
+    int stream_id = 0;
+    MakeH2EchoRequestBuf(&request, &cntl, &stream_id);
+
+    butil::IOBuf frames, hints, last;
+    AppendLiteralHeader(&hints, ":status", "103");
+    AppendLiteralHeader(&hints, "link", "</early.css>; rel=preload");
+    AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                  stream_id, hints);
+    AppendLiteralHeader(&last, "x-final", "1");
+    AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS,
+                  END_HEADERS | END_STREAM, stream_id, last);
+
+    brpc::ParseResult res = brpc::policy::ParseH2Message(
+        &frames, _h2_client_sock.get(), false, nullptr);
+    ASSERT_TRUE(res.is_ok());
+    ASSERT_NE(nullptr, res.message());
+    ProcessMessage(brpc::policy::ProcessHttpResponse, res.message(), false);
+    const brpc::HttpHeader& response = cntl.http_response();
+    EXPECT_TRUE(cntl.Failed());
+    EXPECT_EQ(nullptr, response.GetHeader("link"));
+}
+
 TEST_F(HttpTest, http2_header_after_data) {
     brpc::Controller cntl;
 
