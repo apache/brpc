@@ -15,6 +15,10 @@ runs:
     env:
       EXPECTED_PROTOBUF: ${{ inputs.protobuf-cpp-version }}
     run: |
+      if [[ -n "$EXPECTED_PROTOBUF" ]]; then
+        export PATH="$BRPC_DEPS_PREFIX/bin:$PATH"
+        export LD_LIBRARY_PATH="$BRPC_DEPS_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      fi
       sh config_brpc.sh --nodebugsymbols \
         --headers="${BRPC_DEPS_PREFIX:+$BRPC_DEPS_PREFIX/include }/usr/include" \
         --libs="${BRPC_DEPS_PREFIX:+$BRPC_DEPS_PREFIX/lib }/usr/lib /usr/lib64" \

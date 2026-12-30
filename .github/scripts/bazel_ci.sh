@@ -82,6 +82,36 @@ fetch_example() (
     cd example/build_with_bazel_module && retry_fetch build --nobuild "$@" -- //...
 )
 
+external_space() {
+    local output="$RUNNER_TEMP/external-space"
+    : > "$output"
+    GITHUB_OUTPUT="$output" python3 .github/scripts/bazel_snapshot.py space external &&
+        grep -qx available=true "$output"
+}
+
+build_example() {
+    local bep="" status=0
+    local -a cache_flags=()
+    if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} && -d $BRPC_BAZEL_DISK_CACHE ]]; then
+        trap 'rm -rf "$BRPC_BAZEL_DISK_CACHE"' EXIT
+        bazel clean --expunge
+        if external_space; then
+            bep="$RUNNER_TEMP/external.bep"
+            cache_flags=(--disk_cache="$BRPC_BAZEL_DISK_CACHE" --build_event_json_file="$bep")
+        else
+            rm -rf "$BRPC_BAZEL_DISK_CACHE"
+        fi
+    fi
+    fetch_example "${flags[@]}"
+    (cd example/build_with_bazel_module &&
+        bazel build "${flags[@]}" "${cache_flags[@]}" -- //...) || status=$?
+    # A failed build can still report cache hits. Preserve Bazel's exit code.
+    if [[ -f $bep ]]; then
+        python3 .github/scripts/bazel_snapshot.py bep "$bep" || echo "::warning::Could not summarize $bep"
+    fi
+    return "$status"
+}
+
 prebuild=(//:brpc @com_google_googletest//:gtest)
 case "$profile" in
     gcc-ut|clang-ut|new-pb)
@@ -96,9 +126,12 @@ case "$profile" in
     gcc-all|clang-all)
         flags=("${all_flags[@]}")
         if [[ $stage == external ]]; then
-            fetch_example "${flags[@]}"
-            cd example/build_with_bazel_module
-            exec bazel build "${flags[@]}" -- //...
+            build_example
+            exit
+        fi
+        if [[ $stage == run && -n ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
+            # Only a successful root build hands the working cache to external.
+            trap 'if (( $? != 0 )); then rm -rf "$BRPC_BAZEL_DISK_CACHE"; fi' EXIT
         fi
         targets=("${all_targets[@]}")
         ;;
@@ -173,13 +206,14 @@ fi
 retry_fetch fetch "${flags[@]}" -- "${targets[@]}"
 if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
     # Bazel 7/8 still write local results to a disk-only cache. Limit this
-    # invocation to the reusable targets, then free the disk cache while
-    # retaining Bazel's output base for the full build/test.
+    # invocation to the reusable targets and keep the full root build off it.
     bep="$RUNNER_TEMP/$stage.bep"
     bazel build "${build_flags[@]}" --disk_cache="$BRPC_BAZEL_DISK_CACHE" \
         --build_event_json_file="$bep" -- "${prebuild[@]}"
     if [[ $stage == run ]]; then
-        rm -rf "$BRPC_BAZEL_DISK_CACHE"
+        if [[ $profile != gcc-all && $profile != clang-all ]] || ! external_space; then
+            rm -rf "$BRPC_BAZEL_DISK_CACHE"
+        fi
     fi
     python3 .github/scripts/bazel_snapshot.py bep "$bep"
     if [[ $stage != run || $profile == macos ]]; then

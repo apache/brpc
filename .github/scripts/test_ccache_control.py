@@ -20,6 +20,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,10 @@ class ProfileTest(unittest.TestCase):
     def test_upload_eligibility_in_actions(self):
         actions = Path(__file__).resolve().parents[1] / "actions"
         setup = (actions / "setup-build-cache/action.yml").read_text()
+        restore = next(step for step in setup.split("\n    - ") if "Restore ccache" in step)
+        self.assertIn("if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'", restore)
+        self.assertIn("key: ${{ steps.plan.outputs.key }}", restore)
+        self.assertIn("restore-keys: ${{ steps.plan.outputs.prefix }}", restore)
         self.assertIn(
             "SAVE_KEY: >- ${{ github.repository == 'apache/brpc' && github.event_name == 'push' && "
             "github.ref == 'refs/heads/master' && steps.plan.outputs.persist == 'true' && "
@@ -88,6 +93,174 @@ class ProfileTest(unittest.TestCase):
         for tool in versions:
             with mock.patch.dict(versions, {tool: "changed"}):
                 self.assertNotEqual(key, cc.cache_plan(env)["key"])
+
+
+class ProtobufBuildTest(unittest.TestCase):
+    github = Path(__file__).resolve().parents[1]
+    versions = (("3.5.1", "3.5.1"), ("3.12.4", "3.12.4"), ("21.12", "3.21.12"))
+
+    def action(self, name):
+        return (self.github / "actions" / name / "action.yml").read_text()
+
+    def test_one_job_per_compiler_and_all_outcomes_reported(self):
+        workflow = (self.github / "workflows/ci-linux.yml").read_text()
+        job = re.split(r"\n  \S", workflow.split("\n  compile-with-make-protobuf:\n")[1], maxsplit=1)[0]
+        self.assertIn("fail-fast: false", job)
+        self.assertEqual(re.findall(r"- compiler: (\S+)\s+cxx: (\S+)", job), [("gcc", "g++"), ("clang", "clang++")])
+        self.assertEqual(job.count("actions/install-essential-dependencies"), 1)
+        self.assertNotIn("actions/finish-build-cache", job)
+        steps = job.split("\n    - ")
+        builds = [step for step in steps if "actions/compile-with-make-protobuf" in step]
+        self.assertEqual(len(builds), 3)
+        ids = []
+        for step, (tag, version) in zip(builds, self.versions):
+            self.assertIn("continue-on-error: true", step)
+            self.assertIn("compiler: ${{ matrix.compiler }}", step)
+            self.assertEqual(step.split("protobuf-version: ")[1].split()[0].strip("'"), tag)
+            self.assertIn(f"protobuf-cpp-version: {version}", step)
+            ids.append(step.split("id: ")[1].split()[0])
+
+        for failed in (None, *ids):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                summary = Path(directory) / "summary"
+                script = steps[-1].split("run: |")[1]
+                expected = []
+                for step_id, (tag, _) in zip(ids, self.versions):
+                    outcome = "failure" if step_id == failed else "success"
+                    script = script.replace("${{ steps." + step_id + ".outcome }}", outcome)
+                    expected.append(f"- Protobuf {tag} {outcome}")
+                result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                                        env=dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)))
+                self.assertEqual(result.returncode, int(failed is not None), result.stderr)
+                self.assertEqual(summary.read_text().splitlines(), expected)
+
+    def test_per_version_cache_lifecycle(self):
+        fixed = self.action("setup-fixed-deps")
+        self.assertIn("default: 'true'", fixed.split("\n  activate:")[1].split("\noutputs:")[0])
+        self.assertIn("if: inputs.activate == 'true'", fixed.split("\n    - ")[-1])
+        self.assertIn("value: ${{ steps.deps.outputs.key }}", fixed)
+        self.assertIn("value: ${{ steps.deps.outputs.prefix }}", fixed)
+        _, clean, deps_step, setup, build, stats, finish = self.action("compile-with-make-protobuf").split("\n  - ")
+        self.assertIn("git clean", clean)
+        self.assertIn("actions/setup-fixed-deps", deps_step)
+        self.assertIn("activate: 'false'", deps_step)
+        self.assertIn("actions/setup-build-cache", setup)
+        self.assertIn("cache-key: ${{ inputs.compiler }}-make-protobuf-${{ inputs.protobuf-version }}", setup)
+        self.assertIn("BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}", setup)
+        self.assertIn("PROTOBUF_PREFIX: ${{ steps.deps.outputs.prefix }}", setup)
+        self.assertIn("actions/compile-with-make", build)
+        self.assertIn("id: build", build)
+        self.assertIn("BRPC_DEPS_PREFIX: ${{ steps.deps.outputs.prefix }}", build)
+        self.assertIn("BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}", build)
+        # The implicit success() gate applies within this version, before continue-on-error.
+        self.assertNotIn("continue-on-error", build)
+        self.assertIn("if: failure() && steps.build.outcome == 'failure' && env.BRPC_CCACHE_LIMIT != ''\n", stats)
+        self.assertIn("continue-on-error: true", stats)
+        self.assertIn("run: ccache --show-stats", stats)
+        self.assertEqual(finish.strip(), "uses: ./.github/actions/finish-build-cache")
+
+    def test_dependency_and_compiler_caches_have_independent_gates(self):
+        fixed = self.action("setup-fixed-deps").split("\n    - ")
+        restore, save = [step for step in fixed if "uses: actions/cache/" in step]
+        for step in (restore, save):
+            self.assertIn("key: ${{ steps.deps.outputs.key }}", step)
+            self.assertIn("path: ${{ steps.deps.outputs.prefix }}", step)
+        self.assertNotIn("if:", restore)
+        self.assertIn("steps.restore.outputs.cache-hit != 'true' && github.repository == 'apache/brpc' "
+                      "&& github.event_name == 'push' && github.ref == 'refs/heads/master'",
+                      " ".join(save.split()))
+
+        cache = self.action("setup-build-cache").split("\n    - ")
+        restore = next(step for step in cache if "path: ~/.cache/ccache" in step)
+        start = next(step for step in cache if "ccache_control.py start" in step)
+        self.assertLess(cache.index(restore), cache.index(start))
+        self.assertIn("if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'\n", restore)
+        self.assertIn("if: inputs.kind == 'ccache'\n", start)
+
+    def test_isolated_builds_after_a_failed_version(self):
+        steps = self.action("compile-with-make-protobuf").split("\n  - ")
+        clean = steps[1].split("run: |")[1]
+        failed_stats = steps[-2].split("run: ")[1]
+        setup = self.action("setup-build-cache").split("\n    - ")
+        plan = setup[1].split("run: |")[1]
+        configure = setup[3].split("run: |")[1].replace("${{ inputs.cmake-launcher }}", "false")
+        _, show, measure, save = self.action("finish-build-cache").split("\n    - ")
+        self.assertIn("steps.stats.outputs.save == 'true'", save)
+        finish = "\n".join(step.split("run: ")[1] for step in (show, measure))
+        compile_script = self.action("compile-with-make").split("run: |")[1]
+        compile_script = compile_script.replace("${{ inputs.options }}", "--werror").replace("${{ env.proc_num }}", "2")
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            work = home / "work"
+            subprocess.run(["git", "init", "-q", work], check=True)
+            (work / ".gitignore").write_text("config.mk\n")
+            (work / "config_brpc.sh").write_text(
+                'echo "PROTOC=$(command -v protoc)" > config.mk\n'
+                'echo "PROTOBUF_HDR=$BRPC_DEPS_PREFIX/include/" >> config.mk\n'
+                'echo "LIBS=$BRPC_DEPS_PREFIX/lib /usr/lib" >> config.mk\n')
+            subprocess.run(["git", "add", "."], cwd=work, check=True)
+            ccache = home / "ccache"
+            ccache.write_text('#!/bin/sh\necho "$1" >> "$HOME/calls"\n'
+                              'if [ "$1" = --print-stats ]; then echo "cache_miss 1"; fi\n')
+            ccache.chmod(0o755)
+            base_path = f"{home}:{os.environ['PATH']}"
+            env = dict(os.environ, HOME=str(home), PATH=base_path, LD_LIBRARY_PATH="/base/lib",
+                       GITHUB_WORKSPACE=str(work), RUNNER_TEMP=str(home), CC="gcc", CXX="g++",
+                       GITHUB_ENV=str(home / "env"), GITHUB_PATH=str(home / "path"))
+            for tag, version in self.versions:
+                prefix = home / ".cache/brpc-ci/deps/protobuf/gcc" / tag
+                (prefix / "bin").mkdir(parents=True)
+                protoc = prefix / "bin/protoc"
+                protoc.write_text(f'#!/bin/sh\necho "libprotoc {version}"\n')
+                protoc.chmod(0o755)
+                subprocess.run(["bash", "-ec", clean], cwd=work, env=env, check=True, capture_output=True)
+                for path in (work / "config.mk", work / "build.o", home / ".cache/ccache", home / ".cache/ccache-bin"):
+                    self.assertFalse(path.exists(), path)
+                output = home / tag
+                # Probe the plan's toolchain selection without invoking host compilers.
+                probe = 'python3() { "$PROTOC" --version; echo "$LD_LIBRARY_PATH"; }\n'
+                subprocess.run(["bash", "-ec", probe + plan], cwd=work, check=True,
+                               env=dict(env, PROTOBUF_PREFIX=str(prefix), GITHUB_OUTPUT=str(output)))
+                self.assertEqual(output.read_text().splitlines(), [f"libprotoc {version}", f"{prefix}/lib:/base/lib"])
+
+                # Replay Configure ccache and apply the runner's environment updates between steps.
+                key = f"gcc-make-protobuf-{tag}"
+                restored = "previous" if tag == "21.12" else ""
+                subprocess.run(["bash", "-ec", configure], cwd=self.github.parent, check=True,
+                               env=dict(env, BRPC_CCACHE_LIMIT="256", SAVE_KEY=key, RESTORED_KEY=restored))
+                env.update(line.split("=", 1) for line in (home / "env").read_text().splitlines())
+                env["PATH"] = (home / "path").read_text().strip() + ":" + base_path
+                (home / "env").unlink()
+                (home / "path").unlink()
+                self.assertEqual(env["CCACHE_DIR"], str(home / ".cache/ccache"))
+                self.assertEqual(env["BRPC_CCACHE_LIMIT"], "256")
+                self.assertEqual(env["BRPC_CCACHE_KEY"], key)
+                self.assertEqual(env["BRPC_CCACHE_RESTORED"], restored)
+                self.assertEqual(Path(shutil.which("gcc", path=env["PATH"])).resolve(), ccache.resolve())
+
+                make = ('make() { echo "$PATH" > build.o; echo "$LD_LIBRARY_PATH" >> build.o; '
+                        'mkdir -p "$CCACHE_DIR/a/b"; echo result > "$CCACHE_DIR/a/b/keyR"; '
+                        '[[ "$1" == clean || "$EXPECTED_PROTOBUF" != 3.12.4 ]]; }\n')
+                result = subprocess.run(["bash", "-ec", make + compile_script], cwd=work,
+                                        env=dict(env, BRPC_DEPS_PREFIX=str(prefix), EXPECTED_PROTOBUF=version),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(tag == "3.12.4"), result.stderr)
+                self.assertEqual((work / "build.o").read_text().splitlines(),
+                                 [f"{prefix}/bin:{env['PATH']}", f"{prefix}/lib:/base/lib"])
+                self.assertFalse((home / "env").exists())
+                self.assertFalse((home / "path").exists())
+
+                output.write_text("")
+                subprocess.run(["bash", "-ec", failed_stats if result.returncode else finish],
+                               cwd=self.github.parent, check=True, capture_output=True,
+                               env=dict(env, GITHUB_OUTPUT=str(output)))
+                calls = ["--max-size=256Mi", "--zero-stats", "--show-stats"]
+                if tag != "3.12.4":
+                    calls += ["--print-stats", "--cleanup"]
+                self.assertEqual((home / "calls").read_text().splitlines(), calls)
+                (home / "calls").unlink()
+                self.assertEqual(output.read_text(), {"3.5.1": "save=true\n", "3.12.4": "",
+                                                      "21.12": "save=false\n"}[tag])
 
 
 class ResultTest(unittest.TestCase):

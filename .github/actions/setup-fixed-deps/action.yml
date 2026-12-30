@@ -11,6 +11,18 @@ inputs:
   version:
     description: Protobuf release tag without the v prefix
     required: false
+  activate:
+    description: Add this installation to the job environment
+    required: false
+    default: 'true'
+
+outputs:
+  prefix:
+    description: Installation directory
+    value: ${{ steps.deps.outputs.prefix }}
+  key:
+    description: Exact dependency cache key
+    value: ${{ steps.deps.outputs.key }}
 
 runs:
   using: composite
@@ -55,6 +67,7 @@ runs:
         key: ${{ steps.deps.outputs.key }}
 
     - name: Use the installed dependencies
+      if: inputs.activate == 'true'
       shell: bash
       env:
         PREFIX: ${{ steps.deps.outputs.prefix }}

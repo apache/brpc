@@ -146,8 +146,8 @@ class SnapshotTest(TemporaryTest):
 
     def test_space_degrades_one_layer_at_a_time(self):
         with mock.patch.object(shutil, "disk_usage") as usage:
-            for layer in ("vendor", "core"):
-                usage.return_value.free = snapshot.SPACE_GIB[layer] * 1024**3
+            for layer, gib in (("vendor", 9), ("core", 8), ("external", 6)):
+                usage.return_value.free = gib * 1024**3
                 self.assertTrue(snapshot.available(self.base, layer))
                 usage.return_value.free -= 1
                 self.assertFalse(snapshot.available(self.base, layer))
@@ -536,12 +536,19 @@ class ConsumerTest(TemporaryTest):
         self.disk = self.base / "work/disk"
         self.disk.mkdir(parents=True)
         self.env = dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}", RUNNER_TEMP=str(self.base),
+                        HOME=str(self.base), PYTHONPATH=str(self.base),
                         BRPC_BAZEL_DISK_CACHE=str(self.disk), GITHUB_STEP_SUMMARY=str(self.base / "report"))
+        # Run the real snapshot CLI with deterministic free space in the subprocess.
+        (self.base / "sitecustomize.py").write_text(
+            "import os, shutil\n"
+            "from types import SimpleNamespace\n"
+            "shutil.disk_usage = lambda path: SimpleNamespace(free=int(os.getenv('FREE_GIB', '6')) * 1024**3)\n")
         for name, script in {
             "sleep": 'echo "sleep $1" >> "$RUNNER_TEMP/log"',
             "bazel": """
 echo "$@" >> "$RUNNER_TEMP/log"
 pwd >> "$RUNNER_TEMP/cwd"
+if [[ -d $BRPC_BAZEL_DISK_CACHE ]]; then echo "$@" >> "$RUNNER_TEMP/with-disk"; fi
 cmd=$1
 if [[ $1 == --batch ]]; then cmd=$3; fi
 if [[ $cmd == "$RETRY" && $(grep -Fxc -- "$*" "$RUNNER_TEMP/log") -lt 4 ]]; then
@@ -550,8 +557,12 @@ fi
 if [[ $cmd == "$FAIL" ]]; then exit 42; fi
 if [[ $1 == test && -d $BRPC_BAZEL_DISK_CACHE ]]; then exit 43; fi
 for arg; do
-    if [[ $arg == --build_event_json_file=* ]]; then touch "${arg#*=}"; fi
+    if [[ $arg == --build_event_json_file=* ]]; then
+        echo '{"buildMetrics":{"actionSummary":{"runnerCount":[{"name":"disk cache hit","count":7}]}}}' > "${arg#*=}"
+        if [[ $CORRUPT_BEP == true ]]; then echo '{' > "${arg#*=}"; fi
+    fi
 done
+if [[ $cmd == build && $2 != --nobuild && $* == *" $FAIL_TARGET" ]]; then exit 42; fi
 """,
         }.items():
             path = self.base / name
@@ -562,6 +573,7 @@ done
         result = subprocess.run(
             [SCRIPTS / "bazel_ci.sh", *args], cwd=ROOT, capture_output=True, text=True,
             env=dict(self.env, BRPC_BAZEL_PROFILE=profile, **env))
+        self.stdout = result.stdout
         return result.returncode, (self.base / "log").read_text().splitlines()
 
     def test_none_configures_toolchain_and_clears_disk(self):
@@ -632,21 +644,95 @@ done
         self.assertEqual(commands[-1].count("//test:"), 7)
         self.assertNotIn("--disk_cache", commands[-1])
         self.assertIn("--config=test --config=rdma", commands[-1])
+        self.assertFalse(self.disk.exists())
+        self.assertNotIn("clean --expunge", commands)
 
-    def test_all_options_use_same_flags_in_both_phases(self):
+    def test_all_options_reuse_prebuild_cache_only_for_external(self):
         status, commands = self.build("clang-all")
         self.assertEqual(status, 0)
+        self.assertTrue(self.disk.is_dir())
         prebuild, full = commands[-2:]
+        self.assertIn(f"--disk_cache={self.disk}", prebuild)
+        self.assertNotIn("--disk_cache", full)
         self.assertEqual(prebuild.split(" --disk_cache=")[0], full.split(" -- ")[0])
         self.assertIn("--define with_asan=true", full)
         self.assertIn("-- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest", full)
 
-    def test_external_fetch_and_build_use_example_workspace(self):
+        status, commands = self.build("clang-all", "external")
+        self.assertEqual(status, 0)
+        clean, fetch, build = commands[3:]
+        self.assertEqual(clean, "clean --expunge")
+        flags = full.split(" -- ")[0]
+        self.assertEqual(fetch, flags.replace("build ", "build --nobuild ", 1) + " -- //...")
+        self.assertEqual(build, f"{flags} --disk_cache={self.disk} "
+                         f"--build_event_json_file={self.base}/external.bep -- //...")
+        self.assertEqual((self.base / "cwd").read_text().splitlines()[-3:],
+                         [str(ROOT), str(ROOT / policy.EXAMPLE), str(ROOT / policy.EXAMPLE)])
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), commands)
+        self.assertIn("`external` recorded 7 disk cache hits", (self.base / "report").read_text())
+        self.assertFalse(self.disk.exists())
+
+    def test_low_space_after_prebuild_drops_cache_before_root(self):
+        status, commands = self.build("gcc-all", FREE_GIB="5")
+        self.assertEqual(status, 0)
+        self.assertIn("::notice::Skipping external due to low disk space", self.stdout)
+        self.assertFalse(self.disk.exists())
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), commands[:-1])
         status, commands = self.build("gcc-all", "external")
         self.assertEqual(status, 0)
-        self.assertTrue(commands[0].startswith("build --nobuild "))
-        self.assertEqual(commands[0].replace(" --nobuild", "", 1), commands[1])
-        self.assertEqual((self.base / "cwd").read_text().splitlines(), [str(ROOT / policy.EXAMPLE)] * 2)
+        self.assertNotIn("clean --expunge", commands)
+        self.assertNotIn("--disk_cache", " ".join(commands[2:]))
+        self.assertFalse((self.base / "external.bep").exists())
+
+    def test_low_space_after_expunge_drops_cache_before_external(self):
+        status, root = self.build("gcc-all")
+        self.assertEqual(status, 0)
+        self.assertTrue(self.disk.is_dir())
+        status, commands = self.build("gcc-all", "external", FREE_GIB="5")
+        self.assertEqual(status, 0)
+        self.assertIn("::notice::Skipping external due to low disk space", self.stdout)
+        self.assertEqual(commands[len(root)], "clean --expunge")
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), root + ["clean --expunge"])
+        self.assertNotIn("--disk_cache", " ".join(commands[len(root):]))
+        self.assertTrue(commands[-1].endswith(" -- //..."))
+        self.assertFalse((self.base / "external.bep").exists())
+        self.assertFalse(self.disk.exists())
+
+    def test_all_options_failures_drop_cache_and_preserve_status(self):
+        for stage, failure in (("run", dict(FAIL="fetch")),
+                               ("run", dict(FAIL="build")),
+                               ("run", dict(FAIL_TARGET="//test:brpc_flatbuffers_rdma_unittest")),
+                               ("external", dict(FAIL="clean")),
+                               ("external", dict(FAIL="build"))):
+            with self.subTest(stage=stage, failure=failure):
+                self.disk.mkdir(exist_ok=True)
+                status, _ = self.build("gcc-all", stage, **failure)
+                self.assertEqual(status, 42)
+                self.assertFalse(self.disk.exists())
+
+    def test_failed_external_reports_metrics_and_preserves_exit_code(self):
+        status, _ = self.build("clang-all", "external", FAIL_TARGET="//...")
+        self.assertEqual(status, 42)
+        self.assertIn("`external` recorded 7 disk cache hits", (self.base / "report").read_text())
+        self.assertFalse(self.disk.exists())
+
+    def test_failed_external_with_corrupt_bep_preserves_exit_code(self):
+        status, _ = self.build("clang-all", "external", FAIL_TARGET="//...", CORRUPT_BEP="true")
+        self.assertEqual(status, 42)
+        self.assertIn(f"::warning::Could not summarize {self.base}/external.bep", self.stdout)
+        self.assertFalse(self.disk.exists())
+
+    def test_external_without_disk_uses_only_example_workspace(self):
+        del self.env["BRPC_BAZEL_DISK_CACHE"]
+        for env in ({}, {"BRPC_BAZEL_DISK_CACHE": ""}):
+            with self.subTest(env=env):
+                status, commands = self.build("gcc-all", "external", **env)
+                self.assertEqual(status, 0)
+                self.assertNotIn("--disk_cache", " ".join(commands))
+                self.assertTrue(commands[-2].startswith("build --nobuild "))
+                self.assertEqual(commands[-2].replace(" --nobuild", "", 1), commands[-1])
+        self.assertEqual((self.base / "cwd").read_text().splitlines(), [str(ROOT / policy.EXAMPLE)] * 4)
+        self.assertFalse((self.base / "external.bep").exists())
 
     def test_linux_downloads_analyze_conditional_dependencies(self):
         status, commands = self.build("gcc-ut", "downloads")
