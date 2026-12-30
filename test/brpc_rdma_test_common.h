@@ -57,13 +57,15 @@
 #include "brpc/parallel_channel.h"
 #include "brpc/selective_channel.h"
 #include "brpc/rdma_transport.h"
+#include "brpc/adapter_transport.h"
+#include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_connection.h"
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rq_connection.h"
-#include "brpc/rdma/rdma_handshake.h"
-#include "brpc/rdma/rdma_handshake_constants.h"
-#include "brpc/rdma/rdma_handshake.pb.h"
+#include "brpc/handshake/rdma_handshake.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
+#include "brpc/rdma_handshake.pb.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"
 #include "brpc/rdma/srq_worker.h"
@@ -206,19 +208,17 @@ inline void ConnectToServer(butil::fd_guard* sockfd) {
 
 // Polls until the endpoint reaches `expected` and returns the last state seen,
 // so that ASSERT_RDMA_STATE() reports what the endpoint actually settled on.
-inline rdma::RdmaEndpoint::State WaitForRdmaState(
-        RdmaTransport* transport, rdma::RdmaEndpoint::State expected) {
-    rdma::RdmaEndpoint::State state = transport->_rdma_ep->_state;
-    WaitUntil([transport, expected, &state] {
-        state = transport->_rdma_ep->_state;
-        return state == expected;
+inline int WaitForHandshakePhase(Socket* s, handshake::Phase expected) {
+    int phase = AdapterTransport::Get(s)->handshake_phase();
+    WaitUntil([s, expected, &phase] {
+        phase = AdapterTransport::Get(s)->handshake_phase();
+        return phase == expected;
     });
-    return state;
+    return phase;
 }
 
-// Waits for `transport` to reach `expected`, failing the test if it does not.
-#define ASSERT_RDMA_STATE(expected, transport) \
-    ASSERT_EQ(expected, WaitForRdmaState(transport, expected))
+#define ASSERT_HANDSHAKE_PHASE(expected, socket) \
+    ASSERT_EQ(expected, WaitForHandshakePhase(socket, expected))
 
 // Build a well-formed v2 client hello: "RDMA" followed by the 36B body.
 inline void MakeV2ClientHello(uint8_t (&data)[rdma::HELLO_V2_MSG_LEN_MIN]) {

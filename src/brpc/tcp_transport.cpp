@@ -80,8 +80,11 @@ void TcpTransport::ProcessEvent(bthread_attr_t attr) {
         OnEdge(_socket);
     }
 }
-void TcpTransport::QueueMessage(InputMessageClosure& input_msg, bool /*last_msg*/,
-                                int* num_bthread_created) {
+void TcpTransport::QueueMessage(InputMessageClosure& input_msg,
+                                bool last_msg, int* num_bthread_created) {
+    if (last_msg) {
+        return;
+    }
     InputMessageBase* to_run_msg = input_msg.release();
     if (!to_run_msg) {
         return;

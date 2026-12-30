@@ -22,14 +22,13 @@
 #include "brpc/socket.h"
 #include "brpc/channel.h"
 #include "brpc/transport.h"
+#include "brpc/rdma/rdma_endpoint.h"
+#include "brpc/handshake/rdma_handshake.h"
 
 namespace brpc {
 class RdmaTransport : public Transport {
 friend class TransportFactory;
 friend class rdma::RdmaEndpoint;
-friend class rdma::RdmaConnect;
-friend class rdma::RdmaHandshakeServerV2;
-friend class rdma::RdmaHandshakeServerV3;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
@@ -37,7 +36,8 @@ public:
     std::shared_ptr<AppConnect> Connect() override;
     int CutFromIOBuf(butil::IOBuf* buf) override;
     ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) override;
-    int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, const timespec duetime) override;
+    int WaitEpollOut(butil::atomic<int>* epollout_butex,
+                     bool pollin, timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
     void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
                       int* num_bthread_created) override;
@@ -46,22 +46,21 @@ public:
         CHECK(_rdma_ep != nullptr);
         return _rdma_ep;
     }
+    static RdmaTransport* Get(const Socket* socket);
+    static RdmaTransport* Get(const SocketUniquePtr& socket) {
+        return Get(socket.get());
+    }
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
+
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const RdmaTransport*>(t)->_rdma_ep != nullptr;
+    }
+    bool UpgradeActive() const;
 private:
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);
     static bool OptionsAvailableOverRdma(const ServerOptions* opt);
 
-    // The on/off state of RDMA
-    enum RdmaState {
-        RDMA_ON,
-        RDMA_OFF,
-        RDMA_UNKNOWN
-    };
-    // The RdmaEndpoint
     rdma::RdmaEndpoint* _rdma_ep = nullptr;
-    // Should use RDMA or not
-    RdmaState _rdma_state;
-    std::shared_ptr<TcpTransport>  _tcp_transport;
 };
 } // namespace brpc
 #endif // BRPC_WITH_RDMA

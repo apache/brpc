@@ -214,7 +214,7 @@ protected:
 // Shorthand for the RDMA transport behind a Socket, which every endpoint state
 // check below has to go through.
 inline RdmaTransport* RdmaTransportOf(Socket* s) {
-    return static_cast<RdmaTransport*>(s->_transport.get());
+    return RdmaTransport::Get(s);
 }
 
 inline RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {

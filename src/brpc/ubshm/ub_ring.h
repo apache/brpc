@@ -47,6 +47,7 @@ public:
 
     RETURN_CODE UbrAddCloseTimer();
 
+    RETURN_CODE CommitHandshake();
     RETURN_CODE UbrAddTimer();
 
     static void *UbrTrxCloseCallback(void *args);
@@ -127,7 +128,7 @@ public:
 
     int UbrAllocateLocalShm(SHM *local_trx_shm, const char *shm_name);
 
-    RETURN_CODE UbrMapRemoteShmAddTimer(SHM *local_trx_shm, const char *local_name,
+    RETURN_CODE MapPeerShm(SHM *local_trx_shm, const char *local_name,
                                       uint64_t remote_shm_len,
                                       UbrDataFormat format);
 
@@ -245,6 +246,7 @@ private:
     static RETURN_CODE UbrClearResourceCheck(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type);
     static RETURN_CODE ClearTrxResource(UbrTrx *trx, uint64_t start_time, UbrCloseType close_type, int op=0);
 
+    bool _committed = false;
     UbrTrx* _trx{nullptr};
 };
 }

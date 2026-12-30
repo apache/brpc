@@ -54,6 +54,7 @@ public:
     virtual void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
                               int* num_bthread_created) = 0;
     virtual void Debug(std::ostream &os) = 0;
+    virtual void OnTcpMessage() {}
 
     bool HasOnEdgeTrigger() {
         return _on_edge_trigger != nullptr;

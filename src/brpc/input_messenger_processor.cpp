@@ -115,14 +115,7 @@ ParseResult InputMessengerProcessor::CutInputMessage(InputMessenger* messenger,
             }
 
             if (!_socket->CreatedByConnect()) {
-                // Try other protocols.
-                //
-                // A handler may lean on this: returning PARSE_ERROR_NOT_ENOUGH_DATA
-                // above keeps `preferred_index' pinned on it, TRY_OTHERS here gives
-                // it up. RdmaEndpoint::ExecuteServerHandshake() pins itself that way
-                // to keep the last handshake read from being taken for a protocol
-                // detection. See the tail of its phase 2 before changing what
-                // happens to `preferred_index' here.
+                // TRY_OTHERS releases the pinned handshake parser.
                 break;
             }
             // A later request may have changed the client's hint. Let the other
@@ -191,6 +184,7 @@ size_t InputMessengerProcessor::OnceReadSize() const {
 void InputMessengerProcessor::Reset() {
     _read_buf.clear();
     _parser_has_partial_message = false;
+    _handshake_finished = false;
     ResetMsgSizeStats();
 }
 
@@ -207,11 +201,7 @@ void InputMessengerProcessor::MessageBatch::RecordInput(size_t bytes) {
 void InputMessengerProcessor::MessageBatch::DispatchLastMessage() {
     // Polling transports (e.g. RDMA polling mode) must offload even the last
     // message to a worker bthread so user callbacks never block the poller.
-    if (socket->_socket_mode == SOCKET_MODE_RDMA ||
-        socket->_socket_mode == SOCKET_MODE_UBRING ||
-        socket->_socket_mode == SOCKET_MODE_URMA) {
-        socket->_transport->QueueMessage(*last_msg, true, &num_bthread_created);
-    }
+    socket->_transport->QueueMessage(*last_msg, true, &num_bthread_created);
 }
 
 InputMessengerProcessor::MessageBatch::~MessageBatch() {
@@ -290,6 +280,10 @@ int InputMessengerProcessor::ProcessBufferedMessages(bool read_eof, MessageBatch
 
 int InputMessengerProcessor::PrepareMessage(
         size_t index, size_t size, MessageBatch* batch, DestroyingPtr<InputMessageBase>* message) {
+    if (_stream_type == STREAM_TCP_FD) {
+        FinishHandshake();
+        _socket->_transport->OnTcpMessage();
+    }
     _socket->AddInputMessages(1);
     size_t old_avg = _avg_msg_size;
     if (old_avg != 0) {

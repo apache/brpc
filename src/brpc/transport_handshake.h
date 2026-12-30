@@ -1,0 +1,198 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#ifndef BRPC_TRANSPORT_HANDSHAKE_H
+#define BRPC_TRANSPORT_HANDSHAKE_H
+
+#include <cstddef>
+#include <string>
+#include <initializer_list>
+
+#include "butil/atomicops.h"
+#include "butil/macros.h"
+#include "brpc/destroyable.h"
+#include "brpc/handshake/handshake_frame.h"
+
+namespace brpc {
+
+class Socket;
+
+namespace handshake {
+
+class HandshakeAdapter;
+
+// Context retained by InputMessenger between the hello and ACK parse calls.
+// Remembering the selected stateless adapter is necessary because ACK frames
+// have no magic and cannot be dispatched from their bytes alone.
+struct ServerHandshakeContext : public Destroyable {
+    ServerHandshakeContext() : _adapter(nullptr) {}
+    static ServerHandshakeContext* Create(HandshakeAdapter* adapter);
+    HandshakeAdapter* adapter() const { return _adapter; }
+    void Destroy() override;
+
+private:
+    HandshakeAdapter* _adapter;
+};
+
+// Protocol adapters may use transport-specific intermediate values, but the
+// terminal values let AdapterTransport read the handshake result uniformly.
+enum Phase {
+    UNINITIALIZED = 0,
+    PREPARING = 1,
+    HELLO_SEND = 2,
+    HELLO_WAIT = 3,
+    NEGOTIATING = 4,
+    ACK_SEND = 5,
+    ACK_WAIT = 6,
+    EXTENSION_SEND = 7,
+    EXTENSION_WAIT = 8,
+    ESTABLISHED = 0x100,
+    FALLBACK_TCP = 0x200,
+    FAILED = 0x300,
+};
+
+enum StepResult {
+    STEP_OK = 0,
+    STEP_FALLBACK,
+    STEP_NEED_MORE,
+    STEP_NOT_MINE,
+    STEP_ERROR,
+};
+
+// Consume the four-byte network-order ACK, leaving any TCP payload intact.
+StepResult ConsumeAck(butil::IOBuf* input);
+
+// Wire-level participant in a transport upgrade. Implementations own parsed
+// protocol state; HandshakeSession owns framing and phase orchestration.
+class HandshakeProtocol {
+public:
+    virtual ~HandshakeProtocol() = default;
+
+    virtual int ProtocolVersion() const = 0;
+    virtual const FrameSpec& HelloFrameSpec() const = 0;
+    virtual StepResult BuildHello(bool enabled, std::string* payload) = 0;
+    virtual StepResult ParseHello(const std::string& payload) = 0;
+
+    virtual bool HasExtension() const { return false; }
+    virtual const FrameSpec& ExtensionFrameSpec() const;
+    virtual StepResult BuildExtension(bool, std::string*) {
+        return STEP_ERROR;
+    }
+    virtual StepResult ParseExtension(const std::string&) {
+        return STEP_ERROR;
+    }
+};
+
+// Resource-level participant in a transport upgrade. Cleanup remains part of
+// this contract: resources may already exist when negotiation falls back or
+// a framing/I/O error terminates the handshake.
+class HandshakeTransport {
+public:
+    virtual ~HandshakeTransport() = default;
+
+    virtual StepResult PrepareResources(HandshakeProtocol&) = 0;
+    virtual StepResult NegotiateResources(HandshakeProtocol&) = 0;
+    // Commit local resources before the client sends a positive ACK or the
+    // server accepts one. Return false with errno set if the resources failed.
+    virtual bool CommitResources() { return true; }
+    virtual void ResetResources() = 0;
+};
+
+// Owns one connection-upgrade attempt, invokes the protocol field codec and
+// resource callbacks, and provides common framing, TCP control-plane I/O,
+// lifecycle and publication ordering.
+class HandshakeSession {
+public:
+    explicit HandshakeSession(Socket* socket = nullptr)
+        : _socket_io(socket), _phase(UNINITIALIZED),
+          _protocol_version(0), _local_enabled(false) {}
+
+    void Reset(Socket* socket) {
+        _socket_io.Reset(socket);
+        _protocol_version.store(0, butil::memory_order_relaxed);
+        _local_enabled = false;
+        _phase.store(UNINITIALIZED, butil::memory_order_relaxed);
+    }
+
+    int phase(butil::memory_order order) const {
+        return _phase.load(order);
+    }
+
+    void set_phase(int phase) {
+        _phase.store(phase, butil::memory_order_release);
+    }
+
+    int protocol_version() const {
+        return _protocol_version.load(butil::memory_order_relaxed);
+    }
+    void set_protocol_version(int version) {
+        _protocol_version.store(version, butil::memory_order_relaxed);
+    }
+
+    void MarkEstablished() {
+        _phase.store(ESTABLISHED, butil::memory_order_release);
+    }
+
+    void MarkFailed() { set_phase(FAILED); }
+
+    void PublishFallback() {
+        _phase.store(FALLBACK_TCP, butil::memory_order_release);
+    }
+
+    void NotifyReadable() { _socket_io.NotifyReadable(); }
+
+    HandshakeIO& socket_io() { return _socket_io; }
+
+    struct HelloRead {
+        FrameResult frame = FRAME_IO_ERROR;
+        std::string magic;
+        bool accepted = false;
+    };
+    StepResult RunClientAttempt(HandshakeIO& io, HandshakeProtocol* protocol,
+                                HandshakeTransport* transport, HelloRead* hello);
+    StepResult FinishClient(StepResult result, HandshakeTransport* transport);
+    StepResult RunClient(HandshakeIO& io, HandshakeProtocol* protocol,
+                         HandshakeTransport* transport);
+    StepResult RunServer(HandshakeIO& io,
+                         std::initializer_list<HandshakeProtocol*> protocols,
+                         butil::IOBuf* input,
+                         HandshakeTransport* transport);
+
+private:
+    StepResult SendHello(HandshakeIO& io, HandshakeProtocol* protocol,
+                         bool enabled);
+    StepResult ReceiveHello(HandshakeProtocol* protocol, butil::IOBuf* input,
+                            bool* magic_matched);
+    StepResult SendExtension(HandshakeIO& io, HandshakeProtocol* protocol,
+                             bool enabled);
+    StepResult ReceiveExtension(HandshakeProtocol* protocol, butil::IOBuf* input);
+    StepResult SelectAndReceiveHello(
+        std::initializer_list<HandshakeProtocol*> protocols, butil::IOBuf* input,
+        HandshakeProtocol** selected);
+
+    SocketHandshakeIO _socket_io;
+    butil::atomic<int> _phase;
+    butil::atomic<int> _protocol_version;
+    bool _local_enabled;
+
+    DISALLOW_COPY_AND_ASSIGN(HandshakeSession);
+};
+
+}  // namespace handshake
+}  // namespace brpc
+
+#endif  // BRPC_TRANSPORT_HANDSHAKE_H

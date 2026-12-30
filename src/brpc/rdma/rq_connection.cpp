@@ -36,8 +36,7 @@
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma_transport.h"
-#include "brpc/rdma/rdma_handshake.h"
-#include "brpc/rdma/rdma_handshake_constants.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
 
 
 DECLARE_int32(task_group_ntags);
@@ -257,19 +256,26 @@ int RqConnection::Activate(const ParsedHello& peer, bool is_server,
     return 0;
 }
 
-void RqConnection::Close(int /*error*/) {
+void RqConnection::Close(int error) {
     if (_closed.exchange(true, butil::memory_order_acq_rel)) {
         return;
     }
-    if (!DeallocateResources()) {
-        // The QP may still read send buffers or write into posted receives.
+    const bool notify = error != 0 && RecordFailure();
+    if (DeallocateResources()) {
+        _sbuf.clear();
+        _rbuf.clear();
+        _rbuf_data.clear();
+        _received.clear();
+    } else {
+        // Keep buffers pinned while the QP may still access them.
         _unfenced = true;
-        return;
     }
-    _sbuf.clear();
-    _rbuf.clear();
-    _rbuf_data.clear();
-    _received.clear();
+    if (notify) {
+        SocketUniquePtr socket;
+        if (Socket::Address(_sid, &socket) == 0 && CanNotifySocketFailure()) {
+            socket->SetFailed(error, "Private RQ connection closed: %s", berror(error));
+        }
+    }
 }
 
 void RqConnection::FailFromAsyncEvent() {
@@ -277,12 +283,9 @@ void RqConnection::FailFromAsyncEvent() {
     if (Socket::Address(_sid, &socket) != 0) {
         return;
     }
-    // Address first so health-check Reset cannot pass its reference barrier
-    // between checking `_closed` and failing the Socket. Every Reset closes
-    // the old connection before reviving the same SocketId.
-    // Do not read the endpoint's `_connection` here. Async errors can also
-    // arrive during Initialize, before the handshake publishes that pointer.
-    if (!_closed.load(butil::memory_order_acquire)) {
+    // Holding the Socket reference prevents health-check reset. RecordFailure
+    // arbitrates with commit, including before the endpoint publishes this QP.
+    if (!_closed.load(butil::memory_order_acquire) && RecordFailure()) {
         socket->SetFailed(ERDMA, "RDMA QP/CQ asynchronous error");
     }
 }
@@ -857,8 +860,13 @@ int RqConnection::EnableReceive() {
         cq_socket->ResetFileDescriptor(_resource->comp_channel->fd) != 0) {
         return -1;
     }
-    if (FLAGS_rdma_use_polling) {
-        PollerAddCqSid();
+    if (FLAGS_rdma_use_polling && PollerAddCqSid() != 0) {
+        const int error = errno;
+        _receiving_enabled = false;
+        _cq_sid = INVALID_SOCKET_ID;
+        cq_socket->SetFailed();
+        errno = error;
+        return -1;
     }
 
     return 0;
@@ -994,7 +1002,7 @@ void RqConnection::PollCq(Socket* m) {
         m->id() != c->_cq_sid.load(butil::memory_order_acquire)) {
         return;
     }
-    auto* transport = static_cast<RdmaTransport*>(s->_transport.get());
+    auto* transport = RdmaTransport::Get(s);
     RdmaEndpoint* ep = transport->GetRdmaEp();
     if (!ep->OwnsConnection(c)) {
         return;
@@ -1366,18 +1374,21 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
     }
 }
 
-void RqConnection::PollerAddCqSid() {
+int RqConnection::PollerAddCqSid() {
     const SocketId cq_id = _cq_sid.load(butil::memory_order_relaxed);
-    if (cq_id == INVALID_SOCKET_ID) {
-        return;
+    const auto tag = _socket->_io_event.bthread_tag();
+    auto& group = _poller_groups[tag];
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    if (group.state != PollerGroup::STARTED) {
+        errno = ESHUTDOWN;
+        return -1;
     }
 
-    _poller_tag = bthread_self_tag();
-    auto index = butil::fmix32(cq_id) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
-    auto& poller = pollers[index];
+    _poller_tag = tag;
+    const auto index = butil::fmix32(cq_id) % group.pollers.size();
+    auto& poller = group.pollers[index];
     poller.op_queue.Enqueue(CqSidOp{cq_id, CqSidOp::ADD});
+    return 0;
 }
 
 void RqConnection::PollerRemoveCqSid() {
@@ -1386,9 +1397,8 @@ void RqConnection::PollerRemoveCqSid() {
         return;
     }
 
-    auto index = butil::fmix32(cq_id) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
+    auto& pollers = _poller_groups[_poller_tag].pollers;
+    auto index = butil::fmix32(cq_id) % pollers.size();
     auto& poller = pollers[index];
     poller.op_queue.Enqueue(CqSidOp{cq_id, CqSidOp::REMOVE});
     _poller_tag = BTHREAD_TAG_INVALID;

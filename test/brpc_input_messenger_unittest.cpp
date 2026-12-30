@@ -120,7 +120,7 @@ TEST_F(MessengerTest, authentication_failure_rejects_subsequent_messages) {
     }
 }
 
-TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
+TEST_F(MessengerTest, pins_baidu_std_when_prefix_excludes_handshakes) {
     brpc::GlobalInitializeOrDie();
     brpc::InputMessenger messenger;
     for (brpc::ProtocolType type : {brpc::PROTOCOL_BAIDU_STD,
@@ -138,12 +138,12 @@ TEST_F(MessengerTest, probes_rdma_before_baidu_std_on_new_connections) {
     brpc::InputMessengerProcessor& input = socket->fd_input_processor();
     brpc::InputMessageClosure last_msg;
 
-    // Both parsers need more bytes after "P". RDMA gets the first probe.
+    // A partial PRPC magic already excludes both upgrade protocols.
     input.read_buf().append("P", 1);
     ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, &last_msg));
-    EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
+    EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
 
-    // With the complete magic, RDMA hands the same bytes to baidu_std.
+    // The same parser handles the rest of the magic.
     input.read_buf().append("RPC", 3);
     ASSERT_EQ(0, input.ProcessNewMessage(3, false, 0, 0, &last_msg));
     EXPECT_EQ(brpc::PROTOCOL_BAIDU_STD, socket->preferred_index());
@@ -375,6 +375,35 @@ void* client_thread(void* arg) {
     }
     free(buf);
     return nullptr;
+}
+
+TEST_F(MessengerTest, probes_rdma_before_http_on_new_connections) {
+    brpc::GlobalInitializeOrDie();
+    brpc::InputMessenger messenger;
+    for (brpc::ProtocolType type : {brpc::PROTOCOL_HTTP,
+                                    brpc::PROTOCOL_RDMA_HANDSHAKE}) {
+        const brpc::Protocol* protocol = brpc::FindProtocol(type);
+        ASSERT_NE(nullptr, protocol);
+        ASSERT_EQ(0, messenger.AddHandler({protocol->parse, protocol->process_request,
+                                           nullptr, nullptr, protocol->name}));
+    }
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    brpc::InputMessengerProcessor& input = socket->fd_input_processor();
+    brpc::InputMessageClosure last_msg;
+
+    // "R" can start an RDMA hello or the HTTP method REPORT.
+    input.read_buf().append("R", 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, &last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
+
+    // Once the prefix rules out RDMA, HTTP can continue parsing.
+    input.read_buf().append("EPORT /", 7);
+    ASSERT_EQ(0, input.ProcessNewMessage(7, false, 0, 0, &last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_HTTP, socket->preferred_index());
 }
 
 TEST_F(MessengerTest, dispatch_tasks) {

@@ -21,12 +21,13 @@
 #include "brpc/socket.h"
 #include "brpc/channel.h"
 #include "brpc/transport.h"
+#include "brpc/ubshm/shm/shm_def.h"
+#include "brpc/ubshm/ubr_data_format.h"
 
 namespace brpc {
 class UBShmTransport : public Transport {
-    friend class TransportFactory;
-    friend class ubring::UBShmEndpoint;
-friend class ubring::UBConnect;
+friend class TransportFactory;
+friend class ubring::UBShmEndpoint;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
@@ -34,7 +35,8 @@ public:
     std::shared_ptr<AppConnect> Connect() override;
     int CutFromIOBuf(butil::IOBuf* buf) override;
     ssize_t CutFromIOBufList(butil::IOBuf** buf, size_t ndata) override;
-    int WaitEpollOut(butil::atomic<int>* _epollout_butex, bool pollin, const timespec duetime) override;
+    int WaitEpollOut(butil::atomic<int>* epollout_butex,
+                     bool pollin, timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
     void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
                       int* num_bthread_created) override;
@@ -43,22 +45,17 @@ public:
         CHECK(_ub_ep != nullptr);
         return _ub_ep;
     }
+    static UBShmTransport* Get(const Socket* socket);
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const UBShmTransport*>(t)->_ub_ep != nullptr;
+    }
+    bool UpgradeActive() const;
 private:
     static bool OptionsAvailableForUB(const ChannelOptions* opt);
     static bool OptionsAvailableOverUB(const ServerOptions* opt);
 private:
-    // The on/off state of UB
-    enum UBState {
-        UB_ON,
-        UB_OFF,
-        UB_UNKNOWN
-    };
-    // The UBShmEndpoint
     ubring::UBShmEndpoint* _ub_ep = nullptr;
-    // Should use UB or not
-    UBState _ub_state;
-    std::shared_ptr<TcpTransport>  _tcp_transport;
 };
 } // namespace brpc
 #endif // BRPC_WITH_UBRING
