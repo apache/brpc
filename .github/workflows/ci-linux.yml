@@ -214,8 +214,11 @@ jobs:
         profile: gcc-ut
     # Install redis-server/mysql-server so the integration tests that fork a
     # real server (e.g. brpc_redis_unittest) actually run under bazel instead
-    # of skipping. Same shared action the make-based unittest jobs use.
+    # of skipping, without installing unused system -dev headers that alter
+    # Clang's auto-generated @local_config_cc//:module.modulemap.
     - uses: ./.github/actions/install-essential-dependencies
+      with:
+        dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
 
   gcc-compile-with-bazel-all-options:
@@ -245,6 +248,8 @@ jobs:
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
+      with:
+        dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
 
   clang-compile-with-bazel-all-options:
@@ -352,6 +357,8 @@ jobs:
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
+      with:
+        dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
 
   rdma-unittest:
