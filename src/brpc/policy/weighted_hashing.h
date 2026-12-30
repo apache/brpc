@@ -23,6 +23,7 @@
 #include <math.h>                                      // log
 #include <string.h>                                    // strlen, memcpy
 #include <string>
+#include <vector>
 #include "butil/build_config.h"                        // ARCH_CPU_LITTLE_ENDIAN
 #include "butil/endpoint.h"                            // endpoint2str
 #include "butil/logging.h"
@@ -66,20 +67,19 @@ struct ServerHash {
 };
 
 inline ServerHash HashServerKey(const char* data, size_t len) {
+    // MurmurHash3 reads complete 16-byte blocks as uint64_t, copy into an
+    // aligned buffer to avoid unaligned loads.
+    std::vector<uint64_t> buf(len / sizeof(uint64_t) + 1);
+    memcpy(buf.data(), data, len);
 #if !defined(ARCH_CPU_LITTLE_ENDIAN)
-    // MurmurHash3 reads complete 16-byte blocks as native integers. Swap them
-    // so that clients of different byte orders get the same hash.
-    std::string swapped(data, len);
+    // The blocks are read as native integers. Swap them so that clients of
+    // different byte orders get the same hash.
     for (size_t i = 0; i < len / 16 * 2; ++i) {
-        uint64_t block;
-        memcpy(&block, &swapped[i * 8], 8);
-        block = butil::ByteSwap(block);
-        memcpy(&swapped[i * 8], &block, 8);
+        buf[i] = butil::ByteSwap(buf[i]);
     }
-    data = swapped.data();
 #endif
     ServerHash hash;
-    butil::MurmurHash3_x64_128(data, len, 0, &hash);
+    butil::MurmurHash3_x64_128(buf.data(), len, 0, &hash);
     return hash;
 }
 
