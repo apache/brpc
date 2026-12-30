@@ -497,6 +497,7 @@ Socket::Socket(Forbidden f)
     , _pipeline_q(nullptr)
     , _last_writetime_us(0)
     , _unwritten_bytes(0)
+    , _discard_queued_writes(false)
     , _epollout_butex(nullptr)
     , _write_head(nullptr)
     , _is_write_shutdown(false)
@@ -808,6 +809,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     }
     _last_writetime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _unwritten_bytes.store(0, butil::memory_order_relaxed);
+    _discard_queued_writes.store(false, butil::memory_order_relaxed);
     _keepalive_options = options.keepalive_options;
     _tcp_user_timeout_ms = options.tcp_user_timeout_ms;
     _http_request_method = HTTP_METHOD_GET;
@@ -932,11 +934,21 @@ void Socket::BeforeRecycled() {
 }
 
 void Socket::OnFailed(int error_code, const std::string& error_text) {
+    const int code = error_code != 0 ? error_code : EFAILEDSOCKET;
     // Update _error_text
     pthread_mutex_lock(&_id_wait_list_mutex);
-    _error_code = error_code;
+    _error_code = code;
     _error_text = error_text;
     pthread_mutex_unlock(&_id_wait_list_mutex);
+
+    // A failed socket keeps its fd open while KeepWrite holds a reference.
+    // Tell KeepWrite to release queued writes when the connection is closed
+    // because its write backlog exceeded the limit, or when it failed while
+    // the backlog is over the limit. EEOF is excluded because a half-closed
+    // peer can still read the replies.
+    if (code != EEOF && (code == EOVERCROWDED || is_overcrowded())) {
+        _discard_queued_writes.store(true, butil::memory_order_release);
+    }
 
     // Do health-checking even if we're not connected before, needed
     // by Channel to revive never-connected socket when server side
@@ -951,9 +963,9 @@ void Socket::OnFailed(int error_code, const std::string& error_text) {
 
     // Wake up all unresponded RPC.
     CHECK_EQ(0, bthread_id_list_reset2_pthreadsafe(
-        &_id_wait_list, error_code, error_text,
+        &_id_wait_list, code, error_text,
         &_id_wait_list_mutex));
-    ResetAllStreams(error_code, error_text);
+    ResetAllStreams(code, error_text);
     // _app_connect shouldn't be set to nullptr in SetFailed otherwise
     // HC is always not supported.
     // FIXME: Design a better interface for AppConnect
@@ -1078,6 +1090,11 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     _last_readtime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _last_writetime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _logoff_flag.store(false, butil::memory_order_relaxed);
+    _discard_queued_writes.store(false, butil::memory_order_relaxed);
+    {
+        BAIDU_SCOPED_LOCK(_id_wait_list_mutex);
+        _error_code = 0;
+    }
     {
         BAIDU_SCOPED_LOCK(_pipeline_mutex);
         if (_pipeline_q) {
@@ -1930,14 +1947,11 @@ void* Socket::KeepWrite(void* void_arg) {
             if (ret == 1) {
                 break;
             }
-            // A failed socket keeps its fd open while KeepWrite holds a
-            // reference. If the peer does not read and the queued data is over
-            // the limit, release the queue now instead of holding the memory
-            // until the peer reads or disconnects. A failed but non-overcrowded
-            // socket still drains its queue, and so does a half-closed peer
-            // (EEOF), which can still read the replies.
-            if (s->Failed() && s->is_overcrowded() &&
-                s->non_zero_error_code() != EEOF) {
+            // Release the queue of a connection that was closed with a
+            // backlog instead of holding its memory and fd until the peer
+            // reads or disconnects. A half-closed peer (EEOF) still drains.
+            if (s->Failed() &&
+                s->_discard_queued_writes.load(butil::memory_order_acquire)) {
                 break;
             }
         }

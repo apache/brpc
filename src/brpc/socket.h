@@ -1080,6 +1080,12 @@ private:
     // Queued but written
     butil::atomic<int64_t> _unwritten_bytes;
 
+    // Set when a failed connection should release its queued writes instead
+    // of draining them (e.g. closed because the backlog exceeded
+    // -socket_max_unwritten_bytes). Not set for EEOF, where the peer may
+    // still read the replies.
+    butil::atomic<bool> _discard_queued_writes;
+
     // Butex to wait for EPOLLOUT event
     butil::atomic<int>* _epollout_butex;
 

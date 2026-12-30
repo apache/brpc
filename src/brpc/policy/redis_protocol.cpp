@@ -204,6 +204,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
             LOG(WARNING) << "Close " << *socket
                          << " because its unwritten replies exceed "
                             "-socket_max_unwritten_bytes";
+            // Mark the socket so that KeepWrite releases the queued replies
+            // even if a little more data is written to the kernel before it
+            // notices the failure.
+            socket->SetFailed(EOVERCROWDED, "Connection is overcrowded");
             return true;
         };
         while (true) {
