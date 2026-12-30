@@ -23,10 +23,46 @@
 
 #include "butil/iobuf.h"
 #include "butil/arena.h"
+#include "brpc/channel.h"
+#include "brpc/controller.h"
+#include "brpc/details/controller_private_accessor.h"
+#include "brpc/policy/mysql/mysql.h"
 #include "brpc/policy/mysql/mysql_reply.h"
 #include "brpc/policy/mysql/mysql_common.h"
+#include "brpc/policy/mysql/mysql_protocol.h"
 
 namespace {
+
+TEST(MysqlRequestTest, prepared_data_outlives_request) {
+    brpc::Channel channel;
+    brpc::MysqlStatementUniquePtr statement = brpc::NewMysqlStatement(channel, "SELECT ?");
+    ASSERT_TRUE(statement);
+    for (bool clear_request : {false, true}) {
+        brpc::Controller controller;
+        butil::IOBuf serialized;
+        std::string expected_data;
+        {
+            brpc::MysqlRequest request(statement.get());
+            ASSERT_TRUE(request.AddParam(int32_t(42)));
+            expected_data = request.stmt()->execute_data().to_string();
+            brpc::policy::SerializeMysqlRequest(&serialized, &controller, &request);
+            ASSERT_FALSE(controller.Failed()) << controller.ErrorText();
+            if (clear_request) {
+                request.Clear();
+            }
+        }
+        brpc::ControllerPrivateAccessor accessor(&controller);
+        auto* stub = accessor.mysql_statement_stub();
+        ASSERT_NE(nullptr, stub);
+        EXPECT_EQ(statement.get(), stub->stmt());
+        EXPECT_EQ(expected_data, stub->execute_data().to_string());
+        butil::IOBuf packed;
+        EXPECT_TRUE(stub->PackExecuteCommand(&packed, 123).ok());
+        EXPECT_FALSE(packed.empty());
+        controller.Reset();
+        EXPECT_EQ(nullptr, accessor.mysql_statement_stub());
+    }
+}
 
 // Append a MySQL packet: 3-byte little-endian payload length + 1-byte
 // sequence id, followed by the payload.
@@ -489,6 +525,26 @@ TEST(MysqlReplyParseTest, AcceptPrepareOk) {
     ASSERT_EQ(brpc::PARSE_OK,
               ParseWire(wire, &reply, &arena, brpc::MYSQL_NEED_PREPARE));
     ASSERT_TRUE(reply.is_prepare_ok());
+}
+
+// A prepare-ok reply with stmt_id == 0 violates the MySQL protocol and
+// would trip CHECK(_header._stmt_id > 0) in PrepareOk::stmt_id().
+TEST(MysqlReplyParseTest, RejectPrepareOkZeroStmtId) {
+    std::string payload;
+    payload.push_back('\x00');                 // OK-like marker
+    payload.append("\x00\x00\x00\x00", 4);  // invalid statement id 0
+    payload.append("\x00\x00", 2);           // column count
+    payload.append("\x00\x00", 2);           // param count
+    payload.push_back('\x00');                 // filler
+    payload.append("\x00\x00", 2);           // warnings
+
+    std::string wire;
+    AppendPacket(&wire, 0, payload);
+
+    brpc::MysqlReply reply;
+    butil::Arena arena;
+    ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG,
+              ParseWire(wire, &reply, &arena, brpc::MYSQL_NEED_PREPARE));
 }
 
 // A truncated prepare-ok header must be rejected instead of reading

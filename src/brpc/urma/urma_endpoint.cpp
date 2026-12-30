@@ -892,6 +892,13 @@ void UrmaEndpoint::PollingModeRelease(bthread_tag_t tag) {
     }
 }
 
+void UrmaEndpoint::GlobalPollingModeRelease() {
+    auto* provider = GetUrmaConnectionProvider();
+    if (provider) {
+        provider->ReleaseAllPollingModes();
+    }
+}
+
 int UrmaEndpoint::GlobalInitialize() {
     UrmaConnectionCallbacks callbacks;
     callbacks.on_deliver = OnDeliver;

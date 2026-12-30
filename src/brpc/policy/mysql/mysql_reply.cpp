@@ -1553,6 +1553,10 @@ ParseError MysqlReply::PrepareOk::Header::Parse(butil::IOBuf& buf) {
         uint8_t tmp[4];
         MY_PARSE_CHECK(parse_fixed(payload, tmp, sizeof(tmp)));
         _stmt_id = mysql_uint4korr(tmp);
+        if (_stmt_id == 0) {
+            LOG(ERROR) << "MysqlReply::PrepareOk::Header::Parse: invalid stmt_id=0";
+            return PARSE_ERROR_ABSOLUTELY_WRONG;
+        }
     }
     {
         uint8_t tmp[2];

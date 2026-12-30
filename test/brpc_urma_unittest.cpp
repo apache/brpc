@@ -29,6 +29,8 @@
 #include <gflags/gflags.h>
 
 #if BRPC_WITH_URMA
+#include <atomic>
+#include <cstdlib>
 #include "butil/atomicops.h"
 #include "butil/fd_guard.h"
 #include "butil/sys_byteorder.h"
@@ -56,6 +58,14 @@ namespace urma {
 
 DECLARE_int32(urma_client_handshake_version);
 DECLARE_string(urma_resource_mode);
+DECLARE_int32(urma_buffer_size);
+DECLARE_int32(urma_buffer_count);
+DECLARE_int32(urma_max_sge);
+DECLARE_int32(urma_sq_size);
+DECLARE_int32(urma_rq_size);
+DECLARE_int32(urma_prepared_jetty_cnt);
+DECLARE_int32(urma_poller_num);
+DECLARE_bool(urma_use_polling);
 extern bool g_skip_urma_init;
 extern butil::atomic<bool> g_urma_available;
 
@@ -77,6 +87,312 @@ TEST(UrmaResourceModeTest, mode_is_fixed_until_explicit_startup_configuration) {
     EXPECT_EQ(urma::UrmaResourceMode::DEDICATED, urma::GetUrmaResourceMode());
     urma::FLAGS_urma_resource_mode = saved;
     EXPECT_EQ(0, urma::ConfigureUrmaResourceMode());
+}
+
+namespace {
+
+bool HasUrmaLinkTimeMock() {
+    urma_init_attr_t init_attr{};
+    const urma_status_t status = urma_init(&init_attr);
+    if (status != URMA_SUCCESS && status != URMA_EEXIST) {
+        return false;
+    }
+    int num_devices = 0;
+    urma_device_t** devices = urma_get_device_list(&num_devices);
+    const bool using_mock = devices && num_devices > 0 &&
+        strcmp(devices[0]->name, "mock_urma_device") == 0;
+    if (devices) {
+        urma_free_device_list(devices);
+    }
+    if (status == URMA_SUCCESS) {
+        urma_uninit();
+    }
+    return using_mock;
+}
+
+std::atomic<int> g_exit_pollers_released{0};
+urma::UrmaEndpoint* g_exit_endpoint = nullptr;
+std::mutex g_polling_test_mutex;
+std::map<SocketId, size_t> g_polling_test_bytes;
+
+bool PollingTestDeliver(SocketUniquePtr& socket, const urma::UrmaConnection*,
+                        butil::IOBuf data, InputMessageClosure*) {
+    std::lock_guard<std::mutex> lock(g_polling_test_mutex);
+    g_polling_test_bytes[socket->id()] += data.size();
+    return true;
+}
+
+void PollingTestError(SocketId, const urma::UrmaConnectionHandle&, int) {}
+
+void CheckPollingExit() {
+    if (g_exit_pollers_released.load() != 2) {
+        std::_Exit(91);
+    }
+    // This handler was registered before URMA initialization, so it runs
+    // after the polling exit handler, like a late Socket/endpoint destructor.
+    urma::FLAGS_urma_use_polling = true;
+    delete g_exit_endpoint;
+    g_exit_endpoint = nullptr;
+}
+
+}  // namespace
+
+class UrmaPollingTest : public ::testing::TestWithParam<bool> {
+protected:
+    void SetUp() override {
+        urma::FLAGS_urma_use_polling = true;
+        urma::FLAGS_urma_poller_num = 2;
+        urma::FLAGS_urma_disable_bthread = GetParam();
+        ASSERT_EQ(0, urma::CreateUrmaConnectionProvider(
+            urma::UrmaResourceMode::DEDICATED, &_provider));
+        urma::UrmaConnectionCallbacks callbacks;
+        callbacks.on_deliver = PollingTestDeliver;
+        callbacks.on_error = PollingTestError;
+        ASSERT_EQ(0, _provider->Initialize(callbacks));
+    }
+
+    void TearDown() override {
+        if (_provider) {
+            _provider->ReleasePollingMode(0);
+            EXPECT_TRUE(_provider->Shutdown());
+        }
+    }
+
+    GFLAGS_NAMESPACE::FlagSaver _flags;
+    std::unique_ptr<urma::UrmaConnectionProvider> _provider;
+};
+
+TEST_P(UrmaPollingTest, release_joins_and_can_be_repeated) {
+    std::atomic<int> initialized{0};
+    std::atomic<int> released{0};
+    ASSERT_EQ(0, _provider->InitializePollingMode(
+        0, nullptr, [&] { ++initialized; }, [&] { ++released; }));
+    _provider->ReleasePollingMode(0);
+    EXPECT_EQ(2, initialized.load());
+    EXPECT_EQ(2, released.load());
+    _provider->ReleasePollingMode(0);
+    EXPECT_EQ(2, released.load());
+
+    ASSERT_EQ(0, _provider->InitializePollingMode(
+        0, nullptr, nullptr, [&] { ++released; }));
+    _provider->ReleasePollingMode(0);
+    EXPECT_EQ(4, released.load());
+}
+
+INSTANTIATE_TEST_SUITE_P(BthreadAndPthread, UrmaPollingTest,
+                        ::testing::Bool());
+
+namespace {
+
+void RunStoppedPollersChild(bool use_pthread) {
+    urma::FLAGS_urma_use_polling = true;
+    urma::FLAGS_urma_poller_num = 1;
+    urma::FLAGS_urma_disable_bthread = use_pthread;
+    urma::FLAGS_urma_buffer_size = 4096;
+    urma::FLAGS_urma_buffer_count = 1024;
+    urma::FLAGS_urma_sq_size = 16;
+    urma::FLAGS_urma_rq_size = 16;
+    urma::FLAGS_urma_prepared_jetty_cnt = 0;
+    urma::g_skip_urma_init = false;
+    urma::GlobalUrmaInitializeOrDie();
+    if (!urma::IsUrmaAvailable()) {
+        std::_Exit(91);
+    }
+    std::unique_ptr<urma::UrmaConnectionProvider> provider;
+    urma::UrmaConnectionCallbacks callbacks;
+    callbacks.on_deliver = PollingTestDeliver;
+    callbacks.on_error = PollingTestError;
+    if (urma::CreateUrmaConnectionProvider(
+            urma::UrmaResourceMode::DEDICATED, &provider) != 0 ||
+        provider->Initialize(callbacks) != 0 ||
+        provider->InitializePollingMode(0, nullptr, nullptr, nullptr) != 0) {
+        std::_Exit(92);
+    }
+    auto make_pair = [&](SocketUniquePtr* s_sock, SocketUniquePtr* r_sock,
+                         urma::UrmaConnectionHandle* sender,
+                         urma::UrmaConnectionHandle* receiver,
+                         bool enable_rx) -> bool {
+        SocketOptions sopt;
+        SocketId sid = INVALID_SOCKET_ID;
+        SocketId rid = INVALID_SOCKET_ID;
+        if (Socket::Create(sopt, &sid) != 0 ||
+            Socket::Address(sid, s_sock) != 0 ||
+            Socket::Create(sopt, &rid) != 0 ||
+            Socket::Address(rid, r_sock) != 0) {
+            return false;
+        }
+        urma::UrmaConnectionOptions opts;
+        opts.socket_id = sid;
+        opts.role = urma::UrmaConnectionRole::CLIENT;
+        if (provider->CreateConnection(opts, sender) != 0) {
+            return false;
+        }
+        opts.socket_id = rid;
+        opts.role = urma::UrmaConnectionRole::SERVER;
+        if (provider->CreateConnection(opts, receiver) != 0) {
+            return false;
+        }
+        urma::UrmaConnectionDescription sdesc, rdesc;
+        if ((*sender)->GetLocalDescription(&sdesc) != 0 ||
+            (*receiver)->GetLocalDescription(&rdesc) != 0 ||
+            (*sender)->ImportPeer(rdesc) != 0 ||
+            (*receiver)->ImportPeer(sdesc) != 0) {
+            return false;
+        }
+        if (enable_rx && (*receiver)->EnableReceive() != 0) {
+            return false;
+        }
+        return true;
+    };
+    SocketUniquePtr s1_sock, r1_sock, s2_sock, r2_sock, s3_sock, r3_sock;
+    urma::UrmaConnectionHandle s1, r1, s2, r2, s3, r3;
+    if (!make_pair(&s1_sock, &r1_sock, &s1, &r1, true)) {
+        std::_Exit(93);
+    }
+    // Stop the poller while r1 may still have a queued ADD, then add r2
+    // (must be skipped while stopped) and close r1 (must preserve REMOVE).
+    provider->ReleasePollingMode(0);
+    if (!make_pair(&s2_sock, &r2_sock, &s2, &r2, true)) {
+        std::_Exit(94);
+    }
+    r1->Close();
+    butil::IOBuf skipped_payload;
+    skipped_payload.append("skipped-while-stopped");
+    butil::IOBuf* skipped_list[] = {&skipped_payload};
+    if (s2->CutFromIOBufList(skipped_list, 1) <= 0) {
+        std::_Exit(95);
+    }
+    // Restart the poller: queued ADD+REMOVE for r1 is consumed cleanly,
+    // r2 remains unpolled, and a newly enabled r3 receives normally.
+    std::atomic<int> ticks{0};
+    if (provider->InitializePollingMode(
+            0, [&] { ticks.fetch_add(1); }, nullptr, nullptr) != 0) {
+        std::_Exit(96);
+    }
+    if (!make_pair(&s3_sock, &r3_sock, &s3, &r3, true)) {
+        std::_Exit(97);
+    }
+    butil::IOBuf live_payload;
+    live_payload.append("live-after-restart");
+    butil::IOBuf* live_list[] = {&live_payload};
+    if (s3->CutFromIOBufList(live_list, 1) != 18) {
+        std::_Exit(98);
+    }
+    for (int i = 0; i < 5000; ++i) {
+        size_t got = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_polling_test_mutex);
+            got = g_polling_test_bytes[r3_sock->id()];
+        }
+        if (got == 18 && ticks.load() >= 10) {
+            break;
+        }
+        bthread_usleep(1000);
+    }
+    size_t r1_bytes = 0, r2_bytes = 0, r3_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_polling_test_mutex);
+        r1_bytes = g_polling_test_bytes[r1_sock->id()];
+        r2_bytes = g_polling_test_bytes[r2_sock->id()];
+        r3_bytes = g_polling_test_bytes[r3_sock->id()];
+    }
+    s1->Close(); r1->Close();
+    s2->Close(); r2->Close();
+    s3->Close(); r3->Close();
+    s1.reset(); r1.reset();
+    s2.reset(); r2.reset();
+    s3.reset(); r3.reset();
+    s1_sock->SetFailed(); r1_sock->SetFailed();
+    s2_sock->SetFailed(); r2_sock->SetFailed();
+    s3_sock->SetFailed(); r3_sock->SetFailed();
+    provider->ReleasePollingMode(0);
+    if (!provider->Shutdown() || r1_bytes != 0 || r2_bytes != 0 ||
+        r3_bytes != 18) {
+        std::_Exit(99);
+    }
+    std::_Exit(0);
+}
+
+}  // namespace
+
+TEST(UrmaPollingDeathTest, stopped_pollers_skip_add_and_preserve_remove) {
+    if (!HasUrmaLinkTimeMock()) {
+        GTEST_SKIP() << "Requires the URMA link-time mock";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (bool use_pthread : {false, true}) {
+        EXPECT_EXIT(RunStoppedPollersChild(use_pthread),
+                    ::testing::ExitedWithCode(0), "");
+    }
+}
+
+TEST(UrmaPollingDeathTest, global_shutdown_joins_all_tags) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT({
+        urma::FLAGS_urma_use_polling = true;
+        urma::FLAGS_urma_poller_num = 2;
+        FLAGS_task_group_ntags = 2;
+        if (urma::UrmaEndpoint::GlobalInitialize() != 0 ||
+            urma::UrmaEndpoint::PollingModeInitialize(
+                0, nullptr, nullptr,
+                [] { ++g_exit_pollers_released; }) != 0) {
+            std::_Exit(92);
+        }
+        if (urma::UrmaEndpoint::PollingModeInitialize(
+                1, nullptr, nullptr,
+                [] { ++g_exit_pollers_released; }) != 0) {
+            std::_Exit(92);
+        }
+        urma::FLAGS_urma_use_polling = false;
+        urma::UrmaEndpoint::GlobalPollingModeRelease();
+        urma::UrmaEndpoint::GlobalPollingModeRelease();
+        if (g_exit_pollers_released.load() != 4) {
+            std::_Exit(93);
+        }
+        std::_Exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(UrmaPollingDeathTest, exit_stops_pollers_before_late_endpoint_cleanup) {
+    if (!HasUrmaLinkTimeMock()) {
+        GTEST_SKIP() << "Polling exit test requires the URMA link-time mock";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT({
+        urma::FLAGS_urma_use_polling = true;
+        urma::FLAGS_urma_poller_num = 2;
+        urma::FLAGS_urma_buffer_size = 4096;
+        urma::FLAGS_urma_buffer_count = 512;
+        urma::FLAGS_urma_sq_size = 16;
+        urma::FLAGS_urma_rq_size = 16;
+        urma::FLAGS_urma_prepared_jetty_cnt = 0;
+        urma::g_skip_urma_init = false;
+        if (std::atexit(CheckPollingExit) != 0) {
+            std::_Exit(94);
+        }
+        urma::GlobalUrmaInitializeOrDie();
+        if (!urma::IsUrmaAvailable() ||
+            urma::UrmaEndpoint::PollingModeInitialize(
+                0, nullptr, nullptr,
+                [] { ++g_exit_pollers_released; }) != 0) {
+            std::_Exit(95);
+        }
+        SocketOptions sopt;
+        SocketId sid = INVALID_SOCKET_ID;
+        SocketUniquePtr sock;
+        if (Socket::Create(sopt, &sid) != 0 ||
+            Socket::Address(sid, &sock) != 0) {
+            std::_Exit(96);
+        }
+        g_exit_endpoint = new urma::UrmaEndpoint(sock.get());
+        if (g_exit_endpoint->AllocateResources(urma::UrmaConnectionRole::CLIENT) != 0 ||
+            g_exit_endpoint->EnableReceive() != 0) {
+            std::_Exit(97);
+        }
+        sock.release();
+        urma::FLAGS_urma_use_polling = false;
+        std::exit(0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -673,17 +989,6 @@ void ConnectionError(SocketId, const urma::UrmaConnectionHandle& connection, int
 }
 
 }
-
-namespace brpc { namespace urma {
-DECLARE_int32(urma_buffer_count);
-DECLARE_int32(urma_buffer_size);
-DECLARE_int32(urma_max_sge);
-DECLARE_int32(urma_prepared_jetty_cnt);
-DECLARE_int32(urma_sq_size);
-DECLARE_int32(urma_rq_size);
-DECLARE_int32(urma_poller_num);
-DECLARE_bool(urma_use_polling);
-}}
 
 class UrmaConnectionTest : public ::testing::Test {
 protected:

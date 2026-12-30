@@ -22,6 +22,8 @@
 #include <set>
 #include <mutex>
 #include <sched.h>
+#include <thread>
+#include <unistd.h>
 #include "butil/compiler_specific.h"
 #include "bthread/bthread.h"
 #include "bthread/task_group.h"
@@ -71,6 +73,75 @@ protected:
         reset_globals();
     }
 };
+
+template <int Expected>
+void submit_priority_checks(std::vector<bthread_t>* children) {
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    attr.tag = BTHREAD_TAG_DEFAULT;
+    auto check = [](void*) -> void* {
+        const auto* meta = bthread::tls_task_group()->current_task();
+        EXPECT_EQ(Expected, meta->priority_index);
+        return nullptr;
+    };
+    for (auto start : {bthread_start_background, bthread_start_urgent}) {
+        bthread_t tid;
+        ASSERT_EQ(0, start(&tid, &attr, check, nullptr));
+        children->push_back(tid);
+    }
+}
+
+void submit_from_pthread_and_other_tag(std::vector<bthread_t>* children) {
+    submit_priority_checks<-1>(children);
+
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    attr.tag = 1;
+    bthread_t tid;
+    ASSERT_EQ(0, bthread_start_background(&tid, &attr, [](void* arg) -> void* {
+        bthread::tls_task_group()->current_task()->priority_index = 2;
+        // Leave a TaskMeta with priority_index 2 for the remote submission to reuse.
+        bthread_t local = INVALID_BTHREAD;
+        EXPECT_EQ(0, bthread_start_background(&local, nullptr,
+                                              [](void*) -> void* { return nullptr; }, nullptr));
+        EXPECT_EQ(0, bthread_join(local, nullptr));
+        submit_priority_checks<-1>(static_cast<std::vector<bthread_t>*>(arg));
+        return nullptr;
+    }, children));
+    ASSERT_EQ(0, bthread_join(tid, nullptr));
+}
+
+void check_priority_inheritance() {
+    FLAGS_task_group_ntags = BTHREAD_MIN_CONCURRENCY;
+    ASSERT_EQ(0, bthread_setconcurrency(BTHREAD_MIN_CONCURRENCY));
+    bthread_t parent;
+    ASSERT_EQ(0, bthread_start_background(&parent, nullptr, [](void*) -> void* {
+        EXPECT_EQ(1, bthread_getconcurrency_by_tag(BTHREAD_TAG_DEFAULT));
+        bthread::tls_task_group()->current_task()->priority_index = 1;
+        std::vector<bthread_t> children;
+        // A native join keeps tag 0's only worker on this task until both
+        // remote producers have submitted their children.
+        std::thread(submit_from_pthread_and_other_tag, &children).join();
+        submit_priority_checks<1>(&children);
+        for (bthread_t child : children) {
+            EXPECT_EQ(0, bthread_join(child, nullptr));
+        }
+        return nullptr;
+    }, nullptr));
+    ASSERT_EQ(0, bthread_join(parent, nullptr));
+}
+
+TEST_F(PriorityQueueTest, only_local_children_inherit_priority_index) {
+    // Re-exec with a fresh scheduler so each tag has exactly one worker.
+#ifdef GTEST_FLAG_SET
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+#endif
+    ASSERT_EXIT({
+        alarm(10);
+        check_priority_inheritance();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
 
 // Test 1: End-to-end priority task submission and execution.
 // Multiple producers submit priority tasks, verify all tasks are executed.

@@ -11,10 +11,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
+#include "butil/cpu.h"
 #include "butil/time.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -39,6 +43,15 @@
 namespace butil {
 namespace crc32c {
 
+#if defined(__x86_64__)
+bool IsX86Crc32CompiledForTest();
+bool IsX86PclmulCompiledForTest();
+bool IsX86PclmulSelectedForTest();
+uint32_t X86ExtendCrc32ForTest(uint32_t crc, const char* buf, size_t size);
+uint32_t X86ExtendCrc32PclmulForTest(uint32_t crc, const char* buf,
+                                     size_t size);
+#endif
+
 #if defined(__aarch64__)
 bool IsArm64Crc32CompiledForTest();
 bool IsArm64PmullCompiledForTest();
@@ -46,6 +59,19 @@ bool IsArm64PmullSelectedForTest();
 uint32_t Arm64ExtendCrc32ForTest(uint32_t crc, const char* buf, size_t size);
 uint32_t Arm64ExtendCrc32PmullForTest(uint32_t crc, const char* buf,
                                       size_t size);
+#endif
+
+#if defined(UNIT_TEST)
+namespace internal {
+uint32_t ExtendSlowForTesting(uint32_t crc, const char* buf, size_t size);
+#if defined(__x86_64__)
+bool IsSse42SupportedForTesting();
+bool IsPclmulqdqSupportedForTesting();
+uint32_t ExtendSse42ForTesting(uint32_t crc, const char* buf, size_t size);
+uint32_t ExtendSse42PclmulForTesting(uint32_t crc, const char* buf,
+                                     size_t size);
+#endif
+}  // namespace internal
 #endif
 
 namespace {
@@ -81,11 +107,41 @@ uint32_t ReferenceExtend(uint32_t init_crc, const char* data, size_t n) {
   return c ^ 0xffffffffU;
 }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+uint32_t QueryX86CpuidLeaf1Ecx() {
+  uint32_t max_leaf = 0;
+  uint32_t ebx = 0;
+  uint32_t ecx = 0;
+  uint32_t edx = 0;
+  __asm__ volatile("cpuid"
+                   : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "0"(0), "2"(0));
+  if (max_leaf < 1U) {
+    return 0U;
+  }
+  uint32_t eax = 0;
+  __asm__ volatile("cpuid"
+                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "0"(1), "2"(0));
+  return ecx;
+}
+#endif
+
 void VerifyAllExtendPaths(const char* mode, uint32_t seed, const char* buf,
                           size_t len, size_t offset) {
   const uint32_t expected = ReferenceExtend(seed, buf, len);
   ASSERT_EQ(expected, Extend(seed, buf, len))
       << mode << " len=" << len << " offset=" << offset << " seed=" << seed;
+#if defined(__x86_64__)
+  if (IsFastCrc32Supported()) {
+    ASSERT_EQ(expected, X86ExtendCrc32ForTest(seed, buf, len))
+        << mode << " len=" << len << " offset=" << offset << " seed=" << seed;
+  }
+  if (IsX86PclmulSelectedForTest()) {
+    ASSERT_EQ(expected, X86ExtendCrc32PclmulForTest(seed, buf, len))
+        << mode << " len=" << len << " offset=" << offset << " seed=" << seed;
+  }
+#endif
 #if defined(__aarch64__)
   if (IsFastCrc32Supported()) {
     ASSERT_EQ(expected, Arm64ExtendCrc32ForTest(seed, buf, len))
@@ -103,49 +159,38 @@ void VerifyAllExtendPaths(const char* mode, uint32_t seed, const char* buf,
 class CRC : public testing::Test { };
 
 TEST_F(CRC, StandardResults) {
-  // From rfc3720 section B.4.
-  char buf[32];
+    // From rfc3720 section B.4.
+    char buf[32];
 
-  memset(buf, 0, sizeof(buf));
-  ASSERT_EQ(0x8a9136aaU, Value(buf, sizeof(buf)));
+    memset(buf, 0, sizeof(buf));
+    ASSERT_EQ(0x8a9136aaU, Value(buf, sizeof(buf)));
 
-  memset(buf, 0xff, sizeof(buf));
-  ASSERT_EQ(0x62a8ab43U, Value(buf, sizeof(buf)));
+    memset(buf, 0xff, sizeof(buf));
+    ASSERT_EQ(0x62a8ab43U, Value(buf, sizeof(buf)));
 
-  for (int i = 0; i < 32; i++) {
-    buf[i] = static_cast<char>(i);
-  }
-  ASSERT_EQ(0x46dd794eU, Value(buf, sizeof(buf)));
+    for (int i = 0; i < 32; i++) {
+        buf[i] = static_cast<char>(i);
+    }
+    ASSERT_EQ(0x46dd794eU, Value(buf, sizeof(buf)));
 
-  for (int i = 0; i < 32; i++) {
-    buf[i] = static_cast<char>(31 - i);
-  }
-  ASSERT_EQ(0x113fdb5cU, Value(buf, sizeof(buf)));
+    for (int i = 0; i < 32; i++) {
+        buf[i] = static_cast<char>(31 - i);
+    }
+    ASSERT_EQ(0x113fdb5cU, Value(buf, sizeof(buf)));
 
-  unsigned char data[48] = {
-    0x01, 0xc0, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-    0x14, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x04, 0x00,
-    0x00, 0x00, 0x00, 0x14,
-    0x00, 0x00, 0x00, 0x18,
-    0x28, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-  };
-  ASSERT_EQ(0xd9963a56, Value(reinterpret_cast<char*>(data), sizeof(data)));
+    unsigned char data[48] = {
+        0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x18, 0x28, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    ASSERT_EQ(0xd9963a56, Value(reinterpret_cast<char*>(data), sizeof(data)));
 }
 
-TEST_F(CRC, Values) {
-  ASSERT_NE(Value("a", 1), Value("foo", 3));
-}
+TEST_F(CRC, Values) { ASSERT_NE(Value("a", 1), Value("foo", 3)); }
 
 TEST_F(CRC, Extend) {
-  ASSERT_EQ(Value("hello world", 11),
-            Extend(Value("hello ", 6), "world", 5));
+    ASSERT_EQ(Value("hello world", 11), Extend(Value("hello ", 6), "world", 5));
 }
 
 TEST_F(CRC, ChunkIndependence) {
@@ -197,16 +242,31 @@ TEST_F(CRC, BigEndianArm64LegacyCompatibility) {
 }
 
 TEST_F(CRC, Mask) {
-  uint32_t crc = Value("foo", 3);
-  ASSERT_NE(crc, Mask(crc));
-  ASSERT_NE(crc, Mask(Mask(crc)));
-  ASSERT_EQ(crc, Unmask(Mask(crc)));
-  ASSERT_EQ(crc, Unmask(Unmask(Mask(Mask(crc)))));
+    uint32_t crc = Value("foo", 3);
+    ASSERT_NE(crc, Mask(crc));
+    ASSERT_NE(crc, Mask(Mask(crc)));
+    ASSERT_EQ(crc, Unmask(Mask(crc)));
+    ASSERT_EQ(crc, Unmask(Unmask(Mask(Mask(crc)))));
 }
 
 TEST_F(CRC, fast_is_on) {
   std::cout << "IsFastCrc32Supported=" << IsFastCrc32Supported() << std::endl;
-#if defined(__aarch64__) && defined(__APPLE__)
+#if defined(__x86_64__)
+  const bool hw_sse42 = butil::CPU().has_sse42();
+  EXPECT_EQ(IsX86Crc32CompiledForTest() && hw_sse42, IsFastCrc32Supported());
+#if defined(__clang__) || defined(__GNUC__)
+  const uint32_t leaf1_ecx = QueryX86CpuidLeaf1Ecx();
+  const bool hw_pclmul = (leaf1_ecx & (1U << 1)) != 0;
+  EXPECT_EQ((leaf1_ecx & (1U << 20)) != 0, hw_sse42);
+  EXPECT_EQ(IsX86PclmulCompiledForTest() && hw_sse42 && hw_pclmul,
+            IsX86PclmulSelectedForTest());
+#endif
+#if defined(UNIT_TEST)
+  EXPECT_EQ(internal::IsSse42SupportedForTesting(), IsFastCrc32Supported());
+  EXPECT_EQ(internal::IsPclmulqdqSupportedForTesting(),
+            IsX86PclmulSelectedForTest());
+#endif
+#elif defined(__aarch64__) && defined(__APPLE__)
   int val = 0;
   size_t len = sizeof(val);
   const bool sysctl_crc32 =
@@ -371,12 +431,71 @@ TEST_F(CRC, Arm64PmullStripeBoundaries) {
 #endif
 }
 
+TEST_F(CRC, X86PclmulStripeBoundaries) {
+#if !defined(__x86_64__)
+  GTEST_SKIP() << "x86_64-only PCLMULQDQ backend test";
+#else
+  if (!IsX86PclmulSelectedForTest()) {
+    GTEST_SKIP() << "x86_64 PCLMULQDQ backend not selected on this target";
+  }
+  ASSERT_TRUE(IsX86PclmulSelectedForTest());
+
+  // Cover short/stripe lengths plus the full contiguous [B - 1, B + 8] window
+  // around every PCLMULQDQ block threshold B so every misalignment (addr % 8
+  // in 0..7, consuming 0..7 preamble bytes) hits remaining == B - 1, B, B + 1.
+  std::vector<size_t> lengths = {0, 1, 7, 8, 15, 31, 63, 64, 65, 335, 336, 337};
+  const size_t block_thresholds[] = {192, 384, 1008, 1200, 2016};
+  for (size_t ti = 0;
+       ti < sizeof(block_thresholds) / sizeof(block_thresholds[0]); ++ti) {
+    const size_t threshold = block_thresholds[ti];
+    for (size_t delta = 0; delta <= 9; ++delta) {
+      lengths.push_back(threshold - 1 + delta);
+    }
+  }
+  size_t max_len = 0;
+  for (size_t li = 0; li < lengths.size(); ++li) {
+    if (lengths[li] > max_len) {
+      max_len = lengths[li];
+    }
+  }
+  const uint32_t seeds[] = {0U, 0x9e3779b9U, 0xffffffffU};
+  std::vector<char> storage(max_len + 16);
+  for (size_t i = 0; i < storage.size(); ++i) {
+    storage[i] = static_cast<char>(((i * 131) + 17) & 0xff);
+  }
+  for (size_t li = 0; li < lengths.size(); ++li) {
+    const size_t len = lengths[li];
+    for (size_t align = 0; align < 16; ++align) {
+      const char* base = storage.data() + align;
+      for (size_t si = 0; si < sizeof(seeds) / sizeof(seeds[0]); ++si) {
+        const uint32_t seed = seeds[si];
+        const uint32_t expected = ReferenceExtend(seed, base, len);
+        ASSERT_EQ(expected, Extend(seed, base, len))
+            << "len=" << len << " align=" << align << " seed=" << seed;
+        ASSERT_EQ(expected, X86ExtendCrc32PclmulForTest(seed, base, len))
+            << "len=" << len << " align=" << align << " seed=" << seed;
+      }
+    }
+  }
+#endif
+}
+
 TEST_F(CRC, NullPointerZeroLength) {
   ASSERT_EQ(0U, Value(nullptr, 0));
   const uint32_t seeds[] = {0U, 0x12345678U, 0xffffffffU};
   for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
     const uint32_t seed = seeds[i];
     ASSERT_EQ(seed, Extend(seed, nullptr, 0)) << "seed=" << seed;
+#if defined(__x86_64__)
+    if (IsFastCrc32Supported()) {
+      ASSERT_EQ(seed, X86ExtendCrc32ForTest(seed, nullptr, 0))
+          << "seed=" << seed;
+    }
+    if (IsX86PclmulSelectedForTest()) {
+      ASSERT_EQ(seed, X86ExtendCrc32PclmulForTest(seed, nullptr, 0))
+          << "seed=" << seed;
+    }
+#endif
 #if defined(__aarch64__)
     if (IsFastCrc32Supported()) {
       ASSERT_EQ(seed, Arm64ExtendCrc32ForTest(seed, nullptr, 0))
@@ -498,6 +617,265 @@ TEST_F(CRC, Benchmark) {
               << " MiB/s (crc=" << crc << ")" << std::endl;
   }
 }
+
+#if defined(UNIT_TEST)
+TEST_F(CRC, AllTiersBitExactAcrossAlignmentsAndStripeBoundaries) {
+    const size_t kMaxLen = 4096;
+    std::vector<char> storage(kMaxLen + 64);
+    for (size_t i = 0; i < storage.size(); ++i) {
+        storage[i] = static_cast<char>((i * 131 + 17) & 0xff);
+    }
+
+    const uint32_t seeds[] = {0U, 1U, 0xffffffffU, 0x12345678U};
+
+    std::vector<size_t> lengths;
+    for (size_t len = 0; len <= 2500; ++len) {
+        lengths.push_back(len);
+    }
+    lengths.push_back(4096);
+
+    for (size_t len : lengths) {
+        const bool is_boundary_len =
+            (len <= 64) || (len >= 188 && len <= 200) ||
+            (len >= 380 && len <= 392) || (len >= 1004 && len <= 1016) ||
+            (len >= 1196 && len <= 1208) || (len >= 2012 && len <= 2024) ||
+            (len == 2500) || (len == 4096);
+        for (size_t align = 0; align < 16; ++align) {
+            if (!is_boundary_len && align != (len & 15)) {
+                continue;
+            }
+            const char* buf = storage.data() + align;
+            for (size_t s = 0; s < sizeof(seeds) / sizeof(seeds[0]); ++s) {
+                if (!is_boundary_len && s != (len & 3)) {
+                    continue;
+                }
+                const uint32_t seed = seeds[s];
+                const uint32_t expected =
+                    internal::ExtendSlowForTesting(seed, buf, len);
+                ASSERT_EQ(expected, Extend(seed, buf, len))
+                    << "len=" << len << " align=" << align << " seed=" << seed;
+#if defined(__x86_64__)
+                if (internal::IsSse42SupportedForTesting()) {
+                    ASSERT_EQ(expected,
+                              internal::ExtendSse42ForTesting(seed, buf, len))
+                        << "SSE4.2 mismatch at len=" << len
+                        << " align=" << align << " seed=" << seed;
+                }
+                if (internal::IsPclmulqdqSupportedForTesting()) {
+                    ASSERT_EQ(expected, internal::ExtendSse42PclmulForTesting(
+                                            seed, buf, len))
+                        << "PCLMUL mismatch at len=" << len
+                        << " align=" << align << " seed=" << seed;
+                }
+#endif
+            }
+        }
+    }
+
+    // Incremental split checks across 192 and 1008 boundaries.
+    // Big-endian ARM64 preserves legacy software CRC32C word-vs-byte ordering
+    // (verified in BigEndianArm64LegacyCompatibility), so skip split checks.
+    if (!IsBigEndianArm64()) {
+        const size_t total_len = 2500;
+        const size_t splits[] = {1,    7,    8,    15,   16,   31,   32,  63,
+                                 64,   191,  192,  193,  383,  384,  385, 1007,
+                                 1008, 1009, 1200, 2015, 2016, 2017, 2499};
+        for (size_t align = 0; align < 16; ++align) {
+            const char* buf = storage.data() + align;
+            const uint32_t full_crc =
+                internal::ExtendSlowForTesting(0U, buf, total_len);
+            for (size_t split : splits) {
+                uint32_t c_ext = Extend(0U, buf, split);
+                c_ext = Extend(c_ext, buf + split, total_len - split);
+                ASSERT_EQ(full_crc, c_ext)
+                    << "split=" << split << " align=" << align;
+#if defined(__x86_64__)
+                if (internal::IsSse42SupportedForTesting()) {
+                    uint32_t c_sse =
+                        internal::ExtendSse42ForTesting(0U, buf, split);
+                    c_sse = internal::ExtendSse42ForTesting(c_sse, buf + split,
+                                                            total_len - split);
+                    ASSERT_EQ(full_crc, c_sse)
+                        << "SSE4.2 split=" << split << " align=" << align;
+                }
+                if (internal::IsPclmulqdqSupportedForTesting()) {
+                    uint32_t c_pcl =
+                        internal::ExtendSse42PclmulForTesting(0U, buf, split);
+                    c_pcl = internal::ExtendSse42PclmulForTesting(
+                        c_pcl, buf + split, total_len - split);
+                    ASSERT_EQ(full_crc, c_pcl)
+                        << "PCLMUL split=" << split << " align=" << align;
+                }
+#endif
+            }
+        }
+    }
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST_F(CRC, GuardPageBoundaryNoOverRead) {
+    const long page_size_long = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size_long, 0);
+    const size_t page_size = static_cast<size_t>(page_size_long);
+    const size_t alloc_size = page_size * 2;
+
+    void* mapping = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    struct MmapGuard {
+        void* ptr;
+        size_t size;
+        ~MmapGuard() {
+            if (ptr != nullptr && ptr != MAP_FAILED) {
+                munmap(ptr, size);
+            }
+        }
+    } guard{mapping, alloc_size};
+    char* base = static_cast<char*>(mapping);
+    ASSERT_EQ(0, mprotect(base + page_size, page_size, PROT_NONE));
+
+    for (size_t i = 0; i < page_size; ++i) {
+        base[i] = static_cast<char>((i * 73 + 19) & 0xff);
+    }
+
+    const size_t test_sizes[] = {0,  1,  7,   8,   15,  16,   31,   32,
+                                 63, 64, 191, 192, 193, 1007, 1008, 1009};
+    for (size_t sz : test_sizes) {
+        ASSERT_LE(sz, page_size);
+        const char* buf = base + page_size - sz;
+        const uint32_t expected =
+            internal::ExtendSlowForTesting(0x12345678U, buf, sz);
+        EXPECT_EQ(expected, Extend(0x12345678U, buf, sz)) << "sz=" << sz;
+#if defined(__x86_64__)
+        if (internal::IsSse42SupportedForTesting()) {
+            EXPECT_EQ(expected,
+                      internal::ExtendSse42ForTesting(0x12345678U, buf, sz))
+                << "SSE4.2 sz=" << sz;
+        }
+        if (internal::IsPclmulqdqSupportedForTesting()) {
+            EXPECT_EQ(expected, internal::ExtendSse42PclmulForTesting(
+                                    0x12345678U, buf, sz))
+                << "PCLMUL sz=" << sz;
+        }
+#endif
+    }
+
+    guard.ptr = nullptr;
+    ASSERT_EQ(0, munmap(mapping, alloc_size));
+}
+#endif  // defined(__unix__) || defined(__APPLE__)
+
+TEST_F(CRC, ZeroLengthNullptrAndTightCanaryBounds) {
+    const uint32_t kSeed = 0x9e3779b9U;
+    EXPECT_EQ(kSeed, Extend(kSeed, nullptr, 0));
+    EXPECT_EQ(kSeed, internal::ExtendSlowForTesting(kSeed, nullptr, 0));
+#if defined(__x86_64__)
+    EXPECT_EQ(kSeed, internal::ExtendSse42ForTesting(kSeed, nullptr, 0));
+    EXPECT_EQ(kSeed, internal::ExtendSse42PclmulForTesting(kSeed, nullptr, 0));
+#endif
+
+    // Tight heap-allocated buffers across sizes above all SIMD thresholds
+    // (1..256, 384, 1008, 1024, 2048) and misaligned offsets 0..15.
+    const size_t kTestSizes[] = {1,   2,   3,   4,   7,    8,    15,   16,
+                                 17,  31,  32,  33,  63,   64,   65,   191,
+                                 192, 193, 256, 384, 1007, 1008, 1009, 2048};
+    for (size_t len : kTestSizes) {
+        for (size_t offset = 0; offset < 16; ++offset) {
+            std::vector<uint8_t> tight(offset + len);
+            for (size_t i = 0; i < offset; ++i) {
+                tight[i] = 0xAAU;
+            }
+            for (size_t i = 0; i < len; ++i) {
+                tight[offset + i] =
+                    static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+            }
+            const char* ptr =
+                reinterpret_cast<const char*>(tight.data() + offset);
+            const uint32_t expected =
+                internal::ExtendSlowForTesting(kSeed, ptr, len);
+            EXPECT_EQ(expected, Extend(kSeed, ptr, len));
+#if defined(__x86_64__)
+            EXPECT_EQ(expected,
+                      internal::ExtendSse42ForTesting(kSeed, ptr, len));
+            EXPECT_EQ(expected,
+                      internal::ExtendSse42PclmulForTesting(kSeed, ptr, len));
+#endif
+            for (size_t i = 0; i < offset; ++i) {
+                ASSERT_EQ(0xAAU, tight[i]);
+            }
+        }
+    }
+}
+
+TEST_F(CRC, BenchmarkAllTiersThroughput) {
+    const size_t bench_sizes[] = {1,   7,    8,    16,   64,    192,
+                                  256, 1008, 1024, 4096, 16384, 65536};
+    std::vector<char> buf(65536);
+    for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<char>((i * 31 + 7) & 0xff);
+    }
+
+    volatile uint32_t sink = 0;
+    for (size_t sz : bench_sizes) {
+        const size_t total_target_bytes =
+            (sz < 64) ? (4ULL << 20) : (32ULL << 20);
+        const size_t iters =
+            (total_target_bytes / sz > 1000) ? (total_target_bytes / sz) : 1000;
+        const double total_gib =
+            static_cast<double>(iters * sz) / (1024.0 * 1024.0 * 1024.0);
+
+        auto t0 = std::chrono::steady_clock::now();
+        uint32_t acc = 0;
+        for (size_t i = 0; i < iters; ++i) {
+            acc = internal::ExtendSlowForTesting(acc, buf.data(), sz);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        sink ^= acc;
+        double slow_sec = std::chrono::duration<double>(t1 - t0).count();
+        double slow_gibs = (slow_sec > 0.0) ? (total_gib / slow_sec) : 0.0;
+
+#if defined(__x86_64__)
+        double sse42_gibs = 0.0;
+        if (internal::IsSse42SupportedForTesting()) {
+            auto ts0 = std::chrono::steady_clock::now();
+            uint32_t acc_s = 0;
+            for (size_t i = 0; i < iters; ++i) {
+                acc_s = internal::ExtendSse42ForTesting(acc_s, buf.data(), sz);
+            }
+            auto ts1 = std::chrono::steady_clock::now();
+            sink ^= acc_s;
+            double sse42_sec =
+                std::chrono::duration<double>(ts1 - ts0).count();
+            sse42_gibs = (sse42_sec > 0.0) ? (total_gib / sse42_sec) : 0.0;
+        }
+
+        double pclmul_gibs = 0.0;
+        if (internal::IsPclmulqdqSupportedForTesting()) {
+            auto tp0 = std::chrono::steady_clock::now();
+            uint32_t acc_p = 0;
+            for (size_t i = 0; i < iters; ++i) {
+                acc_p = internal::ExtendSse42PclmulForTesting(acc_p, buf.data(),
+                                                              sz);
+            }
+            auto tp1 = std::chrono::steady_clock::now();
+            sink ^= acc_p;
+            double pclmul_sec =
+                std::chrono::duration<double>(tp1 - tp0).count();
+            pclmul_gibs = (pclmul_sec > 0.0) ? (total_gib / pclmul_sec) : 0.0;
+        }
+        std::printf(
+            "[CRC32C Bench] size=%5zu B | Slow=%6.2f GiB/s | SSE4.2=%6.2f "
+            "GiB/s "
+            "| SSE4.2+PCLMULQDQ=%6.2f GiB/s\n",
+            sz, slow_gibs, sse42_gibs, pclmul_gibs);
+#else
+        std::printf("[CRC32C Bench] size=%5zu B | Slow=%6.2f GiB/s\n", sz,
+                    slow_gibs);
+#endif
+    }
+    (void)sink;
+}
+#endif  // UNIT_TEST
 
 }  // namespace crc32c
 }  // namespace butil

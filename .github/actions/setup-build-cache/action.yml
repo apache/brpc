@@ -8,96 +8,213 @@ inputs:
   cache-key:
     description: Cache namespace override for matrix jobs
     required: false
+  cmake-launcher:
+    description: Use ccache as the CMake launcher instead of adding compiler wrappers
+    required: false
+    default: 'false'
+  ccache-options:
+    description: Build options that distinguish the ccache recipe
+    required: false
+  cache-mode:
+    description: Bazel cache access (none, read or write)
+    required: false
+    default: read
+  profile:
+    description: Bazel compiler and target configuration
+    required: false
+    default: gcc-ut
+  layer:
+    description: Bazel warmup output (downloads, vendor or core)
+    required: false
+
+outputs:
+  cache-mode:
+    description: Bazel cache access mode for the warmup step
+    value: ${{ inputs.cache-mode }}
+  bazelisk-key:
+    description: Bazelisk binary key
+    value: ${{ steps.keys.outputs.bazelisk-key }}
+  repo-key:
+    description: Repository and lockfiles key
+    value: ${{ steps.keys.outputs.repo-key }}
+  vendor-prefix:
+    description: Vendor recipe prefix
+    value: ${{ steps.keys.outputs.vendor-prefix }}
+  core-prefix:
+    description: Core prefix bound to the restored vendor
+    value: ${{ steps.core-space.outputs.prefix }}
+  source-id:
+    description: Core source digest
+    value: ${{ steps.keys.outputs.source-id }}
 
 runs:
   using: composite
   steps:
-    - name: Restore ccache
-      if: inputs.kind == 'ccache' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--
+    - name: Identify ccache profile
+      if: inputs.kind == 'ccache'
+      id: plan
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.cache-key || github.job }}
+        BUILD_OPTIONS: ${{ inputs.ccache-options }}
+        CMAKE_LAUNCHER: ${{ inputs.cmake-launcher }}
+      run: python3 .github/scripts/ccache_control.py plan >> "$GITHUB_OUTPUT"
 
-    - name: Restore ccache (read-only on pull requests)
-      if: inputs.kind == 'ccache' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+    - name: Restore ccache
+      if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'
+      id: restore
       uses: actions/cache/restore@v6
+      continue-on-error: true
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-ccache-${{ inputs.cache-key || github.job }}--
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
 
     - name: Configure ccache
       if: inputs.kind == 'ccache'
       shell: bash
+      env:
+        BRPC_CCACHE_LIMIT: ${{ steps.plan.outputs.limit }}
+        RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        SAVE_KEY: >-
+          ${{ github.repository == 'apache/brpc' && github.event_name == 'push' &&
+              github.ref == 'refs/heads/master' && steps.plan.outputs.persist == 'true' &&
+              steps.restore.outputs.cache-hit != 'true' && steps.plan.outputs.key || '' }}
       run: |
-        if [[ "${{ runner.os }}" == "macOS" ]]; then
-          brew install ccache
+        export CCACHE_DIR="$HOME/.cache/ccache"
+        mkdir -p "$CCACHE_DIR"
+        python3 .github/scripts/ccache_control.py start
+        if [[ "${{ inputs.cmake-launcher }}" == true ]]; then
+          {
+            echo "CC=$(command -v "$CC")"
+            echo "CXX=$(command -v "$CXX")"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+        else
+          mkdir -p "$HOME/.cache/ccache-bin"
+          for compiler in cc c++ "${CC:-clang}" "${CXX:-clang++}"; do
+            if [[ "$compiler" == */* ]]; then echo "ccache PATH wrappers require bare compiler names: $compiler" >&2; exit 1; fi
+            ln -sf "$(command -v ccache)" "$HOME/.cache/ccache-bin/$compiler"
+          done
+          echo "$HOME/.cache/ccache-bin" >> "$GITHUB_PATH"
         fi
+        {
+          echo "CCACHE_DIR=$CCACHE_DIR"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "BRPC_CCACHE_LIMIT=$BRPC_CCACHE_LIMIT"
+          echo "BRPC_CCACHE_RESTORED=$RESTORED_KEY"
+          echo "BRPC_CCACHE_KEY=$SAVE_KEY"
+        } >> "$GITHUB_ENV"
 
-        mkdir -p "${HOME}/.cache/ccache" "${HOME}/.cache/ccache-bin"
-        for compiler in cc c++ gcc g++ clang clang++ clang-12 clang++-12; do
-          ln -sf "$(command -v ccache)" "${HOME}/.cache/ccache-bin/${compiler}"
-        done
-        CCACHE_DIR="${HOME}/.cache/ccache" ccache --max-size=2G
-        CCACHE_DIR="${HOME}/.cache/ccache" ccache --zero-stats
+    - name: Configure Bazel downloads and toolchain
+      if: inputs.kind == 'bazel'
+      id: keys
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        CACHE_MODE: ${{ inputs.cache-mode }}
+      run: |
+        python3 .github/scripts/bazel_cache_policy.py configure "$PROFILE" "$CACHE_MODE"
+        if [[ "$CACHE_MODE" != none ]]; then
+          mkdir -p "$HOME/.cache/bazel-repository"
+          echo "common --repository_cache=$HOME/.cache/bazel-repository" >> "$HOME/.bazelrc"
+        fi
+        cat >> "$HOME/.bazelrc" <<EOF
+        common --experimental_repository_downloader_retries=5
+        common --http_connector_attempts=10
+        test --cache_test_results=no
+        build --remote_download_outputs=all
+        EOF
 
-        echo "${HOME}/.cache/ccache-bin" >> "${GITHUB_PATH}"
-        echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "${GITHUB_ENV}"
-        echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
-        echo "CCACHE_COMPILERCHECK=content" >> "${GITHUB_ENV}"
-        echo "CCACHE_NOHASHDIR=true" >> "${GITHUB_ENV}"
-
-    - name: Restore Bazel repository cache
-      if: inputs.kind == 'bazel' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-      uses: actions/cache@v6
+    - name: Restore Bazelisk
+      if: inputs.kind == 'bazel' && inputs.cache-mode != 'none'
+      uses: actions/cache/restore@v6
       with:
-        path: |
-          ~/.cache/bazel-repository
-          ~/.cache/bazelisk
-        key: ${{ runner.os }}-bazel-repository-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'WORKSPACE') }}
-        restore-keys: |
-          ${{ runner.os }}-bazel-repository-
+        path: ~/.cache/brpc-ci/bazel/bazelisk
+        key: ${{ steps.keys.outputs.bazelisk-key }}
 
-    - name: Restore Bazel repository cache (read-only on pull requests)
-      if: inputs.kind == 'bazel' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+    - name: Restore Bazel repositories
+      if: inputs.kind == 'bazel' && inputs.cache-mode != 'none'
+      id: bazel-repo-cache
       uses: actions/cache/restore@v6
       with:
         path: |
           ~/.cache/bazel-repository
-          ~/.cache/bazelisk
-        key: ${{ runner.os }}-bazel-repository-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'WORKSPACE') }}
-        restore-keys: |
-          ${{ runner.os }}-bazel-repository-
+          ~/.cache/brpc-ci/bazel/locks
+        key: ${{ steps.keys.outputs.repo-key }}
+        restore-keys: ${{ inputs.layer != 'downloads' && steps.keys.outputs.repo-prefix || '' }}
 
-    - name: Restore Bazel disk cache
-      if: inputs.kind == 'bazel' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-      uses: actions/cache@v6
-      with:
-        path: ~/.cache/bazel-disk
-        key: ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-
+    - name: Use lockfiles only for an exact dependency match
+      if: inputs.kind == 'bazel' && steps.bazel-repo-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: python3 .github/scripts/bazel_cache_policy.py restore-locks
 
-    - name: Restore Bazel disk cache (read-only on pull requests)
-      if: inputs.kind == 'bazel' && !(github.event_name == 'push' && github.ref == 'refs/heads/master')
+    - name: Check vendor space
+      if: inputs.kind == 'bazel' && inputs.cache-mode != 'none' && inputs.layer != 'downloads'
+      id: vendor-space
+      shell: bash
+      run: python3 .github/scripts/bazel_snapshot.py space vendor
+
+    - name: Restore vendor by recipe
+      if: inputs.kind == 'bazel' && steps.vendor-space.outputs.available == 'true' && inputs.layer != 'vendor'
+      id: vendor
       uses: actions/cache/restore@v6
       with:
-        path: ~/.cache/bazel-disk
-        key: ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-${{ github.sha }}
-        restore-keys: |
-          ${{ runner.os }}-bazel-disk-${{ inputs.cache-key || github.job }}-
+        path: ~/.cache/brpc-ci/bazel/vendor
+        key: ${{ steps.keys.outputs.vendor-prefix }}lookup
+        restore-keys: ${{ steps.keys.outputs.vendor-prefix }}
 
-    - name: Configure Bazel caches
+    - name: Verify vendor before selecting a core
+      if: inputs.kind == 'bazel' && steps.vendor.outputs.cache-matched-key != ''
+      id: parent
+      shell: bash
+      env:
+        MATCHED_KEY: ${{ steps.vendor.outputs.cache-matched-key }}
+        PREFIX: ${{ steps.keys.outputs.vendor-prefix }}
+      run: python3 .github/scripts/bazel_snapshot.py restore vendor "$MATCHED_KEY" "$PREFIX"
+
+    - name: Check core space and bind its key to the vendor
+      if: inputs.kind == 'bazel' && steps.parent.outputs.id != ''
+      id: core-space
+      shell: bash
+      env:
+        PREFIX: ${{ steps.keys.outputs.core-base }}${{ steps.parent.outputs.id }}-${{ inputs.profile }}-
+      run: |
+        echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+        python3 .github/scripts/bazel_snapshot.py space core
+
+    - name: Restore core for the verified parent
+      if: inputs.kind == 'bazel' && inputs.cache-mode == 'read' && steps.core-space.outputs.available == 'true'
+      id: core
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/brpc-ci/bazel/core
+        key: ${{ steps.core-space.outputs.prefix }}${{ steps.keys.outputs.source-id }}
+        restore-keys: ${{ steps.core-space.outputs.prefix }}
+
+    - name: Merge verified core into the working cache
+      if: inputs.kind == 'bazel' && steps.core.outputs.cache-matched-key != ''
+      shell: bash
+      env:
+        MATCHED_KEY: ${{ steps.core.outputs.cache-matched-key }}
+        PREFIX: ${{ steps.core-space.outputs.prefix }}
+      run: python3 .github/scripts/bazel_snapshot.py restore core "$MATCHED_KEY" "$PREFIX"
+
+    - name: Select the working disk cache
       if: inputs.kind == 'bazel'
       shell: bash
+      env:
+        USE_DISK: >-
+          ${{ inputs.cache-mode != 'none' &&
+              ((inputs.cache-mode == 'read' && steps.parent.outputs.id != '') ||
+               (inputs.layer == 'vendor' && steps.vendor-space.outputs.available == 'true') ||
+               (inputs.layer == 'core' && steps.core-space.outputs.available == 'true')) }}
       run: |
-        mkdir -p "${HOME}/.cache/bazel-repository" "${HOME}/.cache/bazel-disk"
-        cat >> "${HOME}/.bazelrc" <<EOF
-        common --repository_cache=${HOME}/.cache/bazel-repository
-        common --disk_cache=${HOME}/.cache/bazel-disk
-        test --cache_test_results=no
-        EOF
+        disk=
+        if [[ "$USE_DISK" == true ]]; then
+          disk="$HOME/.cache/brpc-ci/bazel/work/disk"
+          mkdir -p "$disk"
+        fi
+        echo "BRPC_BAZEL_DISK_CACHE=$disk" >> "$GITHUB_ENV"

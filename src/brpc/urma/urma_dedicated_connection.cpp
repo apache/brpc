@@ -429,6 +429,7 @@ private:
     std::shared_ptr<UrmaDedicatedProviderState> _provider_state;
     UrmaDedicatedResources* _resources = nullptr;
     SocketId _cq_sid = INVALID_SOCKET_ID;
+    bool _poller_registered = false;
     // Control path only: serialize initialization, peer import, receive
     // activation, and Close. Native SEND/ACK posts never take this mutex.
     butil::Mutex _lifecycle_mutex;
@@ -472,6 +473,7 @@ public:
                               std::function<void()> init_fn,
                               std::function<void()> release_fn) override;
     void ReleasePollingMode(bthread_tag_t tag) override;
+    void ReleaseAllPollingModes() override;
     bool Shutdown() override;
 
 private:
@@ -646,6 +648,7 @@ int UrmaDedicatedConnection::EnableReceive() {
         return -1;
     }
     if (FLAGS_urma_use_polling) {
+        _poller_registered = true;
         PollerAddCqSid();
     }
     return 0;
@@ -1138,7 +1141,7 @@ void UrmaDedicatedConnection::ReportError(int error) {
 
 void UrmaDedicatedConnection::FinishClose() {
     NotifyWritable();
-    if (FLAGS_urma_use_polling) {
+    if (_poller_registered) {
         PollerRemoveCqSid();
     }
     DetachCqCarrier(&_cq_sid);
@@ -1691,7 +1694,11 @@ void UrmaDedicatedConnection::PollerAddCqSid() {
         static_cast<size_t>(_options.tag) >= _provider_state->poller_groups.size()) {
         return;
     }
-    auto& pollers = _provider_state->poller_groups[_options.tag].pollers;
+    auto& group = _provider_state->poller_groups[_options.tag];
+    if (!group.running.load(butil::memory_order_acquire)) {
+        return;
+    }
+    auto& pollers = group.pollers;
     if (pollers.empty()) {
         return;
     }
@@ -1704,6 +1711,8 @@ void UrmaDedicatedConnection::PollerRemoveCqSid() {
         static_cast<size_t>(_options.tag) >= _provider_state->poller_groups.size()) {
         return;
     }
+    // Preserve removals for ADDs left queued when a worker stopped. The queues
+    // outlive endpoints, and a restarted worker must consume the matching pair.
     auto& pollers = _provider_state->poller_groups[_options.tag].pollers;
     if (pollers.empty()) {
         return;
@@ -1869,13 +1878,15 @@ bool UrmaDedicatedConnectionProvider::RunningOnPoller() const {
 
 void UrmaDedicatedConnectionProvider::ReleasePollingModeLocked(
     bthread_tag_t tag) {
-    if (!FLAGS_urma_use_polling || tag < BTHREAD_TAG_DEFAULT ||
+    if (tag < BTHREAD_TAG_DEFAULT ||
         static_cast<size_t>(tag) >= _state->poller_groups.size()) {
         return;
     }
     auto& group = _state->poller_groups[tag];
     group.started.store(false, butil::memory_order_release);
-    group.running.store(false, butil::memory_order_release);
+    if (!group.running.exchange(false, butil::memory_order_acq_rel)) {
+        return;
+    }
     for (auto& poller : group.pollers) {
         if (poller.tid != INVALID_BTHREAD) {
             bthread_join(poller.tid, nullptr);
@@ -1891,6 +1902,17 @@ void UrmaDedicatedConnectionProvider::ReleasePollingMode(bthread_tag_t tag) {
     }
     BAIDU_SCOPED_LOCK(_state->poller_mutex);
     ReleasePollingModeLocked(tag);
+}
+
+void UrmaDedicatedConnectionProvider::ReleaseAllPollingModes() {
+    if (RunningOnPoller()) {
+        LOG(ERROR) << "ReleaseAllPollingModes must run outside URMA pollers";
+        return;
+    }
+    BAIDU_SCOPED_LOCK(_state->poller_mutex);
+    for (size_t tag = 0; tag < _state->poller_groups.size(); ++tag) {
+        ReleasePollingModeLocked(static_cast<bthread_tag_t>(tag));
+    }
 }
 
 int UrmaDedicatedConnectionProvider::Prepare() {

@@ -112,6 +112,8 @@ public:
     // caller must retain a live Block reference or be releasing its final
     // reference.
     static uint32_t RegionId(const void* address);
+    // Bounds-checks [address, address + size) within one live region; supports lkey == 0.
+    static bool GetRegionLKey(const void* address, size_t size, uint32_t* lkey);
     static bool Recycle(void* block);
     static size_t RegisteredBytes();
     static size_t LivePools();

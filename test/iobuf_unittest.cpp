@@ -31,6 +31,7 @@
 #include <butil/files/temp_file.h>      // TempFile
 #include <butil/containers/flat_map.h>
 #include <butil/macros.h>
+#include <butil/memory/scope_guard.h>
 #include <butil/time.h>                 // Timer
 #include <butil/fd_utility.h>           // make_non_blocking
 #include <butil/iobuf.h>
@@ -43,8 +44,6 @@
 
 namespace butil {
 namespace iobuf {
-extern void* (*blockmem_allocate)(size_t);
-extern void (*blockmem_deallocate)(void*);
 extern void reset_blockmem_allocate_and_deallocate();
 extern int32_t block_shared_count(butil::IOBuf::Block const* b);
 extern uint32_t block_cap(butil::IOBuf::Block const* b);
@@ -88,15 +87,16 @@ void debug_block_deallocate(void* b) {
 }
 
 inline bool is_debug_allocator_enabled() {
-    return (butil::iobuf::blockmem_allocate == debug_block_allocate);
+    return butil::iobuf::blockmem_allocate.load(butil::memory_order_acquire) ==
+           debug_block_allocate;
 }
 
 void install_debug_allocator() {
     if (!is_debug_allocator_enabled()) {
         butil::iobuf::remove_tls_block_chain();
         s_set.init(1024);
-        butil::iobuf::blockmem_allocate = debug_block_allocate;
-        butil::iobuf::blockmem_deallocate = debug_block_deallocate;
+        butil::iobuf::blockmem_allocate.store(debug_block_allocate, butil::memory_order_release);
+        butil::iobuf::blockmem_deallocate.store(debug_block_deallocate, butil::memory_order_release);
         LOG(INFO) << "<Installed debug create/destroy>";
     }
 }
@@ -133,6 +133,9 @@ protected:
     };
     virtual void TearDown() {
         check_memory_leak();
+        if (is_debug_allocator_enabled()) {
+            butil::iobuf::reset_blockmem_allocate_and_deallocate();
+        }
     };
 };
 
@@ -1743,6 +1746,30 @@ TEST_F(IOBufTest, append_user_data_with_meta) {
     }
 }
 
+TEST_F(IOBufTest, tagged_user_data_meta) {
+    char data[] = "abc";
+    const uint64_t meta = UINT64_C(0x123456789abcdef0);
+    for (uint16_t kind = 0; kind < 8; ++kind) {
+        int releases = 0;
+        butil::IOBuf buf;
+        ASSERT_EQ(0, butil::IOBufPrivateAccessor::append_user_data(
+            &buf, data, 3, [&](void*) { ++releases; }, meta, kind));
+        butil::IOBuf slice;
+        ASSERT_EQ(2u, buf.append_to(&slice, 2, 1));
+        buf.clear();
+        EXPECT_EQ(0, releases);
+
+        const auto* ref = butil::IOBufPrivateAccessor::block_ref(slice, 0);
+        ASSERT_NE(nullptr, ref);
+        EXPECT_EQ(kind, (ref->block->flags & butil::IOBUF_BLOCK_META_MASK) >>
+                         butil::IOBUF_BLOCK_META_SHIFT);
+        EXPECT_EQ(meta, ref->block->u.data_meta);
+        EXPECT_EQ(kind == 0 ? meta : 0, slice.get_first_data_meta());
+        slice.clear();
+        EXPECT_EQ(1, releases);
+    }
+}
+
 TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
     int calls = 0;
     auto data = std::make_shared<std::string>("user data");
@@ -1926,6 +1953,41 @@ TEST_F(IOBufTest, reserve_aligned) {
         ASSERT_EQ(total_size, 3145728);
         ASSERT_EQ(ss.str(), buf.to_string());
     }
+}
+
+TEST_F(IOBufTest, single_iobuf_default_block_size_shrinks_during_allocation) {
+    install_debug_allocator();
+    butil::iobuf::remove_tls_block_chain();
+    const size_t saved_size = butil::GetDefaultBlockSize();
+    BUTIL_SCOPE_EXIT {
+        butil::iobuf::remove_tls_block_chain();
+        butil::SetDefaultBlockSize(saved_size);
+    };
+    butil::SetDefaultBlockSize(8192);
+    butil::SingleIOBuf buf;
+    ASSERT_NE(nullptr, buf.allocate(4096));
+    buf.reset();
+    ASSERT_EQ(1, butil::iobuf::get_tls_block_count());
+
+    // Releasing the partially used TLS block puts the size change exactly
+    // between the capacity check and allocation of the replacement block.
+    void* data = nullptr;
+    {
+        butil::iobuf::blockmem_deallocate.store([](void* p) {
+            debug_block_deallocate(p);
+            std::thread([] { butil::SetDefaultBlockSize(4096); }).join();
+        }, butil::memory_order_release);
+        BUTIL_SCOPE_EXIT {
+            butil::iobuf::blockmem_deallocate.store(
+                debug_block_deallocate, butil::memory_order_release);
+        };
+        data = buf.allocate(6144);
+    }
+    ASSERT_NE(nullptr, data);
+    ASSERT_EQ(4096u, butil::GetDefaultBlockSize());
+    const auto* block = buf.get_cur_ref().block;
+    EXPECT_EQ(6144u, block->size);
+    EXPECT_LE(block->size, block->cap);
 }
 
 TEST_F(IOBufTest, single_iobuf) {

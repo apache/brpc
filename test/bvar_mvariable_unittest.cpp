@@ -359,6 +359,46 @@ public:
     std::vector<std::string> lines;
 };
 
+TEST_F(MVariableTest, latency_quantiles_share_one_snapshot) {
+    // Advance an unscheduled sampler between callbacks without racing the
+    // sampling thread or waiting for a wall-clock tick.
+    bvar::LatencyRecorder recorder(2);
+    bvar::detail::Percentile values;
+    bvar::detail::Percentile::sampler_type sampler(&values);
+    ASSERT_EQ(0, sampler.set_window_size(2));
+    auto& current = recorder._latency_percentile_window._sampler;
+    auto* original = current;
+    sampler.add_borrower();
+    current = &sampler;
+    BUTIL_SCOPE_EXIT {
+        current = original;
+        sampler.remove_borrower();
+    };
+    values << 42;
+    sampler.take_sample();
+    sampler.take_sample();
+
+    struct RolloverDumper : RecordingDumper {
+        explicit RolloverDumper(bvar::detail::Sampler* s) : sampler(s) {}
+        bool dump_mvar(const std::string& name,
+                       const butil::StringPiece& desc) override {
+            if (lines.empty()) {
+                sampler->take_sample();  // Expire 42 after the first quantile.
+            }
+            return RecordingDumper::dump_mvar(name, desc);
+        }
+        bvar::detail::Sampler* sampler;
+    } dumper(&sampler);
+
+    ASSERT_TRUE(recorder.dump_samples(
+        &dumper, 0, "rpc_latency", "method=\"echo\""));
+    ASSERT_EQ(5u, dumper.lines.size());
+    for (const auto& line : dumper.lines) {
+        EXPECT_TRUE(butil::StringPiece(line).ends_with(" 42")) << line;
+    }
+    EXPECT_EQ(0, recorder.latency_percentile(0.99));
+}
+
 // The cap is a number of dumped metrics, and a composite metric writes a dozen
 // or more of them per label set. Checking it only in between two mvars lets a
 // single MultiDimension<Histogram> write every one of its label sets out first,

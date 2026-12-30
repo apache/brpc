@@ -30,44 +30,39 @@ Prepare the normal bRPC dependencies described in [Getting started](getting_star
 a C++ toolchain, Protobuf compiler/development libraries, gflags, LevelDB,
 OpenSSL and zlib. FlatBuffers RPC does **not** remove the Protobuf dependency.
 
-FlatBuffers support requires **C++17 or later**, for the library and for every
-translation unit that includes the FlatBuffers or generated headers. CMake and
-`config_brpc.sh --with-flatbuffers` select C++17 automatically, and the headers
-stop with `#error` below C++17. This keeps over-aligned objects on the same
-aligned `new` everywhere instead of mixing C++14 and C++17 allocation rules.
+bRPC supports **FlatBuffers 2.0.0 or later**. Use **C++17 or later** for
+the library and every translation unit that includes the FlatBuffers or
+generated headers. CMake and `config_brpc.sh --with-flatbuffers` select
+C++17 automatically. The headers stop with `#error` below C++17. This keeps
+over-aligned objects on the same aligned `new` everywhere instead of mixing
+C++14 and C++17 allocation rules.
 Protobuf-only builds keep their current standard.
 
 | Component | Additional requirement |
 | --- | --- |
-| bRPC message/RPC runtime | FlatBuffers headers; no `libflatbuffers` linkage |
+| bRPC message/RPC runtime | FlatBuffers headers and matching host `flatc` to generate FRPC metadata at build time |
 | Official schema generation | `flatc` matching the runtime headers |
 | bRPC service generation | `brpc_flatc`, built with matching official headers and `libflatbuffers` |
 | Example smoke | Python 3; no GoogleTest requirement |
 | Library unit tests | GoogleTest and the project's test dependencies |
 
-The repository's Bazel/ON gate pins FlatBuffers **25.2.10**. Use a complete,
-matching installation to reproduce it; never remove the generated header's
-version assertions. CMake runtime tests use `FLATBUFFERS_FLATC_EXECUTABLE`,
-whereas generator acceptance and the example use `FLATC_EXECUTABLE`.
-`BRPC_FLATC_EXECUTABLE` always means the bRPC generator, not official `flatc`.
+CMake and Make check that `flatc --version` matches the major, minor and revision
+numbers in `flatbuffers/base.h`. In CMake, `FLATC_EXECUTABLE` selects the official
+compiler for the library, tests and example. In Make, set `FLATC` when running
+`config_brpc.sh`. The example uses `BRPC_FLATC_EXECUTABLE` for the bRPC service
+generator. Only the generator links `libflatbuffers`.
+
+Use one FlatBuffers version for bRPC, the generators and your application.
+After switching versions, regenerate bindings and rebuild in fresh directories.
+Keep any version checks emitted by `flatc`. See the generator
+[README](../../tools/flatbuffers/README.md#using-another-flatbuffers-version)
+for verification with `tools/flatbuffers/verify.sh` and a custom prefix.
 
 Use the same Protobuf installation across all builds. With `Protobuf_VERSION >
 4.21`, Abseil is also required, and the generator and example builds need
 Protobuf's CMake config package. CMake 3.16+ is enough to build; the CTest
 commands below use 3.17+ for `--no-tests=error` (with 3.16, run `smoke.py`
 directly). Use a single-configuration generator such as Unix Makefiles or Ninja.
-
-The runtime depends on FlatBuffers builder internals and supports only
-25.2.10; other versions fail at compile time. Regenerate incompatible headers
-rather than removing or weakening upstream version assertions. Bzlmod and
-WORKSPACE use the same checksum-pinned archive; this avoids the gRPC, other
-language tools and conflicting BoringSSL dependencies that `bazel_dep` would add.
-
-To use another FlatBuffers version, update the version checks in the runtime,
-the generator and the codegen tests, then run `tools/flatbuffers/verify.sh`
-against that version. See the generator
-[README](../../tools/flatbuffers/README.md#using-another-flatbuffers-version)
-for the steps, using 23.5.26 as an example. They apply to CMake builds only.
 
 ### CMake runtime build
 
@@ -95,9 +90,10 @@ If FlatBuffers is not installed, build a matching official source checkout first
 library). `FB` must be a writable installation prefix, not the source directory:
 
 ```sh
-FB_SOURCE=/absolute/path/to/flatbuffers-25.2.10-source
+FB_SOURCE=/absolute/path/to/flatbuffers-source
 cmake -S "$FB_SOURCE" -B "$WORK/flatbuffers" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DCMAKE_INSTALL_PREFIX="$FB" -DCMAKE_INSTALL_LIBDIR=lib \
   -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATC=ON \
   -DFLATBUFFERS_BUILD_FLATLIB=ON -DFLATBUFFERS_BUILD_SHAREDLIB=OFF \
@@ -106,6 +102,10 @@ cmake --build "$WORK/flatbuffers" --parallel "$JOBS"
 cmake --install "$WORK/flatbuffers"
 "$FB/bin/flatc" --version
 ```
+
+When building FlatBuffers 2.0.0 with a recent GCC release, add
+`-DFLATBUFFERS_CXX_FLAGS=-Wno-error` to the FlatBuffers configuration if its
+`-Werror` turns compiler warnings into build failures.
 
 Build the runtime without the unit-test dependencies:
 
@@ -116,6 +116,7 @@ cmake -S "$REPO" -B "$WORK/runtime" \
   -DOPENSSL_ROOT_DIR="$OPENSSL" \
   -DCMAKE_INSTALL_PREFIX="$WORK/prefix" \
   -DWITH_FLATBUFFERS=ON -DBUILD_SHARED_LIBS=OFF \
+  -DFLATC_EXECUTABLE="$FB/bin/flatc" \
   -DFLATBUFFERS_INCLUDE_DIR="$FB/include" \
   -DBUILD_UNIT_TESTS=OFF -DDOWNLOAD_GTEST=OFF -DBUILD_BRPC_TOOLS=OFF
 cmake --build "$WORK/runtime" --parallel "$JOBS"
@@ -135,21 +136,22 @@ required dependency versions.
 In a separate writable checkout, using the same dependency prefixes:
 
 ```sh
-sh config_brpc.sh --with-flatbuffers \
+FLATC="$FB/bin/flatc" sh config_brpc.sh --with-flatbuffers \
   --headers="$FB/include $DEPS/include $OPENSSL/include" \
   --libs="$DEPS/lib $OPENSSL/lib" --cc="${CC:-cc}" --cxx="${CXX:-c++}"
 make -j"$JOBS"
 ```
 
 Use `lib64` or the platform's library directory where appropriate. The resulting
-`output/` can replace `WORK/prefix` in the example command below. Make
-unit tests take `FLATC="$FB/bin/flatc"` and require installed GoogleTest libraries
-and gperftools, not just GoogleTest sources; their `test/libbrpc.dbg.*` must also
-be loadable. The ON runner below builds GoogleTest, sets the test library path,
-and validates reports; system test dependencies such as gperftools must already
-be installed.
+`output/` can replace `WORK/prefix` in the example command below. The library and
+Make tests share the `FLATC` path recorded in `config.mk`. Make writes the FRPC
+header next to its schema and removes it on `make clean`. Tests require installed
+GoogleTest libraries and gperftools. The loader must also be able to find
+`test/libbrpc.dbg.*`. The ON runner below builds GoogleTest, sets the test
+library path and validates reports. Install gperftools before running it.
 
-Bazel supplies its pinned dependencies; pass the feature flag to both commands:
+Bzlmod and WORKSPACE build `flatc` and `runtime_cc` from the same checksum-pinned
+FlatBuffers 25.2.10 archive. Pass the feature flag to both commands.
 
 ```sh
 bazel build --define=BRPC_WITH_FLATBUFFERS=true //:brpc
@@ -228,7 +230,7 @@ options.
 ## Additional tests and the ON gate
 
 For library unit tests, configure with `BUILD_UNIT_TESTS=ON`,
-`FLATBUFFERS_FLATC_EXECUTABLE` pointing to the matching official compiler, and
+`FLATC_EXECUTABLE` pointing to the matching official compiler, and
 `BRPC_SYSTEM_GTEST_SOURCE_DIR` pointing to GoogleTest sources when
 `DOWNLOAD_GTEST=OFF`. Build and run `brpc_flatbuffers_unittest` and
 `brpc_flatbuffers_protocol_unittest`; enabling the library alone does not run them.
@@ -246,18 +248,26 @@ python3 "$REPO/.github/scripts/flatbuffers-on.py" \
   --dependency-prefix "$DEPS" --dependency-prefix "$OPENSSL"
 ```
 
-This gate requires FlatBuffers 25.2.10. Omit `--flatbuffers-prefix` to let it
-download/checksum/build that version; GoogleTest defaults to a checksum-pinned
-1.14.0 download, or can be supplied with `--gtest-source`. Normal platform
-dependencies must already be installed. Make/Bazel modes validate the two
-library suites; only CMake mode also builds the generator and example. Inspect
-`WORK/on-gate/evidence/summary.json` for `status: passed`, all required test names,
-nonzero executed counts and zero failed/skipped cases. Commands, logs and XML
-reports are retained even on failure. Empty/filtered/skipped runs are rejected.
+For CMake and Make, use `--flatbuffers-prefix` for an existing installation
+with matching headers, `bin/flatc` and `lib/libflatbuffers.a`. Without a prefix,
+the runner downloads, verifies and builds the release selected by
+`--flatbuffers-version` (2.0.0, 23.5.26 or the default 25.2.10). If you specify
+both options, the installation must match the requested version.
+
+CMake and Make download and verify GoogleTest 1.14.0 by default, or you can
+supply sources with `--gtest-source`. Normal platform dependencies must already be
+installed. Make and Bazel validate the two library suites. CMake also compares
+the ON/OFF class layouts and tests the generator and example. Check
+`$WORK/on-gate/evidence/summary.json` for `"status": "passed"`, all required
+test names, nonzero executed counts and zero failed or skipped cases.
+Commands, logs and XML reports are retained even on failure. The runner
+rejects empty, filtered or skipped runs.
 
 The [workflow](../../.github/workflows/flatbuffers-on.yml) runs Linux CMake/Make
-with GCC and Clang, Linux Bazel with GCC, and macOS CMake. A local gate pass does
-not imply the hosted GitHub matrix or a different dependency combination passed.
+with GCC and Clang, Linux Bazel with GCC, and macOS CMake with Apple Clang
+and both `protobuf@29` and `protobuf@21`. Ubuntu 22.04 with CMake and GCC
+covers all three FlatBuffers releases. The other jobs use 25.2.10.
+A local run verifies only the selected configuration.
 
 ## Troubleshooting
 
@@ -274,9 +284,9 @@ not imply the hosted GitHub matrix or a different dependency combination passed.
 | `LINK_SO=ON` cannot find a library or the loader fails | Build `brpc-shared` with runtime `BUILD_SHARED_LIBS=ON` first. Check the shared library's dependencies and runtime search paths. |
 | Connection refused/timeout | Wait for the readiness line, use its current port on the same host/container, and check the server's finite lifetime. These are not successful schema rejections. |
 
-Flatc 2.0.x emits unqualified `flatbuffers::` names. Keep business schemas outside
-the `brpc` namespace (for example `myapp.rpc`); do not depend on include order to
-avoid shadowing.
+Some `flatc` versions, including 2.0.0 and 23.5.26, emit relative
+`flatbuffers::` names. Keep application schemas outside the `brpc` namespace
+(for example `myapp.rpc`) to avoid resolving them to `brpc::flatbuffers`.
 
 ## Message construction and ownership
 
@@ -289,36 +299,39 @@ then call `Finish(root)` and `ReleaseMessage()`.
   1 KB, and each growth allocates a new buffer and copies the existing bytes.
   In our benchmark, building a 1 MB reply without a reserved size doubled
   server CPU, mostly from repeated allocation and page faults.
-* `ReleaseMessage()` returns a move-only Message without copying payload bytes.
-  Its IOBuf block reference survives builder reuse or destruction.
-* Moves leave the source Message or builder reusable. Moving a shared-string
-  builder clears its deduplication cache but preserves existing offsets.
+* `MessageBuilder` owns its allocator. It cannot be copied, moved, swapped or
+  initialized from a `::flatbuffers::FlatBufferBuilder`. Pass it by reference
+  and use only `ReleaseMessage()` to transfer the result.
+* `ReleaseMessage()` returns a move-only `Message` without copying payload bytes
+  and calls `Reset()` on the builder. The message retains its IOBuf block across
+  builder reuse or destruction. A moved-from `Message` can be reused.
 * `Message::CopyFrom` and `MergeFrom` share a ref-counted IOBuf block without
   copying payload or metadata. Changes through one alias affect all others;
   concurrent reads and writes require external synchronization.
-* Importing a regular `::flatbuffers::FlatBufferBuilder` copies payload and
-  scratch, preserving unfinished tables. The original allocator frees the old
-  storage and is destroyed if owned by the source builder. Import neither
-  guesses between `free` and `delete[]` nor requires a payload prefix.
-* Use only MessageBuilder's own move, swap, and release operations. Base-class
-  transfers and inherited raw-buffer releases can leave a detached buffer
-  pointing to the member allocator.
 * Released payloads have a 64-byte zeroed prefix. `reduce_meta_size_and_get_buf`
   can shrink it without changing the payload address or bytes. Attempts to grow
   it fail without changing the message.
-* Serializing a const Message shares its storage with the output IOBuf; it is
-  not copy-on-write. Do not modify payload or metadata while readers or
-  serialized buffers still use it.
+* `data()` and `mutable_data()` point to the payload of length `size()`.
+  `mutable_buf_begin()` points to the start of the prefix, whose length is
+  `get_meta_size()`.
+* `append_msg_to_iobuf(buf)` and `SerializeFbToIOBUF(&msg, buf)` append the
+  prefix and payload by reference. Keep both immutable while readers or
+  serialized buffers still use them. The `fb_rpc` transport sends the payload
+  with separate FRPC metadata, omitting the reserved prefix.
 * Sizes are checked before conversion to SingleIOBuf's uint32_t length.
   Allocation failure in SlabAllocator or a builder terminates the process even
   in release builds, regardless of `crash_on_fatal_log`: FlatBuffers'
   `vector_downward` cannot continue after a null allocation. Allocation failure
   when copying during parsing returns false and leaves the Message unchanged.
 
-`ParseFbFromIOBUF` checks lengths and framing and retains a storage reference;
-it does not limit received message sizes. Bound untrusted `msg_size` with your
-max-message-size policy before parsing: fragmented or unaligned input is copied
-to new storage before schema validation.
+Pass a single message to
+`msg.parse_msg_from_iobuf(buf, msg_size, meta_size)` or
+`ParseFbFromIOBUF(&msg, msg_size, buf, meta_size)`. The buffer must contain
+exactly `meta_size` prefix bytes followed by `msg_size` payload bytes.
+Use `meta_size = 0` for a payload alone, as `fb_rpc` does. The free function
+defaults to zero for this argument.
+Bound untrusted `msg_size` before parsing. Fragmented or unaligned input is
+copied to new storage before schema validation.
 
 Parsing shares contiguous input when its payload is 64-byte aligned. Builder
 allocations have this alignment, but finished payloads need only meet their
@@ -429,9 +442,11 @@ The metadata is a FlatBuffers table defined in
   correlation ID.
 * `ResponseMeta`: error code, message size, attachment size and correlation ID.
 
-The checked-in `flatbuffers_rpc_meta_generated.h` is generated by `flatc`
-25.2.10; after editing the schema, regenerate it with
-`tools/flatbuffers/gen_rpc_meta.sh`. The ON gate fails if the header is stale.
+CMake, Make and Bazel generate `flatbuffers_rpc_meta_generated.h` from the
+schema at build time with the matching `flatc`. The schema uses the top-level
+`brpc_frpc` namespace to avoid shadowing `flatbuffers::` in older generated code.
+The generated header stays out of source control.
+
 New fields must be appended to a table; do not reorder, renumber, retype or
 remove existing fields. Readers verify the table and ignore fields they do not
 know, so a peer with a newer schema stays compatible. Metadata that fails

@@ -891,6 +891,26 @@ TEST_F(RedisTest, inline_does_not_eat_h2_preface) {
     }
 }
 
+TEST(RedisReplyTest, format_string_preserves_embedded_null) {
+    for (size_t prefix_length : {size_t(1), size_t(30), size_t(61), size_t(62)}) {
+        SCOPED_TRACE(prefix_length);
+        butil::Arena arena;
+        brpc::RedisReply reply(&arena);
+        const std::string prefix(prefix_length, 'a');
+        const std::string expected = prefix + std::string("\0z", 2);
+        reply.FormatString("%s%cz", prefix.c_str(), 0);
+        EXPECT_EQ(expected.size(), reply.size());
+        EXPECT_EQ(expected, reply.data().as_string());
+
+        butil::IOBuf buf;
+        butil::IOBufAppender appender;
+        ASSERT_TRUE(reply.SerializeTo(&appender));
+        appender.move_to(buf);
+        EXPECT_EQ("$" + std::to_string(expected.size()) + "\r\n" + expected + "\r\n",
+                  buf.to_string());
+    }
+}
+
 TEST_F(RedisTest, redis_reply_codec) {
     butil::Arena arena;
     // status
@@ -1060,6 +1080,42 @@ TEST_F(RedisTest, redis_reply_codec) {
         ASSERT_TRUE(r.is_error());
         r.SetInteger(42);
         ASSERT_TRUE(r.is_integer());
+    }
+}
+
+TEST_F(RedisTest, redis_reply_status_and_error_have_no_inline_crlf) {
+    butil::Arena arena;
+    {
+        // Short enough to be stored inside the reply.
+        brpc::RedisReply r(&arena);
+        butil::IOBuf buf;
+        butil::IOBufAppender appender;
+        r.SetStatus("a\r\n+owned");
+        ASSERT_TRUE(r.SerializeTo(&appender));
+        appender.move_to(buf);
+        ASSERT_EQ(std::string("+a  +owned\r\n"), buf.to_string());
+    }
+    {
+        // Long enough to be stored in the arena.
+        brpc::RedisReply r(&arena);
+        butil::IOBuf buf;
+        butil::IOBufAppender appender;
+        r.SetError("ERR unknown command `x\r\n+owned`");
+        ASSERT_TRUE(r.SerializeTo(&appender));
+        appender.move_to(buf);
+        ASSERT_EQ(std::string("-ERR unknown command `x  +owned`\r\n"),
+                  buf.to_string());
+        ASSERT_STREQ("ERR unknown command `x  +owned`", r.error_message());
+    }
+    {
+        // A bulk string is length-prefixed and keeps every byte.
+        brpc::RedisReply r(&arena);
+        butil::IOBuf buf;
+        butil::IOBufAppender appender;
+        r.SetString("a\r\nb");
+        ASSERT_TRUE(r.SerializeTo(&appender));
+        appender.move_to(buf);
+        ASSERT_EQ(std::string("$4\r\na\r\nb\r\n"), buf.to_string());
     }
 }
 
@@ -1636,6 +1692,55 @@ TEST_F(RedisTest, server_sanity) {
     ASSERT_EQ(value3, response.reply(2).data());
     ASSERT_EQ(brpc::REDIS_REPLY_STRING, response.reply(3).type());
     ASSERT_EQ("", response.reply(3).data());
+}
+
+// The name of an unknown command is quoted back inside an error reply, which
+// is terminated by CRLF and carries no length prefix. A CRLF in the name used
+// to end that reply early and leave the rest of it on the wire as one more
+// reply, so every reply behind it was handed to the wrong command. A lone CR
+// or LF is forbidden in the payload by RESP without ending the reply here.
+TEST_F(RedisTest, server_unknown_command_does_not_split_replies) {
+    std::string password = GeneratePassword();
+    std::unique_ptr<brpc::policy::RedisAuthenticator> redis_auth_holder(
+        new brpc::policy::RedisAuthenticator(password));
+    RedisServiceImpl* rsimpl = new RedisServiceImpl(password);
+    std::unique_ptr<GetCommandHandler> gh(new GetCommandHandler(rsimpl));
+    std::unique_ptr<SetCommandHandler> sh(new SetCommandHandler(rsimpl));
+    std::unique_ptr<AuthCommandHandler> ah(new AuthCommandHandler(rsimpl));
+    rsimpl->AddCommandHandler("get", gh.get());
+    rsimpl->AddCommandHandler("set", sh.get());
+    rsimpl->AddCommandHandler("auth", ah.get());
+
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.redis_service = rsimpl;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_REDIS;
+    options.auth = redis_auth_holder.get();
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init("127.0.0.1", server.listen_address().port, &options));
+
+    const butil::StringPiece unknown_command("x\r\n+owned");
+    brpc::RedisRequest request;
+    brpc::RedisResponse response;
+    brpc::Controller cntl;
+    ASSERT_TRUE(request.AddCommand("set splitkey splitvalue"));
+    ASSERT_TRUE(request.AddCommandByComponents(&unknown_command, 1));
+    ASSERT_TRUE(request.AddCommand("get splitkey"));
+    channel.CallMethod(nullptr, &cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(3, response.reply_size());
+    ASSERT_EQ(brpc::REDIS_REPLY_STATUS, response.reply(0).type());
+    ASSERT_STREQ("OK", response.reply(0).c_str());
+    // One reply for the unknown command, not two.
+    ASSERT_EQ(brpc::REDIS_REPLY_ERROR, response.reply(1).type());
+    ASSERT_STREQ("ERR unknown command `x  +owned`",
+                 response.reply(1).error_message());
+    // The reply to `get splitkey', not the one smuggled in by the name above.
+    ASSERT_EQ(brpc::REDIS_REPLY_STRING, response.reply(2).type());
+    ASSERT_STREQ("splitvalue", response.reply(2).c_str());
 }
 
 // Returns a port nothing is listening on, or -1. ServerOptions.internal_port

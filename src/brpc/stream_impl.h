@@ -84,6 +84,7 @@ friend class VersionedRefWithId<Stream>;
     // Called once when SetFailed() succeeds. Performs the close actions
     // (wake up waiters, send CLOSE frame, stop the consumer queue, etc.).
     void OnFailed(int error_code, const std::string& error_text);
+    void SendCloseIfNeeded();
     // Called right before the instance is recycled to the ResourcePool.
     void BeforeRecycled();
     std::string OnDescription() const;
@@ -134,11 +135,22 @@ friend class VersionedRefWithId<Stream>;
         }
     };
 
+    void FlushPendingWrites(const std::vector<PendingWrite>& pending);
+    void RollbackPendingWrites(const std::vector<PendingWrite>& pending,
+                               size_t first);
+
     Socket* _host_socket; // Every stream within a Socket holds a reference.
     StreamOptions _options;
 
     mutable bthread_mutex_t _connect_mutex;
     butil::atomic<bool> _connected;
+    // Protected by _connect_mutex. Once the RPC response is queued (server)
+    // or parsed (client), CLOSE is owed even if connection setup fails.
+    bool _close_ready;
+    bool _close_sent;
+    bool _connecting;
+    // Highest cumulative FEEDBACK received while flushing pending writes.
+    size_t _pending_remote_consumed;
     int _error_code;
     std::string _error_text;
     // Writes buffered before the stream is connected (the remote stream id
@@ -162,8 +174,11 @@ friend class VersionedRefWithId<Stream>;
     // Server-accepted streams must be bound by their creating RPC, never by
     // the first frame that happens to carry their id.
     bool _server_accepted_stream;
+    // Immutable for a stream's lifetime, unlike the adaptive _cur_buf_size.
+    bool _need_feedback;
     bthread::ExecutionQueueId<butil::IOBuf*> _consumer_queue;
     butil::IOBuf* _pending_buf;
+    // Only the consumer queue starts or stops the idle timer.
     int64_t _start_idle_timer_us;
     bthread_timer_t _idle_timer;
 };

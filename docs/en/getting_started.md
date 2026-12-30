@@ -456,9 +456,13 @@ It is recommended to use the latest possible version of libunwind.
 
 no known issues.
 
-## flatbuffers: 25.2.10
+## FlatBuffers 2.0.0 and later
 
-Optional and disabled by default. bRPC uses FlatBuffers builder internals, so only this version is accepted; see [FlatBuffers messages](flatbuffers.md) for using another version.
+Optional and disabled by default. The [FlatBuffers RPC build](flatbuffers.md)
+requires C++17 or later. At build time, bRPC generates FRPC metadata with
+`flatc` matching the FlatBuffers headers. Select it with `-DFLATC_EXECUTABLE`
+in CMake or `FLATC` when running `config_brpc.sh`.
+Only the standalone service generator `brpc_flatc` links `libflatbuffers`.
 
 # Track instances
 

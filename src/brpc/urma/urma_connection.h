@@ -146,6 +146,8 @@ public:
                                       std::function<void()> init_fn,
                                       std::function<void()> release_fn) = 0;
     virtual void ReleasePollingMode(bthread_tag_t tag) = 0;
+    // Stop every polling group without releasing the global IOBuf pool.
+    virtual void ReleaseAllPollingModes() {}
     virtual bool Shutdown() = 0;
 };
 

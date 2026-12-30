@@ -261,6 +261,87 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.Runner(args)
 
+    def test_archive_cache_dir_inside_checkout_rejected(self):
+        source = self.root / "checkout"
+        source.mkdir()
+        args = argparse.Namespace(source=source, work=self.root / "work",
+                                  archive_cache_dir=source / "cache",
+                                  build_system="cmake", dependency_prefix=[])
+        with self.assertRaises(ValueError):
+            gate.Runner(args)
+
+    def test_download_reuses_verified_cached_archive(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(payload.read_bytes())
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(runner, "step") as step:
+            extracted = runner.download("pkg", "1.0", digest)
+        step.assert_not_called()
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+
+    def test_download_replaces_corrupt_cache_and_retries_transient_failure(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        payload, digest = self.archive(name="pkg-1.0/file")
+        cached = cache_dir / "pkg-1.0.tar.gz"
+        cached.write_bytes(b"corrupt")
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        attempts = []
+
+        def fake_step(name, command, timeout=240):
+            attempts.append((name, command))
+            out = Path(command[command.index("--output") + 1])
+            if len(attempts) <= 2:
+                out.write_bytes(b"partial")
+                raise RuntimeError(name + " failed")
+            out.write_bytes(payload.read_bytes())
+
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=fake_step):
+                extracted = runner.download("pkg", "1.0", digest)
+
+        self.assertEqual(3, len(attempts))
+        self.assertIn("--speed-time", attempts[0][1])
+        self.assertIn("--speed-limit", attempts[0][1])
+        self.assertEqual(b"data", (extracted / "file").read_bytes())
+        self.assertEqual(payload.read_bytes(), cached.read_bytes())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_fails_after_exhausting_retries(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+        with mock.patch.object(gate, "DOWNLOAD_RETRY_DELAY", 0):
+            with mock.patch.object(runner, "step", side_effect=RuntimeError("curl exit 56")) as step:
+                with self.assertRaisesRegex(RuntimeError, "curl exit 56"):
+                    runner.download("pkg", "1.0", "0" * 64)
+        self.assertEqual(gate.DOWNLOAD_MAX_ATTEMPTS, step.call_count)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
+    def test_download_cleans_temp_file_on_keyboard_interrupt(self):
+        cache_dir = self.root / "cache"
+        cache_dir.mkdir()
+        runner = self.runner()
+        runner.archive_cache_dir = cache_dir
+
+        def fake_step(name, command, timeout=240):
+            out = Path(command[command.index("--output") + 1])
+            out.write_bytes(b"partial")
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(runner, "step", side_effect=fake_step):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.download("pkg", "1.0", "0" * 64)
+        self.assertFalse((cache_dir / "pkg-1.0.tar.gz").exists())
+        self.assertEqual([], list(cache_dir.glob("*.tmp.*")))
+
     def test_source_directory_link_cannot_escape_checkout(self):
         runner = self.runner()
         outside = self.root / "outside"
@@ -272,6 +353,73 @@ class GateTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.copy_source()
         self.assertFalse((runner.work / "source/link/file").exists())
+
+    def test_source_internal_relative_file_symlink_is_preserved(self):
+        runner = self.runner()
+        (runner.source / "AGENTS.md").write_text("agent guide")
+        (runner.source / "CLAUDE.md").symlink_to("AGENTS.md")
+        (runner.source / "docs").mkdir()
+        (runner.source / "docs/guide.md").symlink_to("../AGENTS.md")
+        self.listing.write_bytes(b"CLAUDE.md\0docs/guide.md\0AGENTS.md\0")
+        with mock.patch.object(runner, "step", return_value=self.listing):
+            destination = runner.copy_source()
+        self.assertFalse((destination / "AGENTS.md").is_symlink())
+        for rel, target in (("CLAUDE.md", "AGENTS.md"), ("docs/guide.md", "../AGENTS.md")):
+            copied = destination / rel
+            self.assertTrue(copied.is_symlink())
+            self.assertEqual(target, os.readlink(copied))
+            self.assertEqual("agent guide", copied.read_text())
+
+    def test_source_unsafe_file_symlinks_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_file = outside / "secret.txt"
+        outside_file.write_text("must not be copied")
+        cases = (
+            ("absolute", str(outside_file)),
+            ("escaping", "../../outside/secret.txt"),
+            ("reentering", "../source/AGENTS.md"),
+            ("dangling", "missing.txt"),
+            ("directory", "subdir"),
+            ("chained", "next.md"),
+            ("excluded_target", "ignored.txt"),
+        )
+        for case, link_target in cases:
+            with self.subTest(case=case):
+                case_root = self.root / ("case-" + case)
+                source = case_root / "source"
+                source.mkdir(parents=True)
+                (source / "AGENTS.md").write_text("agent guide")
+                (source / "ignored.txt").write_text("excluded from git ls-files")
+                (source / "subdir").mkdir()
+                (source / "next.md").symlink_to("AGENTS.md")
+                bad_link = source / "bad_link"
+                bad_link.symlink_to(link_target, target_is_directory=(case == "directory"))
+                listing = case_root / "list.txt"
+                listing.write_bytes(b"AGENTS.md\0bad_link\0")
+                runner = gate.Runner(argparse.Namespace(
+                    source=source, work=case_root / "work",
+                    build_system="cmake", dependency_prefix=[]))
+                with mock.patch.object(runner, "step", return_value=listing):
+                    with self.assertRaises(ValueError):
+                        runner.copy_source()
+                self.assertFalse(os.path.lexists(runner.work / "source/bad_link"))
+        with self.subTest(case="internal_dir_symlink_ancestor"):
+            case_root = self.root / "case-ancestor"
+            source = case_root / "source"
+            source.mkdir(parents=True)
+            (source / "real_dir").mkdir()
+            (source / "real_dir/file.txt").write_text("data")
+            (source / "dir_link").symlink_to("real_dir", target_is_directory=True)
+            listing = case_root / "list.txt"
+            listing.write_bytes(b"dir_link/file.txt\0")
+            runner = gate.Runner(argparse.Namespace(
+                source=source, work=case_root / "work",
+                build_system="cmake", dependency_prefix=[]))
+            with mock.patch.object(runner, "step", return_value=listing):
+                with self.assertRaises(ValueError):
+                    runner.copy_source()
+            self.assertFalse(os.path.lexists(runner.work / "source/dir_link"))
 
     def test_cmake_uses_explicit_openssl_prefix(self):
         runner = self.runner()
@@ -300,6 +448,82 @@ class GateTest(unittest.TestCase):
                 self.assertEqual("configure", name)
                 self.assertEqual(enabled, "-DWITH_GOOGLE_CRC32C=ON" in command)
 
+    def test_flatbuffers_download_selects_release(self):
+        runner = self.runner()
+        runner.args.flatbuffers_prefix = None
+        runner.env["FB_INSTALL_PREFIX"] = ""
+        for requested in (None, "2.0.0", "23.5.26", "25.2.10"):
+            with self.subTest(version=requested):
+                runner.args.flatbuffers_version = requested
+                with mock.patch.object(runner, "download", side_effect=InterruptedError) as download:
+                    self.assertRaises(InterruptedError, runner.prepare_dependencies)
+                version = requested or "25.2.10"
+                download.assert_called_once_with("flatbuffers", version, gate.FLATBUFFERS_RELEASES[version])
+                self.assertEqual(runner.fb, runner.work / "dependencies")
+
+    def test_flatbuffers_installs_at_cache_prefix_without_ccache(self):
+        runner = self.runner()
+        prefix = self.root.resolve() / "fb-deps/flatbuffers-install"
+        runner.env["FB_INSTALL_PREFIX"] = str(prefix)
+        runner.args.flatbuffers_prefix = None
+        runner.args.flatbuffers_version = "25.2.10"
+        runner.args.jobs = 2
+        with mock.patch.object(runner, "download", return_value=self.root):
+            with mock.patch.object(runner, "step", side_effect=[None, None, None, InterruptedError]) as steps:
+                self.assertRaises(InterruptedError, runner.prepare_dependencies)
+        configure, build, install, check = steps.call_args_list
+        self.assertIn("-DCMAKE_INSTALL_PREFIX=" + str(prefix), configure.args[1])
+        for step in (configure, build, install):
+            self.assertEqual("1", step.kwargs["env"]["CCACHE_DISABLE"])
+            self.assertIsNot(runner.env, step.kwargs["env"])
+        self.assertEqual(prefix / "bin/flatc", check.args[1][0])
+
+    def test_missing_prebuilt_flatbuffers_does_not_trigger_install(self):
+        runner = self.runner()
+        runner.args.flatbuffers_prefix = self.root / "missing"
+        runner.args.flatbuffers_version = None
+        self.assertRaises(FileNotFoundError, runner.prepare_dependencies)
+
+    @mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"})
+    @mock.patch.object(gate.Runner, "run", gate.Runner.prepare_dependencies)
+    def test_flatbuffers_prefix_versions(self):
+        prefix = self.root / "provided-fb"
+        base = prefix / "include/flatbuffers/base.h"
+        base.parent.mkdir(parents=True)
+        (prefix / "lib").mkdir()
+        (prefix / "lib/libflatbuffers.a").touch()
+        version = self.root / "version.log"
+        cases = [
+            ("2.0.0", "2.0.0", "2.0.0", None),
+            ("23.5.26", "23.5.26", None, None),
+            ("24.3.25", "24.3.25", None, None),
+            ("1.12.0", "1.12.0", None, "2.0 or later"),
+            ("2.0.0", "2.0.1", None, "do not match"),
+            ("23.5.26", "23.5.26", "25.2.10", "Expected FlatBuffers 25.2.10"),
+        ]
+        for index, (headers, flatc, requested, error) in enumerate(cases):
+            with self.subTest(headers=headers, flatc=flatc, requested=requested):
+                parts = zip(("MAJOR", "MINOR", "REVISION"), headers.split("."))
+                base.write_text("".join(f"#define FLATBUFFERS_VERSION_{part} {number}\n"
+                                        for part, number in parts))
+                version.write_text(f"flatc version {flatc}\n")
+                work = self.root / str(index)
+                argv = [str(SCRIPT), "--build-system", "cmake", "--work", str(work),
+                        "--flatbuffers-prefix", str(prefix), "--gtest-source", str(self.root)]
+                if requested:
+                    argv.extend(["--flatbuffers-version", requested])
+                with mock.patch.object(sys, "argv", argv), mock.patch("sys.stderr"):
+                    with mock.patch.object(gate.Runner, "step", return_value=version):
+                        self.assertEqual(1 if error else 0, gate.main())
+                if error:
+                    self.assertIn(error, (work / "evidence/failure.txt").read_text())
+
+    def test_bazel_rejects_flatbuffers_options(self):
+        argv = [str(SCRIPT), "--build-system", "bazel", "--work", str(self.root / "work")]
+        for option in ("--flatbuffers-prefix", "--flatbuffers-version"):
+            with mock.patch.object(sys, "argv", argv + [option, "25.2.10"]), mock.patch("sys.stderr"):
+                self.assertRaises(SystemExit, gate.main)
+
     def test_make_builds_supplied_gtest_in_private_prefix(self):
         runner = self.runner()
         prefix = self.root / "provided-fb"
@@ -312,6 +536,7 @@ class GateTest(unittest.TestCase):
         source.mkdir()
         runner.args.build_system = "make"
         runner.args.flatbuffers_prefix = prefix
+        runner.args.flatbuffers_version = None
         runner.args.gtest_source = source
         runner.args.jobs = 2
         runner.args.protoc = Path(sys.executable)
@@ -378,13 +603,24 @@ class GateTest(unittest.TestCase):
 
     def test_flatbuffers_pin_matches_both_bazel_definitions(self):
         root = SCRIPT.resolve().parents[2]
+        digest = gate.FLATBUFFERS_RELEASES[gate.FLATBUFFERS_VERSION]
         for filename in ("MODULE.bazel", "WORKSPACE"):
             text = (root / filename).read_text()
-            integrity = "sha256-" + base64.b64encode(bytes.fromhex(gate.FLATBUFFERS_SHA256)).decode()
-            self.assertTrue(gate.FLATBUFFERS_SHA256 in text or integrity in text,
+            integrity = "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode()
+            self.assertTrue(digest in text or integrity in text,
                             filename + ": FlatBuffers checksum differs")
             self.assertTrue("v" + gate.FLATBUFFERS_VERSION + ".tar.gz" in text,
                             filename + ": FlatBuffers version differs")
+
+    def test_fixed_dependencies_save_only_on_trusted_master_misses(self):
+        workflow = (SCRIPT.resolve().parents[1] / "workflows/flatbuffers-on.yml").read_text()
+        save, = (step for step in workflow.split("\n      - ") if "uses: actions/cache/save@v6" in step)
+        condition = save.split("if: >-", 1)[1].split("uses:", 1)[0]
+        self.assertEqual(" ".join(condition.split()),
+                         "matrix.system != 'bazel' && steps.deps-cache.outputs.cache-hit != 'true' && "
+                         "github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' && "
+                         "(github.event_name == 'push' || github.event_name == 'schedule' || "
+                         "github.event_name == 'workflow_dispatch')")
 
     def test_workflow_script_paths_and_characters(self):
         root = SCRIPT.resolve().parents[2]
@@ -394,7 +630,9 @@ class GateTest(unittest.TestCase):
             self.assertIn(".github/scripts/" + filename, workflow)
             self.assertTrue((SCRIPT.parent / filename).is_file())
         self.assertNotIn("pull_request_target", workflow)
-        self.assertNotIn("continue-on-error", workflow)
+        for step in workflow.split("\n      - "):
+            if "continue-on-error" in step:
+                self.assertRegex(step, r"uses: actions/cache/(restore|save)@v6\n")
 
 
 if __name__ == "__main__":

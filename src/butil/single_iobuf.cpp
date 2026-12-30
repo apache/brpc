@@ -115,7 +115,8 @@ IOBuf::Block* SingleIOBuf::alloc_block_by_size(uint32_t data_size) {
         }
     }
     uint32_t total_size = data_size + sizeof(IOBuf::Block);
-    if (total_size <= butil::GetDefaultBlockSize()) {
+    const size_t default_size = butil::GetDefaultBlockSize();
+    if (total_size <= default_size) {
         _cur_block = iobuf::acquire_tls_block();
         if (_cur_block != nullptr) {
             if (_cur_block->left_space() >= data_size) {
@@ -125,7 +126,7 @@ IOBuf::Block* SingleIOBuf::alloc_block_by_size(uint32_t data_size) {
                 _cur_block = nullptr;
             }
         }
-        _cur_block = iobuf::create_block();
+        _cur_block = iobuf::create_block(default_size);
     } else {
         _cur_block = iobuf::create_block(total_size);
         _block_size = total_size;

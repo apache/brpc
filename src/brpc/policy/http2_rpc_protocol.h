@@ -306,6 +306,11 @@ friend class H2Context;
     // which ConsumeHeaders() keeps out of the request header.
     bool _header_section_received;
     bool _in_trailer_section;
+    // Pseudo-headers that the current header block may still contain, a mask
+    // of H2_PSEUDO_*. A block starts with those defined for requests (server
+    // side) or responses (client side), each may appear once, and none may
+    // follow a regular field (RFC 9113 section 8.3).
+    uint8_t _allowed_pseudo_headers;
     H2Error _rst_error;
     butil::atomic<int64_t> _remote_window_left;
     butil::atomic<int64_t> _deferred_window_update;
@@ -315,7 +320,7 @@ friend class H2Context;
     // against the local max_header_list_size in ConsumeHeaders().
     uint64_t _decoded_header_list_size;
     // Set when this message must be refused although the connection itself is
-    // still healthy: it is malformed (invalid or unknown pseudo-header, RFC
+    // still healthy: it is malformed (invalid character or pseudo-header, RFC
     // 9113 section 8.1.1 mandates a stream error of type PROTOCOL_ERROR) or it
     // violates a local limit (too many headers, too many query parameters in
     // :path). Only the stream is reset so that the other streams keep working,

@@ -134,6 +134,8 @@ public:
                                      std::function<void()> init_fn,
                                      std::function<void()> release_fn);
     static void PollingModeRelease(bthread_tag_t tag);
+    // Stop every polling group without releasing the global IOBuf pool.
+    static void GlobalPollingModeRelease();
 
     // ---- Handshake IO helpers (also used by urma_handshake.cpp) ----
     // Read at most @len bytes from the TCP fd into @data; waits on _read_butex

@@ -241,6 +241,25 @@ void initialize_task_control() {
     ASSERT_NE(nullptr, bthread::g_task_control);
 }
 
+TEST(BthreadTest, disabling_lazy_growth_fills_normal_budget) {
+    ASSERT_NO_FATAL_FAILURE(initialize_task_control());
+    auto* c = bthread::g_task_control;
+    int normal = c->normal_concurrency();
+    ASSERT_EQ(0, bthread_add_reserved_concurrency_by_tag(
+                      1, BTHREAD_TAG_DEFAULT));
+    ASSERT_TRUE(set_min_concurrency(normal));
+    ASSERT_EQ(0, bthread_setconcurrency(normal + 2));
+    ASSERT_EQ(normal, c->normal_concurrency());
+    ASSERT_EQ(normal + 2, c->lazy_concurrency_limit());
+
+    ASSERT_TRUE(set_min_concurrency(0));
+    ASSERT_EQ(0, c->lazy_concurrency_limit());
+    ASSERT_EQ(normal + 2, c->normal_concurrency());
+    ASSERT_EQ(normal + 2, bthread_getconcurrency());
+    ASSERT_EQ(0, bthread_setconcurrency(normal + 3));
+    ASSERT_EQ(normal + 3, c->normal_concurrency());
+}
+
 TEST(BthreadTest, reserve_concurrency_invalid_args) {
     ASSERT_NO_FATAL_FAILURE(initialize_task_control());
     ASSERT_EQ(0, bthread_add_reserved_concurrency_by_tag(
@@ -586,6 +605,55 @@ TEST(BthreadConcurrencyDeathTest, minimum_concurrency_excludes_reserved_workers)
         SCOPED_TRACE(lazy);
         ASSERT_EXIT({
             check_minimum_concurrency_with_reservation(lazy);
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        }, ::testing::ExitedWithCode(0), "");
+    }
+}
+
+void check_lazy_concurrency_budget(int ntags) {
+    FLAGS_task_group_ntags = ntags;
+    ASSERT_TRUE(set_min_concurrency(6));
+    // A direct startup setting can exceed the per-tag limit across tags.
+    int limit = ntags == 1 ? 10 : BTHREAD_MAX_CONCURRENCY + 1;
+    bthread::FLAGS_bthread_concurrency = limit;
+    ASSERT_EQ(0, bthread_add_reserved_concurrency_by_tag(3, 0));
+    auto* c = bthread::g_task_control;
+    ASSERT_EQ(6, c->normal_concurrency());
+    ASSERT_EQ(limit, c->lazy_concurrency_limit());
+
+    // The two new normal workers fit even with three reserved workers.
+    ASSERT_EQ(0, bthread_setconcurrency_by_tag(
+                     c->normal_concurrency(0) + 2, 0));
+    ASSERT_EQ(8, c->normal_concurrency());
+    ASSERT_EQ(11, c->concurrency());
+    ASSERT_EQ(limit, bthread_getconcurrency());
+    ASSERT_EQ(limit, c->lazy_concurrency_limit());
+
+    ASSERT_EQ(EINVAL, bthread_setconcurrency(5));  // Below the minimum.
+    ASSERT_EQ(EPERM, bthread_setconcurrency(7));   // Below the actual count.
+    ASSERT_EQ(limit, bthread_getconcurrency());
+    ASSERT_EQ(0, bthread_setconcurrency(8));
+    ASSERT_EQ(8, bthread_getconcurrency());
+    ASSERT_EQ(8, c->lazy_concurrency_limit());
+    ASSERT_EQ(0, bthread_setconcurrency(9));
+    ASSERT_EQ(9, bthread_getconcurrency());
+    ASSERT_EQ(9, c->lazy_concurrency_limit());
+
+    // Only one of the next two workers needs to increase the shared limit.
+    int tag = ntags - 1;
+    ASSERT_EQ(0, bthread_setconcurrency_by_tag(
+                     c->normal_concurrency(tag) + 2, tag));
+    ASSERT_EQ(10, c->normal_concurrency());
+    ASSERT_EQ(10, bthread_getconcurrency());
+    ASSERT_EQ(10, c->lazy_concurrency_limit());
+}
+
+TEST(BthreadConcurrencyDeathTest, lazy_concurrency_budget_by_tag) {
+    set_threadsafe_death_test_style();
+    for (int ntags : {1, 2}) {
+        SCOPED_TRACE(ntags);
+        ASSERT_EXIT({
+            check_lazy_concurrency_budget(ntags);
             _exit(::testing::Test::HasFailure() ? 1 : 0);
         }, ::testing::ExitedWithCode(0), "");
     }

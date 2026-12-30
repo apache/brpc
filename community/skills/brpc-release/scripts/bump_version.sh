@@ -127,9 +127,6 @@ if [[ ${MODE} == write ]]; then
     rewrite package/rpm/brpc.spec \
         "s/^(Version:[[:space:]]*).*/\1${NEW_VERSION}/"
 
-    rewrite CLAUDE.md \
-        "s/(Current version:[[:space:]]*)[^.[:space:]]+(\.[^.[:space:]]+){2}/\1${NEW_VERSION}/"
-
     # Only the root module() block is the released module version. The example
     # module deliberately keeps its own version and dependency declaration.
     rewrite MODULE.bazel \
@@ -149,7 +146,6 @@ echo "Verifying:"
 expect RELEASE_VERSION                            "^${NEW_RE}$"
 expect CMakeLists.txt                             "^set\(BRPC_VERSION ${NEW_RE}\)"
 expect package/rpm/brpc.spec                      "^Version:[[:space:]]*${NEW_RE}$"
-expect CLAUDE.md                                  "Current version:[[:space:]]*${NEW_RE}\."
 expect MODULE.bazel                               "^[[:space:]]*version = '${NEW_RE}',"
 expect docs/cn/bazel_support.md                   "bazel_dep\(name = \"brpc\", version = \"${NEW_RE}\""
 expect docs/en/bazel_support.md                   "bazel_dep\(name = \"brpc\", version = \"${NEW_RE}\""

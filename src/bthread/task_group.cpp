@@ -577,7 +577,7 @@ int TaskGroup::start_background(bthread_t* __restrict th,
     auto* version = reinterpret_cast<butil::atomic<int>*>(m->version_butex);
     m->tid = make_tid(static_cast<uint32_t>(
         version->load(butil::memory_order_relaxed)), slot);
-    m->priority_index = g->_cur_meta->priority_index;
+    m->priority_index = REMOTE ? -1 : g->_cur_meta->priority_index;
     *th = m->tid;
     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
         LOG(INFO) << "Started bthread " << m->tid;

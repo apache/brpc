@@ -125,7 +125,7 @@ struct PoolRegistry {
     butil::DoublyBufferedData<RegionMap> regions;
     // Quarantined allocations retained after failed deregistration.
     std::vector<RetiredRegion> retired;
-    // Live pool count. Zero lets RegionId/Recycle skip the address lookup.
+    // Live pool count. Zero lets GetRegionLKey/Recycle skip the address lookup.
     butil::atomic<size_t> count{0};
     // Registered bytes, including live regions and failed deregistrations.
     size_t bytes{0};
@@ -263,20 +263,24 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
     if (_try_relaxed_order) {
         access |= IBV_ACCESS_RELAXED_ORDERING;
     }
+    errno = 0;
     region->mr = IbvRegMr(_pd, region->memory, region->bytes, access);
     if (region->mr == nullptr && _try_relaxed_order) {
-        int error = errno;
+        const int first_error = errno;
+        errno = 0;
         region->mr = IbvRegMr(_pd, region->memory, region->bytes, IBV_ACCESS_LOCAL_WRITE);
         // Only cache a capability-like rejection followed by a successful
         // fallback. Resource exhaustion must not permanently disable RO.
-        if (region->mr != nullptr && (error == EINVAL || error == EOPNOTSUPP)) {
+        if (region->mr != nullptr && (first_error == EINVAL || first_error == EOPNOTSUPP)) {
             _try_relaxed_order = false;
         }
     }
     if (region->mr == nullptr) {
-        int error = errno;
-        PLOG_EVERY_SECOND(ERROR) << "Fail to register SRQ receive region, pool=" << this
-                                 << ", bytes=" << region->bytes << ", blocks=" << count;
+        const int error = errno != 0 ? errno : EIO;
+        LOG_EVERY_SECOND(ERROR) << "Fail to register SRQ receive region, pool=" << this
+                                << ", bytes=" << region->bytes << ", blocks=" << count
+                                << ": " << berror(error);
+        region.reset();
         errno = error;
         return nullptr;
     }
@@ -416,19 +420,18 @@ void SrqReceivePool::ReleaseReference() {
 void SrqReceivePool::Buffer::Initialize() {
     CHECK(empty());
     char* memory = static_cast<char*>(_memory);
-    auto* block = new (memory) butil::IOBuf::Block(
-        memory + sizeof(butil::IOBuf::Block), capacity());
+    auto block = new (memory) Block(memory + sizeof(Block), capacity());
     block->size = block->cap;
-    const butil::IOBuf::BlockRef ref = {0, block->cap, block};
+    BlockRef ref = {0, block->cap, block};
     _move_back_ref(ref);
 }
 
 void* SrqReceivePool::Buffer::data() const {
-    return static_cast<char*>(_memory) + sizeof(butil::IOBuf::Block);
+    return static_cast<char*>(_memory) + sizeof(Block);
 }
 
 uint32_t SrqReceivePool::Buffer::capacity() const {
-    return _pool->_block_size - sizeof(butil::IOBuf::Block);
+    return _pool->_block_size - sizeof(Block);
 }
 
 uint32_t SrqReceivePool::Buffer::lkey() const {
@@ -541,16 +544,27 @@ void SrqReceivePool::NotifyGrowth() {
 }
 
 uint32_t SrqReceivePool::RegionId(const void* address) {
+    uint32_t lkey = 0;
+    GetRegionLKey(address, 1, &lkey);
+    return lkey;
+}
+
+bool SrqReceivePool::GetRegionLKey(const void* address, size_t size, uint32_t* lkey) {
     auto& registry = Registry();
-    if (registry.count.load(butil::memory_order_acquire) == 0) {
-        return 0;
+    if (size == 0 || registry.count.load(butil::memory_order_acquire) == 0) {
+        return false;
     }
     butil::DoublyBufferedData<PoolRegistry::RegionMap>::ScopedPtr regions;
     if (registry.regions.Read(&regions) != 0) {
-        return 0;
+        return false;
     }
     auto it = FindRegion(address, *regions);
-    return it != regions->end() ? it->second.lkey : 0;
+    if (it == regions->end() ||
+        size > it->second.bytes - (reinterpret_cast<uintptr_t>(address) - it->first)) {
+        return false;
+    }
+    *lkey = it->second.lkey;
+    return true;
 }
 
 bool SrqReceivePool::Recycle(void* block) {

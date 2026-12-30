@@ -39,12 +39,4 @@ rpc_service Other {
     Repeat(Request):Response (id: 41);
 }
 
-table module {
-    value:int;
-}
-
-rpc_service module {
-    RoundTrip(module):module (id: 17);
-}
-
 root_type Request;

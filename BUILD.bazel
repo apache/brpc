@@ -565,6 +565,26 @@ brpc_proto_library(
     visibility = ["//visibility:public"],
 )
 
+FLATBUFFERS_META_HEADER = "src/brpc/policy/flatbuffers_rpc_meta_generated.h"
+
+genrule(
+    name = "flatbuffers_rpc_meta",
+    srcs = ["src/brpc/policy/flatbuffers_rpc_meta.fbs"],
+    outs = [FLATBUFFERS_META_HEADER],
+    cmd = select({
+        ":brpc_with_flatbuffers": "$(location @com_github_google_flatbuffers//:flatc) --cpp -o $(@D) $<",
+        "//conditions:default": "exit 1",
+    }),
+    target_compatible_with = select({
+        ":brpc_with_flatbuffers": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tools = select({
+        ":brpc_with_flatbuffers": ["@com_github_google_flatbuffers//:flatc"],
+        "//conditions:default": [],
+    }),
+)
+
 FLATBUFFERS_SRC_PATTERNS = [
     "src/brpc/flatbuffers/*.cpp",
     "src/brpc/policy/flatbuffers_protocol.cpp",
@@ -614,12 +634,18 @@ cc_library(
         ],
         "//conditions:default": [],
     }),
-    hdrs = glob([
-        "src/brpc/*.h",
-        "src/brpc/**/*.h",
-        "src/brpc/event_dispatcher_epoll.cpp",
-        "src/brpc/event_dispatcher_kqueue.cpp",
-    ]),
+    hdrs = glob(
+        [
+            "src/brpc/*.h",
+            "src/brpc/**/*.h",
+            "src/brpc/event_dispatcher_epoll.cpp",
+            "src/brpc/event_dispatcher_kqueue.cpp",
+        ],
+        exclude = [FLATBUFFERS_META_HEADER],
+    ) + select({
+        ":brpc_with_flatbuffers": [":flatbuffers_rpc_meta"],
+        "//conditions:default": [],
+    }),
     copts = COPTS,
     includes = ["src/"],
     linkopts = LINKOPTS + select({

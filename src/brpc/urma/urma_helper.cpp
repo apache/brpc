@@ -50,15 +50,6 @@
 
 DECLARE_int32(task_group_ntags);
 
-namespace butil {
-namespace iobuf {
-// declared in iobuf.cpp
-extern void* (*blockmem_allocate)(size_t);
-extern void  (*blockmem_deallocate)(void*);
-void remove_tls_block_chain();
-}
-}
-
 namespace brpc {
 namespace urma {
 
@@ -148,8 +139,10 @@ static butil::FlatMap<void*, UserSeg>* g_user_segs = nullptr;
 static butil::Mutex* g_user_segs_lock = nullptr;
 
 // Original IOBuf allocator (saved so we can restore it on release).
-static void* (*g_mem_alloc_orig)(size_t) = nullptr;
-static void (*g_mem_dealloc_orig)(void*) = nullptr;
+static butil::static_atomic<void* (*)(size_t)> g_mem_alloc_orig =
+    BUTIL_STATIC_ATOMIC_INIT(::malloc);
+static butil::static_atomic<void (*)(void*)> g_mem_dealloc_orig =
+    BUTIL_STATIC_ATOMIC_INIT(::free);
 static size_t g_default_block_size_orig = 0;
 
 namespace {
@@ -274,12 +267,12 @@ size_t PreferredShard() {
 
 void* PoolAllocate(size_t size) {
     if (BAIDU_UNLIKELY(g_skip_urma_init)) {
-        return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
+        return g_mem_alloc_orig.load(butil::memory_order_acquire)(size);
     }
     // Only serve the configured buffer size; callers always ask for that.
     if (size > g_pool_buffer_size) {
         // Larger than a single buffer -- fall back to the system allocator.
-        return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
+        return g_mem_alloc_orig.load(butil::memory_order_acquire)(size);
     }
     auto start = PreferredShard();
     for (size_t i = 0; i < kShardCount; ++i) {
@@ -300,7 +293,7 @@ void* PoolAllocate(size_t size) {
     }
     LOG_EVERY_SECOND(WARNING)
         << "URMA buffer pool exhausted; falling back to malloc";
-    return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
+    return g_mem_alloc_orig.load(butil::memory_order_acquire)(size);
 }
 
 void PoolDeallocate(void* buf) {
@@ -313,11 +306,7 @@ void PoolDeallocate(void* buf) {
         p < base || p >= base + g_pool_size ||
         static_cast<size_t>(p - base) % g_pool_buffer_size != 0) {
         // Not a pool buffer -- hand back to the original allocator.
-        if (g_mem_dealloc_orig) {
-            g_mem_dealloc_orig(buf);
-        } else {
-            free(buf);
-        }
+        g_mem_dealloc_orig.load(butil::memory_order_acquire)(buf);
         return;
     }
     auto shard = ShardFor(buf);
@@ -416,15 +405,12 @@ static void GlobalRelease() {
         return;
     }
     g_pool_seg = nullptr;
-    if (g_mem_alloc_orig) {
-        butil::iobuf::blockmem_allocate = g_mem_alloc_orig;
-        g_mem_alloc_orig = nullptr;
-    }
-    if (g_mem_dealloc_orig) {
-        butil::iobuf::blockmem_deallocate = g_mem_dealloc_orig;
-        g_mem_dealloc_orig = nullptr;
-    }
+    // Initialization may fail before the hooks are installed.
     if (g_default_block_size_orig != 0) {
+        const auto alloc = g_mem_alloc_orig.load(butil::memory_order_acquire);
+        const auto dealloc = g_mem_dealloc_orig.load(butil::memory_order_acquire);
+        butil::iobuf::blockmem_allocate.store(alloc, butil::memory_order_release);
+        butil::iobuf::blockmem_deallocate.store(dealloc, butil::memory_order_release);
         butil::SetDefaultBlockSize(g_default_block_size_orig);
         g_default_block_size_orig = 0;
     }
@@ -455,6 +441,13 @@ static void GlobalRelease() {
         g_owns_urma_init = false;
     }
     g_device = nullptr;
+}
+
+static void ReleasePollingModeAtExit() {
+    // Match RDMA's shutdown ordering for pollers, but deliberately leave the
+    // URMA IOBuf pool mapped because thread-local IOBuf blocks may outlive
+    // atexit handlers.
+    UrmaEndpoint::GlobalPollingModeRelease();
 }
 
 // ============================================================================
@@ -617,14 +610,22 @@ static bool GlobalUrmaInitializeImpl() {
         return false;
     }
 
+    if (FLAGS_urma_use_polling &&
+        atexit(ReleasePollingModeAtExit) != 0) {
+        LOG(ERROR) << "Fail to register URMA polling shutdown handler";
+        return false;
+    }
+
     // Hijack IOBuf allocation only after every fallible initialization step has
     // succeeded so init rollback in GlobalRelease() cannot race with live pool
     // allocations. Once installed, every IOBuf block is backed by g_pool_seg.
-    g_mem_alloc_orig = butil::iobuf::blockmem_allocate;
-    g_mem_dealloc_orig = butil::iobuf::blockmem_deallocate;
+    const auto alloc = butil::iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    const auto dealloc = butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire);
+    g_mem_alloc_orig.store(alloc, butil::memory_order_release);
+    g_mem_dealloc_orig.store(dealloc, butil::memory_order_release);
     g_default_block_size_orig = butil::GetDefaultBlockSize();
-    butil::iobuf::blockmem_allocate = PoolAllocate;
-    butil::iobuf::blockmem_deallocate = PoolDeallocate;
+    butil::iobuf::blockmem_deallocate.store(PoolDeallocate, butil::memory_order_release);
+    butil::iobuf::blockmem_allocate.store(PoolAllocate, butil::memory_order_release);
     butil::SetDefaultBlockSize(g_pool_buffer_size);
     // Drop any unregistered blocks cached in this thread's IOBuf TLS chain
     // before pool installation so subsequent IOBuf::append() draws from the
@@ -632,11 +633,11 @@ static bool GlobalUrmaInitializeImpl() {
     butil::iobuf::remove_tls_block_chain();
 
     g_urma_available.store(true, butil::memory_order_release);
-    // Do not register GlobalRelease with atexit. IOBuf keeps blocks in
-    // thread-local chains whose destructors may run after atexit handlers.
-    // Unmapping the registered pool here would leave those TLS chains
-    // pointing into unmapped memory. The process reclaims global URMA
-    // resources on exit; GlobalRelease remains available for init rollback.
+    // Register only the polling shutdown above, not GlobalRelease. IOBuf keeps
+    // blocks in thread-local chains whose destructors may run after atexit
+    // handlers. Unmapping the registered pool here would leave those TLS
+    // chains pointing into unmapped memory. The process reclaims the remaining
+    // global URMA resources; GlobalRelease remains available for init rollback.
     LOG(INFO) << "URMA initialized: device=" << device_name
               << " bonding=" << g_is_bonding_device
               << " max_sge=" << g_max_sge

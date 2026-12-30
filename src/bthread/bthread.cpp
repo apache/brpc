@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <new>
 #include <gflags/gflags.h>
+#include "butil/compiler_specific.h"            // NOINLINE
 #include "butil/macros.h"                       // BAIDU_CASSERT
 #include "butil/logging.h"
 #include "butil/thread_local.h"
@@ -81,6 +82,11 @@ BUTIL_VALIDATE_GFLAG(bthread_parking_lot_of_each_tag, [](const char*, int32_t va
 
 static bool never_set_bthread_concurrency = true;
 
+// Keep the configured limit stable while a batch of workers is being added.
+// Zero means startup code can still set FLAGS_bthread_concurrency directly.
+static butil::static_atomic<int> g_published_concurrency =
+    BUTIL_STATIC_ATOMIC_INIT(0);
+
 BAIDU_CASSERT(sizeof(TaskControl*) == sizeof(butil::atomic<TaskControl*>), atomic_size_match);
 
 pthread_mutex_t g_task_control_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -91,6 +97,27 @@ TaskControl* g_task_control = nullptr;
 
 extern void (*g_worker_startfn)();
 extern void (*g_tagged_worker_startfn)(bthread_tag_t);
+
+static int get_concurrency_locked() {
+    const int limit = g_published_concurrency.load(butil::memory_order_relaxed);
+    return limit != 0 ? limit : FLAGS_bthread_concurrency;
+}
+
+static NOINLINE int get_startup_concurrency() {
+    BAIDU_SCOPED_LOCK(g_task_control_mutex);
+    return get_concurrency_locked();
+}
+
+static void set_concurrency_locked(TaskControl* c, int num) {
+    FLAGS_bthread_concurrency = num;
+    if (!c) {
+        return;
+    }
+    if (c->lazy_concurrency_limit() > 0) {
+        c->set_lazy_concurrency_limit(num);
+    }
+    g_published_concurrency.store(num, butil::memory_order_relaxed);
+}
 
 inline TaskControl* get_task_control() {
     butil::atomic<TaskControl*>* p = (butil::atomic<TaskControl*>*)&g_task_control;
@@ -108,18 +135,27 @@ inline TaskControl* get_or_new_task_control() {
     if (c != nullptr) {
         return c;
     }
-    int initial_concurrency = FLAGS_bthread_min_concurrency > 0 ?
-        FLAGS_bthread_min_concurrency :
-        FLAGS_bthread_concurrency;
+    const int limit = FLAGS_bthread_concurrency;
+    const bool lazy = FLAGS_bthread_min_concurrency > 0;
+    int initial_concurrency = lazy ? FLAGS_bthread_min_concurrency : limit;
+    if (initial_concurrency > limit) {
+        LOG(ERROR) << "bthread_min_concurrency=" << initial_concurrency
+                   << " exceeds bthread_concurrency=" << limit;
+        return nullptr;
+    }
     if (!TaskControl::validate_startup_config(initial_concurrency)) {
         return nullptr;
     }
     c = new TaskControl;
+    // Worker startup callbacks can query the limit while init() waits for them.
+    g_published_concurrency.store(limit, butil::memory_order_relaxed);
     if (c->init(initial_concurrency) != 0) {
         LOG(ERROR) << "Fail to init g_task_control";
         delete c;
+        g_published_concurrency.store(0, butil::memory_order_relaxed);
         return nullptr;
     }
+    c->set_lazy_concurrency_limit(lazy ? limit : 0);
     p->store(c, butil::memory_order_release);
     return c;
 }
@@ -227,31 +263,48 @@ void print_living_tasks(std::ostream& os, bool enable_trace) {
 static int add_workers_for_each_tag(int num) {
     int added = 0;
     auto c = get_task_control();
-    for (auto i = 0; i < num; ++i) {
-        added += c->add_workers(1, i % c->tag_count(), false);
+    while (added < num) {
+        const int before = added;
+        for (size_t tag = 0; tag < c->tag_count() && added < num; ++tag) {
+            if (c->normal_concurrency(tag) >= BTHREAD_MAX_CONCURRENCY) {
+                continue;
+            }
+            if (c->add_workers(1, tag, false) != 1) {
+                return added;
+            }
+            ++added;
+        }
+        if (added == before) {
+            break;  // All tags are full.
+        }
     }
     return added;
 }
 
 static bool validate_bthread_min_concurrency(const char*, int32_t val) {
-    if (val <= 0) {
-        return true;
-    }
-    if (val < BTHREAD_MIN_CONCURRENCY || val > FLAGS_bthread_concurrency) {
+    BAIDU_SCOPED_LOCK(g_task_control_mutex);
+    const int limit = get_concurrency_locked();
+    const bool lazy = val > 0;
+    if (lazy && (val < BTHREAD_MIN_CONCURRENCY || val > limit)) {
         return false;
     }
     TaskControl* c = get_task_control();
+    // Publish under the same lock as scheduler initialization. gflags only
+    // copies the candidate into the flag after the validator returns.
     if (!c) {
+        FLAGS_bthread_min_concurrency = val;
         return true;
     }
-    BAIDU_SCOPED_LOCK(g_task_control_mutex);
-    int concurrency = c->normal_concurrency();
-    if (val > concurrency) {
-        int added = add_workers_for_each_tag(val - concurrency);
-        return added == (val - concurrency);
-    } else {
-        return true;
+    // Disabling lazy growth requires the full normal budget. Publish the
+    // new limit only on success so a partial failure keeps the old mode.
+    int target = lazy ? val : limit;
+    int add = target - c->normal_concurrency();
+    if (add > 0 && add_workers_for_each_tag(add) != add) {
+        return false;
     }
+    c->set_lazy_concurrency_limit(lazy ? limit : 0);
+    FLAGS_bthread_min_concurrency = val;
+    return true;
 }
 
 // Only consult the flag before a TaskControl has fixed the tag count.
@@ -482,7 +535,12 @@ int bthread_getattr(bthread_t tid, bthread_attr_t* attr) {
 }
 
 int bthread_getconcurrency() {
-    return bthread::FLAGS_bthread_concurrency;
+    const int limit = bthread::g_published_concurrency.load(
+        butil::memory_order_relaxed);
+    if (BAIDU_UNLIKELY(limit == 0)) {
+        return bthread::get_startup_concurrency();
+    }
+    return limit;
 }
 
 int bthread_setconcurrency(int num) {
@@ -490,46 +548,35 @@ int bthread_setconcurrency(int num) {
         LOG(ERROR) << "Invalid concurrency=" << num;
         return EINVAL;
     }
-    if (bthread::FLAGS_bthread_min_concurrency > 0) {
+    BAIDU_SCOPED_LOCK(bthread::g_task_control_mutex);
+    bthread::TaskControl* c = bthread::get_task_control();
+    const int limit = bthread::get_concurrency_locked();
+    const bool lazy = c ? c->lazy_concurrency_limit() > 0
+                        : bthread::FLAGS_bthread_min_concurrency > 0;
+    if (lazy || !c) {
         if (num < bthread::FLAGS_bthread_min_concurrency) {
             return EINVAL;
         }
-        if (bthread::never_set_bthread_concurrency) {
-            bthread::never_set_bthread_concurrency = false;
+        if (c && num < c->normal_concurrency()) {
+            return EPERM;
         }
-        bthread::FLAGS_bthread_concurrency = num;
-        return 0;
-    }
-    bthread::TaskControl* c = bthread::get_task_control();
-    if (c != nullptr) {
-        int normal_concurrency = c->normal_concurrency();
-        if (num <= normal_concurrency) {
-            return num == normal_concurrency ? 0 : EPERM;
-        }
-    }
-    BAIDU_SCOPED_LOCK(bthread::g_task_control_mutex);
-    c = bthread::get_task_control();
-    if (c == nullptr) {
-        if (bthread::never_set_bthread_concurrency) {
+        if (lazy || bthread::never_set_bthread_concurrency || num > limit) {
             bthread::never_set_bthread_concurrency = false;
-            bthread::FLAGS_bthread_concurrency = num;
-        } else if (num > bthread::FLAGS_bthread_concurrency) {
-            bthread::FLAGS_bthread_concurrency = num;
+            bthread::set_concurrency_locked(c, num);
         }
         return 0;
     }
-    if (bthread::FLAGS_bthread_concurrency != c->normal_concurrency()) {
-        LOG(ERROR) << "CHECK failed: bthread_concurrency="
-                   << bthread::FLAGS_bthread_concurrency
-                   << " != tc_normal_concurrency=" << c->normal_concurrency();
-        bthread::FLAGS_bthread_concurrency = c->normal_concurrency();
+    int normal = c->normal_concurrency();
+    if (limit != normal) {
+        LOG(ERROR) << "CHECK failed: bthread_concurrency=" << limit
+                   << " != tc_normal_concurrency=" << normal;
+        bthread::set_concurrency_locked(c, normal);
     }
-    if (num > bthread::FLAGS_bthread_concurrency) {
-        // Create more workers if needed.
-        auto added = bthread::add_workers_for_each_tag(num - bthread::FLAGS_bthread_concurrency);
-        bthread::FLAGS_bthread_concurrency += added;
+    if (num > normal) {
+        normal += bthread::add_workers_for_each_tag(num - normal);
+        bthread::set_concurrency_locked(c, normal);
     }
-    return (num == bthread::FLAGS_bthread_concurrency ? 0 : EPERM);
+    return (num == normal ? 0 : EPERM);
 }
 
 int bthread_getconcurrency_by_tag(bthread_tag_t tag) {
@@ -571,7 +618,10 @@ int bthread_setconcurrency_by_tag(int num, bthread_tag_t tag) {
         return EPERM;
     }
     auto added = c->add_workers(add, tag, false);
-    bthread::FLAGS_bthread_concurrency += added;
+    // Consume any unused normal budget before raising the global limit.
+    int limit = std::max(bthread::get_concurrency_locked(),
+                         c->normal_concurrency());
+    bthread::set_concurrency_locked(c, limit);
     return (add == added ? 0 : EPERM);
 }
 

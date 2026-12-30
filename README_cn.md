@@ -114,7 +114,7 @@
 
 # 贡献代码
 
-请参考[这里](CONTRIBUTING.md#chinese-version)。
+请参考[这里](CONTRIBUTING_zh.md)。
 
 # 反馈和参与
 

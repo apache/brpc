@@ -20,6 +20,12 @@
 
 #if BRPC_WITH_RDMA
 
+#include <functional>
+#include <iosfwd>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
 namespace brpc {
 namespace rdma {
 
@@ -42,8 +48,7 @@ namespace rdma {
 // hope that the pool is scalable, which means that it can be enlarged when
 // there is no more memory in the pool. Therefore, we introduce the concept
 // of region. Every bulk of memory got from tcmalloc is called a region.
-// And the region is the unit of RDMA registration. The caller must be able
-// to get the LKey of the region from the pool, which we call it region ID.
+// Each region is registered once; all blocks in that region share its keys.
 //
 // Since IOBuf supports different block size, the block_pool also supports
 // several block sizes: 8KB(default), 64KB and 2MB. The block allocated to
@@ -66,21 +71,37 @@ namespace rdma {
 // must call initialization of the block_pool. Otherwise the behavior is
 // undefined.
 
-typedef uint32_t (*RegisterCallback)(void*, size_t);
+struct MemoryRegistration {
+    uint32_t lkey{0};
+    uint32_t rkey{0};
+};
 
-// Initialize the block pool
-// The argument is a callback called when the pool is enlarged with a new
-// region. It should be the memory registration in brpc. However,
-// in block_pool, we just abstract it into a function to get region id.
-// Return the first region's address, nullptr if failed and errno is set.
-bool InitBlockPool(RegisterCallback cb);
+enum class RdmaAccess { LOCAL_ONLY, REMOTE_READ };
 
-// In scenarios where users need to manually specify memory regions (e.g., using
-// hugepages or custom memory pools), when
-// FLAGS_rdma_memory_pool_user_specified_memory is true, user is  responsibility
-// of extending memory blocks , this ensuring flexibility for advanced use
-// cases.
+// Register a region and supply its RDMA keys. Return true on success.
+// Zero is a valid value for either key.
+using RegisterCallback = bool (*)(void*, size_t, RdmaAccess, MemoryRegistration*);
+
+// Initialize the block pool. The access mode controls rkey availability.
+bool InitBlockPool(RegisterCallback register_keys, RdmaAccess access);
+
+typedef std::function<void(void*)> RegionDeleter;
+
+struct ExtendBlockPoolOptions {
+    // Releases `region_base` if extension fails (or in DestroyBlockPool()).
+    // A region added successfully stays live for the rest of the process.
+    // Defaults to `::free`; set empty if the caller keeps ownership.
+    // Must not throw or call back into the block pool.
+    RegionDeleter deleter = ::free;
+};
+
+// Add user memory to the block pool when --rdma_memory_pool_user_specified_memory
+// is enabled. `region_base` must be 4096-byte aligned; `region_size` is in MB.
+// bRPC takes ownership and releases `region_base` on failure via `free` (3-arg)
+// or `options.deleter` (4-arg). Returns `region_base`, or nullptr with errno set.
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type);
+void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type,
+                            const ExtendBlockPoolOptions& options);
 
 // Allocate a buf with length at least @a size (require: size>0)
 // Return the address allocated, nullptr if failed and errno is set.
@@ -91,8 +112,15 @@ void* AllocBlock(size_t size);
 // If the given buf is not in any region, the errno is ERANGE.
 int DeallocBlock(void* buf);
 
-// Get the region ID of the given buf
+// Legacy helper returning the lkey of buf's pool region, or 0 if not found.
+// Prefer GetPoolLKey(), which bounds-checks [buf, buf + size) and supports lkey == 0.
 uint32_t GetRegionId(const void* buf);
+
+// Query local or remote RDMA keys for [buf, buf + size) within a single region.
+// GetPoolLKey checks both block_pool and SrqReceivePool; GetPoolRKey checks only
+// block_pool and requires RdmaAccess::REMOTE_READ.
+bool GetPoolLKey(const void* buf, size_t size, uint32_t* lkey);
+bool GetPoolRKey(const void* buf, size_t size, uint32_t* rkey);
 
 // Return the block size of given block type
 // type=0: BLOCK_DEFAULT(8KB)

@@ -606,6 +606,24 @@ TEST(HttpMessageTest, content_length_with_interior_space) {
     ASSERT_EQ("0123456789abc", http_message.body().to_string());
 }
 
+TEST(HttpMessageTest, empty_content_length) {
+    // RFC 9110 8.6: Content-Length = 1*DIGIT. An empty value is invalid and
+    // must not be silently treated as absent, which would make the message
+    // framing ambiguous (a request smuggling primitive).
+    ASSERT_EQ(brpc::HPE_INVALID_CONTENT_LENGTH, ParseHttpErrno(
+        "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length:\r\n\r\n"));
+    // Whitespace-only value is still empty once OWS is discarded.
+    ASSERT_EQ(brpc::HPE_INVALID_CONTENT_LENGTH, ParseHttpErrno(
+        "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length:   \r\n\r\n"));
+
+    // Guard against regression: a numeric zero is a valid Content-Length.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno(
+        "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n"));
+    // Requests without a Content-Length header are unaffected.
+    ASSERT_EQ(brpc::HPE_OK, ParseHttpErrno(
+        "GET / HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+}
+
 TEST(HttpMessageTest, obs_fold_of_framing_headers) {
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
     brpc::FLAGS_http_allow_obs_fold = false;
