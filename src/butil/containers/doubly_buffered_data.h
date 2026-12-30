@@ -20,6 +20,7 @@
 #ifndef BUTIL_DOUBLY_BUFFERED_DATA_H
 #define BUTIL_DOUBLY_BUFFERED_DATA_H
 
+#include <algorithm>
 #include <deque>
 #include <vector>
 #include <memory>
