@@ -18,9 +18,14 @@
 #include <gtest/gtest.h>
 #include <thread>
 
+#include <bthread/bthread.h>
 #include <bthread/execution_queue.h>
 #include <bthread/sys_futex.h>
 #include <bthread/countdown_event.h>
+#include "bthread/task_group.h"
+#include "bthread/task_meta.h"
+#include "butil/shared_object.h"
+#include "butil/thread_local.h"
 #include "butil/time.h"
 #include "butil/fast_rand.h"
 #include "gperftools_helper.h"
@@ -102,14 +107,16 @@ int check_execution_handoff(void* meta, bthread::TaskIterator<unsigned>& iter) {
     return 0;
 }
 
+class InlineExecutor : public bthread::Executor {
+public:
+    int submit(void* (*fn)(void*), void* args) override {
+        fn(args);
+        return 0;
+    }
+};
+
 TEST_F(ExecutionQueueTest, idle_owner_handoff) {
-    class InlineExecutor : public bthread::Executor {
-    public:
-        int submit(void* (*fn)(void*), void* args) override {
-            fn(args);
-            return 0;
-        }
-    } executor;
+    InlineExecutor executor;
     // Keep the stop task synchronous too, isolating queue ownership transfer
     // from synchronization in the bthread scheduler.
     bthread::ExecutionQueueOptions options;
@@ -148,6 +155,138 @@ TEST_F(ExecutionQueueTest, idle_owner_handoff) {
     EXPECT_TRUE(succeeded[1]);
     EXPECT_EQ(2 * rounds, state.next);
     EXPECT_EQ(0u, state.mismatches);
+}
+
+TEST_F(ExecutionQueueTest, pthread_join_after_slot_reuse) {
+    // Stop inline so the next start takes the same thread-local pool slot.
+    InlineExecutor executor;
+    bthread::ExecutionQueueOptions options;
+    options.executor = &executor;
+    bthread::ExecutionQueueId<LongIntTask> old_id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &old_id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_stop(old_id));
+
+    options.executor = nullptr;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    EXPECT_EQ(static_cast<uint32_t>(old_id.value),
+              static_cast<uint32_t>(id.value));
+    EXPECT_NE(old_id.value, id.value);
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 1));
+
+    bthread::CountdownEvent joined;
+    std::thread joiner([&] {
+        EXPECT_EQ(0, bthread::execution_queue_join(old_id));
+        joined.signal();
+    });
+    EXPECT_EQ(0, joined.timed_wait(butil::seconds_from_now(2)));
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    joiner.join();
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+    EXPECT_EQ(1, result);
+}
+
+void WaitForWaiter(bthread_t tid) {
+    auto* meta = bthread::TaskGroup::address_meta(tid);
+    const int64_t deadline = butil::cpuwide_time_us() + 5000000L;
+    while (meta->current_waiter.load(butil::memory_order_acquire) == nullptr &&
+           butil::cpuwide_time_us() < deadline) {
+        bthread_usleep(1000);
+    }
+    EXPECT_NE(nullptr, meta->current_waiter.load(butil::memory_order_acquire));
+}
+
+struct ConcurrentJoinArgs {
+    bthread::ExecutionQueueId<LongIntTask> id;
+    int64_t* result;
+};
+
+void* concurrent_join_bthread(void* arg) {
+    auto* args = static_cast<ConcurrentJoinArgs*>(arg);
+    EXPECT_EQ(0, bthread::execution_queue_join(args->id));
+    EXPECT_EQ("0", bvar::Variable::describe_exposed(
+        "bthread_execq_active_count"));
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(42, *args->result);
+    return nullptr;
+}
+
+TEST_F(ExecutionQueueTest, pthread_concurrent_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<LongIntTask> id;
+    int64_t result = 0;
+    ASSERT_EQ(0, bthread::execution_queue_start(&id, &options, add, &result));
+    ASSERT_EQ(0, bthread::execution_queue_execute(id, 42));
+    ConcurrentJoinArgs args{id, &result};
+    bthread_t joiners[2];
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, bthread_start_background(
+            &joiners[i], nullptr, concurrent_join_bthread, &args));
+    }
+    for (bthread_t tid : joiners) {
+        WaitForWaiter(tid);
+    }
+    EXPECT_EQ(0, bthread::execution_queue_stop(id));
+    for (bthread_t tid : joiners) {
+        EXPECT_EQ(0, bthread_join(tid, nullptr));
+    }
+    EXPECT_EQ(0, bthread::execution_queue_join(id));
+}
+
+struct PthreadStopContext : public butil::SharedObject {
+    const pthread_t caller = pthread_self();
+    bthread::CountdownEvent exited;
+};
+
+void signal_pthread_exit(void* arg) {
+    auto* ctx = static_cast<PthreadStopContext*>(arg);
+    ctx->exited.signal();
+    ctx->RemoveRefManually();
+}
+
+int check_pthread_stop(void* meta, bthread::TaskIterator<int>& iter) {
+    EXPECT_TRUE(iter.is_queue_stopped());
+    auto* ctx = static_cast<PthreadStopContext*>(meta);
+    if (pthread_equal(pthread_self(), ctx->caller)) {
+        ADD_FAILURE() << "Stop callback ran synchronously on the caller";
+        signal_pthread_exit(ctx);
+        return 0;
+    }
+#if defined(OS_LINUX)
+    pthread_attr_t attr;
+    EXPECT_EQ(0, pthread_getattr_np(pthread_self(), &attr));
+    int state;
+    EXPECT_EQ(0, pthread_attr_getdetachstate(&attr, &state));
+    EXPECT_EQ(PTHREAD_CREATE_DETACHED, state);
+    pthread_attr_destroy(&attr);
+#endif
+    const int rc = butil::thread_atexit(signal_pthread_exit, ctx);
+    EXPECT_EQ(0, rc);
+    if (rc != 0) {
+        signal_pthread_exit(ctx);
+    }
+    return rc;
+}
+
+TEST_F(ExecutionQueueTest, pthread_stop_without_join) {
+    bthread::ExecutionQueueOptions options;
+    options.use_pthread = true;
+    bthread::ExecutionQueueId<int> id;
+    butil::intrusive_ptr<PthreadStopContext> ctx(new PthreadStopContext);
+    ASSERT_EQ(0, bthread::execution_queue_start(
+        &id, &options, check_pthread_stop, ctx.get()));
+    // Keep the callback's reference even if the test times out before it runs.
+    ctx->AddRefManually();
+    const int rc = bthread::execution_queue_stop(id);
+    if (rc != 0) {
+        ctx->RemoveRefManually();
+    }
+    ASSERT_EQ(0, rc);
+    EXPECT_EQ(0, ctx->exited.timed_wait(butil::seconds_from_now(5)));
 }
 
 class RValue {
