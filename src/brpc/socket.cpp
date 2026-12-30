@@ -335,6 +335,16 @@ struct BAIDU_CACHELINE_ALIGNMENT Socket::WriteRequest {
         return _socket_and_control_bits.extra() & (uint16_t)1;
     }
 
+    // Whether the bytes of a raw request have already been added to
+    // Socket::_unwritten_bytes before Setup().
+    bool is_unwritten_accounted() const {
+        return _socket_and_control_bits.extra() & ((uint16_t)1 << 2);
+    }
+    void set_unwritten_accounted() {
+        _socket_and_control_bits.set_extra(
+            _socket_and_control_bits.extra() | ((uint16_t)1 << 2));
+    }
+
     Socket* get_socket() const {
         return _socket_and_control_bits.get();
     }
@@ -402,7 +412,9 @@ void Socket::WriteRequest::Setup(Socket* s, bool after_shutdown) {
                 return;
             }
         }
-        s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
+        if (!is_unwritten_accounted()) {
+            s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
+        }
     }
     const uint32_t pc = pipelined_count();
     if (pc && !after_shutdown) {
@@ -525,7 +537,8 @@ void Socket::ReturnSuccessfulWriteRequest(Socket::WriteRequest* p) {
 
 void Socket::ReturnFailedWriteRequest(Socket::WriteRequest* p, int error_code,
                                       const std::string& error_text) {
-    if (!p->reset_pipelined_count_and_user_message()) {
+    const bool accounted = p->is_unwritten_accounted();
+    if (!p->reset_pipelined_count_and_user_message() || accounted) {
         CancelUnwrittenBytes(p->data.size());
     }
     p->data.clear();  // data is probably not written.
@@ -564,7 +577,8 @@ void Socket::ReleaseAllFailedWriteRequests(Socket::WriteRequest* req) {
     // Notice that `req' is not tail if Address after IsWriteComplete fails.
     do {
         req = ReleaseWriteRequestsExceptLast(req, error_code, error_text);
-        if (!req->reset_pipelined_count_and_user_message()) {
+        const bool accounted = req->is_unwritten_accounted();
+        if (!req->reset_pipelined_count_and_user_message() || accounted) {
             CancelUnwrittenBytes(req->data.size());
         }
         req->data.clear();  // MUST, otherwise IsWriteComplete is false
@@ -1744,6 +1758,15 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
         // lock-free, but the duration is so short(1~2 instructions,
         // depending on compiler) that the spin rarely occurs in practice
         // (I've not seen any spin in highly contended tests).
+        // Account raw buffers now so that is_overcrowded() sees writes
+        // queued behind the in-flight one. Setup() still runs later in
+        // IsWriteComplete() to register pipelined metadata in order and skips
+        // the already performed accounting.
+        if (req->user_message() == DUMMY_USER_MESSAGE) {
+            req->set_unwritten_accounted();
+            _unwritten_bytes.fetch_add(req->data.size(),
+                                       butil::memory_order_relaxed);
+        }
         req->next.store(prev_head, butil::memory_order_release);
         return 0;
     }
@@ -1917,6 +1940,16 @@ void* Socket::KeepWrite(void* void_arg) {
             bool pollin = s->_transport->HasOnEdgeTrigger();
             int ret = s->_transport->WaitEpollOut(s->_epollout_butex, pollin, duetime);
             if (ret == 1) {
+                break;
+            }
+            // A failed socket keeps its fd open while KeepWrite holds a
+            // reference. If the peer does not read and the queued data is over
+            // the limit, release the queue now instead of holding the memory
+            // until the peer reads or disconnects. A failed but non-overcrowded
+            // socket still drains its queue, and so does a half-closed peer
+            // (EEOF), which can still read the replies.
+            if (s->Failed() && s->is_overcrowded() &&
+                s->non_zero_error_code() != EEOF) {
                 break;
             }
         }

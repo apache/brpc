@@ -61,6 +61,11 @@ public:
                        butil::Arena* arena);
     size_t ParsedArgsSize();
 
+    // Copy the arguments parsed so far for an incomplete command into `arena',
+    // so that the arena they were allocated in can be released.
+    // Returns false when `arena' fails to allocate, nothing is changed then.
+    bool MoveParsedArgsTo(butil::Arena* arena);
+
 private:
     // Reset parser to the initial state.
     void Reset();
@@ -82,6 +87,10 @@ private:
     size_t _used_bytes;
     std::vector<butil::StringPiece> _args;  // parsed command string
 };
+
+// Copy the strings referenced by `args' into `arena' and update `args'.
+// Returns false when `arena' fails to allocate, `args' is unchanged then.
+bool CopyRedisArgs(std::vector<butil::StringPiece>* args, butil::Arena* arena);
 
 } // namespace brpc
 

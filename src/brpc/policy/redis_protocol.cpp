@@ -114,6 +114,39 @@ int ConsumeCommand(RedisConnContext* ctx,
 }
 
 
+// Replies of pipelined commands are written out each time they reach this size.
+static const size_t REDIS_REPLY_FLUSH_SIZE = 1024 * 1024;
+
+static int WriteRedisReplies(Socket* socket, butil::IOBufAppender* appender) {
+    butil::IOBuf sendbuf;
+    appender->move_to(sendbuf);
+    CHECK(!sendbuf.empty());
+    Socket::WriteOptions wopt;
+    wopt.ignore_eovercrowded = true;
+    const int rc = socket->Write(&sendbuf, &wopt);
+    if (rc != 0) {
+        LOG(WARNING) << "Fail to send redis reply to " << *socket;
+    }
+    return rc;
+}
+
+// Release the memory of the commands (and their replies) already processed.
+// What is still needed are the arguments of the incomplete command in the
+// parser and `next_args', if it's not null.
+// Returns false on allocation failure, the connection must be closed then.
+static bool ReleaseProcessedCommands(
+    RedisConnContext* ctx, std::vector<butil::StringPiece>* next_args) {
+    butil::Arena arena;
+    if (next_args != nullptr && !CopyRedisArgs(next_args, &arena)) {
+        return false;
+    }
+    if (!ctx->parser.MoveParsedArgsTo(&arena)) {
+        return false;
+    }
+    ctx->arena.swap(arena);
+    return true;
+}
+
 ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
                               bool read_eof, const void* arg) {
     if (read_eof || source->empty()) {
@@ -155,30 +188,66 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
         if (err != PARSE_OK) {
             return MakeParseError(err);
         }
+        // The peer may pipeline commands without reading the replies. Close
+        // the connection once the unwritten replies exceed the limit rather
+        // than replying an error to every command, which would still grow the
+        // socket queue without bound. Closing also aborts an open transaction
+        // or batch, so it is safe at any point.
+        auto overcrowded = [server, socket]() {
+            return !server->options().ignore_eovercrowded &&
+                socket->is_overcrowded();
+        };
+        auto reject_if_overcrowded = [&]() {
+            if (!overcrowded()) {
+                return false;
+            }
+            LOG(WARNING) << "Close " << *socket
+                         << " because its unwritten replies exceed "
+                            "-socket_max_unwritten_bytes";
+            return true;
+        };
         while (true) {
             std::vector<butil::StringPiece> next_args;
             err = ctx->parser.Consume(*source, &next_args, &ctx->arena);
             if (err != PARSE_OK) {
                 break;
             }
+            if (reject_if_overcrowded()) {
+                return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                      "Connection is overcrowded");
+            }
             if (ConsumeCommand(ctx, current_args, false, &appender) != 0) {
                 return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
             }
             current_args.swap(next_args);
+            // One read may carry a lot of commands. Write the replies in time
+            // to make them count as unwritten bytes of the socket.
+            if (appender.buf().size() >= REDIS_REPLY_FLUSH_SIZE) {
+                if (WriteRedisReplies(socket, &appender) != 0) {
+                    return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                          "Fail to send redis reply");
+                }
+                if (!ReleaseProcessedCommands(ctx, &current_args)) {
+                    return MakeParseError(PARSE_ERROR_NO_RESOURCE);
+                }
+            }
+        }
+        if (reject_if_overcrowded()) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                  "Connection is overcrowded");
         }
         if (ConsumeCommand(ctx, current_args,
                     true /*must be the last message*/, &appender) != 0) {
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
-        butil::IOBuf sendbuf;
-        appender.move_to(sendbuf);
-        CHECK(!sendbuf.empty());
-        Socket::WriteOptions wopt;
-        wopt.ignore_eovercrowded = true;
-        LOG_IF(WARNING, socket->Write(&sendbuf, &wopt) != 0)
-            << "Fail to send redis reply";
-        if(ctx->parser.ParsedArgsSize() == 0) {
-            ctx->arena.clear();
+        if (WriteRedisReplies(socket, &appender) != 0) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE,
+                                  "Fail to send redis reply");
+        }
+        // Don't wait for a read that ends exactly at the end of a command,
+        // which may never happen when commands are pipelined.
+        if (!ReleaseProcessedCommands(ctx, nullptr)) {
+            return MakeParseError(PARSE_ERROR_NO_RESOURCE);
         }
         return MakeParseError(err);
     } else {

@@ -75,6 +75,7 @@ DECLARE_int32(socket_recv_buffer_size);
 DECLARE_int32(socket_send_buffer_size);
 DECLARE_int64(socket_max_unwritten_bytes);
 DECLARE_int32(socket_tcp_user_timeout_ms);
+DECLARE_int64(socket_max_unwritten_bytes);
 }
 
 void EchoProcessHuluRequest(brpc::InputMessageBase* msg_base);
@@ -1722,6 +1723,100 @@ void* Writer(void* void_arg) {
         }
     }
     return nullptr;
+}
+
+TEST_F(SocketTest, failed_overcrowded_socket_releases_queued_writes) {
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    brpc::FLAGS_socket_max_unwritten_bytes = 64 * 1024;
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+    };
+
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    butil::make_non_blocking(static_cast<int>(peer));
+    brpc::SocketId id = 8888;
+    butil::EndPoint dummy;
+    ASSERT_EQ(0, str2endpoint("192.168.1.26:8080", &dummy));
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    options.remote_side = dummy;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr s;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &s));
+    s->_ssl_state = brpc::SSL_OFF;
+
+    // The peer does not read. Fill the queue until the limit is reached.
+    const std::string data(4096, 'x');
+    butil::IOBuf buf;
+    while (true) {
+        buf.append(data);
+        if (s->Write(&buf) != 0) {
+            ASSERT_EQ(brpc::EOVERCROWDED, errno);
+            break;
+        }
+    }
+    ASSERT_TRUE(s->is_overcrowded());
+    ASSERT_EQ(0, s->SetFailed());
+    for (int i = 0; i < 100 && s->is_overcrowded(); ++i) {
+        usleep(10000);
+    }
+    ASSERT_FALSE(s->is_overcrowded());
+}
+
+TEST_F(SocketTest, failed_socket_drains_writes_when_not_overcrowded) {
+    const int64_t saved_limit = brpc::FLAGS_socket_max_unwritten_bytes;
+    brpc::FLAGS_socket_max_unwritten_bytes = 64 * 1024 * 1024;
+    BRPC_SCOPE_EXIT {
+        brpc::FLAGS_socket_max_unwritten_bytes = saved_limit;
+    };
+
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    butil::make_non_blocking(static_cast<int>(peer));
+    brpc::SocketId id = 8888;
+    butil::EndPoint dummy;
+    ASSERT_EQ(0, str2endpoint("192.168.1.26:8080", &dummy));
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    options.remote_side = dummy;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr s;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &s));
+    s->_ssl_state = brpc::SSL_OFF;
+
+    // Queue more bytes than the kernel buffers hold, then fail the socket
+    // while the peer is not overcrowded. All queued bytes must still arrive.
+    const size_t total_size = 4 * 1024 * 1024;
+    const std::string data(64 * 1024, 'x');
+    size_t written = 0;
+    while (written < total_size) {
+        butil::IOBuf buf;
+        const size_t len = data.size() < total_size - written ? data.size() : total_size - written;
+        buf.append(data.data(), len);
+        ASSERT_EQ(0, s->Write(&buf));
+        written += len;
+    }
+    ASSERT_FALSE(s->is_overcrowded());
+    ASSERT_EQ(0, s->SetFailed());
+
+    size_t received = 0;
+    char buf[64 * 1024];
+    const int64_t deadline_ms = butil::gettimeofday_ms() + 5000;
+    while (received < total_size &&
+           butil::gettimeofday_ms() < deadline_ms) {
+        const ssize_t nr = read(static_cast<int>(peer), buf, sizeof(buf));
+        if (nr > 0) {
+            received += nr;
+        } else if (errno == EAGAIN) {
+            usleep(1000);
+        } else {
+            break;
+        }
+    }
+    ASSERT_EQ(total_size, received);
 }
 
 TEST_F(SocketTest, multi_threaded_write) {
