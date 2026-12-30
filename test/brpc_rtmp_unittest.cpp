@@ -981,6 +981,80 @@ TEST(RtmpTest, amf_skips_object_value_of_non_message_field) {
     EXPECT_EQ("outer", info.description());
 }
 
+TEST(RtmpTest, amf_rejects_truncated_object) {
+    // An object body ends with an empty name followed by the object-end
+    // marker. Running out of input before that terminator is a truncated
+    // object, not a complete one with the remaining fields missing.
+    std::string field_without_end;
+    AppendAMFObjectHeader(&field_without_end);
+    AppendAMFShortStringBody(&field_without_end, "a");
+    field_without_end.push_back((char)brpc::AMF_MARKER_NULL);
+
+    std::string nested_without_outer_end;
+    AppendAMFObjectHeader(&nested_without_outer_end);
+    AppendAMFShortStringBody(&nested_without_outer_end, "a");
+    AppendAMFObjectHeader(&nested_without_outer_end);
+    AppendAMFShortStringBody(&nested_without_outer_end, "b");
+    nested_without_outer_end.push_back((char)brpc::AMF_MARKER_NULL);
+    AppendAMFObjectEnd(&nested_without_outer_end);
+
+    std::string partial_name_length(1, (char)brpc::AMF_MARKER_OBJECT);
+    partial_name_length.push_back((char)0);
+
+    const std::string truncated[] = {
+        std::string(1, (char)brpc::AMF_MARKER_OBJECT),
+        field_without_end,
+        nested_without_outer_end,
+        partial_name_length,
+    };
+    for (size_t i = 0; i < arraysize(truncated); ++i) {
+        {
+            google::protobuf::io::ArrayInputStream zc_stream(
+                truncated[i].data(), truncated[i].size());
+            brpc::AMFInputStream istream(&zc_stream);
+            brpc::AMFObject obj;
+            EXPECT_FALSE(brpc::ReadAMFObject(&obj, &istream)) << "i=" << i;
+        }
+        {
+            google::protobuf::io::ArrayInputStream zc_stream(
+                truncated[i].data(), truncated[i].size());
+            brpc::AMFInputStream istream(&zc_stream);
+            brpc::RtmpInfo info;
+            EXPECT_FALSE(brpc::ReadAMFObject(&info, &istream)) << "i=" << i;
+        }
+    }
+
+    // The same applies to an object skipped as the value of a field that
+    // is not a message: code is a string, so the inner object is skipped.
+    {
+        std::string req_buf;
+        AppendAMFObjectHeader(&req_buf);
+        AppendAMFShortStringBody(&req_buf, "code");
+        AppendAMFObjectHeader(&req_buf);
+        AppendAMFShortStringBody(&req_buf, "level");
+        req_buf.push_back((char)brpc::AMF_MARKER_STRING);
+        AppendAMFShortStringBody(&req_buf, "inner");
+
+        google::protobuf::io::ArrayInputStream zc_stream(req_buf.data(), req_buf.size());
+        brpc::AMFInputStream istream(&zc_stream);
+        brpc::RtmpInfo info;
+        EXPECT_FALSE(brpc::ReadAMFObject(&info, &istream));
+    }
+
+    // A terminated object still reads as before.
+    {
+        std::string req_buf = field_without_end;
+        AppendAMFObjectEnd(&req_buf);
+
+        google::protobuf::io::ArrayInputStream zc_stream(req_buf.data(), req_buf.size());
+        brpc::AMFInputStream istream(&zc_stream);
+        brpc::AMFObject obj;
+        ASSERT_TRUE(brpc::ReadAMFObject(&obj, &istream));
+        ASSERT_NE(nullptr, obj.Find("a"));
+        EXPECT_EQ(brpc::AMF_MARKER_NULL, obj.Find("a")->type());
+    }
+}
+
 TEST(RtmpTest, amf_rejects_deep_nested_arrays) {
     ScopedAMFMaxDepth scoped_depth(4);
 
