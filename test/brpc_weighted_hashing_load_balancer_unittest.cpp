@@ -853,6 +853,23 @@ TEST_F(MaglevTest, same_address_with_different_tags) {
     EXPECT_NEAR(7500, counts[id3.id], 300);
 }
 
+TEST_F(MaglevTest, same_address_with_different_tags_in_fallback) {
+    LBPtr lb = NewLB("c_maglev");
+    const brpc::ServerId light = CreateServer(0, "10");
+    const brpc::ServerId heavy = CreateServer(0, "30");
+    const brpc::ServerId down = CreateServer(1, "1000");
+    ASSERT_EQ(3u, lb->AddServersInBatch({ light, heavy, down }));
+    ASSERT_EQ(0, brpc::Socket::SetFailed(down.id));
+    std::map<brpc::SocketId, int> counts;
+    for (int i = 0; i < 40000; ++i) {
+        brpc::SocketUniquePtr ptr;
+        ASSERT_EQ(0, Select(lb.get(), i, &ptr));
+        ++counts[ptr->id()];
+    }
+    EXPECT_NEAR(10000, counts[light.id], 1000);
+    EXPECT_NEAR(30000, counts[heavy.id], 1000);
+}
+
 TEST_F(MaglevTest, more_servers_than_slots) {
     LBPtr lb = NewLB("c_maglev", "table_size=7");
     const std::vector<brpc::ServerId> ids = CreateServers(20, "64");
@@ -890,7 +907,7 @@ TEST_F(HRWTest, grouping_does_not_change_result) {
             const uint64_t hash =
                 butil::fmix64(hashes[i] ^ butil::fmix64(code));
             const double draw =
-                std::log(((hash >> 11) + 0.5) / 9007199254740992.0)
+                std::log(((hash >> 12) + 0.5) / 4503599627370496.0)
                 / weights[i];
             if (draw > best_draw) {
                 best_draw = draw;

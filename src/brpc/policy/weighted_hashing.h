@@ -121,8 +121,9 @@ inline bool GetHashingInfo(const ServerId& server, const butil::EndPoint& addr,
 
 // The draw of weighted rendezvous hashing, the largest one wins.
 inline double RendezvousDraw(uint64_t hash, uint32_t weight) {
-    // Map the highest 53 bits, precision of double, into (0,1).
-    return log(((hash >> 11) + 0.5) / (1ULL << 53)) / weight;
+    // Map the highest 52 bits into (0,1). With 53 bits, adding 0.5 is rounded
+    // and the largest value becomes 1.
+    return log(((hash >> 12) + 0.5) / (1ULL << 52)) / weight;
 }
 
 }  // namespace policy

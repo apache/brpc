@@ -100,13 +100,21 @@ MaglevLoadBalancer::TablePtr MaglevLoadBalancer::BuildTable(
     std::vector<Turn> turns;
     turns.reserve(n);
     uint64_t max_weight = 0;
+    // Number of previous servers with the same address.
+    uint64_t ndup = 0;
     for (size_t i = 0; i < n; ++i) {
         const ServerHash& hash = servers[i].hash;
         const Turn turn = { (uint32_t)(hash.h1 % table_size),
                             (uint32_t)(hash.h2 % (table_size - 1)) + 1, 0, 0 };
         turns.push_back(turn);
         table->servers.push_back(servers[i].id.id);
-        table->hashes.push_back(hash.h1);
+        // Servers with the same address must draw differently in the fallback,
+        // otherwise the heaviest one always wins. The first one keeps the hash
+        // of the address so that changing its weight keeps affinity.
+        ndup = (i > 0 && hash.h1 == servers[i - 1].hash.h1
+                && hash.h2 == servers[i - 1].hash.h2) ? ndup + 1 : 0;
+        table->hashes.push_back(
+            ndup == 0 ? hash.h1 : butil::fmix64(hash.h1 + ndup));
         table->weights.push_back(servers[i].weight);
         max_weight = std::max<uint64_t>(max_weight, servers[i].weight);
     }
@@ -199,6 +207,9 @@ void MaglevLoadBalancer::Rebuild() {
 }
 
 bool MaglevLoadBalancer::AddWithoutRebuild(const ServerId& id) {
+    if (_servers.count(id.id) != 0) {
+        return false;
+    }
     Server server;
     server.id = id;
     SocketUniquePtr ptr;
