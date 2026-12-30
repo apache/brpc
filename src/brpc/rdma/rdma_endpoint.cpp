@@ -32,6 +32,8 @@
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/rdma/rdma_endpoint.h"
+#include "brpc/rdma/read_allocator.h"
+#include "brpc/rdma_transport.h"
 #include "brpc/rdma/srq_worker.h"
 #include "brpc/rdma/rq_connection.h"
 
@@ -54,7 +56,10 @@ BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
 DEFINE_bool(rdma_connect_srq, false, "Prefer shared receive queues on outgoing v3 RDMA handshakes");
 DEFINE_bool(rdma_accept_srq, true, "Accept shared receive queues on incoming RDMA handshakes");
 BRPC_VALIDATE_GFLAG(rdma_accept_srq, brpc::PassValidate);
-DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
+DEFINE_bool(rdma_disable_bthread, false,
+            "Dispatch two-sided messages inline and use pthread attributes for pollers. "
+            "One-sided RDMA READ waits and asynchronous Buddy pool wakeups still use "
+            "normal bthreads to avoid blocking the CQ");
 
 RdmaEndpoint::RdmaEndpoint(Socket* s)
     : _socket(s)
@@ -74,6 +79,16 @@ void RdmaEndpoint::Reset() {
     _input_processor.Reset();
 }
 
+int RdmaEndpoint::SetupWrite(size_t read_bulk_size, butil::IOBuf* data) {
+    return _connection != nullptr ? _connection->SetupWrite(read_bulk_size, data) : 0;
+}
+
+void RdmaEndpoint::OnTcpEof() {
+    if (_connection) {
+        _connection->OnTcpEof();
+    }
+}
+
 void RdmaEndpoint::SelectQueueMode(RdmaQueueMode mode) {
     _queue_mode = mode;
     _local_info = DefaultRdmaLocalInfo(mode);
@@ -88,7 +103,7 @@ void RdmaEndpoint::GetLocalInfo(RdmaLocalInfo* info) const {
     }
 }
 
-void RdmaEndpoint::GetLocalConnectionInfo(ParsedHello* local) const {
+int RdmaEndpoint::GetLocalConnectionInfo(ParsedHello* local, bool advertise_read) const {
     RdmaLocalInfo info;
     GetLocalInfo(&info);
     local->block_size = info.block_size;
@@ -101,6 +116,21 @@ void RdmaEndpoint::GetLocalConnectionInfo(ParsedHello* local) const {
     local->fc_window = info.fc_window;
     local->path_mtu = _outgoing_mtu;
     local->ece = _outgoing_ece;
+    // The client advertises its capability before activation. The server
+    // replies after activation, when read_depth reflects the peer's offer.
+    if (advertise_read && info.read_depth != 0) {
+        ReceiveAllocatorConfig config;
+        const int rc = GetReceiveAllocator(&config);
+        if (rc != 0) {
+            errno = rc;
+            return -1;
+        }
+        local->read_depth = GetRdmaReadCapabilities().responder_depth;
+        local->read_min_size = FLAGS_rdma_read_min_size;
+        local->read_max_size = config.max_bytes;
+        local->max_read_segments = info.max_read_segments;
+    }
+    return 0;
 }
 
 int RdmaEndpoint::QueryLocalEce(ibv_ece* ece) const {
@@ -307,6 +337,18 @@ int RdmaEndpoint::Deliver(RdmaConnection* source, butil::IOBuf* data,
         bytes, false, received_us, base_realtime, last_msg);
 }
 
+int RdmaEndpoint::Deliver(RdmaConnection* source, ReadInputBatch* batch,
+                          InputMessageClosure* last_msg) {
+    if (!OwnsConnection(source)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    const int64_t received_us = butil::cpuwide_time_us();
+    const int64_t base_realtime = butil::gettimeofday_us() - received_us;
+    return RdmaTransport::Get(_socket)->ProcessRdmaMessages(
+        _input_processor, received_us, base_realtime, batch, last_msg);
+}
+
 void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) const {
     os << "rdma_state=ON"
        << connector << "rdma_read_buf=" << _input_processor.read_buf().size();
@@ -317,6 +359,11 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
 }
 
 int RdmaEndpoint::GlobalInitialize() {
+    if (FLAGS_rdma_read_min_size == 0) {
+        LOG(ERROR) << "rdma_read_min_size must be positive";
+        errno = EINVAL;
+        return -1;
+    }
     g_rdma_recv_block_size = GetRdmaBlockSize() - IOBUF_BLOCK_HEADER_LEN;
     if (g_rdma_recv_block_size <= 0) {
         LOG(ERROR) << "rdma_recv_block_type incorrect "

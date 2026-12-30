@@ -32,6 +32,8 @@ namespace brpc {
 namespace rdma {
 DECLARE_int32(rdma_poller_num);
 class RqConnection;
+struct ReceiveAllocatorConfig;
+struct RdmaReadCapabilities;
 struct RdmaResource : public RdmaAsyncEventContext {
     // Published once after `connection` is initialized. Acquire readers may
     // then copy that immutable weak reference. Invalid for unused resources.
@@ -55,6 +57,13 @@ struct RdmaResource : public RdmaAsyncEventContext {
     // Largest message posted inline on `qp'.
     uint32_t max_inline_data{0};
 
+    // Maximum local SGEs per outbound IBV_WR_RDMA_READ on `qp'.
+    uint32_t max_read_sge{0};
+    // Maximum bytes transferred by a single IBV_WR_RDMA_READ WR.
+    uint32_t max_read_message_size{0};
+    // Extra SQ WRs and CQEs provisioned above data SQ depth for outbound READs.
+    uint16_t read_wr_capacity{0};
+
     RdmaResource() = default;
     ~RdmaResource();
     DISALLOW_COPY_AND_ASSIGN(RdmaResource);
@@ -71,6 +80,8 @@ public:
     int Activate(const ParsedHello& peer, bool is_server,
                  butil::optional<ibv_ece>* outgoing_ece) override;
     int EnableReceive() override;
+    void OnTcpEof() override;
+    int SetupWrite(size_t read_bulk_size, butil::IOBuf* data) override;
     ssize_t Send(butil::IOBuf** from, size_t count) override;
     bool IsWritable() override;
     void Close(int error = 0) override;
@@ -79,6 +90,7 @@ public:
 
     static int GlobalInitialize();
     static void GlobalRelease();
+    static bool CanNegotiateRead();
     static int PollingModeInitialize(bthread_tag_t tag,
                                      std::function<void()> callback,
                                      std::function<void()> init_fn,
@@ -87,6 +99,8 @@ public:
 
 private:
     friend struct RdmaResource;
+
+    class ReadSession;
 
     // Owned by the CQ Socket. A queued callback retains its exact connection.
     struct CqContext : public SocketUser {
@@ -97,6 +111,13 @@ private:
     };
     explicit RqConnection(Socket* socket);
     static void Destroy(RqConnection* conn);
+    int ApplyRemoteHello(const ParsedHello& peer, ReceiveAllocatorConfig config);
+    static uint16_t ReadQueueDepth(const RdmaReadCapabilities& caps,
+                                   uint16_t data_sq_size, uint16_t rq_size);
+    uint16_t LocalReadDepth() const;
+    bool one_sided_enabled() const { return _read_session != nullptr; }
+    int ScheduleReadProgress();
+    uint32_t TakeCredits();
     void FailFromAsyncEvent();
     int Initialize();
     bool DeallocateResources();
@@ -120,7 +141,8 @@ private:
     // If wc is not RDMA RECV event:
     //     return 0 if success, -1 if failed and errno set
     // If wc is RDMA RECV event:
-    //     return bytes appended if success, -1 if failed and errno set
+    //     return data bytes appended to _received (0 for pure ACKs and READ
+    //     control messages), or -1 if failed and errno set
     ssize_t HandleCompletion(ibv_wc& wc);
 
     // Post a given number of WRs to Recv Queue
@@ -161,9 +183,19 @@ private:
     butil::atomic<bool> _closed{false};
     // If neither destroy nor RESET stopped DMA, Destroy must retain the buffers.
     bool _unfenced{false};
+    // TCP EOF stops CQ processing while already dispatched messages finish.
+    butil::atomic<bool> _eof{false};
+    // Owns the negotiated READ state and its work queues.
+    std::unique_ptr<ReadSession> _read_session;
+    // Starts at the local capacity and is capped by the peer during activation.
+    uint16_t _read_depth{0};
+    // Set by async allocation / timer callbacks so PollCq() runs ReadSession::Progress()
+    // even when no new hardware CQEs are present.
+    butil::atomic<bool> _read_wakeup{false};
+
     // Private QP/CQs and completion channel, or null after resource retirement.
     RdmaResource* _resource;
-    // Received bytes accumulated for one parser dispatch after polling a batch.
+    // Wire bytes that have arrived but have not yet been decoded or delivered.
     butil::IOBuf _received;
     // Only one handshake callback may start CQ delivery.
     butil::atomic<bool> _receiving_enabled{false};
@@ -203,9 +235,9 @@ private:
     uint16_t _sq_sent;
     // The just completed recv WR's index
     uint16_t _rq_received;
-    // The capacity of local window: min(local SQ, remote RQ)
+    // Data SEND window: min(local SQ, remote RQ) minus reserved ACK/control WRs.
     uint16_t _local_window_capacity;
-    // The capacity of remote window: min(local RQ, remote SQ)
+    // Peer data SEND window: min(local RQ, remote SQ) minus reserved ACK/control WRs.
     uint16_t _remote_window_capacity;
     // The number of IMM WRs we can post to the local Send Queue.
     uint16_t _sq_imm_window_size;

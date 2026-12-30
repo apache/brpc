@@ -209,6 +209,10 @@ Transport* AdapterTransport::ActiveTransport() {
     return &_tcp_transport;
 }
 
+int AdapterTransport::SetupWrite(size_t read_bulk_size, butil::IOBuf* data) {
+    return ActiveTransport()->SetupWrite(read_bulk_size, data);
+}
+
 int AdapterTransport::CutFromIOBuf(butil::IOBuf* buf) {
     return ActiveTransport()->CutFromIOBuf(buf);
 }
@@ -333,6 +337,7 @@ void AdapterTransport::CheckUnexpectedTcpData() {
         uint8_t byte;
         const ssize_t nr = read(_socket->fd(), &byte, 1);
         if (nr == 0) {
+            _high_speed_transport->OnTcpEof();
             _socket->SetEOF();
             return;
         }

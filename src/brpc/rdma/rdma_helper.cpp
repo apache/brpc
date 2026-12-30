@@ -20,6 +20,7 @@
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
 
@@ -87,6 +89,7 @@ static ibv_gid g_gid;
 static uint16_t g_lid;
 static uint32_t g_active_mtu = IBV_MTU_1024;
 static int g_max_sge = 0;
+static RdmaReadCapabilities g_read_caps{};
 static uint32_t g_vendor_id = 0;
 static bool g_srq_available = false;
 static uint8_t g_port_num = 1;
@@ -117,9 +120,10 @@ static butil::FlatMap<void*, ibv_mr*>* g_user_mrs = nullptr;
 static pthread_mutex_t g_user_mrs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #if defined(UNIT_TEST)
-void SetUserMrsForTest(butil::FlatMap<void*, ibv_mr*>* registrations) {
+butil::FlatMap<void*, ibv_mr*>* SetUserMrsForTest(
+        butil::FlatMap<void*, ibv_mr*>* registrations) {
     BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-    g_user_mrs = registrations;
+    return std::exchange(g_user_mrs, registrations);
 }
 
 int SetRdmaMaxSgeForTest(int max_sge) {
@@ -475,6 +479,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
                 g_gid_tbl_len = attr.gid_tbl_len;
                 g_lid = attr.lid;
                 g_active_mtu = attr.active_mtu;
+                g_read_caps.max_message_size = attr.max_msg_sz;
             } else {
                 LOG(INFO) << "Device name not match: " << context->device->name
                           << " vs " << FLAGS_rdma_device;
@@ -485,6 +490,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
             g_gid_tbl_len = attr.gid_tbl_len;
             g_lid = attr.lid;
             g_active_mtu = attr.active_mtu;
+            g_read_caps.max_message_size = attr.max_msg_sz;
         }
     }
     return ret_context;
@@ -573,6 +579,11 @@ static void GlobalRdmaInitializeOrDieImpl() {
     } else {
         g_max_sge = attr.max_sge;
     }
+    g_read_caps.max_sge = std::max(0, attr.max_sge_rd);
+    g_read_caps.initiator_depth = std::min(255, std::max(0, attr.max_qp_init_rd_atom));
+    g_read_caps.responder_depth = std::min(255, std::max(0, attr.max_qp_rd_atom));
+    g_read_caps.max_qp_wr = std::max(0, attr.max_qp_wr);
+    g_read_caps.max_cqe = std::max(0, attr.max_cqe);
     g_vendor_id = attr.vendor_id;
     g_srq_available = ValidateSrqOptions() && ValidateSrqDevice(attr);
     if (FLAGS_rdma_connect_srq && FLAGS_rdma_use_polling) {
@@ -582,7 +593,9 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     // Initialize RDMA memory pool (block_pool)
     butil::SetDefaultBlockSize(GetRdmaBlockSize());
-    if (!InitBlockPool(RegisterPoolRegion, RdmaAccess::LOCAL_ONLY)) {
+    const RdmaAccess pool_access = RqConnection::CanNegotiateRead()
+        ? RdmaAccess::REMOTE_READ : RdmaAccess::LOCAL_ONLY;
+    if (!InitBlockPool(RegisterPoolRegion, pool_access)) {
         PLOG(ERROR) << "Fail to initialize RDMA memory pool";
         ExitWithError();
     }
@@ -792,6 +805,9 @@ void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory)
     ANNOTATE_LEAKING_OBJECT_PTR(task);
 }
 
+const RdmaReadCapabilities& GetRdmaReadCapabilities() {
+    return g_read_caps;
+}
 int GetRdmaMaxSge() {
     return g_max_sge;
 }

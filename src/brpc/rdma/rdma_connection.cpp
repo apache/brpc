@@ -67,13 +67,14 @@ std::shared_ptr<RdmaConnection> CreateRdmaConnection(Socket* socket,
     return RqConnection::Create(socket);
 }
 
-int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool* use_ece) {
+int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool enable_read,
+                   bool* use_ece) {
     ibv_qp_attr attr = {};
 
     attr.qp_state = IBV_QPS_INIT;
     attr.pkey_index = 0;  // TODO: support more pkey use in future
     attr.port_num = GetRdmaPortNum();
-    attr.qp_access_flags = 0;
+    attr.qp_access_flags = enable_read ? IBV_ACCESS_REMOTE_READ : 0;
     int err = IbvModifyQp(qp, &attr, (ibv_qp_attr_mask)(
                 IBV_QP_STATE |
                 IBV_QP_PKEY_INDEX |
@@ -110,7 +111,7 @@ int InitializeRcQp(ibv_qp* qp, const ParsedHello& peer, bool* use_ece) {
 
 QpActivationStage ConnectRcQp(ibv_qp* qp, const ParsedHello& peer,
                              bool is_server, uint8_t min_rnr_timer,
-                             uint8_t rnr_retry) {
+                             uint8_t rnr_retry, uint8_t read_depth) {
     ibv_qp_attr attr = {};
     attr.qp_state = IBV_QPS_RTR;
     // Both receive backends use the MTU advertised by the handshake. The
@@ -137,7 +138,9 @@ QpActivationStage ConnectRcQp(ibv_qp* qp, const ParsedHello& peer,
     attr.ah_attr.port_num = GetRdmaPortNum();
     attr.dest_qp_num = peer.qp_num;
     attr.rq_psn = 0;
-    attr.max_dest_rd_atomic = 0;
+    // Responder slots match the responder_read_depth advertised to the peer;
+    // initiator slots (max_rd_atomic in RTS) use the negotiated outbound read_depth.
+    attr.max_dest_rd_atomic = read_depth != 0 ? GetRdmaReadCapabilities().responder_depth : 0;
     attr.min_rnr_timer = min_rnr_timer;
     int err = IbvModifyQp(qp, &attr, (ibv_qp_attr_mask)(
                 IBV_QP_STATE |
@@ -158,7 +161,7 @@ QpActivationStage ConnectRcQp(ibv_qp* qp, const ParsedHello& peer,
     attr.retry_cnt = RETRY_CNT;
     attr.rnr_retry = rnr_retry;
     attr.sq_psn = 0;
-    attr.max_rd_atomic = 0;
+    attr.max_rd_atomic = read_depth;
     err = IbvModifyQp(qp, &attr, (ibv_qp_attr_mask)(
                 IBV_QP_STATE |
                 IBV_QP_RNR_RETRY |

@@ -254,7 +254,7 @@ $(FLATBUFFERS_TEST_TARGETS:=.o):%.o:%.cpp $(FLATBUFFERS_TEST_HEADER) | libbrpc.d
 	@echo "> Compiling $@"
 	$(CXX) -c $(FLATBUFFERS_TEST_HDRPATHS) $(CXXFLAGS) $< -o $@
 
-brpc_flatbuffers_protocol_unittest.o: ../src/brpc/policy/flatbuffers_rpc_meta.fbs ../config.mk $(FLATC)
+brpc_flatbuffers_protocol_unittest.o brpc_rdma_read_unittest.o: ../src/brpc/policy/flatbuffers_rpc_meta.fbs ../config.mk $(FLATC)
 
 $(FLATBUFFERS_TEST_TARGETS): %: %.o | libbrpc.dbg.$(SOEXT)
 	@echo "> Linking $@"

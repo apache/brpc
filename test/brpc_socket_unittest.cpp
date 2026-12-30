@@ -663,6 +663,36 @@ public:
     int error = 0;
 };
 
+TEST_F(SocketTest, setup_write_failure_fails_socket_and_settles_bytes) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    brpc::SocketOptions options;
+    options.fd = fds[1];
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    class RejectTransport : public brpc::TcpTransport {
+    public:
+        int SetupWrite(size_t, butil::IOBuf* data) override {
+            return data->equals("bad") ? EPROTO : 0;
+        }
+    };
+    auto* transport = new RejectTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
+    butil::IOBuf bad;
+    bad.append("bad");
+    ASSERT_EQ(-1, socket->Write(&bad));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_TRUE(socket->Failed());
+    EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+    EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+}
+
 TEST_F(SocketTest, failed_socket_before_handshake_releases_queued_writes) {
     std::vector<brpc::SocketMode> modes;
 #if BRPC_WITH_RDMA
@@ -2966,6 +2996,18 @@ TEST_F(SocketTest, blocked_shutdown_write_with_queued_followers) {
     brpc::SocketUniquePtr socket;
     ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
 
+    class TrackingTransport : public brpc::TcpTransport {
+    public:
+        int SetupWrite(size_t read_bulk_size, butil::IOBuf*) override {
+            bulk_sizes.push_back(read_bulk_size);
+            return 0;
+        }
+        std::vector<size_t> bulk_sizes;
+    };
+    auto* transport = new TrackingTransport;
+    transport->Init(socket.get(), options);
+    socket->_transport.reset(transport);
+
     // Block the writer so KeepWrite must discover shutdown in the queue.
     char buf[4096] = {};
     size_t padding = 0;
@@ -2980,6 +3022,7 @@ TEST_F(SocketTest, blocked_shutdown_write_with_queued_followers) {
     brpc::Socket::WriteOptions opt;
     opt.shutdown_write = true;
     opt.pipelined_count = 1;
+    opt.read_bulk_size = 2;
     data.append("end");
     ASSERT_EQ(0, socket->Write(&data, &opt));
 
@@ -2995,9 +3038,11 @@ TEST_F(SocketTest, blocked_shutdown_write_with_queued_followers) {
     opt.shutdown_write = false;
     opt.notify_on_success = true;
     opt.pipelined_count = 2;
+    opt.read_bulk_size = 3;
     ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &first, OnWaitIdReset));
     data.append("late");
     ASSERT_EQ(0, socket->Write(&data, &opt));
+    opt.read_bulk_size = 0;
     ASSERT_EQ(0, bthread_id_create2(&opt.id_wait, &last, OnWaitIdReset));
     brpc::SocketMessagePtr<MyMessage> msg(new MyMessage("last", 4));
     ASSERT_EQ(0, socket->Write(msg, &opt));
@@ -3026,6 +3071,8 @@ TEST_F(SocketTest, blocked_shutdown_write_with_queued_followers) {
         received.append(buf, n);
     }
     EXPECT_EQ("send", received);
+    // Only the first two writes may publish READ sources.
+    EXPECT_EQ((std::vector<size_t>{0, 2}), transport->bulk_sizes);
     brpc::PipelinedInfo pi;
     ASSERT_TRUE(socket->PopPipelinedInfo(&pi));
     EXPECT_EQ(1u, pi.count);
@@ -3279,4 +3326,13 @@ TEST_F(SocketTest, packed_ptr) {
     ptr.reset_ptr_and_extra();
     ASSERT_EQ(nullptr, ptr.get());
     ASSERT_EQ(0, ptr.extra());
+
+    const uint64_t tagged_size = (uint64_t{UINT32_MAX} << 1) | 1;
+    ptr.set_extra(0xc005);
+    ptr.set_value(tagged_size);
+    ASSERT_EQ(tagged_size, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
+    ptr.reset();
+    ASSERT_EQ(0u, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
 }

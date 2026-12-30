@@ -30,7 +30,7 @@
 #include <butil/files/scoped_file.h>
 #include <brpc/policy/baidu_rpc_meta.pb.h>
 #include <brpc/policy/baidu_rpc_protocol.h>
-#include <brpc/policy/most_common_message.h>
+#include <brpc/policy/rpc_message.h>
 #include "brpc/global.h"
 #include "brpc/socket.h"
 #include "brpc/server.h"
@@ -374,8 +374,8 @@ TEST_F(SSLTest, peer_name_verification_capability) {
 }
 
 void ProcessResponse(brpc::InputMessageBase* msg_base) {
-    brpc::DestroyingPtr<brpc::policy::MostCommonMessage> msg(
-        static_cast<brpc::policy::MostCommonMessage*>(msg_base));
+    brpc::DestroyingPtr<brpc::policy::RpcMessage> msg(
+        static_cast<brpc::policy::RpcMessage*>(msg_base));
     brpc::policy::RpcMeta meta;
     ASSERT_TRUE(brpc::ParsePbFromIOBuf(&meta, msg->meta));
     const brpc::policy::RpcResponseMeta &response_meta = meta.response();

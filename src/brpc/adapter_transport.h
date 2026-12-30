@@ -47,6 +47,7 @@ public:
 
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
+    int SetupWrite(size_t read_bulk_size, butil::IOBuf* data) override;
     int Reset(int32_t expected_nref) override;
     std::shared_ptr<AppConnect> Connect() override;
     int CutFromIOBuf(butil::IOBuf* buf) override;

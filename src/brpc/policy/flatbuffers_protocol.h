@@ -26,6 +26,8 @@
 namespace brpc {
 namespace policy {
 
+// Parse an fb_rpc frame. On success, ParseResult::message() is always a
+// policy::RpcMessage (even on TCP), never policy::MostCommonMessage.
 ParseResult ParseFlatBuffersMessage(butil::IOBuf* source, Socket* socket,
                                    bool read_eof, const void* arg);
 void ProcessFlatBuffersRequest(InputMessageBase* msg);
