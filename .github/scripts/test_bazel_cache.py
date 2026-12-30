@@ -644,6 +644,9 @@ done
     def test_linux_downloads_analyze_conditional_dependencies(self):
         status, commands = self.build("gcc-ut", "downloads")
         self.assertEqual(status, 0)
+        args = " ".join(commands)
+        for repo in ("@openssl", "@boringssl", "@com_github_google_flatbuffers", "@org_apache_thrift"):
+            self.assertIn(f"--repo={repo}", args)
         self.assertIn("--define=BRPC_WITH_GOOGLE_CRC32C=true", commands[1])
         root, example = commands[-2:]
         self.assertTrue(root.startswith("build --nobuild "))
@@ -653,10 +656,17 @@ done
         for flag in ("with_glog", "with_babylon_counter", "with_bthread_tracer", "BRPC_WITH_BORINGSSL"):
             self.assertIn(f"--define {flag}=true", root)
 
+    def assert_openssl_only(self, commands):
+        args = " ".join(commands)
+        self.assertIn("--repo=@openssl", args)
+        for repo in ("@boringssl", "@com_github_google_flatbuffers", "@org_apache_thrift"):
+            self.assertNotIn(repo, args)
+
     def test_new_pb_downloads_use_test_flags(self):
         status, commands = self.build("new-pb", "downloads")
         self.assertEqual(status, 0)
         self.assertEqual(len(commands), 2)
+        self.assert_openssl_only(commands)
         test_fetch = next(cmd for cmd in commands if "//test/..." in cmd)
         for flag in ("--config=rdma", "--config=ubring", "with_babylon_counter=true", "with_bthread_tracer=true"):
             self.assertIn(flag, test_fetch)
@@ -666,6 +676,7 @@ done
         status, commands = self.build("macos", "downloads")
         self.assertEqual(status, 0)
         self.assertEqual(len(commands), 2)
+        self.assert_openssl_only(commands)
         self.assertTrue(commands[-1].endswith(" //:brpc"))
 
     def test_flatbuffers_retries_version_before_starting_gate(self):

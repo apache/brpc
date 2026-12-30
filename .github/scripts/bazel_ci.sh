@@ -136,15 +136,17 @@ case "$profile" in
 esac
 
 if [[ $stage == downloads ]]; then
-    retry_fetch fetch --repo=@openssl --repo=@boringssl \
-        --repo=@com_github_google_flatbuffers --repo=@org_apache_thrift
+    retry_fetch fetch --repo=@openssl
     if [[ $profile == macos ]]; then
         retry_fetch fetch "${flags[@]}" //:brpc
     else
         retry_fetch fetch "${flags[@]}" //:brpc //test/...
     fi
     # The Linux Bazel 7 snapshot also serves both all-options builds.
+    # Thrift's BUILD overlay collides with build/ on case-insensitive macOS volumes.
     if [[ $profile != macos && $profile != new-pb ]]; then
+        retry_fetch fetch --repo=@boringssl --repo=@com_github_google_flatbuffers \
+            --repo=@org_apache_thrift
         retry_fetch build --nobuild "${all_flags[@]}" -- "${all_targets[@]}"
         fetch_example "${all_flags[@]}"
     fi
