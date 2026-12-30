@@ -139,13 +139,10 @@ Configure the SRQ settings at process startup. You can also change `rdma_accept_
 * `rdma_accept_srq` controls SRQ admission for new incoming handshakes across the process. The default is `true`. Set it to `false` to silently reply with `declined=true` before allocating SRQ resources. The server continues to accept dedicated RQ requests over v2 and v3. Existing workers and receive pools remain available to established SRQ connections. The server reads this flag once per new incoming SRQ handshake and accepts runtime updates through `/flags` when `immutable_flags=false`.
 * `rdma_srq_workers`: Number of workers per bthread tag. Default: 4.
 * `rdma_srq_depth`: Target number of receive WRs posted to the SRQ. Also sets the requested RX CQ capacity. Default: 2048.
-* `rdma_srq_pool_blocks`: Maximum number of receive pool blocks, including blocks used for NIC receives, free blocks, and blocks held by the application. Default: 16384.
-* `rdma_srq_pool_grow_blocks`: Number of blocks added by each runtime background growth operation. Default: 256.
+* `rdma_srq_pool_blocks` limits how many receive blocks each SRQ worker can hold. The default is 16384. Blocks posted to the SRQ, free blocks, and blocks held by upper layers for zero-copy receives all count toward the limit. The worker copies received data when spare blocks run low.
 * `rdma_srq_window`: Send window advertised to the peer for each connection, used initially and restored by a grant. Measured in data WRs. Default: 512.
 * `rdma_srq_sq_size`: SQ depth per connection, including slots reserved for control messages. Default: 128.
 * `rdma_srq_tx_cq_size`: Capacity requested when creating the shared TX CQ. Default: 8192.
 * `rdma_srq_control_reserve`: TX CQ credits reserved for standalone grant control messages. Default: 64.
 * `rdma_srq_max_sge`: Maximum number of SGEs per send WR, also limited by the global `rdma_max_sge` setting and device capabilities. Default: 4.
 * `rdma_srq_inline_size`: Inline size in bytes requested when creating a QP. Default: 128.
-* `rdma_srq_pool_growth_retry_ms`: Retry delay after a background memory allocation or registration failure, in milliseconds. Default: 100.
-* `rdma_srq_pool_hugepages`: Attempt 2 MiB alignment and request transparent huge pages. The kernel decides whether huge pages are used. Default: `false`.

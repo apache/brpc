@@ -22,12 +22,10 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include <map>
 #include <new>
 #include <vector>
-#include <gflags/gflags.h>
 #include "bthread/bthread.h"
 #include "bthread/mutex.h"
 #include "butil/containers/doubly_buffered_data.h"
@@ -39,13 +37,6 @@ namespace brpc {
 namespace rdma {
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 extern int (*IbvDeregMr)(ibv_mr*);
-
-DEFINE_int32(rdma_srq_pool_grow_blocks, 256,
-             "Receive blocks per runtime SRQ pool growth step");
-DEFINE_int32(rdma_srq_pool_growth_retry_ms, 100,
-             "Delay before retrying failed SRQ pool allocation/registration");
-DEFINE_bool(rdma_srq_pool_hugepages, false,
-            "Align SRQ receive regions to 2 MiB and request transparent huge pages");
 
 // Each region owns an MR, page-aligned memory and a descriptor array. Growth
 // adds regions without relocating existing storage, keeping posted receive
@@ -60,7 +51,7 @@ struct SrqReceivePool::Region {
     std::unique_ptr<Buffer[]> buffers;
     // Number of physical blocks in this region.
     uint32_t count{0};
-    // Registered extent (alignment padding, if any, is not registered).
+    // Registered extent in bytes.
     size_t bytes{0};
     // Owner-only allocation order and usage. Returns remain in use until the
     // owner detaches them, even if the final application reference is gone.
@@ -87,6 +78,8 @@ struct SrqReceivePool::Growth {
 };
 
 namespace {
+constexpr uint64_t kGrowthRetryUs = 100 * 1000;
+
 struct PoolRegistry {
     struct LiveRegion {
         // The outstanding block keeps the pool alive until Return releases its
@@ -192,9 +185,7 @@ SrqReceivePool* SrqReceivePool::Create(ibv_pd* pd, size_t block_size, uint32_t b
     if (block_size <= sizeof(butil::IOBuf::Block) || block_size > UINT32_MAX ||
         block_count == 0 || block_size % alignof(butil::IOBuf::Block) != 0 ||
         block_size > SIZE_MAX / block_count || grow_blocks > block_count ||
-        initial_blocks > block_count || FLAGS_rdma_srq_pool_growth_retry_ms <= 0 ||
-        FLAGS_rdma_srq_pool_growth_retry_ms > 60000 ||
-        IbvRegMr == nullptr || IbvDeregMr == nullptr) {
+        initial_blocks > block_count || IbvRegMr == nullptr || IbvDeregMr == nullptr) {
         errno = EINVAL;
         return nullptr;
     }
@@ -206,8 +197,6 @@ SrqReceivePool* SrqReceivePool::Create(ibv_pd* pd, size_t block_size, uint32_t b
     pool->_block_size = block_size;
     pool->_block_count = block_count;
     pool->_grow_blocks = grow_blocks == 0 ? block_count : grow_blocks;
-    pool->_growth_retry_us = int64_t(FLAGS_rdma_srq_pool_growth_retry_ms) * 1000;
-    pool->_hugepages = FLAGS_rdma_srq_pool_hugepages;
     pool->_growth_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (pool->_growth_fd < 0) {
         int error = errno;
@@ -232,22 +221,7 @@ std::unique_ptr<SrqReceivePool::Region> SrqReceivePool::PrepareRegion(uint32_t c
     auto region = std::make_unique<Region>();
     region->count = count;
     region->bytes = _block_size * count;
-    constexpr size_t hugepage_size = 2 * 1024 * 1024;
-    int err = ENOMEM;
-    if (_hugepages && region->bytes >= hugepage_size &&
-        region->bytes <= SIZE_MAX - (hugepage_size - 1)) {
-        size_t allocation = (region->bytes + hugepage_size - 1) & ~(hugepage_size - 1);
-        err = posix_memalign(&region->memory, hugepage_size, allocation);
-        if (err == 0) {
-            // THP is a hint, not a requirement. Ordinary pages remain valid if
-            // madvise or huge-page allocation fails. Both paths use free(),
-            // including the delayed deregistration quarantine.
-            madvise(region->memory, allocation, MADV_HUGEPAGE);
-        }
-    }
-    if (err != 0) {
-        err = posix_memalign(&region->memory, 4096, region->bytes);
-    }
+    const int err = posix_memalign(&region->memory, 4096, region->bytes);
     if (err != 0) {
         LOG_EVERY_SECOND(ERROR) << "Fail to allocate SRQ receive region, pool=" << this
                                 << ", bytes=" << region->bytes << ", rc=" << err
@@ -362,7 +336,7 @@ void* SrqReceivePool::RunGrowth(void* arg) {
             !pool->_stopped.load(butil::memory_order_acquire)) {
             // Keep _growing set throughout backoff. CQ progress can continue,
             // but cannot launch a registration attempt on every refill.
-            bthread_usleep(pool->_growth_retry_us);
+            bthread_usleep(kGrowthRetryUs);
         }
     }
     // Publication ends all task access to `Growth` and `Region`. The owner may

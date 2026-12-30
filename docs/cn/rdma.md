@@ -140,13 +140,10 @@ SRQ 适用于海量连接、稀疏请求的 RPC 场景。例如，客户端需�
 * `rdma_accept_srq` 控制整个进程对新入站 SRQ 握手的准入，默认 `true`。设为 `false` 后，服务端在分配 SRQ 资源前静默回复 `declined=true`。v2 和 v3 的专用 RQ 请求仍按原流程协商。已有 worker 和接收池继续供已建立的 SRQ 连接使用。服务端在每次新的入站 SRQ 握手时读取一次开关。若 `immutable_flags=false`，可通过 `/flags` 在线修改。
 * `rdma_srq_workers`：每个 bthread tag 的 worker 数量，默认 4。
 * `rdma_srq_depth`：SRQ 中接收请求（WR）的目标数量，也用于配置 RX CQ 容量，默认 2048。
-* `rdma_srq_pool_blocks`：接收内存池的块数上限，包含供网卡接收、空闲和上层持有的块，默认 16384。
-* `rdma_srq_pool_grow_blocks`：运行时每次后台扩容的块数，默认 256。
+* `rdma_srq_pool_blocks` 限制每个 SRQ worker 可持有的接收块总数，默认 16384。已投递到 SRQ 的块、空闲块和上层持有的零拷贝接收块都计入上限。备用块不足时，worker 改用复制方式接收数据。
 * `rdma_srq_window`：每条连接告知对端的发送窗口，初始及收到 grant 后使用此值，单位为数据 WR，默认 512。
 * `rdma_srq_sq_size`：每连接 SQ 深度，包含控制消息预留槽位，默认 128。
 * `rdma_srq_tx_cq_size`：创建共享 TX CQ 时指定的容量，默认 8192。
 * `rdma_srq_control_reserve`：TX CQ 中为独立 grant 控制消息预留的额度，默认 64。
 * `rdma_srq_max_sge`：每个发送 WR 的最大 SGE 数，还受全局 `rdma_max_sge` 和设备能力限制，默认 4。
 * `rdma_srq_inline_size`：创建 QP 时请求的 inline 字节数，默认 128。
-* `rdma_srq_pool_growth_retry_ms`：后台分配或注册内存失败后的重试间隔，单位为毫秒，默认 100。
-* `rdma_srq_pool_hugepages`：尝试按 2 MiB 对齐内存并申请透明大页，是否使用大页由内核决定，默认 `false`。
