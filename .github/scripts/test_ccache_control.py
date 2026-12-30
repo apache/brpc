@@ -177,6 +177,13 @@ class ProtobufBuildTest(unittest.TestCase):
         self.assertIn("if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'\n", restore)
         self.assertIn("if: inputs.kind == 'ccache'\n", start)
 
+    def test_fixed_protobuf_requires_a_prefix(self):
+        setup = self.action("compile-with-make").split("run: |")[1].split("sh config_brpc.sh")[0]
+        result = subprocess.run(["bash", "-ec", setup], capture_output=True, text=True,
+                                env=dict(os.environ, EXPECTED_PROTOBUF="3.5.1", BRPC_DEPS_PREFIX=""))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("BRPC_DEPS_PREFIX", result.stderr)
+
     def test_isolated_builds_after_a_failed_version(self):
         steps = self.action("compile-with-make-protobuf").split("\n  - ")
         clean = steps[1].split("run: |")[1]

@@ -45,7 +45,7 @@ class RoutingTest(unittest.TestCase):
             (set(), ["README.md", "docs/a/b.png", ".asf.yaml", "NOTICE", "test/a.md",
                      "example/cmake/help.md", "tools/README.md"]),
             (CMAKE, ["example/cmake/CMakeLists.txt", "test/cmake_link_dependencies/a.cpp",
-                     "tools/pprof", "tools/trackme_server/server.cpp"]),
+                     "tools/BUILD", "tools/pprof", "tools/trackme_server/server.cpp"]),
             (BAZEL, ["LICENSE", "example/build_with_bazel_module/MODULE.bazel",
                      "example/build_with_bazel_module/.bazelrc",
                      "example/build_with_bazel_module/.bazelversion"]),
@@ -54,7 +54,6 @@ class RoutingTest(unittest.TestCase):
             (UT | OPTIONS, ["test/brpc_flatbuffers_rdma_unittest.cpp", "test/brpc_rdma_test_flags.h",
                             "test/flatbuffers_message.fbs", "test/root_runfiles.bzl"]),
             (UT, ["test/foo_unittest.cpp", "test/subdir/helper.bzl", "test/run_tests.sh"]),
-            (CMAKE | OPTIONS, ["tools/BUILD"]),
             ({MAC21}, ["homebrew-formula/protobuf@21.rb"]),
             (ci.ALL, ["tools/get_brpc_revision.sh", "tools/print_gcc_version.sh", "RELEASE_VERSION",
                       "src/a.cpp", "bazel/a.bzl", "registry/a", "cmake/a.cmake", ".github/a.yml",
@@ -104,7 +103,7 @@ class MergeTest(unittest.TestCase):
 
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
-                                            *args], cwd=repo, text=True).strip()
+                                            "-c", "commit.gpgsign=false", *args], cwd=repo, text=True).strip()
 
         git("init", "-q", "-b", "base")
         for directory in ("example", "test", "tools"):
@@ -136,8 +135,8 @@ class MergeTest(unittest.TestCase):
             output.write_text("")
             env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_JOB=job,
                        GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output))
-            subprocess.run([sys.executable, ci.__file__], cwd=checkout, env=env, check=True,
-                           stdout=subprocess.PIPE)
+            log = subprocess.check_output([sys.executable, ci.__file__], cwd=checkout, env=env, text=True)
+            self.assertEqual(f"Skipping {job} because no changed paths match" in log, expected == "false")
             self.assertEqual(output.read_text(), f"should-run={expected}\n")
 
         def payload(first, second):

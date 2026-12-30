@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import ast
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -167,6 +168,21 @@ class SnapshotTest(TemporaryTest):
 
 
 class PolicyTest(TemporaryTest):
+    def test_root_and_example_share_direct_rules_cc(self):
+        for root in (ROOT, ROOT / policy.EXAMPLE):
+            module = root / "MODULE.bazel"
+            versions = []
+            for stmt in ast.parse(module.read_text()).body:
+                if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                    continue
+                call = stmt.value
+                if isinstance(call.func, ast.Name) and call.func.id == "bazel_dep":
+                    dep = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+                    if dep["name"] == "rules_cc":
+                        self.assertFalse(dep.get("dev_dependency"), module)
+                        versions.append(dep["version"])
+            self.assertEqual(versions, ["0.2.16"], module)
+
     def test_lockfiles_require_exact_restore(self):
         action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
         self.assertIn("inputs.layer != 'downloads' && steps.keys.outputs.repo-prefix || ''", action)
@@ -576,6 +592,34 @@ if [[ $cmd == build && $2 != --nobuild && $* == *" $FAIL_TARGET" ]]; then exit 4
         self.stdout = result.stdout
         return result.returncode, (self.base / "log").read_text().splitlines()
 
+    def test_working_disk_selection(self):
+        action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
+        condition = action.split("USE_DISK: >-", 1)[1].split("${{", 1)[1].split("}}", 1)[0]
+        # These string comparisons and boolean operators also work in Bash [[ ... ]].
+        fields = ("inputs.cache-mode", "inputs.profile", "inputs.layer", "steps.parent.outputs.id",
+                  "steps.vendor-space.outputs.available", "steps.core-space.outputs.available")
+        for i, field in enumerate(fields, 1):
+            condition = condition.replace(field, f'"${i}"')
+        script = "[[ " + " ".join(condition.split()) + " ]]"
+
+        def check(expected, profile, mode="read", layer="", parent="", vendor="true", core="false"):
+            args = [mode, profile, layer, parent, vendor, core]
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", "-c", script, "USE_DISK", *args])
+                self.assertEqual(result.returncode, 0 if expected else 1)
+
+        for profile in policy.PROFILES:
+            check(profile in ("gcc-all", "clang-all"), profile)
+            check(False, profile, vendor="false")
+            check(True, profile, parent="restored")
+            check(False, profile, mode="none")
+        for profile in ("gcc-all", "clang-all"):
+            check(False, profile, "write", "downloads")
+            check(True, profile, "write", "vendor")
+            check(False, profile, "write", "vendor", vendor="false")
+            check(False, profile, "write", "core", parent="restored")
+            check(True, profile, "write", "core", parent="restored", core="true")
+
     def test_none_configures_toolchain_and_clears_disk(self):
         action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
         steps = {step.splitlines()[0]: step for step in action.split("    - name: ")[1:]}
@@ -680,7 +724,7 @@ if [[ $cmd == build && $2 != --nobuild && $* == *" $FAIL_TARGET" ]]; then exit 4
         self.assertEqual((self.base / "with-disk").read_text().splitlines(), commands[:-1])
         status, commands = self.build("gcc-all", "external")
         self.assertEqual(status, 0)
-        self.assertNotIn("clean --expunge", commands)
+        self.assertEqual(commands[-3], "clean --expunge")
         self.assertNotIn("--disk_cache", " ".join(commands[2:]))
         self.assertFalse((self.base / "external.bep").exists())
 
@@ -722,16 +766,18 @@ if [[ $cmd == build && $2 != --nobuild && $* == *" $FAIL_TARGET" ]]; then exit 4
         self.assertIn(f"::warning::Could not summarize {self.base}/external.bep", self.stdout)
         self.assertFalse(self.disk.exists())
 
-    def test_external_without_disk_uses_only_example_workspace(self):
+    def test_external_without_disk_still_expunges_root(self):
         del self.env["BRPC_BAZEL_DISK_CACHE"]
         for env in ({}, {"BRPC_BAZEL_DISK_CACHE": ""}):
             with self.subTest(env=env):
                 status, commands = self.build("gcc-all", "external", **env)
                 self.assertEqual(status, 0)
                 self.assertNotIn("--disk_cache", " ".join(commands))
+                self.assertEqual(commands[-3], "clean --expunge")
                 self.assertTrue(commands[-2].startswith("build --nobuild "))
                 self.assertEqual(commands[-2].replace(" --nobuild", "", 1), commands[-1])
-        self.assertEqual((self.base / "cwd").read_text().splitlines(), [str(ROOT / policy.EXAMPLE)] * 4)
+        self.assertEqual((self.base / "cwd").read_text().splitlines(),
+                         [str(ROOT), str(ROOT / policy.EXAMPLE), str(ROOT / policy.EXAMPLE)] * 2)
         self.assertFalse((self.base / "external.bep").exists())
 
     def test_linux_downloads_analyze_conditional_dependencies(self):

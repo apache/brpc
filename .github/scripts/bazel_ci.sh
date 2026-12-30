@@ -92,9 +92,11 @@ external_space() {
 build_example() {
     local bep="" status=0
     local -a cache_flags=()
-    if [[ -n ${BRPC_BAZEL_DISK_CACHE:-} && -d $BRPC_BAZEL_DISK_CACHE ]]; then
+    if [[ -d ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
         trap 'rm -rf "$BRPC_BAZEL_DISK_CACHE"' EXIT
-        bazel clean --expunge
+    fi
+    bazel clean --expunge
+    if [[ -d ${BRPC_BAZEL_DISK_CACHE:-} ]]; then
         if external_space; then
             bep="$RUNNER_TEMP/external.bep"
             cache_flags=(--disk_cache="$BRPC_BAZEL_DISK_CACHE" --build_event_json_file="$bep")

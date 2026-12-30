@@ -55,8 +55,6 @@ def jobs_for(path):
         return TESTS
     if path in ("tools/get_brpc_revision.sh", "tools/print_gcc_version.sh"):
         return ALL
-    if path == "tools/BUILD":
-        return CMAKE | ALL_OPTIONS
     if path.startswith("tools/"):
         return CMAKE
     if path == "homebrew-formula/protobuf@21.rb":
@@ -94,6 +92,9 @@ def should_run(job):
 
 
 if __name__ == "__main__":
-    run = should_run(os.environ["GITHUB_JOB"])
+    job = os.environ["GITHUB_JOB"]
+    run = should_run(job)
+    if not run:
+        print(f"Skipping {job} because no changed paths match")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"should-run={str(run).lower()}", file=output)

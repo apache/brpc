@@ -213,7 +213,10 @@ runs:
       env:
         USE_DISK: >-
           ${{ inputs.cache-mode != 'none' &&
-              ((inputs.cache-mode == 'read' && steps.parent.outputs.id != '') ||
+              ((inputs.cache-mode == 'read' &&
+                (steps.parent.outputs.id != '' ||
+                 ((inputs.profile == 'gcc-all' || inputs.profile == 'clang-all') &&
+                  steps.vendor-space.outputs.available == 'true'))) ||
                (inputs.layer == 'vendor' && steps.vendor-space.outputs.available == 'true') ||
                (inputs.layer == 'core' && steps.core-space.outputs.available == 'true')) }}
       run: |

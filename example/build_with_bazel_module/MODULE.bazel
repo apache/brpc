@@ -23,6 +23,9 @@ module(
 
 bazel_dep(name = 'protobuf', version = '27.3', repo_name = 'com_google_protobuf')
 bazel_dep(name = 'brpc', version = '1.17.0', repo_name = 'apache_brpc')
+# Bazel 7 Bzlmod registers toolchains breadth-first. A direct rules_cc dependency puts
+# @local_config_cc_toolchains ahead of implicit bazel_tools, matching bRPC's C++ action keys.
+bazel_dep(name = 'rules_cc', version = '0.2.16')
 
 local_path_override(
     module_name = "brpc",
