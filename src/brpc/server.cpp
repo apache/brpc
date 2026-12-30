@@ -25,6 +25,8 @@
 #include <google/protobuf/descriptor.h>             // ServiceDescriptor
 #include "idl_options.pb.h"                         // option(idl_support)
 #include "bthread/unstable.h"                       // bthread_keytable_pool_init
+#include "bthread/countdown_event.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/atomicops.h"                        // butil::atomic
 #include "butil/macros.h"                           // ARRAY_SIZE
 #include "butil/fd_guard.h"                         // fd_guard
@@ -913,8 +915,62 @@ int Server::InitALPNOptions(const ServerSSLOptions* options,
 static void* CreateServerTLS(const void* args) {
     return static_cast<const DataFactory*>(args)->CreateData();
 }
-static void DestroyServerTLS(void* data, const void* void_factory) {
-    static_cast<const DataFactory*>(void_factory)->DestroyData(data);
+
+namespace {
+
+template <typename Pool>
+Pool* NewServerKeyTablePool() {
+    // The pool itself must survive late returns. See DestroyThreadLocalResources.
+    ANNOTATE_SCOPED_MEMORY_LEAK;
+    std::unique_ptr<Pool> pool(new Pool);
+    if (bthread_keytable_pool_init(pool.get()) != 0) {
+        return nullptr;
+    }
+    return pool.release();
+}
+
+// SubKeyTable::clear() can copy dtor_args and pause before invoking the
+// callback. Pass the retained pool as dtor_args, never the gate or Server.
+// Only a pool with a TLS factory needs this extra pointer.
+struct ServerTLSKeyTablePool : bthread_keytable_pool_t {
+    struct Gate {
+        explicit Gate(const DataFactory* f) : factory(f) {}
+
+        const DataFactory* const factory;
+        // The initial count keeps the event open until admission closes.
+        bthread::CountdownEvent calls{1};
+    };
+
+    std::unique_ptr<Gate> gate;
+
+    void CloseAndWait() {
+        std::unique_ptr<Gate> closing;
+        pthread_rwlock_wrlock(&rwlock);
+        closing.swap(gate);
+        pthread_rwlock_unlock(&rwlock);
+        closing->calls.signal();
+        CHECK_EQ(0, closing->calls.wait());
+    }
+};
+
+}  // namespace
+
+void Server::DestroyServerTLS(void* data, const void* args) {
+    auto* base = static_cast<bthread_keytable_pool_t*>(const_cast<void*>(args));
+    auto* pool = static_cast<ServerTLSKeyTablePool*>(base);
+    // Register before unlocking so CloseAndWait cannot miss an admitted call.
+    pthread_rwlock_rdlock(&pool->rwlock);
+    auto* gate = pool->gate.get();
+    if (gate) {
+        gate->calls.add_count();
+    }
+    pthread_rwlock_unlock(&pool->rwlock);
+    if (!gate) {
+        // A late value can no longer be reclaimed through the caller's factory.
+        return;
+    }
+    BRPC_SCOPE_EXIT { gate->calls.signal(); };
+    gate->factory->DestroyData(data);
 }
 
 struct BthreadInitArgs {
@@ -1168,35 +1224,28 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
         _session_local_data_pool->Reserve(_options.reserved_session_local_data);
     }
 
-    {
-        // Leak of `_keytable_pool' and others is by design.
-        // See comments in Server::Join() for details.
-        // Instruct LeakSanitizer to ignore the designated memory leak.
-        ANNOTATE_SCOPED_MEMORY_LEAK;
-        // Init _keytable_pool always. If the server was stopped before, the pool
-        // should be destroyed in Join().
-        _keytable_pool = new bthread_keytable_pool_t;
-        if (bthread_keytable_pool_init(_keytable_pool) != 0) {
-            LOG(ERROR) << "Fail to init _keytable_pool";
-            delete _keytable_pool;
-            _keytable_pool = nullptr;
-            return -1;
-        }
+    const DataFactory* factory = _options.thread_local_data_factory;
+    _keytable_pool = factory ? NewServerKeyTablePool<ServerTLSKeyTablePool>()
+                             : NewServerKeyTablePool<bthread_keytable_pool_t>();
+    if (!_keytable_pool) {
+        LOG(ERROR) << "Fail to init _keytable_pool";
+        return -1;
     }
 
-    if (_options.thread_local_data_factory) {
-        _tl_options.thread_local_data_factory = _options.thread_local_data_factory;
+    if (factory) {
         if (bthread_key_create2(&_tl_options.tls_key, DestroyServerTLS,
-                                _options.thread_local_data_factory) != 0) {
+                                _keytable_pool) != 0) {
             LOG(ERROR) << "Fail to create thread-local key";
             return -1;
         }
+        auto* pool = static_cast<ServerTLSKeyTablePool*>(_keytable_pool);
+        pool->gate.reset(new ServerTLSKeyTablePool::Gate(factory));
+        _tl_options.thread_local_data_factory = factory;
         if (_options.reserved_thread_local_data) {
             bthread_keytable_pool_reserve(_keytable_pool,
                                           _options.reserved_thread_local_data,
                                           _tl_options.tls_key,
-                                          CreateServerTLS,
-                                          _options.thread_local_data_factory);
+                                          CreateServerTLS, factory);
         }
     } else {
         _tl_options = ThreadLocalOptions();
@@ -1619,12 +1668,16 @@ void Server::DestroyThreadLocalResources() {
         // Keep the TLS key valid until its pooled data has been destroyed.
         // Deleting the key first would disable DestroyServerTLS().
         CHECK_EQ(0, bthread_keytable_pool_destroy(_keytable_pool));
+        if (_tl_options.tls_key != INVALID_BTHREAD_KEY) {
+            // Cached values have been destroyed. Drain only callbacks that
+            // entered before closure, never the tasks holding borrowed tables.
+            static_cast<ServerTLSKeyTablePool*>(_keytable_pool)->CloseAndWait();
+        }
         // Don't delete the pool struct. Bthreads created with
         // attr.keytable_pool == _keytable_pool may outlive shutdown or
         // a failed start and still call return_keytable() on exit. A
         // destroyed pool makes them delete their KeyTables directly, but the
-        // struct itself must stay valid. The leak is annotated in
-        // StartInternal().
+        // struct itself must stay valid. See NewServerKeyTablePool().
         _keytable_pool = nullptr;
     }
     // Delete tls_key created in StartInternal().

@@ -203,7 +203,10 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this option is nullptr, brpc::thread_local_data() is always nullptr.
-    // NOT owned by Server and must be valid when Server is running.
+    // Not owned by Server. Keep it alive through Join() or a failed Start().
+    // Cleanup waits for admitted DestroyData() calls. A value returned too
+    // late may skip destruction. DestroyData() must not wait for this Server's
+    // cleanup to finish.
     // Default: nullptr
     const DataFactory* thread_local_data_factory;
 
@@ -709,7 +712,9 @@ friend struct RevertServerStatus;
     // and a retry would overwrite _keytable_pool and leak the previous one.
     void DestroyPreStartAllocations();
 
-    // Destroy pooled keytables before deleting the server's TLS key.
+    static void DestroyServerTLS(void* data, const void* args);
+
+    // Destroy cached values and drain TLS destructors before deleting the key.
     void DestroyThreadLocalResources();
 
     int AddServiceInternal(google::protobuf::Service* service,

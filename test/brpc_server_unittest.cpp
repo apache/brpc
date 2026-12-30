@@ -395,6 +395,170 @@ TEST_F(ServerTest, failed_start_destruction_cleans_thread_local_data) {
               factory.destroyed.load(butil::memory_order_relaxed));
 }
 
+// One reserved value stays in the cache, the other is held by an init
+// child. The cached destructor releases the child after pool destruction
+// starts, then waits until the child's destructor has entered the factory.
+struct TLSGateFactory : brpc::DataFactory {
+    void* CreateData() const override {
+        CHECK_LT(created, arraysize(values));
+        return &values[created++];
+    }
+
+    void DestroyData(void* data) const override {
+        if (data == &probe) {
+            ++probes;
+        } else if (data == borrowed.load()) {
+            entered.signal();
+            EXPECT_EQ(0, resume.timed_wait(butil::seconds_from_now(10)));
+            child_done.store(true);
+        } else {
+            finish.signal();
+            EXPECT_EQ(0, entered.timed_wait(butil::seconds_from_now(5)));
+            cached_done.store(true);
+        }
+    }
+
+    static void* Borrow(void* arg) {
+        auto* self = static_cast<TLSGateFactory*>(arg);
+        self->borrowed.store(bthread_getspecific(self->key));
+        self->ready.signal();
+        EXPECT_EQ(0, self->finish.timed_wait(butil::seconds_from_now(10)));
+        return nullptr;
+    }
+
+    static bool Init(void* arg) {
+        auto* self = static_cast<TLSGateFactory*>(arg);
+        self->key = self->server.thread_local_options().tls_key;
+        bthread_attr_t attr;
+        if (bthread_getattr(bthread_self(), &attr) != 0) {
+            return false;
+        }
+        self->pool = attr.keytable_pool;
+        return bthread_start_background(&self->child, &attr, Borrow, self) == 0 &&
+               self->ready.timed_wait(butil::seconds_from_now(5)) == 0 &&
+               self->borrowed.load() != nullptr;
+    }
+
+    static void* RunServer(void* arg) {
+        auto* self = static_cast<TLSGateFactory*>(arg);
+        brpc::ServerOptions options;
+        options.thread_local_data_factory = self;
+        options.reserved_thread_local_data = arraysize(self->values);
+        options.bthread_init_count = 1;
+        options.bthread_init_fn = Init;
+        options.bthread_init_args = self;
+        options.force_ssl = self->fail_start;  // Fails after initialization.
+        const int rc = self->server.Start("127.0.0.1:0", &options);
+        EXPECT_EQ(self->fail_start ? -1 : 0, rc);
+        if (rc == 0) {
+            EXPECT_EQ(0, self->server.Stop(0));
+            EXPECT_EQ(0, self->server.Join());
+        }
+        EXPECT_TRUE(self->child_done.load());
+        self->returned.store(true);
+        return nullptr;
+    }
+
+    bool fail_start = false;
+    butil::atomic<bool> returned{false};
+    bthread_keytable_pool_t* pool = nullptr;
+    bthread_key_t key = INVALID_BTHREAD_KEY;
+    bthread_t child = INVALID_BTHREAD;
+    mutable int values[2] = {};
+    mutable size_t created = 0;
+    int probe = 0;
+    mutable int probes = 0;
+    butil::atomic<void*> borrowed{nullptr};
+    bthread::CountdownEvent ready;
+    mutable bthread::CountdownEvent finish, entered, resume;
+    mutable butil::atomic<bool> cached_done{false}, child_done{false};
+    brpc::Server server;
+};
+
+static void CheckTLSDestructorDrain(bool fail_start) {
+    TLSGateFactory factory;
+    factory.fail_start = fail_start;
+    // Exercise both native and bthread waits in the cleanup path.
+    pthread_t thread{};
+    bthread_t task = INVALID_BTHREAD;
+    if (fail_start) {
+        ASSERT_EQ(0, pthread_create(
+            &thread, nullptr, TLSGateFactory::RunServer, &factory));
+    } else {
+        ASSERT_EQ(0, bthread_start_background(
+            &task, nullptr, TLSGateFactory::RunServer, &factory));
+    }
+
+    // Simulate a destructor that already copied dtor_args. Once admission
+    // closes the probe is rejected, even while the first call is blocked.
+    bool closed = false;
+    const int64_t deadline = butil::gettimeofday_us() + 5000000;
+    while (!factory.returned.load() && butil::gettimeofday_us() < deadline) {
+        if (factory.cached_done.load()) {
+            const int before = factory.probes;
+            brpc::Server::DestroyServerTLS(&factory.probe, factory.pool);
+            if (before == factory.probes) {
+                closed = true;
+                break;
+            }
+        }
+        bthread_usleep(1000);
+    }
+    EXPECT_TRUE(closed);
+    EXPECT_FALSE(factory.returned.load());
+    factory.resume.signal();
+    if (fail_start) {
+        EXPECT_EQ(0, pthread_join(thread, nullptr));
+    } else {
+        EXPECT_EQ(0, bthread_join(task, nullptr));
+    }
+    if (factory.child != INVALID_BTHREAD) {
+        EXPECT_EQ(0, bthread_join(factory.child, nullptr));
+    }
+    EXPECT_TRUE(factory.child_done.load());
+    EXPECT_EQ(INVALID_BTHREAD_KEY, factory.server.thread_local_options().tls_key);
+}
+
+TEST_F(ServerTest, join_drains_admitted_tls_destructors) {
+    CheckTLSDestructorDrain(false);
+}
+
+TEST_F(ServerTest, failed_start_drains_admitted_tls_destructors) {
+    CheckTLSDestructorDrain(true);
+}
+
+TEST_F(ServerTest, stale_tls_destructor_cannot_use_a_restarted_server) {
+    bthread_keytable_pool_t* old_pool = nullptr;
+    int value = 0;
+    struct ProbeFactory : brpc::DataFactory {
+        void* CreateData() const override { return nullptr; }
+        void DestroyData(void*) const override { ++calls; }
+        mutable int calls = 0;
+    } next;
+    {
+        brpc::Server server;
+        brpc::ServerOptions options;
+        {
+            ProbeFactory first;
+            options.thread_local_data_factory = &first;
+            ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+            old_pool = server._keytable_pool;
+            brpc::Server::DestroyServerTLS(&value, old_pool);
+            EXPECT_EQ(1, first.calls);
+            ASSERT_EQ(0, server.Stop(0));
+            ASSERT_EQ(0, server.Join());
+            brpc::Server::DestroyServerTLS(&value, old_pool);
+            EXPECT_EQ(1, first.calls);
+        }
+        options.thread_local_data_factory = &next;
+        ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+        ASSERT_NE(old_pool, server._keytable_pool);
+        brpc::Server::DestroyServerTLS(&value, old_pool);
+    }
+    brpc::Server::DestroyServerTLS(&value, old_pool);
+    EXPECT_EQ(0, next.calls);
+}
+
 static bthread_key_t g_init_child_key = INVALID_BTHREAD_KEY;
 static bthread_t g_init_child = INVALID_BTHREAD;
 
