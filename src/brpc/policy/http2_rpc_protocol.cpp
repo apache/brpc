@@ -831,6 +831,7 @@ H2ParseResult H2StreamContext::OnHeaders(
     if (status >= 100 && status < 200 && _conn_ctx->is_client_side()) {
         header().Clear();
         header().set_version(2, 0);  // Clear() resets the version to HTTP/1.1.
+        header().set_status_code(status);  // Wait for the final :status.
     }
     // A new HEADERS block (which may be an initial request header set, or
     // trailing headers on the same stream) starts here. The decoded header
