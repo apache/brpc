@@ -914,6 +914,8 @@ TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
     const butil::FilePath escape_link = profile_dir.Append("escape");
     ASSERT_TRUE(butil::CreateSymbolicLink(outside_dir.path(), escape_link));
     const std::string symlink_path = escape_link.Append("outside.cpu").value();
+    const butil::FilePath same_dir_link = profile_dir.Append("link.cpu");
+    ASSERT_TRUE(butil::CreateSymbolicLink(view_path, same_dir_link));
 
     const std::string bad_paths[] = {
         temp_dir.path().value(),
@@ -921,6 +923,7 @@ TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
         padded_dir,
         dot_file,
         symlink_path,
+        same_dir_link.value(),
     };
     brpc::HotspotsService service;
     for (const auto& bad : bad_paths) {
@@ -947,6 +950,20 @@ TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
             EXPECT_TRUE(cntl.Failed()) << "expected reject for base=" << bad;
             EXPECT_EQ(EINVAL, cntl.ErrorCode());
         }
+    }
+    // Symlinks are excluded from the profile list so selecting an entry from
+    // the page always matches the read rules.
+    {
+        ClosureChecker done;
+        brpc::Controller cntl;
+        brpc::HotspotsRequest req;
+        brpc::HotspotsResponse res;
+        SetUpController(&cntl, true);
+        cntl.http_request().uri().SetQuery("view", view_path.value());
+        service.cpu(&cntl, &req, &res, &done);
+        const std::string body = cntl.response_attachment().to_string();
+        EXPECT_NE(std::string::npos, body.find("selected.cpu"));
+        EXPECT_EQ(std::string::npos, body.find("link.cpu"));
     }
     // End-to-end HTTP check so DisplayResult runs with a live peer socket
     // (direct service calls have peer_id=INVALID_SOCKET_ID -> IsCanceled()).

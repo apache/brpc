@@ -636,8 +636,9 @@ static void DisplayResult(Controller* cntl,
         
         if (!WriteSmallFile(result_name.c_str(), prof_result)) {
             LOG(ERROR) << "Fail to write " << result_name;
-            LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(result_name), false))
-                << "Fail to remove " << result_name;
+            if (!butil::DeleteFile(butil::FilePath(result_name), false)) {
+                LOG(ERROR) << "Fail to remove " << result_name;
+            }
         }
         break;
     }
@@ -1108,10 +1109,12 @@ static void StartProfiling(ProfilingType type,
     butil::FileEnumerator prof_enum(prof_dir, false/*non recursive*/,
                                    butil::FileEnumerator::FILES,
                                    file_pattern);
-    std::string file_path;
     for (butil::FilePath name = prof_enum.Next(); !name.empty();
          name = prof_enum.Next()) {
         // NOTE: name already includes dir.
+        if (!IsRegularProfileFile(name.value())) {
+            continue;
+        }
         if (past_profs.empty()) {
             past_profs.reserve(16);
         }
@@ -1128,14 +1131,16 @@ static void StartProfiling(ProfilingType type,
             TRACEPRINTF("Remove %lu profiles",
                         past_profs.size() - (size_t)max_profiles);
             for (size_t i = max_profiles; i < past_profs.size(); ++i) {
-                LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(past_profs[i]), false))
-                    << "Fail to remove " << past_profs[i];
+                if (!butil::DeleteFile(butil::FilePath(past_profs[i]), false)) {
+                    LOG(ERROR) << "Fail to remove " << past_profs[i];
+                }
                 std::string cache_path;
                 cache_path.reserve(past_profs[i].size() + 7);
                 cache_path += past_profs[i];
                 cache_path += ".cache";
-                LOG_IF(ERROR, !butil::DeleteFile(butil::FilePath(cache_path), true))
-                    << "Fail to remove " << cache_path;
+                if (!butil::DeleteFile(butil::FilePath(cache_path), true)) {
+                    LOG(ERROR) << "Fail to remove " << cache_path;
+                }
             }
             past_profs.resize(max_profiles);
         }
