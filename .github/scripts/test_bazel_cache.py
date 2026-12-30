@@ -167,21 +167,39 @@ class SnapshotTest(TemporaryTest):
         self.assertEqual(snapshot.bep_summary(path), "`test` has no build metrics")
 
 
+def module_calls(module, name):
+    for stmt in ast.parse(module.read_text()).body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        call = stmt.value
+        if isinstance(call.func, ast.Name) and call.func.id == name:
+            yield {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+
+
 class PolicyTest(TemporaryTest):
     def test_root_and_example_share_direct_rules_cc(self):
         for root in (ROOT, ROOT / policy.EXAMPLE):
             module = root / "MODULE.bazel"
             versions = []
-            for stmt in ast.parse(module.read_text()).body:
-                if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
-                    continue
-                call = stmt.value
-                if isinstance(call.func, ast.Name) and call.func.id == "bazel_dep":
-                    dep = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
-                    if dep["name"] == "rules_cc":
-                        self.assertFalse(dep.get("dev_dependency"), module)
-                        versions.append(dep["version"])
+            for dep in module_calls(module, "bazel_dep"):
+                if dep["name"] == "rules_cc":
+                    self.assertFalse(dep.get("dev_dependency"), module)
+                    versions.append(dep["version"])
             self.assertEqual(versions, ["0.2.16"], module)
+
+    def test_root_and_example_share_non_bcr_registries(self):
+        secretflow = "https://raw.githubusercontent.com/secretflow/bazel-registry/main"
+        babylon = "https://baidu.github.io/babylon/registry"
+        expected = [
+            dict(module_name="leveldb", registry=secretflow),
+            dict(module_name="openssl", version="3.3.2.bcr.1", registry=secretflow),
+            dict(module_name="libunwind", registry="https://raw.githubusercontent.com/apache/brpc/master/registry"),
+            dict(module_name="thrift", registry=babylon),
+            dict(module_name="libevent", registry=babylon),
+        ]
+        for root in (ROOT, ROOT / policy.EXAMPLE):
+            self.assertCountEqual(list(module_calls(root / "MODULE.bazel", "single_version_override")),
+                                  expected, root)
 
     def test_lockfiles_require_exact_restore(self):
         action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()

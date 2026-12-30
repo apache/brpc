@@ -44,8 +44,12 @@ bazel_dep(name = 'babylon', version = '1.4.4')
 # to work without crashing in pthread_exit / exception unwinding.
 # See docs/cn/bthread_tracer.md for background.
 bazel_dep(name = 'libunwind', version = '1.8.1.brpc-no-unwind', repo_name = 'com_github_libunwind_libunwind')
+single_version_override(
+    module_name = "libunwind",
+    registry = "https://raw.githubusercontent.com/apache/brpc/master/registry",
+)
 
-# --registry=https://baidu.github.io/babylon/registry
+# --registry=https://raw.githubusercontent.com/secretflow/bazel-registry/main
 bazel_dep(name = 'leveldb', version = '1.23', repo_name = 'com_github_google_leveldb')
 single_version_override(
     module_name = "leveldb",
@@ -57,7 +61,17 @@ single_version_override(
     version = "3.3.2.bcr.1",
     registry = "https://raw.githubusercontent.com/secretflow/bazel-registry/main",
 )
+
+# --registry=https://baidu.github.io/babylon/registry
 bazel_dep(name = 'thrift', version = '0.21.0', repo_name = 'org_apache_thrift')
+single_version_override(
+    module_name = "thrift",
+    registry = "https://baidu.github.io/babylon/registry",
+)
+single_version_override(
+    module_name = "libevent",
+    registry = "https://baidu.github.io/babylon/registry",
+)
 
 # test only
 bazel_dep(name = "gperftools", version = "2.18.1", dev_dependency = True)
