@@ -124,8 +124,12 @@ def keys(profile, os_name, arch, bazel="", protobuf=""):
     platform = f"{os_name}-{arch}"
     compiler = compiler_for(profile)
     versions = f"b{bazel}-pb{protobuf}"
-    # All profiles of a compiler share its external libraries.
-    recipe = digest(deps.encode() + Path(".github/scripts/bazel_ci.sh").read_bytes())
+    # All profiles of a compiler share its external libraries. Clang's
+    # auto-configured @local_config_cc//:module.modulemap lists every header
+    # under /usr/include, so Linux Clang snapshots depend on the system header
+    # set installed before warmup.
+    system_headers = b"\0libibverbs-dev" if os_name == "Linux" and compiler == "clang" else b""
+    recipe = digest(deps.encode() + Path(".github/scripts/bazel_ci.sh").read_bytes() + system_headers)
     source = digest(subprocess.check_output(
         ["git", "ls-files", "--stage", "-z", "--", "src", "BUILD.bazel", "bazel", "test/BUILD.bazel"]))
     return Keys(profile, compiler, f"{platform}-{compiler}-{versions}",

@@ -264,6 +264,13 @@ bazel_dep(
         self.assertEqual(len({k.vendor_prefix for k in keys.values()}), 4)
         self.assertEqual(keys["gcc-ut"].vendor_prefix, keys["rdma"].vendor_prefix)
         self.assertEqual(keys["clang-ut"].vendor_prefix, keys["clang-all"].vendor_prefix)
+        script = (ROOT / ".github/scripts/bazel_ci.sh").read_bytes()
+        for profile, k in keys.items():
+            base_recipe = policy.digest(k.deps.encode() + script)
+            if profile in ("clang-ut", "clang-all", "new-pb"):
+                self.assertNotEqual(k.recipe, base_recipe, profile)
+            else:
+                self.assertEqual(k.recipe, base_recipe, profile)
         self.assertIn("-b8.3.1-pb35.1-", keys["new-pb"].repo)
 
     def test_setup_matches_planner_and_pins_toolchain(self):
@@ -728,6 +735,49 @@ done
             self.assertEqual(output.read_text(), expected)
         self.assertEqual((self.base / "log").read_text().splitlines()[1:6:2],
                          ["sleep 5", "sleep 15", "sleep 30"])
+
+    def test_linux_system_headers_stay_aligned_across_bazel_stages(self):
+        maintenance = (ROOT / ".github/workflows/ci-cache-maintenance.yml").read_text()
+        self.assertIn("if: runner.os == 'Linux' && matrix.layer != 'downloads'", maintenance)
+        linux_ci = (ROOT / ".github/workflows/ci-linux.yml").read_text()
+        for job in ("gcc-unittest-with-bazel", "clang-unittest-with-bazel",
+                    "clang-unittest-bazel-with-babylon-and-new-pb"):
+            section = linux_ci.split(f"  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertIn("uses: ./.github/actions/install-essential-dependencies", section)
+            self.assertIn('dev-packages: "false"', section)
+
+        action = (ROOT / ".github/actions/install-essential-dependencies/action.yml").read_text()
+        self.assertIn('  dev-packages:\n    description: Install system C++ development headers for Make/CMake builds\n'
+                      '    required: false\n    default: "true"\n', action)
+        self.assertIn("DEV_PACKAGES: ${{ inputs.dev-packages }}", action)
+        self.assertIn("EXTRA_PACKAGES: ${{ inputs.extra-packages }}", action)
+        script = textwrap.dedent(action.split("      run: |\n", 1)[1].split("\n      shell: bash", 1)[0])
+        for name in ("sudo", "apt-get"):
+            tool = self.base / name
+            tool.write_text('#!/usr/bin/env bash\nif [[ "${0##*/}" == sudo ]]; then exec "$@"; fi\n'
+                            'echo "$@" >> "$RUNNER_TEMP/apt"\n')
+            tool.chmod(0o755)
+
+        def run_install(dev_packages, extra=""):
+            apt_log = self.base / "apt"
+            apt_log.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT,
+                                    capture_output=True, text=True,
+                                    env=dict(self.env, DEV_PACKAGES=dev_packages, EXTRA_PACKAGES=extra))
+            return result, apt_log.read_text().splitlines() if apt_log.exists() else []
+
+        res, lines = run_install("false")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(lines, ["update", "install -y redis-server mysql-server libibverbs-dev"])
+
+        res, lines = run_install("true", "ccache\nclang-12")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(lines[0], "update")
+        for pkg in ("libprotobuf-dev", "libgflags-dev", "libleveldb-dev", "libssl-dev", "ccache", "clang-12"):
+            self.assertIn(pkg, lines[1].split())
+
+        res, _ = run_install("invalid")
+        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":
