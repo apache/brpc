@@ -40,9 +40,16 @@ on:
       - 'config_brpc.sh'
       - 'BUILD.bazel'
       - 'MODULE.bazel'
+      - '.bazelrc'
+      - '.bazelversion'
+      - '.github/scripts/bazel_ci.sh'
+      - '.github/scripts/bazel_snapshot.py'
+      - '.github/scripts/bazel_cache_policy.py'
       - 'WORKSPACE'
       - 'homebrew-formula/protobuf@21.rb'
       - '.github/actions/setup-build-cache/**'
+      - '.github/actions/finish-build-cache/**'
+      - '.github/scripts/ccache_control.py'
       - '.github/scripts/*flatbuffers*'
       - '.github/workflows/flatbuffers-on.yml'
   pull_request:
@@ -83,9 +90,16 @@ on:
       - 'config_brpc.sh'
       - 'BUILD.bazel'
       - 'MODULE.bazel'
+      - '.bazelrc'
+      - '.bazelversion'
+      - '.github/scripts/bazel_ci.sh'
+      - '.github/scripts/bazel_snapshot.py'
+      - '.github/scripts/bazel_cache_policy.py'
       - 'WORKSPACE'
       - 'homebrew-formula/protobuf@21.rb'
       - '.github/actions/setup-build-cache/**'
+      - '.github/actions/finish-build-cache/**'
+      - '.github/scripts/ccache_control.py'
       - '.github/scripts/*flatbuffers*'
       - '.github/workflows/flatbuffers-on.yml'
   schedule:
@@ -148,15 +162,14 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '2.0.0', fb_sha: '9ddb9031'}
-          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '23.5.26', fb_sha: '1cce06b1'}
-          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
-          - {os: ubuntu-22.04, system: cmake, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
-          - {os: ubuntu-22.04, system: make, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
-          - {os: ubuntu-22.04, system: make, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
-          - {os: ubuntu-22.04, system: bazel, compiler: gcc, cc: gcc, cxx: g++, cache: bazel, fb: bazel}
-          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@29, protobuf_tag: pb29, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
-          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@21, protobuf_tag: pb21, cache: ccache, fb: '25.2.10', fb_sha: 'b9c2df49'}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '2.0.0'}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '23.5.26'}
+          - {os: ubuntu-22.04, system: cmake, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10'}
+          - {os: ubuntu-22.04, system: cmake, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10'}
+          - {os: ubuntu-22.04, system: make, compiler: gcc, cc: gcc, cxx: g++, cache: ccache, fb: '25.2.10'}
+          - {os: ubuntu-22.04, system: make, compiler: clang, cc: clang, cxx: clang++, cache: ccache, fb: '25.2.10'}
+          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@29, protobuf_tag: pb29, cache: ccache, fb: '25.2.10'}
+          - {os: macos-latest, system: cmake, compiler: apple-clang, cc: clang, cxx: clang++, protobuf: protobuf@21, protobuf_tag: pb21, cache: ccache, fb: '25.2.10'}
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -176,38 +189,6 @@ jobs:
       - name: Validate the gate's report checks
         run: python3 .github/scripts/test_flatbuffers_on.py
 
-      - name: Cache FlatBuffers, GTest, and Gperftools dependencies
-        id: deps-cache
-        if: >-
-          matrix.system != 'bazel' &&
-          github.ref == 'refs/heads/master' &&
-          (github.event_name == 'push' ||
-           github.event_name == 'schedule' ||
-           github.event_name == 'workflow_dispatch')
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ runner.temp }}/fb-deps/gperftools-install
-            ${{ runner.temp }}/fb-deps/flatbuffers-install
-            ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
-          key: ${{ runner.os }}-${{ runner.arch }}-fb-${{ matrix.fb }}-${{ matrix.fb_sha }}-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
-
-      - name: Restore FlatBuffers, GTest, and Gperftools dependencies (read-only on pull requests)
-        id: deps-cache-restore
-        if: >-
-          matrix.system != 'bazel' &&
-          !(github.ref == 'refs/heads/master' &&
-            (github.event_name == 'push' ||
-             github.event_name == 'schedule' ||
-             github.event_name == 'workflow_dispatch'))
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ${{ runner.temp }}/fb-deps/gperftools-install
-            ${{ runner.temp }}/fb-deps/flatbuffers-install
-            ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
-          key: ${{ runner.os }}-${{ runner.arch }}-fb-${{ matrix.fb }}-${{ matrix.fb_sha }}-gtest-1.14.0-8ad598c7${{ runner.os == 'Linux' && '-gperf-2.16-f12624af' || '' }}-${{ matrix.compiler }}
-
       - name: Install focused Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -217,6 +198,51 @@ jobs:
             libssl-dev libgflags-dev libprotobuf-dev libprotoc-dev protobuf-compiler \
             libleveldb-dev zlib1g-dev
 
+      - name: Install focused macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ccache cmake ninja pkg-config openssl@3 gflags leveldb gperftools crc32c
+          if [ "${{ matrix.protobuf }}" = protobuf@21 ]; then
+            # Same local tap as compile-with-make-cmake-protobuf21.
+            brew tap-new --no-git local/pins
+            cp homebrew-formula/protobuf@21.rb "$(brew --repository local/pins)/Formula/"
+            brew install local/pins/protobuf@21
+          else
+            brew install ${{ matrix.protobuf }} abseil
+          fi
+          echo "PROTOC=$(brew --prefix ${{ matrix.protobuf }})/bin/protoc" >> "$GITHUB_ENV"
+
+      - name: Identify FlatBuffers dependencies
+        id: deps
+        if: matrix.system != 'bazel'
+        shell: bash
+        env:
+          RECIPE_FILES: ${{ hashFiles('.github/scripts/flatbuffers-on.py', '.github/workflows/flatbuffers-on.yml') }}
+        run: |
+          recipe=$({
+            echo "$RECIPE_FILES"
+            "$CC" --version
+            "$CXX" --version
+            cmake --version
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              xcrun --show-sdk-version
+            fi
+          } | shasum -a 256 | cut -c1-16)
+          echo "key=brpc-ci-v2-dep-fb-$RUNNER_OS-$RUNNER_ARCH-${{ matrix.compiler }}-$FB_VERSION-$recipe" |
+            tr '[:upper:]' '[:lower:]' >> "$GITHUB_OUTPUT"
+
+      - name: Restore FlatBuffers, GTest, and Gperftools dependencies
+        id: deps-cache
+        if: matrix.system != 'bazel'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: |
+            ${{ runner.temp }}/fb-deps/gperftools-install
+            ${{ runner.temp }}/fb-deps/flatbuffers-install
+            ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
+          key: ${{ steps.deps.outputs.key }}
+
       # libgoogle-perftools-dev cannot be installed on the runner image (unmet
       # libunwind-dev), so build gperftools from source. Bazel uses its own
       # gperftools module.
@@ -224,7 +250,8 @@ jobs:
         if: runner.os == 'Linux' && matrix.system != 'bazel'
         shell: bash
         env:
-          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-cache-restore.outputs.cache-hit == 'true' }}
+          CCACHE_DISABLE: "1"
+          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit }}
         run: |
           prefix="$RUNNER_TEMP/fb-deps/gperftools-install"
           if [[ "$CACHE_HIT" != "true" || ! -d "$prefix/lib" || ! -d "$prefix/include/gperftools" ]]; then
@@ -264,42 +291,30 @@ jobs:
           fi
           echo "FB_GPERFTOOLS=$prefix" >> "$GITHUB_ENV"
 
-      - name: Install focused macOS dependencies
-        if: runner.os == 'macOS'
-        run: |
-          brew install cmake ninja pkg-config openssl@3 gflags leveldb gperftools crc32c
-          if [ "${{ matrix.protobuf }}" = protobuf@21 ]; then
-            # Same local tap as compile-with-make-cmake-protobuf21.
-            brew tap-new --no-git local/pins
-            cp homebrew-formula/protobuf@21.rb "$(brew --repository local/pins)/Formula/"
-            brew install local/pins/protobuf@21
-          else
-            brew install ${{ matrix.protobuf }} abseil
-          fi
-
       - uses: ./.github/actions/setup-build-cache
+        env:
+          BRPC_CCACHE_EXTRA_PROFILES: ${{ vars.BRPC_CCACHE_EXTRA_PROFILES }}
         with:
           kind: ${{ matrix.cache }}
+          ccache-options: ${{ steps.deps.outputs.key }}
+          cmake-launcher: ${{ matrix.system == 'cmake' }}
           cache-key: fb-on-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
 
       - name: Build and run the FB ON gates
         shell: bash
         env:
-          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit == 'true' || steps.deps-cache-restore.outputs.cache-hit == 'true' }}
+          CACHE_HIT: ${{ steps.deps-cache.outputs.cache-hit }}
         run: |
           args=(--build-system "$BUILD_SYSTEM" --work "$FB_WORK" --jobs 2)
-          fb_prefix="$RUNNER_TEMP/fb-deps/flatbuffers-install"
-          archive_cache="$RUNNER_TEMP/fb-deps/archives"
-          reused_fb=false
           if [[ "$BUILD_SYSTEM" != "bazel" ]]; then
-            args+=(--flatbuffers-version "$FB_VERSION")
+            fb_prefix="$RUNNER_TEMP/fb-deps/flatbuffers-install"
             if [[ "$CACHE_HIT" == "true" && -x "$fb_prefix/bin/flatc" && -f "$fb_prefix/lib/libflatbuffers.a" ]]; then
               args+=(--flatbuffers-prefix "$fb_prefix")
-              reused_fb=true
             else
-              rm -rf "$fb_prefix" "$archive_cache/googletest-1.14.0.tar.gz"
+              rm -rf "$fb_prefix"
+              export FB_INSTALL_PREFIX="$fb_prefix"
             fi
-            args+=(--archive-cache-dir "$archive_cache")
+            args+=(--flatbuffers-version "$FB_VERSION" --archive-cache-dir "$RUNNER_TEMP/fb-deps/archives")
           fi
           if [[ "$RUNNER_OS" == macOS ]]; then
             # Same layout as master's ci-macos.yml: the keg-only protobuf formula
@@ -308,7 +323,7 @@ jobs:
             # protobuf@29 headers include, off the include path.
             args+=(--dependency-prefix "$(brew --prefix ${{ matrix.protobuf }})")
             args+=(--dependency-prefix "$(brew --prefix)")
-            args+=(--protoc "$(brew --prefix ${{ matrix.protobuf }})/bin/protoc")
+            args+=(--protoc "$PROTOC")
             # Cover automatic libcrc32c linking in the static benchmark_fb example.
             args+=(--with-google-crc32c)
           fi
@@ -316,11 +331,24 @@ jobs:
             args+=(--dependency-prefix "$FB_GPERFTOOLS")
           fi
           python3 .github/scripts/flatbuffers-on.py "${args[@]}"
-          if [[ "$BUILD_SYSTEM" != "bazel" && "$reused_fb" != "true" && -d "$FB_WORK/dependencies" ]]; then
-            rm -rf "$fb_prefix"
-            mkdir -p "$(dirname "$fb_prefix")"
-            mv "$FB_WORK/dependencies" "$fb_prefix"
-          fi
+
+      - uses: ./.github/actions/finish-build-cache
+        if: always() && matrix.system != 'bazel'
+
+      - name: Save FlatBuffers, GTest, and Gperftools dependencies
+        if: >-
+          matrix.system != 'bazel' && steps.deps-cache.outputs.cache-hit != 'true' &&
+          github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'schedule' ||
+           github.event_name == 'workflow_dispatch')
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: |
+            ${{ runner.temp }}/fb-deps/gperftools-install
+            ${{ runner.temp }}/fb-deps/flatbuffers-install
+            ${{ runner.temp }}/fb-deps/archives/googletest-1.14.0.tar.gz
+          key: ${{ steps.deps.outputs.key }}
 
       - name: Upload commands, logs and test reports
         if: always()
@@ -328,5 +356,41 @@ jobs:
         with:
           name: flatbuffers-on-${{ matrix.os }}-${{ matrix.system }}-${{ matrix.compiler }}-${{ matrix.fb }}${{ matrix.protobuf_tag && format('-{0}', matrix.protobuf_tag) || '' }}
           path: ${{ env.FB_WORK }}/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  bazel-build-test:
+    needs: check-schedule
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name != 'schedule' ||
+        (github.repository == 'apache/brpc' &&
+         needs.check-schedule.result == 'success' &&
+         needs.check-schedule.outputs.should_run == 'true')
+      ) }}
+    name: FB ON (ubuntu-22.04, bazel, gcc, bazel)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the gate's report checks
+        run: python3 .github/scripts/test_flatbuffers_on.py
+      - uses: ./.github/actions/setup-build-cache
+        with:
+          kind: bazel
+          cache-mode: read
+          profile: flatbuffers
+      - name: Build and run the FB ON gates
+        env:
+          FB_WORK: ${{ runner.temp }}/brpc-fb-bazel-gcc-bazel
+        run: .github/scripts/bazel_ci.sh
+      - name: Upload commands, logs and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatbuffers-on-ubuntu-22.04-bazel-gcc-bazel
+          path: ${{ runner.temp }}/brpc-fb-bazel-gcc-bazel/evidence/
           if-no-files-found: warn
           retention-days: 14

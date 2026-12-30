@@ -267,7 +267,7 @@ public:
     size_t capacity() const { return _cap; }
 
     // Maximum value of capacity()
-    size_t max_capacity() const { return (1UL << (sizeof(_cap) * 8)) - 1; }
+    size_t max_capacity() const { return (1ULL << (sizeof(_cap) * 8)) - 1; }
 
     // True if the queue was constructed successfully.
     bool initialized() const { return _items != nullptr; }

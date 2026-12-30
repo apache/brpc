@@ -509,9 +509,8 @@ void dec_g_blockmem();
 void inc_g_num_hit_tls_threshold();
 void dec_g_num_hit_tls_threshold();
 
-// Function pointers to allocate or deallocate memory for a IOBuf::Block
-extern void* (*blockmem_allocate)(size_t);
-extern void  (*blockmem_deallocate)(void*);
+extern butil::static_atomic<void* (*)(size_t)> blockmem_allocate;
+extern butil::static_atomic<void (*)(void*)> blockmem_deallocate;
 
 } // namespace iobuf
 
@@ -595,7 +594,7 @@ struct IOBuf::Block {
                 iobuf::dec_g_nblock();
                 iobuf::dec_g_blockmem();
                 this->~Block();
-                iobuf::blockmem_deallocate(this);
+                iobuf::blockmem_deallocate.load(butil::memory_order_acquire)(this);
             } else if (flags & IOBUF_BLOCK_FLAGS_USER_DATA) {
                 auto ext = get_user_data_extension();
                 ext->deleter(data);
@@ -685,7 +684,8 @@ inline IOBuf::Block* create_block(const size_t block_size) {
         LOG(FATAL) << "block_size=" << block_size << " is too large";
         return nullptr;
     }
-    char* mem = (char*)iobuf::blockmem_allocate(block_size);
+    auto allocate = iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    char* mem = static_cast<char*>(allocate(block_size));
     if (mem == nullptr) {
         return nullptr;
     }

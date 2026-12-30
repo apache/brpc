@@ -451,6 +451,7 @@ class GateTest(unittest.TestCase):
     def test_flatbuffers_download_selects_release(self):
         runner = self.runner()
         runner.args.flatbuffers_prefix = None
+        runner.env["FB_INSTALL_PREFIX"] = ""
         for requested in (None, "2.0.0", "23.5.26", "25.2.10"):
             with self.subTest(version=requested):
                 runner.args.flatbuffers_version = requested
@@ -458,6 +459,30 @@ class GateTest(unittest.TestCase):
                     self.assertRaises(InterruptedError, runner.prepare_dependencies)
                 version = requested or "25.2.10"
                 download.assert_called_once_with("flatbuffers", version, gate.FLATBUFFERS_RELEASES[version])
+                self.assertEqual(runner.fb, runner.work / "dependencies")
+
+    def test_flatbuffers_installs_at_cache_prefix_without_ccache(self):
+        runner = self.runner()
+        prefix = self.root.resolve() / "fb-deps/flatbuffers-install"
+        runner.env["FB_INSTALL_PREFIX"] = str(prefix)
+        runner.args.flatbuffers_prefix = None
+        runner.args.flatbuffers_version = "25.2.10"
+        runner.args.jobs = 2
+        with mock.patch.object(runner, "download", return_value=self.root):
+            with mock.patch.object(runner, "step", side_effect=[None, None, None, InterruptedError]) as steps:
+                self.assertRaises(InterruptedError, runner.prepare_dependencies)
+        configure, build, install, check = steps.call_args_list
+        self.assertIn("-DCMAKE_INSTALL_PREFIX=" + str(prefix), configure.args[1])
+        for step in (configure, build, install):
+            self.assertEqual("1", step.kwargs["env"]["CCACHE_DISABLE"])
+            self.assertIsNot(runner.env, step.kwargs["env"])
+        self.assertEqual(prefix / "bin/flatc", check.args[1][0])
+
+    def test_missing_prebuilt_flatbuffers_does_not_trigger_install(self):
+        runner = self.runner()
+        runner.args.flatbuffers_prefix = self.root / "missing"
+        runner.args.flatbuffers_version = None
+        self.assertRaises(FileNotFoundError, runner.prepare_dependencies)
 
     @mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"})
     @mock.patch.object(gate.Runner, "run", gate.Runner.prepare_dependencies)
@@ -587,6 +612,16 @@ class GateTest(unittest.TestCase):
             self.assertTrue("v" + gate.FLATBUFFERS_VERSION + ".tar.gz" in text,
                             filename + ": FlatBuffers version differs")
 
+    def test_fixed_dependencies_save_only_on_trusted_master_misses(self):
+        workflow = (SCRIPT.resolve().parents[1] / "workflows/flatbuffers-on.yml").read_text()
+        save, = (step for step in workflow.split("\n      - ") if "uses: actions/cache/save@v6" in step)
+        condition = save.split("if: >-", 1)[1].split("uses:", 1)[0]
+        self.assertEqual(" ".join(condition.split()),
+                         "matrix.system != 'bazel' && steps.deps-cache.outputs.cache-hit != 'true' && "
+                         "github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' && "
+                         "(github.event_name == 'push' || github.event_name == 'schedule' || "
+                         "github.event_name == 'workflow_dispatch')")
+
     def test_workflow_script_paths_and_characters(self):
         root = SCRIPT.resolve().parents[2]
         workflow = (root / ".github/workflows/flatbuffers-on.yml").read_text()
@@ -595,7 +630,9 @@ class GateTest(unittest.TestCase):
             self.assertIn(".github/scripts/" + filename, workflow)
             self.assertTrue((SCRIPT.parent / filename).is_file())
         self.assertNotIn("pull_request_target", workflow)
-        self.assertNotIn("continue-on-error", workflow)
+        for step in workflow.split("\n      - "):
+            if "continue-on-error" in step:
+                self.assertRegex(step, r"uses: actions/cache/(restore|save)@v6\n")
 
 
 if __name__ == "__main__":

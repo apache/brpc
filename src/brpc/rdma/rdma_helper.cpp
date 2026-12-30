@@ -25,6 +25,7 @@
 #include <vector>
 #include <gflags/gflags.h>
 #include "bthread/bthread.h"
+#include "butil/atomicops.h"
 #include "butil/containers/flat_map.h"            // butil::FlatMap
 #include "butil/debug/leak_annotations.h"
 #include "butil/errno.h"
@@ -126,8 +127,9 @@ int SetRdmaMaxSgeForTest(int max_sge) {
 }
 #endif
 
-// Free blocks allocated before RDMA initialization with the original deallocator.
-static void (*g_mem_dealloc)(void*) = nullptr;
+// Preserve the original deallocator for blocks allocated before RDMA initialization.
+static butil::static_atomic<void (*)(void*)> g_mem_dealloc =
+    BUTIL_STATIC_ATOMIC_INIT(::free);
 
 namespace {
 struct IbvDeviceDeleter {
@@ -252,12 +254,31 @@ static void* BlockAllocate(size_t len) {
 }
 
 void BlockDeallocate(void* buf) {
-    int saved_errno = errno;
-    if (DeallocBlock(buf) != 0 && errno == ERANGE) {
-        g_mem_dealloc(buf);
-        errno = saved_errno;
+    const int saved_errno = errno;
+    if (DeallocBlock(buf) != 0) {
+        if (errno == ERANGE) {
+            g_mem_dealloc.load(butil::memory_order_acquire)(buf);
+            errno = saved_errno;
+        } else {
+            PLOG_EVERY_SECOND(ERROR) << "Fail to deallocate RDMA block";
+        }
     }
 }
+
+static void InstallIOBufHooks() {
+    const auto dealloc = butil::iobuf::blockmem_deallocate.load(butil::memory_order_acquire);
+    g_mem_dealloc.store(dealloc, butil::memory_order_release);
+
+    // The deallocator must handle both kinds of blocks before the first pool allocation.
+    butil::iobuf::blockmem_deallocate.store(BlockDeallocate, butil::memory_order_release);
+    butil::iobuf::blockmem_allocate.store(BlockAllocate, butil::memory_order_release);
+}
+
+#if defined(UNIT_TEST)
+void InstallIOBufHooksForTest() {
+    InstallIOBufHooks();
+}
+#endif
 
 static void FindRdmaLid() {
     ibv_port_attr attr;
@@ -586,9 +607,7 @@ static void GlobalRdmaInitializeOrDieImpl() {
         ExitWithError();
     }
 
-    g_mem_dealloc = butil::iobuf::blockmem_deallocate;
-    butil::iobuf::blockmem_allocate = BlockAllocate;
-    butil::iobuf::blockmem_deallocate = BlockDeallocate;
+    InstallIOBufHooks();
     g_rdma_available.store(true, butil::memory_order_release);
 }
 

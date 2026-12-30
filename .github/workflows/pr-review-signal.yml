@@ -15,31 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Fork review events have a read-only token. This only wakes reconciliation;
-# PR associations and review activity are re-read from GitHub API history.
-# No artifact, PR content, or PR code is trusted.
+# Fork pull_request events have a read-only token. This only wakes
+# reconciliation; PR associations and lifecycle activity are re-read from
+# GitHub API history. No artifact, PR content, or PR code is trusted.
+# Review and review-thread events are excluded so Copilot and outside reviewers
+# do not trigger fork workflow approval prompts; those transitions are handled
+# by the default-branch schedule sweep.
 name: PR activity signal
 
 on:
   pull_request:
     types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, unlabeled, closed]
-  pull_request_review:
-    types: [submitted, dismissed]
-  pull_request_review_comment:
-    types: [created]
 
 permissions: {}
 
 jobs:
   notify:
     if: >-
-      (github.event_name != 'pull_request' ||
-       github.event.action != 'unlabeled' ||
-       startsWith(github.event.label.name, 'status/')) &&
-      (github.event_name != 'pull_request_review_comment' ||
-       (github.event.comment.in_reply_to_id != null &&
-        github.event.comment.user.login == github.event.pull_request.user.login))
+      github.event.action != 'unlabeled' ||
+      startsWith(github.event.label.name, 'status/')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: echo 'Review activity received; status synchronization re-reads the review.'
+      - run: echo 'PR lifecycle activity received; status synchronization re-reads the PR.'

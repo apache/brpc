@@ -364,14 +364,16 @@ private:
 
 TEST_F(FlatbuffersDeathTest, AllocationFailureIsChecked) {
     EXPECT_DEATH({
-        butil::iobuf::blockmem_allocate = FailBlockAllocation;
+        butil::iobuf::blockmem_allocate.store(FailBlockAllocation,
+                                              butil::memory_order_release);
         SlabAllocator allocator;
         allocator.allocate(1024 * 1024);
     }, "Fail to allocate");
     EXPECT_DEATH({
         MessageBuilder builder(8);
         builder.CreateString("first");
-        butil::iobuf::blockmem_allocate = FailBlockAllocation;
+        butil::iobuf::blockmem_allocate.store(FailBlockAllocation,
+                                              butil::memory_order_release);
         builder.CreateString(std::string(1024 * 1024, 'x'));
     }, "Fail to allocate");
 }

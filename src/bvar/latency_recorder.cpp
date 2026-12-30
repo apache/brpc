@@ -138,7 +138,7 @@ static int64_t get_recorder_count(void* arg) {
 }
 
 // Caller is responsible for deleting the return value.
-static CombinedPercentileSamples* combine(PercentileWindow* w) {
+static CombinedPercentileSamples* combine(const PercentileWindow* w) {
     CombinedPercentileSamples* cb = new CombinedPercentileSamples;
     std::vector<GlobalPercentileSamples> buckets;
     w->get_samples(&buckets);
@@ -303,7 +303,7 @@ int LatencyRecorder::expose(const butil::StringPiece& prefix1,
 
 int64_t LatencyRecorder::latency_percentile(double ratio) const {
     std::unique_ptr<detail::CombinedPercentileSamples> cb(
-        combine((detail::PercentileWindow*)&_latency_percentile_window));
+        detail::combine(&_latency_percentile_window));
     return cb->get_number(ratio);
 }
 
@@ -378,9 +378,13 @@ bool LatencyRecorder::dump_samples(Dumper* dumper, size_t family_index,
             0.999,
             0.9999,
         };
+        // Merging separately can resample the buckets and invert quantiles
+        // within a single dump.
+        std::unique_ptr<detail::CombinedPercentileSamples> samples(
+            detail::combine(&_latency_percentile_window));
         for (double ratio : ratios) {
             if (!dump_labeled(dumper, name, labels, ratio,
-                              latency_percentile(ratio))) {
+                              samples->get_number(ratio))) {
                 return false;
             }
         }

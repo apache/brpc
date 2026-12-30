@@ -1030,11 +1030,12 @@ TEST_F(RdmaReceiveTest, pure_ack_reposts_untouched_buffer_without_allocation) {
         *static_cast<ibv_sge*>(qp->qp_context) = *wr->sg_list;
         return 0;
     };
-    auto allocate = butil::iobuf::blockmem_allocate;
-    BUTIL_SCOPE_EXIT { butil::iobuf::blockmem_allocate = allocate; };
-    butil::iobuf::blockmem_allocate = [](size_t) -> void* {
+    const auto allocate = butil::iobuf::blockmem_allocate.exchange([](size_t) -> void* {
         ADD_FAILURE() << "A pure ACK must not allocate a replacement block";
         return nullptr;
+    }, butil::memory_order_acq_rel);
+    BUTIL_SCOPE_EXIT {
+        butil::iobuf::blockmem_allocate.store(allocate, butil::memory_order_release);
     };
     ASSERT_EQ(0, CompleteAck(3));
     EXPECT_EQ(reinterpret_cast<uintptr_t>(block), posted.addr);
@@ -1063,9 +1064,11 @@ TEST_F(RdmaReceiveTest, failed_copy_and_oversized_receive_leave_input_intact) {
     const auto* ref = butil::IOBufPrivateAccessor::block_ref(received, 0);
     butil::IOBuf filler;
     ASSERT_EQ(0, filler.resize(ref->block->left_space() - 1));
-    auto allocate = butil::iobuf::blockmem_allocate;
-    BUTIL_SCOPE_EXIT { butil::iobuf::blockmem_allocate = allocate; };
-    butil::iobuf::blockmem_allocate = [](size_t) -> void* { return nullptr; };
+    const auto allocate = butil::iobuf::blockmem_allocate.exchange(
+        [](size_t) -> void* { return nullptr; }, butil::memory_order_acq_rel);
+    BUTIL_SCOPE_EXIT {
+        butil::iobuf::blockmem_allocate.store(allocate, butil::memory_order_release);
+    };
     wc.byte_len = 4;
     ASSERT_EQ(-1, _connection->HandleCompletion(wc));
     EXPECT_EQ(ENOMEM, errno);
