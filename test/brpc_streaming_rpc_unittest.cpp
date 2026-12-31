@@ -20,18 +20,36 @@
 // Date: 2015/10/22 16:28:44
 
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
+#include "bthread/unstable.h"
+#include "butil/files/scoped_file.h"
+#include "butil/raw_pack.h"
 #include "brpc/server.h"
 
 #include "brpc/controller.h"
 #include "brpc/channel.h"
 #include "brpc/callback.h"
 #include "brpc/details/controller_private_accessor.h"
+#include "brpc/details/method_status.h"
 #include "brpc/socket.h"
 #include "brpc/stream_impl.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "echo.pb.h"
+
+namespace brpc {
+namespace policy {
+void SendRpcResponse(int64_t correlation_id, Controller* cntl,
+                     RpcPBMessages* messages, const Server* server,
+                     MethodStatus* method_status, int64_t received_us,
+                     std::shared_ptr<Span> span);
+}  // namespace policy
+}  // namespace brpc
 
 class AfterAcceptStream {
 public:
@@ -878,6 +896,668 @@ TEST_F(StreamingRpcTest, block) {
     ASSERT_FALSE(handler.failed());
     ASSERT_EQ(0, handler.idle_times());
     ASSERT_EQ(N + N + N, handler._expected_next_value);
+}
+
+TEST_F(StreamingRpcTest, oversized_rpc_response_closes_only_the_stream) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_max_body_size = 64;
+#if !BRPC_WITH_GLOG
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "crash_on_fatal_log", "true").empty());
+#endif
+    brpc::SocketId socket_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &socket_id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+
+    brpc::StreamId stream_id;
+    ASSERT_EQ(0, brpc::Stream::Create(brpc::StreamOptions(), nullptr, &stream_id));
+    brpc::ScopedStream stream_guard(stream_id);
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(stream_id, &stream));
+    ASSERT_EQ(0, stream->SetHostSocket(socket.get()));
+
+    // The parser logs the peer address for a body larger than max_body_size.
+    auto* response_buffer = new butil::IOBuf;
+    response_buffer->append("PRPC\0\0\0\x41\0\0\0\0", 12);
+    stream->HandleRpcResponse(response_buffer);
+    EXPECT_TRUE(stream->Failed());
+    EXPECT_EQ(EPROTO, stream->_error_code);
+    EXPECT_FALSE(socket->Failed());
+}
+
+TEST_F(StreamingRpcTest, host_socket_fails_before_response_stream_binding) {
+#if !BRPC_WITH_GLOG
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "crash_on_fatal_log", "true").empty());
+#endif
+    brpc::Server server;
+    auto cntl = std::make_unique<brpc::Controller>();
+    brpc::ControllerPrivateAccessor accessor(cntl.get());
+    accessor.set_server(&server);
+
+    brpc::SocketId socket_id;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &socket_id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+    accessor.move_in_server_receiving_sock(socket);
+
+    auto* settings = new brpc::StreamSettings;
+    settings->set_stream_id(1);
+    settings->add_extra_stream_ids(2);
+    accessor.set_remote_stream_settings(settings);
+    brpc::StreamIds accepted;
+    ASSERT_EQ(0, brpc::StreamAccept(accepted, *cntl, nullptr));
+    ASSERT_EQ(2u, accepted.size());
+
+    brpc::MethodStatus status;
+    ASSERT_TRUE(status.OnRequested());
+    ASSERT_EQ(0, accessor.get_sending_socket()->SetFailed());
+    brpc::policy::SendRpcResponse(1, cntl.release(), nullptr, &server, &status,
+                                  butil::cpuwide_time_us(), nullptr);
+
+    EXPECT_EQ(1, status._nerror_bvar.get_value());
+    for (brpc::StreamId id : accepted) {
+        brpc::StreamUniquePtr stream;
+        EXPECT_NE(0, brpc::Stream::Address(id, &stream));
+    }
+}
+
+namespace {
+
+constexpr int64_t CLIENT_FIRST = 201;
+constexpr int64_t CLIENT_EXTRA = 202;
+
+// A socketpair with a synchronous writer lets each test deliver peer frames
+// inside SendStreamData, after the RPC is visible but before SetConnected.
+class EarlyStreamPeer : public brpc::SocketConnection,
+                        public brpc::StreamInputHandler {
+public:
+    ~EarlyStreamPeer() override {
+        CloseAndJoin();
+        if (host) {
+            host->set_conn(nullptr);
+            host->SetFailed();
+        }
+        if (foreign) {
+            foreign->SetFailed();
+        }
+    }
+
+    void Init(long idle_timeout_ms = -1, bool need_feedback = true) {
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::ScopedFD fd(fds[0]);
+        _peer_fd.reset(fds[1]);
+        brpc::SocketOptions options;
+        options.fd = fd.get();
+        brpc::SocketId socket_id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &socket_id));
+        EXPECT_EQ(options.fd, fd.release());
+        ASSERT_EQ(0, brpc::Socket::Address(socket_id, &host));
+        host->set_conn(this);
+        ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &socket_id));
+        ASSERT_EQ(0, brpc::Socket::Address(socket_id, &foreign));
+
+        brpc::ControllerPrivateAccessor accessor(_cntl.get());
+        accessor.set_server(&_server);
+        brpc::SocketUniquePtr receiving_socket;
+        host->ReAddress(&receiving_socket);
+        accessor.move_in_server_receiving_sock(receiving_socket);
+
+        auto* settings = new brpc::StreamSettings;
+        settings->set_stream_id(CLIENT_FIRST);
+        settings->add_extra_stream_ids(CLIENT_EXTRA);
+        settings->set_need_feedback(need_feedback);
+        settings->set_writable(true);
+        accessor.set_remote_stream_settings(settings);
+        brpc::StreamOptions stream_options;
+        stream_options.handler = this;
+        stream_options.idle_timeout_ms = idle_timeout_ms;
+        // "first", "second" and "third" fill the window exactly.
+        stream_options.min_buf_size = stream_options.max_buf_size = 16;
+        brpc::StreamIds ids;
+        ASSERT_EQ(0, brpc::StreamAccept(ids, *_cntl, &stream_options));
+        ASSERT_EQ(2u, ids.size());
+        ASSERT_EQ(0, brpc::Stream::Address(ids[0], &_first));
+        ASSERT_EQ(0, brpc::Stream::Address(ids[1], &extra));
+    }
+
+    void CloseAndJoin() {
+        if (_joined) {
+            return;
+        }
+        for (auto* stream : {_first.get(), extra.get()}) {
+            if (stream) {
+                brpc::StreamClose(stream->id());
+                EXPECT_EQ(0, bthread::execution_queue_join(stream->_consumer_queue));
+            }
+        }
+        _joined = true;
+    }
+
+    // ParseStreamingMessage enqueues DATA synchronously. The queue publishes
+    // a null head with release ordering only after Consume has returned.
+    bool ConsumerIdle() const {
+        auto queue = bthread::execution_queue_address(extra->_consumer_queue);
+        return queue && WaitForTrue([&] {
+            return queue->_head.load(butil::memory_order_acquire) == nullptr;
+        }, 2000);
+    }
+
+    void SendResponse(std::function<void()> during_response) {
+        _during_response = std::move(during_response);
+        brpc::MethodStatus status;
+        ASSERT_TRUE(status.OnRequested());
+        brpc::policy::SendRpcResponse(1, _cntl.release(), nullptr, &_server,
+                                     &status, butil::cpuwide_time_us(), nullptr);
+        EXPECT_EQ(0, status._nerror_bvar.get_value());
+        EXPECT_TRUE(_response_seen);
+    }
+
+    void Receive(brpc::FrameType type, const std::string& data = "",
+                 brpc::Socket* socket = nullptr, int64_t consumed = 0) {
+        brpc::StreamFrameMeta meta;
+        meta.set_stream_id(extra->id());
+        meta.set_source_stream_id(CLIENT_EXTRA);
+        meta.set_frame_type(type);
+        if (type == brpc::FRAME_TYPE_FEEDBACK) {
+            meta.mutable_feedback()->set_consumed_size(consumed);
+        }
+        butil::IOBuf payload;
+        payload.append(data);
+        butil::IOBuf frame;
+        brpc::policy::PackStreamMessage(&frame, meta, &payload);
+        ASSERT_TRUE(brpc::policy::ParseStreamingMessage(
+            &frame, socket ? socket : host.get(), false, &_server).is_ok());
+    }
+
+    void Write(const std::string& message) {
+        butil::IOBuf payload;
+        payload.append(message);
+        EXPECT_EQ(0, brpc::StreamWrite(extra->id(), payload));
+    }
+
+    int on_received_messages(brpc::StreamId id, butil::IOBuf* const messages[],
+                             size_t size) override {
+        EXPECT_EQ(extra->id(), id);
+        for (size_t i = 0; i < size; ++i) {
+            received.push_back(messages[i]->to_string());
+            if (on_message) {
+                on_message();
+            }
+        }
+        return 0;
+    }
+
+    void on_idle_timeout(brpc::StreamId) override {
+        ADD_FAILURE() << "Unexpected idle timeout";
+    }
+    void on_closed(brpc::StreamId) override { ++closed; }
+    void on_failed(brpc::StreamId id, int error_code, const std::string&) override {
+        if (id == extra->id()) {
+            extra_error = error_code;
+        }
+    }
+
+    void BeforeRecycle(brpc::Socket*) override {}
+    int Connect(brpc::Socket*, const timespec*,
+                int (*)(int, int, void*), void*) override {
+        return -1;
+    }
+    ssize_t CutMessageIntoSSLChannel(SSL*, butil::IOBuf**, size_t) override {
+        return -1;
+    }
+
+    ssize_t CutMessageIntoFileDescriptor(int, butil::IOBuf** data_list,
+                                         size_t size) override {
+        butil::IOBuf captured;
+        for (size_t i = 0; i < size; ++i) {
+            captured.append(*data_list[i]);
+        }
+        const ssize_t total = captured.size();
+        while (!captured.empty()) {
+            char header[12];
+            if (captured.cutn(header, sizeof(header)) != sizeof(header) ||
+                memcmp(header, "STRM", 4) != 0) {
+                ADD_FAILURE() << "Invalid stream header";
+                errno = EPROTO;
+                return -1;
+            }
+            uint32_t body_size = 0;
+            uint32_t meta_size = 0;
+            butil::RawUnpacker(header + 4).unpack32(body_size).unpack32(meta_size);
+            std::string meta_bytes;
+            brpc::StreamFrameMeta fm;
+            if (captured.size() < body_size || meta_size > body_size ||
+                captured.cutn(&meta_bytes, meta_size) != meta_size ||
+                !fm.ParseFromString(meta_bytes)) {
+                ADD_FAILURE() << "Invalid stream frame";
+                errno = EPROTO;
+                return -1;
+            }
+            std::string payload;
+            captured.cutn(&payload, body_size - meta_size);
+            if (fm.stream_id() == CLIENT_FIRST) {
+                if (fm.frame_type() == brpc::FRAME_TYPE_DATA) {
+                    EXPECT_FALSE(_response_seen);
+                    _response_seen = true;
+                    EXPECT_EQ(host.get(), extra->_host_socket);
+                    EXPECT_FALSE(extra->_connected.load(butil::memory_order_acquire));
+                    _during_response();
+                }
+                continue;
+            }
+
+            EXPECT_TRUE(_response_seen);
+            EXPECT_EQ(CLIENT_EXTRA, fm.stream_id());
+            EXPECT_TRUE(fm.has_source_stream_id());
+            EXPECT_EQ(extra->id(),
+                      static_cast<brpc::StreamId>(fm.source_stream_id()));
+            if (fm.frame_type() == brpc::FRAME_TYPE_FEEDBACK) {
+                feedback = fm.feedback().consumed_size();
+            } else if (fm.frame_type() == brpc::FRAME_TYPE_CLOSE) {
+                ++close_frames;
+            } else if (fm.frame_type() == brpc::FRAME_TYPE_DATA) {
+                replies.push_back(payload);
+                if (on_reply) {
+                    const int error = on_reply();
+                    if (error != 0) {
+                        errno = error;
+                        return -1;
+                    }
+                }
+            } else {
+                ADD_FAILURE() << "Unexpected frame type " << fm.frame_type();
+            }
+        }
+        for (size_t i = 0; i < size; ++i) {
+            data_list[i]->clear();
+        }
+        return total;
+    }
+
+    brpc::SocketUniquePtr host;
+    brpc::SocketUniquePtr foreign;
+    brpc::StreamUniquePtr extra;
+    std::function<void()> on_message;
+    std::function<int()> on_reply;
+    std::vector<std::string> received;
+    std::vector<std::string> replies;
+    std::atomic<int64_t> feedback{-1};
+    std::atomic<int> close_frames{0};
+    std::atomic<int> closed{0};
+    int extra_error = 0;
+
+private:
+    brpc::Server _server;
+    std::unique_ptr<brpc::Controller> _cntl = std::make_unique<brpc::Controller>();
+    brpc::StreamUniquePtr _first;
+    butil::ScopedFD _peer_fd;
+    std::function<void()> _during_response;
+    bool _response_seen = false;
+    bool _joined = false;
+};
+
+}  // namespace
+
+TEST_F(StreamingRpcTest, bind_all_response_streams_before_sending_response) {
+    const std::string payload(64, 'x');
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.Receive(brpc::FRAME_TYPE_DATA, "foreign-before-bind", peer.foreign.get());
+    peer.Receive(brpc::FRAME_TYPE_DATA, "premature-before-bind");
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "foreign-during-response",
+                     peer.foreign.get());
+        peer.Receive(brpc::FRAME_TYPE_DATA, payload);
+        ASSERT_TRUE(peer.ConsumerIdle());
+        EXPECT_FALSE(peer.extra->_connected.load(butil::memory_order_acquire));
+        EXPECT_EQ(64, peer.extra->_atomic_local_consumed.load(
+                          butil::memory_order_acquire));
+        EXPECT_EQ(-1, peer.feedback.load());
+    });
+
+    ASSERT_TRUE(WaitForTrue([&] { return peer.feedback.load() == 64; }, 2000));
+    peer.Receive(brpc::FRAME_TYPE_DATA, "foreign-after-connect", peer.foreign.get());
+    // The parser returns success even for a dropped frame. Check the exact
+    // delivery sequence after all accepted tasks and callbacks have finished.
+    peer.CloseAndJoin();
+    EXPECT_EQ(2, peer.closed.load());
+    EXPECT_EQ(std::vector<std::string>{payload}, peer.received);
+    EXPECT_EQ(64, peer.feedback.load());
+}
+
+TEST_F(StreamingRpcTest, early_message_handler_closes_extra_stream) {
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.on_message = [&] { EXPECT_EQ(0, brpc::StreamClose(peer.extra->id())); };
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "close");
+        ASSERT_TRUE(WaitForTrue([&] { return peer.closed.load() == 1; }, 2000));
+        EXPECT_TRUE(peer.extra->Failed());
+        EXPECT_FALSE(peer.extra->_close_sent);
+    });
+    EXPECT_EQ(1, peer.close_frames.load());
+    peer.extra->SetConnected();
+    peer.CloseAndJoin();
+    EXPECT_EQ(1, peer.close_frames.load());
+    EXPECT_EQ(0, peer.extra_error);
+    EXPECT_EQ(std::vector<std::string>{"close"}, peer.received);
+}
+
+TEST_F(StreamingRpcTest, early_client_close_waits_for_remote_settings) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::ScopedFD fd(fds[0]);
+    butil::ScopedFD peer(fds[1]);
+    brpc::SocketOptions options;
+    options.fd = fd.get();
+    brpc::SocketId socket_id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &socket_id));
+    EXPECT_EQ(options.fd, fd.release());
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(socket_id); };
+    brpc::SocketUniquePtr host;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &host));
+
+    brpc::StreamId id;
+    ASSERT_EQ(0, brpc::Stream::Create(brpc::StreamOptions(), nullptr, &id, false));
+    brpc::ScopedStream guard(id);
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(id, &stream));
+    ASSERT_EQ(0, stream->SetHostSocket(host.get()));
+    ASSERT_EQ(0, brpc::StreamClose(id));
+    ASSERT_EQ(0, bthread::execution_queue_join(stream->_consumer_queue));
+    char data[128];
+    ASSERT_EQ(-1, recv(peer.get(), data, sizeof(data), MSG_DONTWAIT));
+    ASSERT_EQ(EAGAIN, errno);
+
+    brpc::StreamSettings settings;
+    settings.set_stream_id(321);
+    stream->SetConnected(&settings);
+    stream->SetConnected(&settings);
+    brpc::StreamFrameMeta close;
+    close.set_frame_type(brpc::FRAME_TYPE_CLOSE);
+    close.set_stream_id(settings.stream_id());
+    close.set_source_stream_id(id);
+    butil::IOBuf expected;
+    brpc::policy::PackStreamMessage(&expected, close, nullptr);
+    const ssize_t n = recv(peer.get(), data, sizeof(data), MSG_DONTWAIT);
+    ASSERT_EQ(static_cast<ssize_t>(expected.size()), n);
+    EXPECT_EQ(expected.to_string(), std::string(data, n));
+}
+
+TEST_F(StreamingRpcTest, early_close_and_rst_on_extra_stream) {
+    for (auto type : {brpc::FRAME_TYPE_CLOSE, brpc::FRAME_TYPE_RST}) {
+        SCOPED_TRACE(type);
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        peer.SendResponse([&] {
+            peer.Receive(type, "", peer.foreign.get());
+            EXPECT_FALSE(peer.extra->Failed());
+            peer.Receive(type);
+            EXPECT_TRUE(peer.extra->Failed());
+            EXPECT_FALSE(peer.extra->_close_sent);
+        });
+        EXPECT_EQ(1, peer.close_frames.load());
+        peer.CloseAndJoin();
+        EXPECT_EQ(type == brpc::FRAME_TYPE_RST ? ECONNRESET : 0, peer.extra_error);
+        EXPECT_EQ(2, peer.closed.load());
+        EXPECT_TRUE(peer.received.empty());
+    }
+}
+
+TEST_F(StreamingRpcTest, early_reply_write_failure_during_connection) {
+    int writable_error = -1;
+    bthread_id_t waiter = INVALID_BTHREAD_ID;
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.on_message = [&] {
+        peer.Write("first");
+        peer.Write("second");
+    };
+    peer.on_reply = [&] {
+        // Queue another write while the first batch is outside _connect_mutex.
+        peer.Write("third");
+        const timespec deadline = butil::milliseconds_from_now(2000);
+        peer.extra->Wait([](brpc::StreamId, void* arg, int rc) {
+            *static_cast<int*>(arg) = rc;
+        }, &writable_error, &deadline, false, &waiter);
+        return EPIPE;
+    };
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+        ASSERT_TRUE(peer.ConsumerIdle());
+        EXPECT_EQ(2u, peer.extra->_pending_writes.size());
+    });
+    EXPECT_TRUE(peer.host->Failed());
+    EXPECT_TRUE(peer.extra->Failed());
+    ASSERT_NE(INVALID_BTHREAD_ID, waiter);
+    ASSERT_EQ(0, bthread_id_join(waiter));
+    EXPECT_EQ(ECONNRESET, writable_error);
+    peer.CloseAndJoin();
+    EXPECT_EQ(EPIPE, peer.extra_error);
+    EXPECT_EQ(std::vector<std::string>{"first"}, peer.replies);
+    EXPECT_TRUE(peer.extra->_pending_writes.empty());
+    EXPECT_EQ(0u, peer.extra->_produced);
+    EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+}
+
+TEST_F(StreamingRpcTest, early_close_during_pending_write_flush) {
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.on_message = [&] {
+        peer.Write("first");
+        peer.Write("second");
+    };
+    peer.on_reply = [&] {
+        peer.Write("third");
+        EXPECT_EQ(0, brpc::StreamClose(peer.extra->id()));
+        EXPECT_FALSE(peer.extra->_close_sent);
+        return 0;
+    };
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+        ASSERT_TRUE(peer.ConsumerIdle());
+    });
+    peer.CloseAndJoin();
+    EXPECT_EQ(1, peer.close_frames.load());
+    EXPECT_EQ(std::vector<std::string>{"first"}, peer.replies);
+    EXPECT_EQ(5u, peer.extra->_produced);
+    EXPECT_TRUE(peer.extra->_pending_writes.empty());
+}
+
+TEST_F(StreamingRpcTest, early_replies_preserve_fifo_and_feedback_during_flush) {
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.on_message = [&] {
+        peer.Write("first");
+        peer.Write("second");
+    };
+    peer.on_reply = [&] {
+        if (peer.replies.size() == 1) {
+            peer.extra->SetConnected();
+            EXPECT_FALSE(peer.extra->_connected.load(butil::memory_order_acquire));
+            peer.Write("third");
+            peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 5);
+            peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 3);
+        }
+        return 0;
+    };
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+        ASSERT_TRUE(peer.ConsumerIdle());
+    });
+    ASSERT_TRUE(peer.extra->_connected.load(butil::memory_order_acquire));
+    EXPECT_EQ(5u, peer.extra->_remote_consumed);
+    peer.Write("fourth");
+    peer.CloseAndJoin();
+    EXPECT_EQ((std::vector<std::string>{"first", "second", "third", "fourth"}),
+              peer.replies);
+    EXPECT_EQ(0, peer.extra_error);
+}
+
+TEST_F(StreamingRpcTest, reject_negative_feedback_consumed_size) {
+    for (bool during_flush : {true, false}) {
+        SCOPED_TRACE(during_flush);
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        if (during_flush) {
+            peer.on_message = [&] {
+                peer.Write("first");
+                peer.Write("second");
+            };
+            peer.on_reply = [&] {
+                peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, -1);
+                return 0;
+            };
+            peer.SendResponse([&] {
+                peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+                ASSERT_TRUE(peer.ConsumerIdle());
+            });
+        } else {
+            peer.SendResponse([] {});
+            peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, -1);
+        }
+        peer.CloseAndJoin();
+        EXPECT_TRUE(peer.extra->Failed());
+        EXPECT_EQ(EPROTO, peer.extra_error);
+        EXPECT_EQ(0u, peer.extra->_remote_consumed);
+        EXPECT_EQ(0u, peer.extra->_pending_remote_consumed);
+    }
+}
+
+TEST_F(StreamingRpcTest, early_consumption_arms_only_one_idle_timer) {
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init(60000, false));
+    peer.SendResponse([&] {
+        peer.Receive(brpc::FRAME_TYPE_DATA, "first");
+        ASSERT_TRUE(peer.ConsumerIdle());
+        EXPECT_EQ(0u, peer.extra->_idle_timer);
+    });
+    ASSERT_TRUE(peer.ConsumerIdle());
+    const bthread_timer_t first = peer.extra->_idle_timer;
+    ASSERT_NE(0u, first);
+    peer.Receive(brpc::FRAME_TYPE_DATA, "second");
+    ASSERT_TRUE(peer.ConsumerIdle());
+    const bthread_timer_t second = peer.extra->_idle_timer;
+    EXPECT_NE(0u, second);
+    EXPECT_NE(first, second);
+    peer.CloseAndJoin();
+    EXPECT_EQ(0u, peer.extra->_idle_timer);
+    EXPECT_EQ(EINVAL, bthread_timer_del(first));
+    EXPECT_EQ(EINVAL, bthread_timer_del(second));
+    EXPECT_EQ(-1, peer.feedback.load());
+    EXPECT_EQ((std::vector<std::string>{"first", "second"}), peer.received);
+}
+
+namespace {
+
+enum class ResponseStreamClose {
+    FIRST,
+    EXTRA,
+    EXTRA_DURING_BIND,
+    EXTRA_AFTER_RPC_ERROR,
+};
+
+class CloseBeforeResponseService : public test::EchoService {
+public:
+    explicit CloseBeforeResponseService(ResponseStreamClose when) : _when(when) {}
+
+    void Echo(google::protobuf::RpcController* controller,
+              const test::EchoRequest* request,
+              test::EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        BRPC_SCOPE_EXIT { finished.store(true, std::memory_order_release); };
+        brpc::ClosureGuard done_guard(done);
+        auto* cntl = static_cast<brpc::Controller*>(controller);
+        response->set_message(request->message());
+        ASSERT_EQ(0, brpc::StreamAccept(accepted, *cntl, nullptr));
+        ASSERT_EQ(3u, accepted.size());
+        if (_when == ResponseStreamClose::EXTRA_AFTER_RPC_ERROR) {
+            cntl->SetFailed(EIO, "original RPC error");
+        }
+        if (_when != ResponseStreamClose::EXTRA_DURING_BIND) {
+            const size_t index = _when == ResponseStreamClose::FIRST ? 0 : 1;
+            ASSERT_EQ(0, brpc::StreamClose(accepted[index]));
+            return;
+        }
+
+        // Pin the extra stream and block SetHostSocket until the sender has
+        // taken its own reference and StreamClose has marked the stream failed.
+        brpc::StreamUniquePtr extra;
+        ASSERT_EQ(0, brpc::Stream::Address(accepted[1], &extra));
+        std::unique_lock<bthread_mutex_t> lock(extra->_connect_mutex);
+        const int32_t refs = extra->nref();
+        std::thread sender([reply = done_guard.release()] { reply->Run(); });
+        EXPECT_TRUE(WaitForTrue([&] { return extra->nref() > refs; }, 2000));
+        std::thread closer([&] { EXPECT_EQ(0, brpc::StreamClose(extra->id())); });
+        EXPECT_TRUE(WaitForTrue([&] { return extra->Failed(); }, 2000));
+        lock.unlock();
+        closer.join();
+        sender.join();
+    }
+
+    brpc::StreamIds accepted;
+    std::atomic<bool> finished{false};
+
+private:
+    const ResponseStreamClose _when;
+};
+
+void CheckResponseStreamBindingFailure(ResponseStreamClose when) {
+    CloseBeforeResponseService service(when);
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), nullptr));
+    brpc::Controller cntl;
+    cntl.set_max_retry(0);
+    cntl.set_timeout_ms(5000);
+    brpc::StreamIds streams;
+    ASSERT_EQ(0, brpc::StreamCreate(streams, 3, cntl, nullptr));
+    test::EchoRequest request;
+    request.set_message("hello");
+    test::EchoResponse response;
+    test::EchoService_Stub stub(&channel);
+    stub.Echo(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(WaitForTrue(service.finished, 2000));
+
+    // An omitted response would time out. A successful response with a stale
+    // stream ID would install remote settings on the client.
+    const bool existing_error = when == ResponseStreamClose::EXTRA_AFTER_RPC_ERROR;
+    EXPECT_EQ(existing_error ? EIO : EINVAL, cntl.ErrorCode()) << cntl.ErrorText();
+    EXPECT_NE(std::string::npos, cntl.ErrorText().find(
+        existing_error ? "original RPC error" : "Fail to bind stream="));
+    EXPECT_FALSE(cntl.has_remote_stream());
+    for (const auto* batch : {&streams, &service.accepted}) {
+        for (brpc::StreamId id : *batch) {
+            brpc::StreamUniquePtr stream;
+            EXPECT_NE(0, brpc::Stream::Address(id, &stream));
+            brpc::StreamClose(id);
+        }
+    }
+}
+
+}  // namespace
+
+TEST_F(StreamingRpcTest, first_response_stream_closed_before_sending_response) {
+    CheckResponseStreamBindingFailure(ResponseStreamClose::FIRST);
+}
+
+TEST_F(StreamingRpcTest, extra_response_stream_closed_before_sending_response) {
+    CheckResponseStreamBindingFailure(ResponseStreamClose::EXTRA);
+}
+
+TEST_F(StreamingRpcTest, extra_response_stream_closed_during_binding) {
+    CheckResponseStreamBindingFailure(ResponseStreamClose::EXTRA_DURING_BIND);
+}
+
+TEST_F(StreamingRpcTest, response_stream_binding_preserves_rpc_error) {
+    CheckResponseStreamBindingFailure(ResponseStreamClose::EXTRA_AFTER_RPC_ERROR);
 }
 
 TEST_F(StreamingRpcTest, auto_close_if_host_socket_closed) {

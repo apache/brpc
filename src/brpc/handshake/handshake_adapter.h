@@ -19,7 +19,6 @@
 #define BRPC_HANDSHAKE_HANDSHAKE_ADAPTER_H
 
 #include <initializer_list>
-#include <memory>
 
 #include "butil/macros.h"
 #include "brpc/socket_mode.h"
@@ -37,60 +36,49 @@ class Transport;
 
 namespace handshake {
 
-// Common InputMessenger parser lifecycle. Protocol adapters provide the server
-// step and connection session.
+// Common InputMessenger parser lifecycle for server handshakes.
 class HandshakeAdapter {
 public:
     virtual ~HandshakeAdapter() = default;
-    virtual ParseResult ExecuteServerHandshake(
-        butil::IOBuf* source, Socket* socket);
+    ParseResult ExecuteServerHandshake(
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello);
+    StepResult Decline(butil::IOBuf* source, Socket* socket,
+                       const FrameSpec* hello, HandshakeSession* session = nullptr);
 
 protected:
     HandshakeAdapter() = default;
+    virtual const std::string& DeclinedHello(const FrameSpec& spec) const = 0;
+    virtual bool AcceptPositiveAck() const { return false; }
+    virtual bool WaitForDeclineAck() const { return true; }
     virtual StepResult RunServerStep(
-        butil::IOBuf* source, Socket* socket) = 0;
-    virtual HandshakeSession* GetSession(Socket* socket) const = 0;
+        butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+        const FrameSpec* hello) = 0;
 
 private:
     DISALLOW_COPY_AND_ASSIGN(HandshakeAdapter);
 };
 
-struct HandshakeRegistration {
-    struct Upgrade {
-        std::unique_ptr<Transport> (*create)();
-        int (*init_context)(bool server, const void* options);
-        bool (*ready)(Transport*);
-        bool (*available)();
-        void (*disable)(Transport*);
-        // The client handshake and receive startup return 0 or an error code.
-        int (*run_client)(Transport*, Socket*, HandshakeSession&);
-        int (*start_receive)(Transport*);
-    };
+ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket);
 
+struct HandshakeRegistration {
     SocketMode mode;
     HandshakeAdapter* server;
     std::initializer_list<const FrameSpec*> hello_frames;
-    const Upgrade* upgrade;
     bool (*match_hello_fields)(const butil::IOBuf&);
 
-    static const HandshakeRegistration* Find(SocketMode mode);
-    static HandshakeAdapter* MatchHello(const butil::IOBuf& input);
+    // Disabled transports still recognize and decline their hello frames.
+    bool (*ready)(const Transport*);
+    bool (*available)();
+    int (*run_client)(Transport*, Socket*, HandshakeSession&);
+    int (*start_receive)(Transport*);
 
-    template <typename T>
-    static Upgrade ForTransport(
-        bool (*available)(),
-        int (*run_client)(Transport*, Socket*, HandshakeSession&),
-        int (*start_receive)(Transport*)) {
-        return {
-            []() -> std::unique_ptr<Transport> { return std::make_unique<T>(); },
-            T::ContextInitOrDie,
-            [](Transport* t) { return static_cast<T*>(t)->UpgradeReady(); },
-            available,
-            [](Transport* t) { static_cast<T*>(t)->SetHighSpeedAvailable(false); },
-            run_client,
-            start_receive,
-        };
-    }
+    static const HandshakeRegistration* Find(SocketMode mode);
+    struct HelloMatch {
+        HandshakeAdapter* adapter;
+        const FrameSpec* frame;
+    };
+    static HelloMatch MatchHello(const butil::IOBuf& input);
 };
 
 }  // namespace handshake

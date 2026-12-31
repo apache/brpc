@@ -28,7 +28,6 @@
 namespace brpc {
 class RdmaTransport : public Transport {
 friend class TransportFactory;
-friend struct handshake::HandshakeRegistration;
 friend class rdma::RdmaEndpoint;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -40,7 +39,8 @@ public:
     int WaitEpollOut(butil::atomic<int>* epollout_butex,
                      bool pollin, timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
-    void QueueMessage(InputMessageClosure& inputMsg, int* num_bthread_created, bool last_msg) override;
+    void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                      int* num_bthread_created) override;
     void Debug(std::ostream &os) override;
     rdma::RdmaEndpoint* GetRdmaEp() {
         CHECK(_rdma_ep != nullptr);
@@ -52,35 +52,15 @@ public:
     }
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 
-    // Resource operations consumed by the upper-level handshake coordinator.
-    int PrepareUpgradeResources(rdma::RdmaQueueMode mode);
-    int StartUpgradeEvents();
-    int NegotiateUpgradeResources(const rdma::ParsedHello& remote,
-                                  bool server);
-    std::unique_ptr<rdma::RdmaHandshakeAdapter>
-    CreateClientHandshakeAdapter();
-    std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
-    CreateServerHandshakeAdapters();
-    void ActivateUpgrade();
-    void DeactivateUpgrade();
-    bool UpgradeActive() const { return _rdma_state == RDMA_ON; }
-    bool UpgradeReady() const { return _rdma_ep != nullptr; }
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const RdmaTransport*>(t)->_rdma_ep != nullptr;
+    }
+    bool UpgradeActive() const;
 private:
-    void SetHighSpeedAvailable(bool available);
-
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);
     static bool OptionsAvailableOverRdma(const ServerOptions* opt);
 
-    // The on/off state of RDMA
-    enum RdmaState {
-        RDMA_ON,
-        RDMA_OFF,
-        RDMA_UNKNOWN
-    };
-    // The RdmaEndpoint
     rdma::RdmaEndpoint* _rdma_ep = nullptr;
-    // Should use RDMA or not
-    RdmaState _rdma_state;
 };
 } // namespace brpc
 #endif // BRPC_WITH_RDMA

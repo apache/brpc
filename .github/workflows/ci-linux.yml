@@ -19,42 +19,6 @@ concurrency:
 
 # https://github.com/actions/runner-images
 jobs:
-  flatbuffers-codegen:
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        cxx: [g++-11, clang++-14]
-    steps:
-    - uses: actions/checkout@v7.0.1
-    - name: Install codegen dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential cmake g++-11 clang-14 \
-          libprotobuf-dev libprotoc-dev protobuf-compiler \
-          libgflags-dev libleveldb-dev libssl-dev zlib1g-dev
-    - name: Build isolated Gperftools
-      env:
-        CXX: ${{ matrix.cxx }}
-      run: |
-        archive="$RUNNER_TEMP/gperftools-2.16.tar.gz"
-        curl --fail --location --retry 3 \
-          https://github.com/gperftools/gperftools/releases/download/gperftools-2.16/gperftools-2.16.tar.gz \
-          --output "$archive"
-        printf '%s  %s\n' f12624af5c5987f2cc830ee534f754c3c5961eec08004c26a8b80de015cf056f "$archive" | sha256sum --check
-        tar -xzf "$archive" -C "$RUNNER_TEMP"
-        cd "$RUNNER_TEMP/gperftools-2.16"
-        ./configure --prefix="$RUNNER_TEMP/gperftools-install" \
-          --enable-frame-pointers --disable-libunwind
-        make -j2
-        make install
-        printf 'CMAKE_PREFIX_PATH=%s\n' "$RUNNER_TEMP/gperftools-install" >> "$GITHUB_ENV"
-    - name: Verify FlatBuffers generation and runtime
-      env:
-        CXX: ${{ matrix.cxx }}
-        JOBS: 2
-      run: bash tools/flatbuffers/verify.sh "$RUNNER_TEMP/flatbuffers-codegen"
-
   compile-with-make:
     name: compile-with-make (${{ matrix.name }})
     runs-on: ubuntu-22.04
@@ -64,41 +28,48 @@ jobs:
       matrix:
         include:
           - name: gcc-default
-            make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=gcc --cxx=g++ --werror
+            cc: gcc
+            cxx: g++
+            make-options: --werror
           - name: gcc-all-options
+            cc: gcc
+            cxx: g++
             make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=gcc --cxx=g++ --werror --with-thrift --with-glog
+              --werror --with-thrift --with-glog
               --with-rdma --with-debug-bthread-sche-safety --with-debug-lock
               --with-bthread-tracer --with-asan
           - name: clang-default
-            make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=clang --cxx=clang++ --werror
+            cc: clang
+            cxx: clang++
+            make-options: --werror
           - name: clang-all-options
+            cc: clang
+            cxx: clang++
             make-options: >-
-              --headers=/usr/include --libs=/usr/lib /usr/lib64
-              --cc=clang --cxx=clang++ --werror --with-thrift --with-glog
+              --werror --with-thrift --with-glog
               --with-rdma --with-debug-bthread-sche-safety --with-debug-lock
               --with-bthread-tracer --with-asan
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/install-all-dependencies
+      with:
+        all-options: ${{ endsWith(matrix.name, '-all-options') }}
     - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: ${{ matrix.cc }}
+        CXX: ${{ matrix.cxx }}
       with:
         kind: ccache
         cache-key: make-${{ matrix.name }}
+        ccache-options: ${{ matrix.make-options }}
 
     - name: Build
       uses: ./.github/actions/compile-with-make
       with:
-        options: ${{ matrix.make-options }}
+        options: --cc=${{ matrix.cc }} --cxx=${{ matrix.cxx }} ${{ matrix.make-options }}
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   compile-with-cmake:
     name: compile-with-cmake (${{ matrix.name }})
@@ -135,26 +106,36 @@ jobs:
     steps:
     - uses: actions/checkout@v7.0.1
     - uses: ./.github/actions/install-all-dependencies
-    - uses: ./.github/actions/setup-build-cache
       with:
-        kind: ccache
-        cache-key: cmake-${{ matrix.name }}
-
-    - name: Build
+        all-options: ${{ endsWith(matrix.name, '-all-options') }}
+    - uses: ./.github/actions/setup-build-cache
       env:
         CC: ${{ matrix.cc }}
         CXX: ${{ matrix.cxx }}
+      with:
+        kind: ccache
+        cache-key: cmake-${{ matrix.name }}
+        ccache-options: ${{ matrix.cmake-options }}
+        cmake-launcher: 'true'
+
+    - name: Build
+      env:
         CMAKE_OPTIONS: ${{ matrix.cmake-options }}
       run: |
-        read -r -a cmake_options <<< "${CMAKE_OPTIONS}"
+        read -r -a flags <<< "$CMAKE_OPTIONS"
+        if [[ -n "$BRPC_DEPS_PREFIX" ]]; then
+          # BTHREAD_LIB uses Abseil headers without linking the imported targets.
+          flags+=("-DCMAKE_PREFIX_PATH=$BRPC_DEPS_PREFIX" "-DCMAKE_CXX_FLAGS=-I$BRPC_DEPS_PREFIX/include")
+        fi
         cmake -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-          "${cmake_options[@]}"
+          -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          "${flags[@]}"
         cmake --build build -j ${{env.proc_num}}
         cmake --build build --target cmake_link_checks -j ${{env.proc_num}}
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   compile-with-make-protobuf:
     name: compile-with-make-protobuf (${{ matrix.compiler }}-${{ matrix.name }})
@@ -168,42 +149,36 @@ jobs:
             name: protobuf-3.5.1
             protobuf-version: 3.5.1
             protobuf-cpp-version: 3.5.1
-            protobuf-install-dir: /protobuf-3.5.1
             cc: gcc
             cxx: g++
           - compiler: gcc
             name: protobuf-3.12.4
             protobuf-version: 3.12.4
             protobuf-cpp-version: 3.12.4
-            protobuf-install-dir: /protobuf-3.12.4
             cc: gcc
             cxx: g++
           - compiler: gcc
             name: protobuf-21.12
             protobuf-version: '21.12'
             protobuf-cpp-version: 3.21.12
-            protobuf-install-dir: /protobuf-3.21.12
             cc: gcc
             cxx: g++
           - compiler: clang
             name: protobuf-3.5.1
             protobuf-version: 3.5.1
             protobuf-cpp-version: 3.5.1
-            protobuf-install-dir: /protobuf-3.5.1
             cc: clang
             cxx: clang++
           - compiler: clang
             name: protobuf-3.12.4
             protobuf-version: 3.12.4
             protobuf-cpp-version: 3.12.4
-            protobuf-install-dir: /protobuf-3.12.4
             cc: clang
             cxx: clang++
           - compiler: clang
             name: protobuf-21.12
             protobuf-version: '21.12'
             protobuf-cpp-version: 3.21.12
-            protobuf-install-dir: /protobuf-3.21.12
             cc: clang
             cxx: clang++
     steps:
@@ -211,41 +186,37 @@ jobs:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
-        cache-key: ${{ matrix.compiler }}-make-${{ matrix.name }}
 
     - name: Build
       uses: ./.github/actions/compile-with-make-protobuf
+      env:
+        BRPC_CCACHE_EXTRA_PROFILES: ${{ vars.BRPC_CCACHE_EXTRA_PROFILES }}
+        CC: ${{ matrix.cc }}
+        CXX: ${{ matrix.cxx }}
       with:
+        compiler: ${{ matrix.compiler }}
         protobuf-version: ${{ matrix.protobuf-version }}
         protobuf-cpp-version: ${{ matrix.protobuf-cpp-version }}
-        protobuf-install-dir: ${{ matrix.protobuf-install-dir }}
-        config-brpc-options: >-
-          --cc=${{ matrix.cc }} --cxx=${{ matrix.cxx }} --werror
 
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   gcc-unittest-with-bazel:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Test Bazel cache scripts
+      run: python3 -B .github/scripts/test_bazel_cache.py
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: gcc-ut
     # Install redis-server/mysql-server so the integration tests that fork a
     # real server (e.g. brpc_redis_unittest) actually run under bazel instead
     # of skipping. Same shared action the make-based unittest jobs use.
     - uses: ./.github/actions/install-essential-dependencies
-    - run: |
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --config=rdma \
-                   --config=ubring \
-                   //test/...
+    - run: .github/scripts/bazel_ci.sh
 
   gcc-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
@@ -254,40 +225,13 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: gcc-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
     - name: root
-      run: |
-        bazel build --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest
+      run: .github/scripts/bazel_ci.sh
     - name: external
-      run: |
-        cd example/build_with_bazel_module
-        bazel build --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //...
+      run: .github/scripts/bazel_ci.sh external
 
   clang-unittest-with-bazel:
     runs-on: ubuntu-22.04
@@ -296,17 +240,12 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: clang-ut
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
-    - run: |
-        # Keep test targets parallel; streamed output forces local serial execution.
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --action_env=CC=clang \
-                   --config=rdma \
-                   --config=ubring \
-                   //test/...
+    - run: .github/scripts/bazel_ci.sh
 
   clang-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
@@ -315,42 +254,13 @@ jobs:
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: clang-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
     - name: root
-      run: |
-        bazel build --action_env=CC=clang \
-                    --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest
+      run: .github/scripts/bazel_ci.sh
     - name: external
-      run: |
-        cd example/build_with_bazel_module
-        bazel build --action_env=CC=clang \
-                    --define with_mesalink=false \
-                    --define with_glog=true \
-                    --define with_thrift=true \
-                    --define BRPC_WITH_RDMA=true \
-                    --define BRPC_WITH_FLATBUFFERS=true \
-                    --define BRPC_WITH_UBRING=true \
-                    --define BRPC_WITH_BORINGSSL=true \
-                    --define with_debug_bthread_sche_safety=true \
-                    --define with_debug_lock=true \
-                    --define with_asan=true \
-                    --define with_bthread_tracer=true \
-                    --define BRPC_WITH_NO_PTHREAD_MUTEX_HOOK=true \
-                    --define with_babylon_counter=true \
-                    -- //...
+      run: .github/scripts/bazel_ci.sh external
 
   clang-unittest:
     runs-on: ubuntu-22.04
@@ -359,12 +269,17 @@ jobs:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
+    - name: Verify ccache policy
+      run: python3 -B .github/scripts/test_ccache_control.py
     - uses: ./.github/actions/init-ut-make-config
       with:
         options: --with-bthread-tracer --with-rdma
+    - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: clang-12
+        CXX: clang++-12
+      with:
+        kind: ccache
     - name: compile tests
       run: |
         cat config.mk
@@ -374,9 +289,8 @@ jobs:
       run: |
         cd test
         sh ./run_tests.sh
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   clang-unittest-asan:
     runs-on: ubuntu-22.04
@@ -385,16 +299,20 @@ jobs:
     - uses: ./.github/actions/install-essential-dependencies
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
-    - uses: ./.github/actions/setup-build-cache
-      with:
-        kind: ccache
     - uses: ./.github/actions/init-ut-make-config
       with:
         options: --with-bthread-tracer --with-asan
+    - uses: ./.github/actions/setup-build-cache
+      env:
+        CC: clang-12
+        CXX: clang++-12
+      with:
+        kind: ccache
     - name: Test C++14 optional with sanitizers
       run: |
         clang++-12 -std=c++14 -DBRPC_TEST_OPTIONAL_CXX14 \
           -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
+          -I "$BRPC_DEPS_PREFIX/include" -L "$BRPC_DEPS_PREFIX/lib" \
           test/optional_unittest.cpp -lgtest_main -lgtest -pthread \
           -o "$RUNNER_TEMP/optional-cxx14-unittest"
         "$RUNNER_TEMP/optional-cxx14-unittest"
@@ -411,9 +329,8 @@ jobs:
         # too slowly, so they flake here (connection refused). Skip just those under ASan; the
         # redis codec/server tests still run, and the full suite runs in clang-unittest.
         GTEST_FILTER='-RedisTest.sanity:RedisTest.keys_with_spaces:RedisTest.incr_and_decr:RedisTest.by_components:RedisTest.auth' sh ./run_tests.sh
-    - name: Show ccache statistics
+    - uses: ./.github/actions/finish-build-cache
       if: always()
-      run: ccache --show-stats
 
   clang-unittest-bazel-with-babylon-and-new-pb:
     runs-on: ubuntu-22.04
@@ -425,23 +342,184 @@ jobs:
       USE_BAZEL_VERSION: "8.3.1"
     steps:
     - uses: actions/checkout@v7.0.1
+    - name: Override protobuf version for testing
+      run: .github/scripts/bazel_new_pb.sh
     - uses: ./.github/actions/setup-build-cache
       with:
         kind: bazel
+        cache-mode: read
+        profile: new-pb
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
-    - name: Override protobuf version for testing
+    - run: .github/scripts/bazel_ci.sh
+
+  rdma-unittest:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - name: Record kernel log timestamp
+      run: echo "KERNEL_LOG_SINCE=$(date '+%Y-%m-%d %H:%M:%S')" >> "${GITHUB_ENV}"
+    - uses: ./.github/actions/setup-build-cache
+      with:
+        kind: bazel
+        cache-mode: read
+        profile: rdma
+    - name: Configure core dumps and install gdb
       run: |
-        sed -i -E "s/(bazel_dep\(name = ['\"]protobuf['\"], version = ['\"])[^'\"]+/\1${TEST_PROTOBUF_VERSION}/" MODULE.bazel
-        echo "After override:"
-        grep -E "bazel_dep\(name = ['\"]protobuf['\"]" MODULE.bazel
-        grep -qE "bazel_dep\(name = ['\"]protobuf['\"], version = ['\"]${TEST_PROTOBUF_VERSION}['\"]" MODULE.bazel \
-          || { echo "ERROR: failed to override protobuf version in MODULE.bazel to ${TEST_PROTOBUF_VERSION}"; exit 1; }
-    - run: | 
-        bazel test --test_output=errors \
-                   --local_test_jobs=3 \
-                   --action_env=CC=clang --config=rdma --config=ubring \
-                   --define with_bthread_tracer=true \
-                   --define with_babylon_counter=true \
-                   //test/...
+        ulimit -c unlimited -S
+        sudo bash -c "echo 'core.%e.%p' > /proc/sys/kernel/core_pattern"
+        APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        sudo apt-get "${APT_OPTS[@]}" update
+        sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends gdb
+    - uses: ./.github/actions/install-soft-RoCE
+      with:
+        rxe-device: rxe_0
+    - name: Build RDMA unit tests
+      run: .github/scripts/bazel_ci.sh
+    - name: Run RDMA unit tests over Soft-RoCE
+      run: |
+        set -euo pipefail
+        unset GTEST_FILTER GTEST_SHARD_INDEX GTEST_TOTAL_SHARDS GTEST_REPEAT
+        sudo prlimit --pid "$$" --memlock=unlimited:unlimited --nofile=65536:65536
+        ulimit -c unlimited
+        echo "memlock_soft=$(ulimit -Sl), memlock_hard=$(ulimit -Hl), nofile_soft=$(ulimit -Sn), nofile_hard=$(ulimit -Hn)"
+
+        XML_DIR="${RUNNER_TEMP:-/tmp}/rdma-test-xml"
+        mkdir -p "${XML_DIR}"
+
+        COMMON_FLAGS=(
+          --rdma_device=rxe_0
+          --rdma_prepared_qp_cnt=16
+          --rdma_memory_pool_tls_cache_num=16
+        )
+        LIGHT_POOL_FLAGS=(
+          --rdma_memory_pool_initial_size_mb=256
+          --rdma_memory_pool_increase_size_mb=256
+        )
+        RPC_POOL_FLAGS=(
+          --rdma_memory_pool_initial_size_mb=1024
+          --rdma_memory_pool_increase_size_mb=1024
+        )
+
+        run_suite() {
+          local label="$1"
+          local require_no_skip="$2"
+          local required_cases="$3"
+          local bin="$4"
+          shift 4
+          local xml="${XML_DIR}/${label}.xml"
+          local marker="${XML_DIR}/${label}.start"
+          local start_ts="${SECONDS}"
+          local rc=0
+          echo "=== Running ${label} (${bin}) ==="
+          rm -f "${xml}"
+          touch "${marker}"
+          timeout --kill-after=30s 600s "./bazel-bin/test/${bin}" "$@" "--gtest_output=xml:${xml}" || rc=$?
+          if (( rc != 0 )); then
+            while IFS= read -r -d '' core_file; do
+              timeout --kill-after=5s 60s gdb -nx -batch \
+                -c "${core_file}" "./bazel-bin/test/${bin}" \
+                -ex "set pagination 0" -ex "bt" -ex "thread apply all bt" || true
+              rm -f "${core_file}" || true
+            done < <(find . -maxdepth 1 -type f -name 'core.*' -newer "${marker}" -print0)
+            echo "ERROR: ${label} (${bin}) exited with status ${rc} after $((SECONDS - start_ts))s" >&2
+            return "${rc}"
+          fi
+          python3 - "${label}" "${xml}" "${require_no_skip}" "${required_cases}" "$((SECONDS - start_ts))" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        label, xml_path = sys.argv[1], sys.argv[2]
+        require_no_skip = sys.argv[3] == "1"
+        required = {x for x in sys.argv[4].split(",") if x}
+        elapsed = sys.argv[5]
+
+        root = ET.parse(xml_path).getroot()
+        for node in root.iter():
+            if node.tag in ("testsuites", "testsuite"):
+                for attr in ("failures", "errors", "disabled"):
+                    if int(node.get(attr, "0")) != 0:
+                        raise SystemExit(f"{label}: XML {attr}={node.get(attr)}")
+                if require_no_skip and int(node.get("skipped", "0")) != 0:
+                    raise SystemExit(f"{label}: XML skipped={node.get('skipped')}")
+
+        cases = list(root.iter("testcase"))
+        if not cases:
+            raise SystemExit(f"{label}: no test cases recorded in {xml_path}")
+
+        executed = set()
+        skipped = []
+        failed = []
+        notrun = []
+        for c in cases:
+            full_name = ".".join(filter(None, (c.get("classname"), c.get("name"))))
+            if c.find("failure") is not None or c.find("error") is not None:
+                failed.append(full_name)
+            elif c.find("skipped") is not None or c.get("result") == "skipped":
+                skipped.append(full_name)
+            elif c.get("status") != "run" or c.get("result") != "completed":
+                notrun.append(full_name)
+            else:
+                executed.add(full_name)
+
+        if failed:
+            raise SystemExit(f"{label}: failed cases: {failed}")
+        if notrun:
+            raise SystemExit(f"{label}: unexecuted/disabled cases: {notrun}")
+        if not executed:
+            raise SystemExit(f"{label}: zero test cases actually executed")
+        if require_no_skip and skipped:
+            raise SystemExit(f"{label}: hardware RDMA cases unexpectedly skipped: {skipped}")
+        missing_required = sorted(required - executed)
+        if missing_required:
+            raise SystemExit(f"{label}: required hardware cases did not execute: {missing_required}")
+        print(f"{label}: executed={len(executed)}, skipped={len(skipped)}, elapsed={elapsed}s")
+        PY
+        }
+
+        run_suite rdma_core 0 "RdmaTest.stale_cq_callback_does_not_poll_new_generation" \
+          brpc_rdma_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake 0 "RdmaTest.client_hello_msg_invalid_magic_str" \
+          brpc_rdma_handshake_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_v3 0 "RdmaTest.v3_server_accepts_client_hello_with_ece,RdmaTest.v3_server_reply_has_negotiated_mtu" \
+          brpc_rdma_handshake_v3_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_retry 0 \
+          "RdmaHandshakeRetryTest.server_srq_qp_failure_completes_rpc_over_private_rq,RdmaHandshakeRetryTest.server_declines_srq_before_creating_an_srq_qp" \
+          brpc_rdma_handshake_retry_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_handshake_retry_polling 1 \
+          "RdmaHandshakeRetryTest.polling_sends_private_hello_when_client_prefers_srq" \
+          brpc_rdma_handshake_retry_unittest --rdma_test_enable=true \
+          --rdma_use_polling=true --rdma_poller_yield=true \
+          --gtest_filter=RdmaHandshakeRetryTest.polling_sends_private_hello_when_client_prefers_srq \
+          "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_srq 1 \
+          "RdmaSrqPoolTest.retries_worker_creation_with_cached_device_capabilities,RdmaSrqPoolTest.zero_copy_attachment_outlives_worker" \
+          brpc_srq_unittest --rdma_test_enable=true "${COMMON_FLAGS[@]}" "${LIGHT_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_private_rq 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=false --rdma_accept_srq=true --rdma_use_polling=false \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_srq 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=true --rdma_accept_srq=true --rdma_use_polling=false \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_rpc_polling 1 "RdmaRpcTest.rdma_client_to_rdma_server,RdmaRpcTest.try_memory_pool_empty" \
+          brpc_rdma_rpc_unittest --rdma_test_enable=true \
+          --rdma_connect_srq=false --rdma_accept_srq=true --rdma_use_polling=true --rdma_poller_yield=true \
+          "${COMMON_FLAGS[@]}" "${RPC_POOL_FLAGS[@]}"
+        run_suite rdma_flatbuffers 1 "FlatBuffersRdmaTest.HardwareRdmaRoundTrips" \
+          brpc_flatbuffers_rdma_unittest "${COMMON_FLAGS[@]}" \
+          --rdma_memory_pool_initial_size_mb=128 --rdma_memory_pool_increase_size_mb=128
+    - name: Show Soft-RoCE diagnostics and kernel log
+      if: always()
+      run: |
+        rdma link || true
+        rdma res show || true
+        rdma statistic show || true
+        if [ -n "${KERNEL_LOG_SINCE:-}" ]; then
+          sudo journalctl -k --since "${KERNEL_LOG_SINCE}" --no-pager || sudo dmesg | tail -n 200 || true
+        else
+          sudo dmesg | tail -n 200 || true
+        fi

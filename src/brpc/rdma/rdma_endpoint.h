@@ -75,13 +75,19 @@ public:
     bool OwnsConnection(const RdmaConnection* connection) const;
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
-                InputMessageClosure& last_msg);
+                InputMessageClosure* last_msg);
 
     void GetLocalConnectionInfo(ParsedHello* local) const;
     // Returns 0 on success, 1 when ECE query is unavailable, -1 on error.
     int QueryLocalEce(ibv_ece* ece) const;
     void SetOutgoingEce(const ibv_ece& ece);
+    int CheckConnectDeadline() const;
     int ReconnectForHandshake();
+    int PrepareUpgradeResources(RdmaQueueMode mode);
+    int NegotiateUpgradeResources(const ParsedHello& remote, bool server);
+    bool CommitUpgrade();
+    // Begin delivery after the TCP parser releases the shared parsing context.
+    int StartCqEvents();
 
     // Initialize polling mode for this tag. Creation failures are permanent.
     // Success means all poller threads were created, not that init_fn finished.
@@ -90,7 +96,7 @@ public:
                                      std::function<void(void)> init_fn,
                                      std::function<void(void)> release_fn);
 
-    // Final shutdown. Poller callbacks request a stop; other callers wait.
+    // Final shutdown, called outside poller callbacks. This tag cannot restart.
     static void PollingModeRelease(bthread_tag_t tag);
 
 private:
@@ -104,10 +110,6 @@ private:
 
     // Release resources
     void DeallocateResources();
-
-    // Enable RDMA delivery only after TCP handshake parsing has returned.
-    // The two streams share the Socket's parsing context and preferred index.
-    int StartCqEvents();
 
     // Select the data path before allocation. Only handshake v3 supports SRQ.
     void SelectQueueMode(RdmaQueueMode mode);

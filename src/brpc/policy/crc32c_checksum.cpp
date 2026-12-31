@@ -19,6 +19,10 @@
 
 #include <cstring>
 
+#ifdef BRPC_WITH_GOOGLE_CRC32C
+#include <crc32c/crc32c.h>
+#endif
+
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/log.h"
 #include "butil/crc32c.h"
@@ -37,7 +41,11 @@ uint32_t ExtendCrc32c(uint32_t crc, const butil::IOBuf& buf) {
     const void* data;
     int size;
     while (wrapper.Next(&data, &size)) {
+#ifdef BRPC_WITH_GOOGLE_CRC32C
+        crc = ::crc32c::Extend(crc, static_cast<const uint8_t*>(data), size);
+#else
         crc = butil::crc32c::Extend(crc, static_cast<const char*>(data), size);
+#endif
     }
     return crc;
 }
@@ -57,6 +65,7 @@ uint32_t ComputeCrc32c(const ChecksumIn& in) {
 void Crc32cCompute(const ChecksumIn& in) {
     uint32_t crc = ComputeCrc32c(in);
     RPC_VLOG << "Crc32cCompute crc=" << crc;
+    // Masking is part of the existing wire format, not Google's CRC32C API.
     crc = butil::HostToNet32(butil::crc32c::Mask(crc));
     ControllerPrivateAccessor(in.cntl).set_checksum_value(
         reinterpret_cast<char*>(&crc), sizeof(crc));

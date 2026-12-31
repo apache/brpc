@@ -59,6 +59,12 @@ void DestroyRpczParentSpan(void* ptr) {
     }
 }
 
+static void DestroyPthreadParentSpan(void* ptr) {
+    // Callbacks registered before this one may still look up the parent.
+    bthread::tls_bls().rpcz_parent_span = nullptr;
+    DestroyRpczParentSpan(ptr);
+}
+
 void EndBthreadSpan() {
     std::shared_ptr<Span> span = GetTlsParentSpan();
     if (span) {
@@ -69,14 +75,20 @@ void EndBthreadSpan() {
 }
 
 void SetTlsParentSpan(std::shared_ptr<Span> span) {
-    using namespace bthread;
-    LocalStorage ls = tls_bls();
-    if (ls.rpcz_parent_span) {
-        *static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span) = span;
-    } else {
-        ls.rpcz_parent_span = new std::weak_ptr<Span>(span);
-        tls_bls() = ls;
+    auto parent = static_cast<std::weak_ptr<Span>*>(bthread::tls_bls().rpcz_parent_span);
+    if (parent != nullptr) {
+        *parent = span;
+        return;
     }
+
+    parent = new std::weak_ptr<Span>(span);
+    // TaskGroup::task_runner cleans up bthreads, including those on pthread stacks.
+    if (bthread_self() == INVALID_BTHREAD &&
+        butil::thread_atexit(DestroyPthreadParentSpan, parent) != 0) {
+        delete parent;
+        return;
+    }
+    bthread::tls_bls().rpcz_parent_span = parent;
 }
 
 std::shared_ptr<Span> GetTlsParentSpan() {
@@ -86,7 +98,7 @@ std::shared_ptr<Span> GetTlsParentSpan() {
         return nullptr;
     }
 
-    auto* weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
+    auto weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
     return weak_ptr->lock();
 }
 
@@ -105,7 +117,7 @@ bool HasTlsParentSpan() {
         return false;
     }
 
-    auto* weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
+    auto weak_ptr = static_cast<std::weak_ptr<Span>*>(ls.rpcz_parent_span);
     return !weak_ptr->expired();
 }
 

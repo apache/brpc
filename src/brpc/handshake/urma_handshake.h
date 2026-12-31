@@ -20,9 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <string>
-#include <vector>
 
 #include "brpc/handshake/handshake_adapter.h"
 
@@ -31,7 +29,7 @@ namespace handshake {
 
 const HandshakeRegistration& GetUrmaHandshakeRegistration();
 const FrameSpec& UrmaHelloFrameSpec(int version);
-StepResult RunUrmaFallbackServerHandshake(butil::IOBuf* source, Socket* socket);
+const std::string& UrmaDeclinedHello(const FrameSpec& spec);
 
 }  // namespace handshake
 }  // namespace brpc
@@ -42,14 +40,6 @@ StepResult RunUrmaFallbackServerHandshake(butil::IOBuf* source, Socket* socket);
 #include "brpc/transport_handshake.h"
 
 namespace brpc {
-
-class UrmaTransport;
-
-namespace handshake {
-int RunUrmaClientHandshake(UrmaTransport* transport, HandshakeSession& session,
-                           HandshakeIO& io);
-}  // namespace handshake
-
 namespace urma {
 
 class UrmaEndpoint;
@@ -110,7 +100,6 @@ public:
     int ProtocolVersion() const override { return _version; }
     bool AckDisabledHello() const override { return false; }
     const handshake::FrameSpec& HelloFrameSpec() const override;
-    const handshake::FrameSpec& AckFrameSpec() const override;
     handshake::StepResult BuildHello(bool enabled,
                                      std::string* payload) override;
     handshake::StepResult ParseHello(const std::string& payload) override;
@@ -121,11 +110,6 @@ private:
     int _version;
     ParsedHello _remote;
 };
-
-std::unique_ptr<UrmaHandshakeAdapter> CreateClientHandshakeAdapter(
-    UrmaEndpoint* ep);
-std::vector<std::unique_ptr<UrmaHandshakeAdapter> >
-CreateServerHandshakeAdapters(UrmaEndpoint* ep);
 
 }  // namespace urma
 }  // namespace brpc

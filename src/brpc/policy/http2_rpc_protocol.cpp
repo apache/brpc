@@ -137,6 +137,13 @@ const uint8_t H2_FLAGS_END_HEADERS = 0x4;
 const uint8_t H2_FLAGS_PADDED = 0x8;
 const uint8_t H2_FLAGS_PRIORITY = 0x20;
 
+// Bits of H2StreamContext::_allowed_pseudo_headers.
+const uint8_t H2_PSEUDO_METHOD = 0x1;
+const uint8_t H2_PSEUDO_SCHEME = 0x2;
+const uint8_t H2_PSEUDO_AUTHORITY = 0x4;
+const uint8_t H2_PSEUDO_PATH = 0x8;
+const uint8_t H2_PSEUDO_STATUS = 0x10;
+
 #define H2_CONNECTION_PREFACE_PREFIX "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 const size_t H2_CONNECTION_PREFACE_PREFIX_SIZE = 24;
 
@@ -343,6 +350,7 @@ H2Context::H2Context(Socket* socket, const Server* server)
     , _last_received_stream_id(-1)
     , _last_sent_stream_id(1)
     , _goaway_stream_id(-1)
+    , _expect_continuation_stream_id(0)
     , _remote_settings_received(false)
     , _client_preface_pending(false)
     , _volatile_pending_stream_size(0)
@@ -587,6 +595,25 @@ ParseResult H2Context::ConsumeFrameHead(
     return MakeMessage(nullptr);
 }
 
+H2ParseResult H2Context::CheckHeaderBlockContinuity(
+    const H2FrameHead& frame_head) {
+    if (_expect_continuation_stream_id != 0) {
+        if (frame_head.type != H2_FRAME_CONTINUATION ||
+            frame_head.stream_id != _expect_continuation_stream_id) {
+            LOG(ERROR) << "Expected CONTINUATION of stream_id="
+                       << _expect_continuation_stream_id << ", actually type="
+                       << (int)frame_head.type << " stream_id="
+                       << frame_head.stream_id;
+            return MakeH2Error(H2_PROTOCOL_ERROR);
+        }
+    } else if (frame_head.type == H2_FRAME_CONTINUATION) {
+        LOG(ERROR) << "CONTINUATION of stream_id=" << frame_head.stream_id
+                   << " does not continue any header block";
+        return MakeH2Error(H2_PROTOCOL_ERROR);
+    }
+    return MakeH2Message(nullptr);
+}
+
 ParseResult H2Context::Consume(
     butil::IOBufBytesIterator& it, Socket* socket) {
     if (_conn_state == H2_CONNECTION_UNINITIALIZED) {
@@ -619,12 +646,31 @@ ParseResult H2Context::Consume(
         if (!res.is_ok()) {
             return res;
         }
-        H2Context::FrameHandler handler = FindFrameHandler(frame_head.type);
-        if (handler == nullptr) {
-            LOG(ERROR) << "Invalid frame type=" << (int)frame_head.type;
-            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        // A header block is decoded against the connection-wide HPACK
+        // context, so the frames carrying it have to arrive uninterrupted
+        // (RFC 9113 section 6.10). Without this, a CONTINUATION extends a
+        // header block that END_HEADERS already closed, and blocks of two
+        // streams can be decoded out of order. Section 6.10 requires such
+        // a sequence to be treated as a connection error of type
+        // PROTOCOL_ERROR. Checking before the handler is looked up routes
+        // an unknown frame type inside a header block through that
+        // connection error path, which also attempts the GOAWAY that
+        // section 5.4.1 recommends, instead of the no-handler path below.
+        H2ParseResult h2_res = CheckHeaderBlockContinuity(frame_head);
+        if (h2_res.is_ok()) {
+            if (frame_head.type == H2_FRAME_HEADERS ||
+                frame_head.type == H2_FRAME_CONTINUATION) {
+                _expect_continuation_stream_id =
+                    (frame_head.flags & H2_FLAGS_END_HEADERS)
+                    ? 0 : frame_head.stream_id;
+            }
+            H2Context::FrameHandler handler = FindFrameHandler(frame_head.type);
+            if (handler == nullptr) {
+                LOG(ERROR) << "Invalid frame type=" << (int)frame_head.type;
+                return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+            }
+            h2_res = (this->*handler)(it, frame_head);
         }
-        H2ParseResult h2_res = (this->*handler)(it, frame_head);
         if (h2_res.is_ok()) {
             return MakeMessage(h2_res.message());
         }
@@ -760,6 +806,16 @@ bool H2StreamContext::HeaderFragmentTooLarge() const {
         _conn_ctx->_unack_local_settings.max_header_list_size;
 }
 
+// The pseudo-headers that a header block received on this connection may
+// contain, as a mask of H2_PSEUDO_*.
+static uint8_t ReceivablePseudoHeaders(const H2Context* ctx) {
+    if (ctx->is_server_side()) {
+        return H2_PSEUDO_METHOD | H2_PSEUDO_SCHEME |
+               H2_PSEUDO_AUTHORITY | H2_PSEUDO_PATH;
+    }
+    return H2_PSEUDO_STATUS;
+}
+
 H2ParseResult H2StreamContext::OnHeaders(
     butil::IOBufBytesIterator& it, const H2FrameHead& frame_head,
     uint32_t frag_size, uint8_t pad_length) {
@@ -775,6 +831,7 @@ H2ParseResult H2StreamContext::OnHeaders(
     // counter; it stays cumulative across the CONTINUATION frames that finish
     // this same block.
     _decoded_header_list_size = 0;
+    _allowed_pseudo_headers = ReceivablePseudoHeaders(_conn_ctx);
     // Responses keep merging their trailers, the client reads grpc-status
     // and grpc-message from there.
     if (_conn_ctx->is_server_side()) {
@@ -1417,6 +1474,7 @@ H2StreamContext::H2StreamContext(bool read_body_progressively)
     , _rst_received(false)
     , _header_section_received(false)
     , _in_trailer_section(false)
+    , _allowed_pseudo_headers(0)
     , _rst_error(H2_NO_ERROR)
     , _remote_window_left(0)
     , _deferred_window_update(0)
@@ -1459,6 +1517,7 @@ int H2StreamContext::OnSocketFailed(bthread_id_t id, void* data, int error_code)
 void H2StreamContext::Init(H2Context* conn_ctx, int stream_id) {
     _conn_ctx = conn_ctx;
     _stream_id = stream_id;
+    _allowed_pseudo_headers = ReceivablePseudoHeaders(conn_ctx);
     _remote_window_left.store(conn_ctx->remote_settings().stream_window_size,
                               butil::memory_order_relaxed);
 }
@@ -1476,6 +1535,21 @@ void H2StreamContext::SetState(H2StreamState state) {
              << H2StreamState2Str(state);
 }
 #endif
+
+// The minimal validation of RFC 9113 section 8.2.1. Not checked here: uppercase
+// names, which HPacker already converted to lowercase, and whitespace around
+// the value.
+static bool IsValidHeaderField(const HPacker::Header& field) {
+    // Only a pseudo-header has a colon in its name, and only as first character.
+    size_t i = (field.name[0] == ':' ? 1 : 0);
+    for (; i < field.name.size(); ++i) {
+        const uint8_t c = field.name[i];
+        if (c <= 0x20 || c >= 0x7f || c == ':') {
+            return false;
+        }
+    }
+    return field.value.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
 
 int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
     HPacker& hpacker = _conn_ctx->hpacker();
@@ -1510,6 +1584,14 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
             // escalates to a connection error as it has to.
             continue;
         }
+        // The value is not logged, it may be a credential.
+        if (!IsValidHeaderField(pair)) {
+            LOG(ERROR) << "Invalid character in name or value of header=`"
+                       << butil::ToPrintable(pair.name)
+                       << "', stream_id=" << _stream_id;
+            _rejected_error = H2_PROTOCOL_ERROR;
+            continue;
+        }
         if (_in_trailer_section) {
             // RFC 9110 section 6.5.1: a trailer field must not be combined
             // into the header section. A front-end only rewrites the header
@@ -1527,18 +1609,22 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
             continue;
         }
         const char* const name = pair.name.c_str();
-        bool matched = false;
+        uint8_t pseudo_header = 0;
+        if (name[0] != ':') {
+            // No pseudo-header may follow a regular field.
+            _allowed_pseudo_headers = 0;
+        }
         if (name[0] == ':') { // reserved names
             switch (name[1]) {
             case 'a':
                 if (strcmp(name + 2, /*a*/"uthority") == 0) {
-                    matched = true;
+                    pseudo_header = H2_PSEUDO_AUTHORITY;
                     h.uri().SetHostAndPort(pair.value);
                 }
                 break;
             case 'm':
                 if (strcmp(name + 2, /*m*/"ethod") == 0) {
-                    matched = true;
+                    pseudo_header = H2_PSEUDO_METHOD;
                     HttpMethod method;
                     if (!Str2HttpMethod(pair.value.c_str(), &method)) {
                         LOG(ERROR) << "Invalid method=" << pair.value
@@ -1551,7 +1637,7 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                 break;
             case 'p':
                 if (strcmp(name + 2, /*p*/"ath") == 0) {
-                    matched = true;
+                    pseudo_header = H2_PSEUDO_PATH;
                     // RFC 9113 8.3.1: :path MUST NOT be empty and MUST begin
                     // with '/', the only exception being the asterisk-form
                     // that OPTIONS uses. '*' is accepted for any method here,
@@ -1563,8 +1649,8 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_PROTOCOL_ERROR;
                     } else if (h.uri().SetH2Path(pair.value) != 0) {
-                        // Including path/query/fragment. Fails on a CR/LF
-                        // in the value or too many query parameters.
+                        // Including path/query/fragment. Fails on too many
+                        // query parameters, CR/LF was already refused above.
                         LOG(ERROR) << h.uri().status().error_cstr()
                                    << ", stream_id=" << _stream_id;
                         _rejected_error = H2_ENHANCE_YOUR_CALM;
@@ -1573,10 +1659,10 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
                 break;
             case 's':
                 if (strcmp(name + 2, /*:s*/"cheme") == 0) {
-                    matched = true;
+                    pseudo_header = H2_PSEUDO_SCHEME;
                     h.uri().set_scheme(pair.value);
                 } else if (strcmp(name + 2, /*:s*/"tatus") == 0) {
-                    matched = true;
+                    pseudo_header = H2_PSEUDO_STATUS;
                     char* endptr = nullptr;
                     const int sc = strtol(pair.value.c_str(), &endptr, 10);
                     if (*endptr != '\0') {
@@ -1591,11 +1677,12 @@ int H2StreamContext::ConsumeHeaders(butil::IOBufBytesIterator& it) {
             default:
                 break;
             }
-            if (!matched) {
-                LOG(ERROR) << "Unknown pseudo-header=`" << name
-                           << "', stream_id=" << _stream_id;
+            if (!(_allowed_pseudo_headers & pseudo_header)) {
+                LOG(ERROR) << "Unknown, repeated or misplaced pseudo-header=`"
+                           << name << "', stream_id=" << _stream_id;
                 _rejected_error = H2_PROTOCOL_ERROR;
             }
+            _allowed_pseudo_headers &= ~pseudo_header;
         } else if (name[0] == 'c' &&
                    strcmp(name + 1, /*c*/"ontent-type") == 0) {
             h.set_content_type(pair.value);

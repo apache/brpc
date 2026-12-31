@@ -112,7 +112,10 @@ static int PreparedJettyCount() {
     return static_cast<int>(max_prepared);
 }
 
-std::vector<UrmaEndpoint::PollerGroup> UrmaEndpoint::_poller_groups;
+std::vector<UrmaEndpoint::PollerGroup>& UrmaEndpoint::PollerGroups() {
+    static auto* groups = new std::vector<PollerGroup>;
+    return *groups;
+}
 
 // ============================================================================
 // UrmaResource lifecycle.
@@ -1067,7 +1070,7 @@ void UrmaEndpoint::DispatchReceivedBytes(SocketUniquePtr& s, ssize_t bytes) {
     const int64_t base_realtime = butil::gettimeofday_us() - received_us;
     InputMessageClosure last_msg;
     const int result = _input_processor.ProcessNewMessage(
-        static_cast<ssize_t>(pending), false, received_us, base_realtime, last_msg);
+        static_cast<ssize_t>(pending), false, received_us, base_realtime, &last_msg);
     if (result < 0 && _stream_trace) {
         char prefix[UrmaStreamTrace::PREFIX_SIZE];
         const size_t copied = _input_processor.read_buf().copy_to(prefix, sizeof(prefix));
@@ -1295,12 +1298,12 @@ int UrmaEndpoint::PollingModeInitialize(
     if (!FLAGS_urma_use_polling) {
         return 0;
     }
-    if (tag >= _poller_groups.size() ||
-        _poller_groups[tag].pollers.empty()) {
+    if (tag >= PollerGroups().size() ||
+        PollerGroups()[tag].pollers.empty()) {
         errno = EINVAL;
         return -1;
     }
-    auto& group = _poller_groups[tag];
+    auto& group = PollerGroups()[tag];
     bool expected = false;
     if (!group.running.compare_exchange_strong(expected, true)) {
         return 0;
@@ -1384,10 +1387,10 @@ int UrmaEndpoint::PollingModeInitialize(
 }
 
 void UrmaEndpoint::PollingModeRelease(bthread_tag_t tag) {
-    if (!FLAGS_urma_use_polling || tag >= _poller_groups.size()) {
+    if (!FLAGS_urma_use_polling || tag >= PollerGroups().size()) {
         return;
     }
-    auto& group = _poller_groups[tag];
+    auto& group = PollerGroups()[tag];
     group.running.store(false, butil::memory_order_relaxed);
     for (auto& poller : group.pollers) {
         if (poller.tid != INVALID_BTHREAD) {
@@ -1398,14 +1401,14 @@ void UrmaEndpoint::PollingModeRelease(bthread_tag_t tag) {
 }
 
 void UrmaEndpoint::PollerAddCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID || _poller_groups.empty()) {
+    if (_cq_sid == INVALID_SOCKET_ID || PollerGroups().empty()) {
         return;
     }
     _poller_tag = bthread_self_tag();
-    if (_poller_tag >= _poller_groups.size()) {
+    if (_poller_tag >= PollerGroups().size()) {
         return;
     }
-    auto& pollers = _poller_groups[_poller_tag].pollers;
+    auto& pollers = PollerGroups()[_poller_tag].pollers;
     if (pollers.empty()) {
         return;
     }
@@ -1416,11 +1419,11 @@ void UrmaEndpoint::PollerAddCqSid() {
 }
 
 void UrmaEndpoint::PollerRemoveCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID || _poller_groups.empty() ||
-        _poller_tag >= _poller_groups.size()) {
+    if (_cq_sid == INVALID_SOCKET_ID || PollerGroups().empty() ||
+        _poller_tag >= PollerGroups().size()) {
         return;
     }
-    auto& pollers = _poller_groups[_poller_tag].pollers;
+    auto& pollers = PollerGroups()[_poller_tag].pollers;
     if (pollers.empty()) {
         return;
     }
@@ -1433,7 +1436,7 @@ void UrmaEndpoint::PollerRemoveCqSid() {
 int UrmaEndpoint::GlobalInitialize() {
     // Pre-allocate the prepared jetty pool. Skipped if URMA init is skipped
     // (unit-test mode).
-    if (FLAGS_urma_use_polling && _poller_groups.empty()) {
+    if (FLAGS_urma_use_polling && PollerGroups().empty()) {
         if (FLAGS_urma_poller_num <= 0) {
             LOG(ERROR) << "urma_poller_num must be positive";
             errno = EINVAL;
@@ -1443,7 +1446,7 @@ int UrmaEndpoint::GlobalInitialize() {
         if (ntags == 0) {
             ntags = 1;
         }
-        _poller_groups = std::vector<PollerGroup>(ntags);
+        PollerGroups() = std::vector<PollerGroup>(ntags);
     }
     if (g_prepared_cnt > 0) {
         return 0;
@@ -1518,7 +1521,11 @@ void UrmaEndpoint::GlobalRelease() {
         }
         g_prepared_cnt = 0;
     }
-    for (size_t tag = 0; tag < _poller_groups.size(); ++tag) {
+    GlobalPollingModeRelease();
+}
+
+void UrmaEndpoint::GlobalPollingModeRelease() {
+    for (size_t tag = 0; tag < PollerGroups().size(); ++tag) {
         PollingModeRelease(static_cast<bthread_tag_t>(tag));
     }
 }

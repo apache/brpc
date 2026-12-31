@@ -88,7 +88,7 @@ int CDF::describe_series(
     std::unique_ptr<CombinedPercentileSamples> cb(new CombinedPercentileSamples);
     std::vector<GlobalPercentileSamples> buckets;
     _w->get_samples(&buckets);
-    for (size_t i = 0; i < buckets.size(); ++i) {
+    if (!buckets.empty()) {
         cb->combine_of(buckets.begin(), buckets.end());
     }
     std::pair<int, int> values[20];
@@ -138,7 +138,7 @@ static int64_t get_recorder_count(void* arg) {
 }
 
 // Caller is responsible for deleting the return value.
-static CombinedPercentileSamples* combine(PercentileWindow* w) {
+static CombinedPercentileSamples* combine(const PercentileWindow* w) {
     CombinedPercentileSamples* cb = new CombinedPercentileSamples;
     std::vector<GlobalPercentileSamples> buckets;
     w->get_samples(&buckets);
@@ -165,13 +165,13 @@ static int64_t get_p3(void* arg) {
     return lr->latency_percentile(FLAGS_bvar_latency_p3 / 100.0);
 }
 
-static Vector<int64_t, 4> get_latencies(void *arg) {
+static FixedVector<int64_t, 4> get_latencies(void *arg) {
     std::unique_ptr<CombinedPercentileSamples> cb(
         combine((PercentileWindow*)arg));
     // NOTE: We don't show 99.99% since it's often significantly larger than
     // other values and make other curves on the plotted graph small and
     // hard to read.
-    Vector<int64_t, 4> result;
+    FixedVector<int64_t, 4> result;
     result[0] = cb->get_number(FLAGS_bvar_latency_p1 / 100.0);
     result[1] = cb->get_number(FLAGS_bvar_latency_p2 / 100.0);
     result[2] = cb->get_number(FLAGS_bvar_latency_p3 / 100.0);
@@ -197,7 +197,7 @@ LatencyRecorderBase::LatencyRecorderBase(time_t window_size)
 
 }  // namespace detail
 
-Vector<int64_t, 4> LatencyRecorder::latency_percentiles() const {
+FixedVector<int64_t, 4> LatencyRecorder::latency_percentiles() const {
     // const_cast here is just to adapt parameter type and safe.
     return detail::get_latencies(
         const_cast<detail::PercentileWindow*>(&_latency_percentile_window));
@@ -303,7 +303,7 @@ int LatencyRecorder::expose(const butil::StringPiece& prefix1,
 
 int64_t LatencyRecorder::latency_percentile(double ratio) const {
     std::unique_ptr<detail::CombinedPercentileSamples> cb(
-        combine((detail::PercentileWindow*)&_latency_percentile_window));
+        detail::combine(&_latency_percentile_window));
     return cb->get_number(ratio);
 }
 
@@ -378,9 +378,13 @@ bool LatencyRecorder::dump_samples(Dumper* dumper, size_t family_index,
             0.999,
             0.9999,
         };
+        // Merging separately can resample the buckets and invert quantiles
+        // within a single dump.
+        std::unique_ptr<detail::CombinedPercentileSamples> samples(
+            detail::combine(&_latency_percentile_window));
         for (double ratio : ratios) {
             if (!dump_labeled(dumper, name, labels, ratio,
-                              latency_percentile(ratio))) {
+                              samples->get_number(ratio))) {
                 return false;
             }
         }

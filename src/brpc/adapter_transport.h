@@ -21,20 +21,30 @@
 #include <memory>
 
 #include "brpc/socket_mode.h"
+#include "brpc/tcp_transport.h"
 #include "brpc/transport.h"
 #include "brpc/handshake/handshake_adapter.h"
 #include "brpc/parse_result.h"
 
 namespace brpc {
 
-class TcpTransport;
 
 // The top-level Transport installed in Socket. It starts on TcpTransport and
 // may switch to a high-speed Transport after a successful
 // handshake. TCP remains usable before negotiation and after fallback.
 class AdapterTransport : public Transport {
 friend class TransportFactory;
+    class FactoryKey {
+    friend class TransportFactory;
+        FactoryKey() {}
+    };
+
 public:
+    AdapterTransport(FactoryKey,
+                     const handshake::HandshakeRegistration& registration,
+                     std::unique_ptr<Transport> high_speed);
+    ~AdapterTransport() override;
+
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
     int Reset(int32_t expected_nref) override;
@@ -45,8 +55,9 @@ public:
                      bool pollin, timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
     void QueueMessage(InputMessageClosure& input_msg,
-                      int* num_bthread_created, bool last_msg) override;
+                      bool last_msg, int* num_bthread_created) override;
     void Debug(std::ostream& os) override;
+    void OnTcpMessage() override;
 
     int handshake_phase() const {
         return _handshake.phase(butil::memory_order_acquire);
@@ -70,26 +81,16 @@ public:
     static void OnNewDataFromTcp(Socket* socket);
 
 private:
-    explicit AdapterTransport(
-        const handshake::HandshakeRegistration::Upgrade* upgrade);
-    ~AdapterTransport() override;
-
-    Transport* ActiveTransport() const;
+    Transport* ActiveTransport();
     int StartUpgradeReceive();
     void FallbackToTcp();
     void ProcessTcpEvent();
     void CheckUnexpectedTcpData();
     static void OnNewMessagesAfterUpgrade(Socket* socket);
     static void* ProcessClientHandshake(void* arg);
-    using StartBackground = int (*)(bthread_t*, const bthread_attr_t*,
-                                    void* (*)(void*), void*);
-    static int StartClientUpgradeImpl(const Socket* socket,
-                                      void (*done)(int, void*), void* data,
-                                      StartBackground start_background);
-
-    const handshake::HandshakeRegistration::Upgrade* const _upgrade;
+    const handshake::HandshakeRegistration& _registration;
     handshake::HandshakeSession _handshake;
-    std::unique_ptr<TcpTransport> _tcp_transport;
+    TcpTransport _tcp_transport;
     std::unique_ptr<Transport> _high_speed_transport;
 };
 

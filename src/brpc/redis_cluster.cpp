@@ -476,6 +476,11 @@ bool RedisClusterChannel::ExecuteMGet(const ParsedCommand& cmd,
         if (!ExecuteSingleCommand(sub_args, nullptr, &sub_result, cntl)) {
             return false;
         }
+        // MGET returns nil for a non-string key, while GET returns WRONGTYPE.
+        if (sub_result.is_error && sub_result.error_text.find("WRONGTYPE ") == 0) {
+            sub_result.encoded_reply.clear();
+            sub_result.encoded_reply.append("$-1\r\n");
+        }
         values.emplace_back(sub_result.encoded_reply.movable());
     }
 

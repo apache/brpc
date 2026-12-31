@@ -54,10 +54,11 @@ else
     LDD=ldd
 fi
 
-TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-flatbuffers,with-rdma,with-urma,with-urma-mock,without-urma-mock,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,with-riscv-zvbc,with-riscv-zbc,with-cpu-frequency,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
+TEMP=`getopt -o v: --long headers:,libs:,cc:,cxx:,with-glog,with-thrift,with-flatbuffers,with-google-crc32c,with-rdma,with-urma,with-urma-mock,without-urma-mock,with-mesalink,with-bthread-tracer,with-debug-bthread-sche-safety,with-debug-lock,with-asan,with-riscv-zvbc,with-riscv-zbc,with-cpu-frequency,nodebugsymbols,werror -n 'config_brpc' -- "$@"`
 WITH_GLOG=0
 WITH_THRIFT=0
 WITH_FLATBUFFERS=0
+WITH_GOOGLE_CRC32C=0
 WITH_RDMA=0
 WITH_URMA=0
 URMA_MOCK_MODE=auto
@@ -93,6 +94,7 @@ while true; do
         --with-glog ) WITH_GLOG=1; shift 1 ;;
         --with-thrift) WITH_THRIFT=1; shift 1 ;;
         --with-flatbuffers) WITH_FLATBUFFERS=1; shift 1 ;;
+        --with-google-crc32c) WITH_GOOGLE_CRC32C=1; shift 1 ;;
         --with-rdma) WITH_RDMA=1; shift 1 ;;
         --with-urma) WITH_URMA=1; shift 1 ;;
         --with-urma-mock) URMA_MOCK_MODE=on; shift 1 ;;
@@ -515,8 +517,41 @@ fi
 
 if [ $WITH_FLATBUFFERS != 0 ]; then
     FLATBUFFERS_HDR=$(find_dir_of_header_or_die flatbuffers/flatbuffers.h) || exit 1
+    if [ -z "$FLATC" ]; then
+        FLATC=$(find_bin_or_die flatc) || exit 1
+    fi
+    FLATC=$(command -v "$FLATC") || { echo "Cannot find flatc" >&2; exit 1; }
+    case "$FLATC" in
+        /*) ;;
+        *) FLATC="$PWD/$FLATC" ;;
+    esac
+    FB_VERSION=$(awk '
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_MAJOR" { major = $3 }
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_MINOR" { minor = $3 }
+        $1 == "#define" && $2 == "FLATBUFFERS_VERSION_REVISION" { rev = $3 }
+        END { print major "." minor "." rev }
+    ' "$FLATBUFFERS_HDR/flatbuffers/base.h") || exit 1
+    FLATC_VERSION=$("$FLATC" --version) || exit 1
+    if [ "$FLATC_VERSION" != "flatc version $FB_VERSION" ]; then
+        echo "FlatBuffers headers $FB_VERSION do not match $FLATC_VERSION" >&2
+        exit 1
+    fi
+    if [ "${FB_VERSION%%.*}" -lt 2 ]; then
+        echo "FlatBuffers 2 or newer is required" >&2
+        exit 1
+    fi
     append_to_output_headers "$FLATBUFFERS_HDR"
-    print_success "Found FlatBuffers headers: $FLATBUFFERS_HDR"
+    append_to_output "FLATC=$FLATC"
+    print_success "Found FlatBuffers $FB_VERSION: $FLATBUFFERS_HDR and $FLATC"
+fi
+
+if [ $WITH_GOOGLE_CRC32C != 0 ]; then
+    CRC32C_HDR=$(find_dir_of_header_or_die crc32c/crc32c.h) || exit 1
+    CRC32C_LIB=$(find_dir_of_lib_or_die crc32c) || exit 1
+    append_to_output_headers "$CRC32C_HDR"
+    append_to_output_linkings "$CRC32C_LIB" crc32c
+    CPPFLAGS="${CPPFLAGS} -DBRPC_WITH_GOOGLE_CRC32C"
+    print_success "Found Google CRC32C: lib=$CRC32C_LIB, hdr=$CRC32C_HDR"
 fi
 
 if [ $WITH_THRIFT != 0 ]; then
@@ -733,7 +768,7 @@ print_info "C++ std:   $CXXFLAGS"
 print_info "System:    $SYSTEM"
 if [ $WITH_GLOG -ne 0 ]; then print_info "With glog: yes"; fi
 if [ $WITH_THRIFT -ne 0 ]; then print_info "With thrift: yes"; fi
-if [ $WITH_FLATBUFFERS -ne 0 ]; then print_info "With FlatBuffers: yes (headers only)"; fi
+if [ $WITH_FLATBUFFERS -ne 0 ]; then print_info "With FlatBuffers: yes"; fi
 if [ $WITH_RDMA -ne 0 ]; then print_info "With RDMA: yes"; fi
 if [ $WITH_URMA -ne 0 ]; then print_info "With URMA: yes"; fi
 if [ $WITH_MESALINK -ne 0 ]; then print_info "With MesaLink: yes"; fi

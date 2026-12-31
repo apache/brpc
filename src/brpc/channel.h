@@ -48,6 +48,8 @@ class MethodDescriptor;
 }  // namespace flatbuffers
 #endif
 
+struct ChannelSignature;
+
 struct ChannelOptions {
     // Constructed with default options.
     ChannelOptions();
@@ -258,6 +260,8 @@ public:
     int CheckHealth();
 
 private:
+    static ChannelSignature ComputeChannelSignature(const ChannelOptions& options);
+
     void CallMethodInternal(const google::protobuf::MethodDescriptor* method,
                             google::protobuf::RpcController* controller,
                             const google::protobuf::Message* request,

@@ -18,7 +18,6 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <vector>
 #include <gflags/gflags.h>
@@ -57,20 +56,20 @@ butil::atomic<uint64_t> g_total_bytes;
 butil::atomic<uint64_t> g_total_cnt;
 std::vector<std::string> g_servers;
 int rr_index = 0;
-std::atomic<bool> g_failed{false};
-std::atomic<int64_t> g_next_request_ns{0};
+butil::atomic<bool> g_failed{false};
+butil::atomic<int64_t> g_next_request_ns{0};
 
 static bool WaitForRequest(int64_t deadline) {
     int64_t next = butil::monotonic_time_ns();
     if (FLAGS_expected_qps > 0) {
         const int64_t interval = 1000000000L / FLAGS_expected_qps;
-        int64_t previous = g_next_request_ns.load();
+        int64_t previous = g_next_request_ns.load(butil::memory_order_seq_cst);
         do {
             next = std::max(previous, butil::monotonic_time_ns());
         } while (!g_next_request_ns.compare_exchange_weak(
-            previous, next + interval));
+            previous, next + interval, butil::memory_order_seq_cst));
     }
-    while (!g_failed.load()) {
+    while (!g_failed.load(butil::memory_order_seq_cst)) {
         const int64_t now = butil::monotonic_time_ns();
         if (now >= deadline) {
             return false;
@@ -161,7 +160,7 @@ private:
     struct RunState {
         PerformanceTest* test;
         int64_t deadline;
-        std::atomic<uint64_t> next_iteration{0};
+        butil::atomic<uint64_t> next_iteration{0};
     };
 
     static void* RunSlot(void* arg) {
@@ -169,7 +168,7 @@ private:
         PerformanceTest* self = state->test;
         test::PerfTestService_Stub stub(self->_channel);
         while (FLAGS_test_iterations == 0 ||
-               state->next_iteration.fetch_add(1, std::memory_order_relaxed) <
+               state->next_iteration.fetch_add(1, butil::memory_order_relaxed) <
                    static_cast<uint64_t>(FLAGS_test_iterations)) {
             if (!WaitForRequest(state->deadline)) {
                 break;
@@ -182,13 +181,13 @@ private:
             stub.Test(&cntl, &request, &response, nullptr);
             if (cntl.Failed()) {
                 LOG(ERROR) << "RPC call failed: " << cntl.ErrorText();
-                g_failed.store(true);
+                g_failed.store(true, butil::memory_order_seq_cst);
                 break;
             }
             if (self->_echo_attachment &&
                 cntl.response_attachment() != self->_attachment) {
                 LOG(ERROR) << "Echo attachment does not match request";
-                g_failed.store(true);
+                g_failed.store(true, butil::memory_order_seq_cst);
                 break;
             }
             g_latency_recorder << cntl.latency_us();
@@ -233,7 +232,8 @@ bool Test(int thread_num, int attachment_size) {
         tests.push_back(t);
     }
     uint64_t start_time = butil::gettimeofday_us();
-    g_next_request_ns.store(butil::monotonic_time_ns());
+    g_next_request_ns.store(butil::monotonic_time_ns(),
+                            butil::memory_order_seq_cst);
     std::vector<bthread_t> tid(thread_num);
     for (int k = 0; k < thread_num; ++k) {
         CHECK_EQ(0, bthread_start_background(
@@ -261,7 +261,7 @@ bool Test(int thread_num, int attachment_size) {
     for (auto* test : tests) {
         delete test;
     }
-    return !g_failed.load();
+    return !g_failed.load(butil::memory_order_seq_cst);
 }
 
 int main(int argc, char* argv[]) {

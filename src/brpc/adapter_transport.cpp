@@ -19,85 +19,29 @@
 
 #include <cstdint>
 #include <errno.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 #include "brpc/input_messenger.h"
 #include "brpc/handshake/handshake_adapter.h"
-#include "brpc/tcp_transport.h"
 
 namespace brpc {
 namespace {
 
 class AdapterConnect : public AppConnect {
 public:
-    explicit AdapterConnect(const std::shared_ptr<AppConnect>& app_connect)
-        : _app_connect(app_connect) {}
-
-    static std::shared_ptr<AppConnect> Wrap(
-        const std::shared_ptr<AppConnect>& app_connect) {
-        if (std::dynamic_pointer_cast<AdapterConnect>(app_connect)) {
-            return app_connect;
-        }
-        return std::make_shared<AdapterConnect>(app_connect);
-    }
-
-    static std::shared_ptr<AppConnect> Unwrap(
-        const std::shared_ptr<AppConnect>& app_connect) {
-        const std::shared_ptr<AdapterConnect> adapter =
-            std::dynamic_pointer_cast<AdapterConnect>(app_connect);
-        return adapter ? adapter->_app_connect : app_connect;
-    }
-
     void StartConnect(const Socket* socket,
                       void (*done)(int, void*), void* data) override {
-        ApplicationConnectTask* task = new ApplicationConnectTask{
-            socket, _app_connect, done, data};
-        if (AdapterTransport::StartClientUpgrade(
-                socket, OnUpgradeComplete, task) != 0) {
+        if (AdapterTransport::StartClientUpgrade(socket, done, data) != 0) {
             const int error = errno != 0 ? errno : EAGAIN;
             AdapterTransport::Get(const_cast<Socket*>(socket))
                 ->handshake_session()->MarkFailed();
-            delete task;
             done(error, data);
         }
     }
 
-    void StopConnect(Socket* socket) override {
-        if (_app_connect) {
-            _app_connect->StopConnect(socket);
-        }
-    }
-
-private:
-    struct ApplicationConnectTask {
-        const Socket* socket;
-        std::shared_ptr<AppConnect> app_connect;
-        void (*done)(int, void*);
-        void* data;
-    };
-
-    static void OnApplicationComplete(int error, void* arg) {
-        std::unique_ptr<ApplicationConnectTask> task(
-            static_cast<ApplicationConnectTask*>(arg));
-        task->done(error, task->data);
-    }
-
-    static void OnUpgradeComplete(int error, void* arg) {
-        ApplicationConnectTask* task =
-            static_cast<ApplicationConnectTask*>(arg);
-        if (error == 0 && task->socket->Failed()) {
-            error = EFAILEDSOCKET;
-        }
-        if (error != 0 || !task->app_connect) {
-            std::unique_ptr<ApplicationConnectTask> owned(task);
-            task->done(error, task->data);
-            return;
-        }
-        task->app_connect->StartConnect(
-            task->socket, OnApplicationComplete, task);
-    }
-
-    std::shared_ptr<AppConnect> _app_connect;
+    void StopConnect(Socket*) override {}
 };
 
 struct ClientHandshakeTask {
@@ -110,8 +54,10 @@ struct ClientHandshakeTask {
 }  // namespace
 
 AdapterTransport::AdapterTransport(
-    const handshake::HandshakeRegistration::Upgrade* upgrade)
-    : _upgrade(upgrade) {}
+    FactoryKey, const handshake::HandshakeRegistration& registration,
+    std::unique_ptr<Transport> high_speed)
+    : _registration(registration),
+      _high_speed_transport(std::move(high_speed)) {}
 AdapterTransport::~AdapterTransport() = default;
 
 AdapterTransport* AdapterTransport::Get(Socket* socket) {
@@ -125,20 +71,13 @@ const AdapterTransport* AdapterTransport::Get(const Socket* socket) {
 }
 
 bool AdapterTransport::upgrade_capable(SocketMode mode) const {
-    return _socket->socket_mode() == mode && !_socket->is_ssl() &&
-           _high_speed_transport &&
-           _upgrade->ready(_high_speed_transport.get());
+    return _registration.mode == mode && !_socket->is_ssl() &&
+           _registration.ready(_high_speed_transport.get());
 }
 
 int AdapterTransport::StartClientUpgrade(const Socket* socket,
                                          void (*done)(int, void*),
                                          void* data) {
-    return StartClientUpgradeImpl(socket, done, data, bthread_start_background);
-}
-
-int AdapterTransport::StartClientUpgradeImpl(
-    const Socket* socket, void (*done)(int, void*), void* data,
-    StartBackground start_background) {
     AdapterTransport* adapter = Get(const_cast<Socket*>(socket));
     auto* task = new ClientHandshakeTask{adapter, done, data, SocketUniquePtr()};
     if (Socket::Address(socket->id(), &task->socket) != 0) {
@@ -149,7 +88,7 @@ int AdapterTransport::StartClientUpgradeImpl(
     bthread_t tid;
     bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
     bthread_attr_set_name(&attr, "StartClientUpgrade");
-    const int rc = start_background(&tid, &attr, ProcessClientHandshake, task);
+    const int rc = bthread_start_background(&tid, &attr, ProcessClientHandshake, task);
     if (rc != 0) {
         delete task;
         errno = rc;
@@ -159,23 +98,27 @@ int AdapterTransport::StartClientUpgradeImpl(
 }
 
 ParseResult AdapterTransport::ProcessUpgradeReadable(butil::IOBuf* source) {
-    if (_handshake.phase(butil::memory_order_acquire) ==
-        handshake::ESTABLISHED) {
+    const int phase = handshake_phase();
+    if (phase >= handshake::ESTABLISHED) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
     }
-    ParseResult result(PARSE_ERROR_NOT_ENOUGH_DATA);
-    if (_socket->parsing_context() != nullptr) {
-        handshake::ServerHandshakeContext* context =
-            static_cast<handshake::ServerHandshakeContext*>(
-                _socket->parsing_context());
-        CHECK(context->adapter() != nullptr);
-        result = context->adapter()->ExecuteServerHandshake(source, _socket);
-    } else if (!source->empty()) {
-        auto* handler = handshake::HandshakeRegistration::MatchHello(*source);
-        result = handler ? handler->ExecuteServerHandshake(source, _socket)
-                         : MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    handshake::HandshakeRegistration::HelloMatch hello{};
+    if (_socket->parsing_context()) {
+        if (phase != handshake::ACK_WAIT && phase != handshake::EXTENSION_WAIT) {
+            return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+        }
+        hello.adapter = static_cast<handshake::ServerHandshakeContext*>(
+            _socket->parsing_context())->adapter();
+    } else if (source->empty()) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    } else {
+        hello = handshake::HandshakeRegistration::MatchHello(*source);
     }
-    return result;
+    if (!hello.adapter) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    return hello.adapter->ExecuteServerHandshake(
+        source, _socket, _handshake, hello.frame);
 }
 
 void* AdapterTransport::ProcessClientHandshake(void* arg) {
@@ -183,21 +126,22 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
         static_cast<ClientHandshakeTask*>(arg));
     AdapterTransport* adapter = task->adapter;
     Socket* socket = task->socket.get();
-    if (!adapter->_upgrade) {
-        socket->SetFailed(EPROTO, "Unsupported client transport handshake");
-        adapter->_handshake.MarkFailed();
-        task->done(EPROTO, task->data);
-        return nullptr;
-    }
     int error = 0;
     if (socket->Failed()) {
         error = EFAILEDSOCKET;
         adapter->_handshake.MarkFailed();
-    } else if (adapter->_upgrade->available()) {
-        error = adapter->_upgrade->run_client(
+    } else if (adapter->_registration.available()) {
+        error = adapter->_registration.run_client(
             adapter->_high_speed_transport.get(), socket, adapter->_handshake);
     } else {
         adapter->FallbackToTcp();
+    }
+    if (error == 0 && !socket->Failed()) {
+        // A TCP edge may have arrived while the handshake owned the read.
+        // Recheck with the same reader ownership as Socket::OnInputEvent.
+        if (socket->_nevent.fetch_add(1, butil::memory_order_acq_rel) == 0) {
+            adapter->ProcessTcpEvent();
+        }
     }
     if (error == 0 && socket->Failed()) {
         adapter->_handshake.MarkFailed();
@@ -217,67 +161,52 @@ void* AdapterTransport::ProcessClientHandshake(void* arg) {
 void AdapterTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
+    const bool client = options.fd < 0 ||
+        (options.user && options.user == get_client_side_messenger());
     _on_edge_trigger = options.on_edge_triggered_events;
-    if (options.need_on_edge_trigger && _on_edge_trigger == nullptr) {
-        if (!_upgrade) {
-            _on_edge_trigger = InputMessenger::OnNewMessages;
-        } else if (options.user != static_cast<SocketUser*>(
-                       get_client_side_messenger())) {
-            _on_edge_trigger = OnNewMessagesAfterUpgrade;
-        } else {
-            _on_edge_trigger = OnNewDataFromTcp;
-        }
+    if (client && (_on_edge_trigger || options.need_on_edge_trigger)) {
+        _on_edge_trigger = OnNewDataFromTcp;
+    } else if (!_on_edge_trigger && options.need_on_edge_trigger) {
+        _on_edge_trigger = OnNewMessagesAfterUpgrade;
     }
     _handshake.Reset(socket);
-    _tcp_transport = std::make_unique<TcpTransport>();
-    _tcp_transport->Init(socket, options);
+    _tcp_transport.Init(socket, options);
 
-    if (_upgrade) {
-        _high_speed_transport = _upgrade->create();
-        _high_speed_transport->Init(socket, options);
-    }
+    _high_speed_transport->Init(socket, options);
 }
 
 void AdapterTransport::Release() {
-    if (_high_speed_transport) {
-        _high_speed_transport->Release();
-    }
-    _tcp_transport->Release();
+    _high_speed_transport->Release();
+    _tcp_transport.Release();
 }
 
 int AdapterTransport::Reset(int32_t expected_nref) {
-    if (_high_speed_transport) {
-        _high_speed_transport->Reset(expected_nref);
-    }
-    _tcp_transport->Reset(expected_nref);
+    _high_speed_transport->Reset(expected_nref);
+    _tcp_transport.Reset(expected_nref);
     _handshake.Reset(_socket);
     return 0;
 }
 
 std::shared_ptr<AppConnect> AdapterTransport::Connect() {
-    if (upgrade_capable(_socket->socket_mode())) {
-        return AdapterConnect::Wrap(_default_connect);
+    const bool internal =
+        dynamic_cast<AdapterConnect*>(_default_connect.get()) != nullptr;
+    const bool custom = _default_connect && !internal;
+    if (!custom && !_socket->_ssl_ctx && upgrade_capable(_socket->socket_mode())) {
+        return internal ? _default_connect : std::make_shared<AdapterConnect>();
     }
-    SocketUser* const client_messenger =
-        static_cast<SocketUser*>(get_client_side_messenger());
-    if (client_messenger != nullptr &&
-        _socket->user() == client_messenger) {
-        // This socket keeps the unwrapped AppConnect across health-check
-        // resets, so its read path must not depend on another handshake.
-        _on_edge_trigger = _tcp_transport->GetOnEdgeTrigger();
+    if (custom || _socket->_ssl_ctx ||
+        (_socket->user() && _socket->user() == get_client_side_messenger())) {
+        _on_edge_trigger = _tcp_transport.GetOnEdgeTrigger();
         FallbackToTcp();
-        return AdapterConnect::Unwrap(_tcp_transport->Connect());
     }
-    return _tcp_transport->Connect();
+    return custom ? _default_connect : nullptr;
 }
 
-Transport* AdapterTransport::ActiveTransport() const {
-    if (_high_speed_transport &&
-        _handshake.phase(butil::memory_order_acquire) ==
-            handshake::ESTABLISHED) {
+Transport* AdapterTransport::ActiveTransport() {
+    if (handshake_phase() == handshake::ESTABLISHED) {
         return _high_speed_transport.get();
     }
-    return _tcp_transport.get();
+    return &_tcp_transport;
 }
 
 int AdapterTransport::CutFromIOBuf(butil::IOBuf* buf) {
@@ -290,7 +219,7 @@ ssize_t AdapterTransport::CutFromIOBufList(
 }
 
 int AdapterTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
-                                  bool pollin, timespec duetime) {
+                                   bool pollin, timespec duetime) {
     return ActiveTransport()->WaitEpollOut(
         epollout_butex, pollin, duetime);
 }
@@ -300,16 +229,13 @@ void AdapterTransport::ProcessEvent(bthread_attr_t attr) {
 }
 
 void AdapterTransport::QueueMessage(InputMessageClosure& input_msg,
-                                    int* num_bthread_created,
-                                    bool last_msg) {
+                                    bool last_msg, int* num_bthread_created) {
     ActiveTransport()->QueueMessage(
-        input_msg, num_bthread_created, last_msg);
+        input_msg, last_msg, num_bthread_created);
 }
 
 void AdapterTransport::Debug(std::ostream& os) {
-    if (_high_speed_transport) {
-        _high_speed_transport->Debug(os);
-    }
+    _high_speed_transport->Debug(os);
     const char* state = "UNKNOWN";
     switch (_handshake.phase(butil::memory_order_acquire)) {
     case handshake::UNINITIALIZED: state = "UNINITIALIZED"; break;
@@ -329,16 +255,20 @@ void AdapterTransport::Debug(std::ostream& os) {
        << "\nhandshake_version=" << _handshake.protocol_version();
 }
 
+void AdapterTransport::OnTcpMessage() {
+    const int phase = handshake_phase();
+    if (phase == handshake::UNINITIALIZED || phase == handshake::HELLO_WAIT) {
+        _handshake.set_protocol_version(0);
+        FallbackToTcp();
+    }
+}
+
 void AdapterTransport::FallbackToTcp() {
-    _handshake.PublishFallback([this]() {
-        if (_high_speed_transport) {
-            _upgrade->disable(_high_speed_transport.get());
-        }
-    });
+    _handshake.PublishFallback();
 }
 
 int AdapterTransport::StartUpgradeReceive() {
-    const int error = _upgrade->start_receive(_high_speed_transport.get());
+    const int error = _registration.start_receive(_high_speed_transport.get());
     if (error != 0) {
         _handshake.MarkFailed();
     }
@@ -382,8 +312,11 @@ void AdapterTransport::ProcessTcpEvent() {
             phase < handshake::ESTABLISHED) {
             _handshake.NotifyReadable();
         } else if (phase == handshake::FALLBACK_TCP) {
-            InputMessenger::OnNewMessages(_socket);
-            return;
+            const auto read = _tcp_transport.GetOnEdgeTrigger();
+            if (read) {
+                read(_socket);
+                return;
+            }
         } else if (phase == handshake::ESTABLISHED) {
             CheckUnexpectedTcpData();
             return;

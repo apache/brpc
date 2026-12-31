@@ -18,6 +18,8 @@
 
 #include "brpc/stream.h"
 
+#include <algorithm>
+#include <limits>
 #include <gflags/gflags.h>
 #include "butil/time.h"
 #include "butil/object_pool.h"
@@ -47,11 +49,17 @@ DEFINE_int32(stream_max_streams_per_request, 64,
 BRPC_VALIDATE_GFLAG(stream_max_streams_per_request, PositiveInteger);
 
 const static butil::IOBuf *TIMEOUT_TASK = (butil::IOBuf*)-1L;
+// DATA tasks always own a non-null IOBuf, even for an empty message.
+static butil::IOBuf* const START_IDLE_TIMER_TASK = nullptr;
 
 Stream::Stream(Forbidden f)
     : VersionedRefWithId<Stream>(f)
     , _host_socket(nullptr)
     , _connected(false)
+    , _close_ready(false)
+    , _close_sent(false)
+    , _connecting(false)
+    , _pending_remote_consumed(0)
     , _error_code(0)
     , _produced(0)
     , _remote_consumed(0)
@@ -61,6 +69,7 @@ Stream::Stream(Forbidden f)
     , _atomic_local_consumed(0)
     , _parse_rpc_response(false)
     , _server_accepted_stream(false)
+    , _need_feedback(false)
     , _pending_buf(nullptr)
     , _start_idle_timer_us(0)
     , _idle_timer(0) {
@@ -91,6 +100,10 @@ int Stream::OnCreated(const StreamOptions& options,
                       bool parse_rpc_response) {
     _host_socket = nullptr;
     _connected.store(false, butil::memory_order_relaxed);
+    _close_ready = false;
+    _close_sent = false;
+    _connecting = false;
+    _pending_remote_consumed = 0;
     _options = options;
     _error_code = 0;
     _error_text.clear();
@@ -116,6 +129,7 @@ int Stream::OnCreated(const StreamOptions& options,
     if (FLAGS_socket_max_streams_unconsumed_bytes > 0 && _options.min_buf_size > 0) {
         _cur_buf_size = _options.min_buf_size;
     }
+    _need_feedback = _cur_buf_size > 0;
 
     if (remote_settings != nullptr) {
         _remote_settings.MergeFrom(*remote_settings);
@@ -136,43 +150,52 @@ int Stream::OnCreated(const StreamOptions& options,
     return 0;
 }
 
+void Stream::SendCloseIfNeeded() {
+    {
+        BAIDU_SCOPED_LOCK(_connect_mutex);
+        // A flush in progress will retry here after its last socket write.
+        if (!_close_ready || _connecting || _close_sent ||
+            _host_socket == nullptr || !_remote_settings.IsInitialized()) {
+            return;
+        }
+        _close_sent = true;
+    }
+    // The caller holds a Stream reference, which also pins the host socket.
+    policy::SendStreamClose(_host_socket, _remote_settings.stream_id(), id());
+}
+
 void Stream::OnFailed(int error_code, const std::string& error_text) {
-    bool connected = false;
     {
         // Record the error for on_failed callback fired in Consume(), and discard
         // any writes buffered before connecting.
         BAIDU_SCOPED_LOCK(_connect_mutex);
         _error_code = error_code;
         _error_text = error_text;
-        connected = _connected.load(butil::memory_order_relaxed);
+        RollbackPendingWrites(_pending_writes, 0);
         _pending_writes.clear();
     }
 
-    // Wake up all threads blocked on writable.
-    bthread_id_list_reset(&_writable_wait_list, ECONNRESET);
-
-    // Serialize the host Socket membership removal with SetHostSocket().
-    // SetFailed() marks this Stream failed before entering OnFailed(), so a
-    // later SetHostSocket() observes Failed() and cannot add it back.
+    // SetRemoteConsumed may also be releasing waiters after a flush. Detach
+    // them under the same lock and run their callbacks outside both locks.
+    bthread_id_list_t waiters;
+    CHECK_EQ(0, bthread_id_list_init(&waiters, 0, 0));
     {
-        BAIDU_SCOPED_LOCK(_connect_mutex);
-        if (connected) {
-            RPC_VLOG << "Send close frame";
-            CHECK(_host_socket != nullptr);
-            policy::SendStreamClose(
-                _host_socket, _remote_settings.stream_id(), id());
+        BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+        bthread_id_list_swap(&waiters, &_writable_wait_list);
+        if (_socket_unconsumed_size != 0) {
+            _host_socket->_total_streams_unconsumed_size.fetch_sub(
+                _socket_unconsumed_size, butil::memory_order_relaxed);
+            _socket_unconsumed_size = 0;
         }
-        if (_host_socket != nullptr) {
-            if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-                BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-                if (_socket_unconsumed_size != 0) {
-                    _host_socket->_total_streams_unconsumed_size.fetch_sub(
-                        _socket_unconsumed_size, butil::memory_order_relaxed);
-                    _socket_unconsumed_size = 0;
-                }
-            }
-            _host_socket->RemoveStream(id());
-        }
+    }
+    bthread_id_list_reset(&waiters, ECONNRESET);
+    bthread_id_list_destroy(&waiters);
+    SendCloseIfNeeded();
+
+    // The first critical section waited for any in-flight SetHostSocket().
+    // Later attempts observe Failed() and cannot add the stream back.
+    if (_host_socket != nullptr) {
+        _host_socket->RemoveStream(id());
     }
 
     // Stop the consumer queue. Consume() will fire on_failed/on_closed and
@@ -253,7 +276,7 @@ void Stream::WriteToHostSocket(butil::IOBuf* b) {
 }
 
 inline void Stream::RollbackProduced(size_t data_length) {
-    if (_cur_buf_size > 0) {
+    if (_need_feedback) {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
         _produced -= data_length;
     }
@@ -267,17 +290,18 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
     }
 
     size_t data_length = data.length();
-    if (_cur_buf_size > 0) {
+    if (_need_feedback) {
         std::unique_lock<bthread_mutex_t> lck(_congestion_control_mutex);
         if (_produced >= _remote_consumed + _cur_buf_size) {
             const size_t saved_produced = _produced;
             const size_t saved_remote_consumed = _remote_consumed;
+            const size_t saved_buf_size = _cur_buf_size;
             lck.unlock();
             RPC_VLOG << "Stream=" << id() << " is full"
                      << "_produced=" << saved_produced
                      << " _remote_consumed=" << saved_remote_consumed
                      << " gap=" << saved_produced - saved_remote_consumed
-                     << " max_buf_size=" << _cur_buf_size;
+                     << " max_buf_size=" << saved_buf_size;
             return 1;
         }
         _produced += data_length;
@@ -316,11 +340,8 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
             _pending_writes.emplace_back(data, options);
             return 0;
         }
-        // Connected between the two checks; fall through to a direct write.
-        // Ordering holds: reaching here means we acquired `_connect_mutex`,
-        // which SetConnected() releases only after it has flushed all pending
-        // writes (enqueued into the host socket) and published `_connected=true`.
-        // Hence, this direct write is necessarily enqueued after those pending writes.
+        // Connected between the two checks. SetConnected() has enqueued
+        // all pending writes before publishing _connected under this lock.
     }
 
     if (WritePacked(data, options) != 0) {
@@ -339,12 +360,31 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
 }
 
 int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
+    if (!_connected.load(butil::memory_order_acquire)) {
+        BAIDU_SCOPED_LOCK(_connect_mutex);
+        if (!_connected.load(butil::memory_order_relaxed)) {
+            if (!_connecting) {
+                return 0;
+            }
+            if (!_need_feedback) {
+                return -1;
+            }
+            // The peer can acknowledge a pending write before WritePacked
+            // returns. Apply the cumulative feedback after accounting for it.
+            _pending_remote_consumed =
+                std::max(_pending_remote_consumed, new_remote_consumed);
+            return 0;
+        }
+    }
     bthread_id_list_t tmplist;
     CHECK_EQ(0, bthread_id_list_init(&tmplist, 0, 0));
     BRPC_SCOPE_EXIT { bthread_id_list_destroy(&tmplist); };
     {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-        if (_cur_buf_size == 0) {
+        if (Failed()) {
+            return 0;
+        }
+        if (!_need_feedback) {
             return -1;
         }
         if (_remote_consumed >= new_remote_consumed) {
@@ -470,10 +510,11 @@ void Stream::Wait(void (*on_writable)(StreamId, void*, int), void* arg,
         }
     }
     bthread_mutex_lock(&_congestion_control_mutex);
-    if (_cur_buf_size <= 0 
-            || _produced < _remote_consumed + _cur_buf_size) {
+    const bool failed = Failed();
+    if (failed || !_need_feedback ||
+        _produced < _remote_consumed + _cur_buf_size) {
         bthread_mutex_unlock(&_congestion_control_mutex);
-        CHECK_EQ(0, TriggerOnWritable(wait_id, wm, 0));
+        CHECK_EQ(0, TriggerOnWritable(wait_id, wm, failed ? ECONNRESET : 0));
         return;
     } else {
         bthread_id_list_add(&_writable_wait_list, wait_id);
@@ -501,22 +542,52 @@ int Stream::Wait(const timespec* due_time) {
     return rc;
 }
 
+void Stream::RollbackPendingWrites(const std::vector<PendingWrite>& pending,
+                                   size_t first) {
+    size_t unsent = 0;
+    for (size_t i = first; i < pending.size(); ++i) {
+        unsent += pending[i].data.length();
+    }
+    if (unsent != 0) {
+        RollbackProduced(unsent);
+    }
+}
+
+void Stream::FlushPendingWrites(const std::vector<PendingWrite>& pending) {
+    for (size_t i = 0; i < pending.size(); ++i) {
+        if (Failed()) {
+            RollbackPendingWrites(pending, i);
+            return;
+        }
+        if (WritePacked(pending[i].data, &pending[i].options) != 0) {
+            const int error_code = errno != 0 ? errno : EIO;
+            // OnFailed handles writes appended to _pending_writes while this
+            // batch was out of the lock. Only roll back our own unsent suffix.
+            RollbackPendingWrites(pending, i);
+            VersionedRefWithId<Stream>::SetFailed(
+                error_code, "Failed to flush pending writes during connection");
+            return;
+        }
+        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
+            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+            if (!Failed()) {
+                const size_t len = pending[i].data.length();
+                _host_socket->_total_streams_unconsumed_size.fetch_add(
+                    len, butil::memory_order_relaxed);
+                _socket_unconsumed_size += len;
+            }
+        }
+    }
+}
+
 void Stream::SetConnected() {
     return SetConnected(nullptr);
 }
 
 void Stream::SetConnected(const StreamSettings* remote_settings) {
-    bthread_mutex_lock(&_connect_mutex);
-    if (Failed()) {
-        bthread_mutex_unlock(&_connect_mutex);
-        return;
-    }
-    if (_connected.load(butil::memory_order_relaxed)) {
-        // SetConnected() may be driven more than once (and concurrently) for
-        // the same stream, notably for extra streams in batch creation. It must
-        // be idempotent: guarded by _connect_mutex, only the first call takes
-        // effect and later calls simply return.
-        bthread_mutex_unlock(&_connect_mutex);
+    std::unique_lock<bthread_mutex_t> lock(_connect_mutex);
+    // The first caller owns setup, including any unlocked flush below.
+    if (_close_ready) {
         return;
     }
     CHECK(_host_socket != nullptr);
@@ -526,80 +597,54 @@ void Stream::SetConnected(const StreamSettings* remote_settings) {
     } else {
         CHECK(_remote_settings.IsInitialized());
     }
+    // Even if OnFailed ran before we got here, the peer now knows our ID.
+    _close_ready = true;
+    _connecting = true;
     RPC_VLOG << "stream=" << id() << " is connected to stream_id="
              << _remote_settings.stream_id() << " at host_socket=" << *_host_socket;
 
-    // Flush writes buffered before connecting FIRST, while _connected is still
-    // false so concurrent AppendIfNotFull() take the slow path and block on
-    // _connect_mutex. Only after flushing do we publish _connected=true, so
-    // subsequent lock-free fast-path writes are strictly ordered after these
-    // pending writes.
+    // Socket::Write can synchronously fail the socket and reenter OnFailed.
+    // Keep _connected false so writers append behind the batch being flushed.
     std::vector<PendingWrite> pending;
-    pending.swap(_pending_writes);
-    for (size_t i = 0; i < pending.size(); ++i) {
-        if (Failed()) {
-            size_t unsent_size = 0;
-            for (size_t j = i; j < pending.size(); ++j) {
-                unsent_size += pending[j].data.length();
-            }
-            RollbackProduced(unsent_size);
-            bthread_mutex_unlock(&_connect_mutex);
-            return;
-        }
-
-        size_t len = pending[i].data.length();
-        if (WritePacked(pending[i].data, &pending[i].options) != 0) {
-            int error_code = errno != 0 ? errno : EIO;
-            // The congestion window accounted for every pending write when it
-            // was accepted. Keep the successfully enqueued prefix accounted,
-            // but roll back the failed write and the unsent suffix.
-            size_t unsent_size = 0;
-            for (size_t j = i; j < pending.size(); ++j) {
-                unsent_size += pending[j].data.length();
-            }
-            RollbackProduced(unsent_size);
-            bthread_mutex_unlock(&_connect_mutex);
-            VersionedRefWithId<Stream>::SetFailed(
-                error_code, "Failed to flush pending writes during connection");
-            return;
-        }
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-            if (!Failed()) {
-                _host_socket->_total_streams_unconsumed_size.fetch_add(
-                    len, butil::memory_order_relaxed);
-                _socket_unconsumed_size += len;
-            }
-        }
+    while (!Failed() && !_pending_writes.empty()) {
+        pending.swap(_pending_writes);
+        lock.unlock();
+        FlushPendingWrites(pending);
+        pending.clear();
+        lock.lock();
     }
-
-    // Check both before and after publishing. The second check closes the
-    // window in which SetFailed() can bump the version between the first check
-    // and the store. If failure happens after the second check, connection was
-    // published first and OnFailed() will observe and close it normally.
-    if (Failed()) {
-        bthread_mutex_unlock(&_connect_mutex);
-        return;
+    _connecting = false;
+    // Observe an empty queue and publish the fast path in one critical section.
+    // SetFailed can change the version without taking _connect_mutex.
+    if (!Failed()) {
+        _connected.store(true, butil::memory_order_seq_cst);
     }
-    _connected.store(true, butil::memory_order_release);
     if (Failed()) {
         _connected.store(false, butil::memory_order_relaxed);
-        bthread_mutex_unlock(&_connect_mutex);
+        lock.unlock();
+        SendCloseIfNeeded();
         return;
     }
-    bthread_mutex_unlock(&_connect_mutex);
+    const size_t pending_remote_consumed = _pending_remote_consumed;
+    _pending_remote_consumed = 0;
+    lock.unlock();
 
-    if (remote_settings == nullptr) {
-        // Start the timer at server-side
-        // Client-side timer would triggered in Consume after received the first
-        // message which is the very RPC response
-        StartIdleTimer();
-    } else {
-        // send first feedback for client-side stream if it already consumed data
-        if (_remote_settings.need_feedback()) {
-            auto consumed_bytes = _atomic_local_consumed.load(butil::memory_order_acquire);
-            if (consumed_bytes > 0)
-                SendFeedback(consumed_bytes);
+    if (pending_remote_consumed != 0) {
+        SetRemoteConsumed(pending_remote_consumed);
+    }
+    if (_server_accepted_stream && _options.idle_timeout_ms >= 0) {
+        // Serialize timer management with early DATA and queue shutdown.
+        const int rc = bthread::execution_queue_execute(
+            _consumer_queue, START_IDLE_TIMER_TASK);
+        LOG_IF(WARNING, rc != 0 && !Failed()) << "Fail to start idle timer";
+    }
+    // Pair with the seq_cst increment and recheck in Consume. Either we see
+    // the early bytes here or the consumer sees that we are connected.
+    if (_remote_settings.need_feedback()) {
+        const auto consumed_bytes =
+            _atomic_local_consumed.load(butil::memory_order_seq_cst);
+        if (consumed_bytes > 0) {
+            SendFeedback(consumed_bytes);
         }
     }
 }
@@ -623,7 +668,7 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
     }
 
     switch (fm.frame_type()) {
-    case FRAME_TYPE_FEEDBACK:
+    case FRAME_TYPE_FEEDBACK: {
         if (!buf->empty()) {
             LOG(WARNING) << "Close stream=" << id()
                          << " whose feedback frame has payload_size="
@@ -631,15 +676,24 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
             Close(EPROTO, "Feedback frame must not contain a payload");
             return -1;
         }
-        if (_connected.load(butil::memory_order_acquire)) {
-            if (SetRemoteConsumed(fm.feedback().consumed_size()) != 0) {
-                LOG(WARNING) << "Close stream=" << id()
-                             << " that received unexpected feedback";
-                Close(EPROTO, "Feedback is disabled for this stream");
-                return -1;
-            }
+        const int64_t consumed_size = fm.feedback().consumed_size();
+        if (consumed_size < 0 ||
+            static_cast<uint64_t>(consumed_size) >
+                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            LOG(WARNING) << "Close stream=" << id()
+                         << " whose feedback frame has invalid consumed_size="
+                         << consumed_size;
+            Close(EPROTO, "Feedback frame has invalid consumed_size");
+            return -1;
+        }
+        if (SetRemoteConsumed(static_cast<size_t>(consumed_size)) != 0) {
+            LOG(WARNING) << "Close stream=" << id()
+                         << " that received unexpected feedback";
+            Close(EPROTO, "Feedback is disabled for this stream");
+            return -1;
         }
         break;
+    }
     case FRAME_TYPE_DATA:
         if (buf->length() > FLAGS_max_body_size ||
             (_pending_buf != nullptr &&
@@ -755,7 +809,10 @@ int Stream::Consume(void *meta, bthread::TaskIterator<butil::IOBuf*>& iter) {
     MessageBatcher mb(buf_list, s->_options.messages_in_batch, s);
     bool has_timeout_task = false;
     for (; iter; ++iter) {
-        butil::IOBuf* t= *iter;
+        butil::IOBuf* t = *iter;
+        if (t == START_IDLE_TIMER_TASK) {
+            continue;
+        }
         if (t == TIMEOUT_TASK) {
             has_timeout_task = true;
         } else {
@@ -776,17 +833,18 @@ int Stream::Consume(void *meta, bthread::TaskIterator<butil::IOBuf*>& iter) {
 
     auto total_length = mb.total_length();
     if (total_length > 0) {
-        // fast path for connected stream
-        if (s->_connected.load(butil::memory_order_acquire)){
+        if (s->_connected.load(butil::memory_order_acquire)) {
             if (s->_remote_settings.need_feedback()) {
                 s->_local_consumed += total_length;
                 s->SendFeedback(s->_local_consumed);
             }
         } else {
-            // Under the scenario of batch creation of Streams, there is concurrency between SetConnected and Consume for the same stream,
-            // and it is necessary to ensure the memory order.
-            s->_local_consumed = s->_atomic_local_consumed.fetch_add(total_length, butil::memory_order_release) + total_length;
-            if (s->_connected.load(butil::memory_order_acquire) && s->_remote_settings.need_feedback()) {
+            // Either side of a batch RPC can consume DATA before SetConnected.
+            s->_local_consumed =
+                s->_atomic_local_consumed.fetch_add(
+                    total_length, butil::memory_order_seq_cst) + total_length;
+            if (s->_connected.load(butil::memory_order_seq_cst) &&
+                s->_remote_settings.need_feedback()) {
                 s->SendFeedback(s->_local_consumed);
             }
         }
@@ -819,7 +877,7 @@ int Stream::SetHostSocket(Socket* host_socket) {
     SocketUniquePtr ptr;
     host_socket->ReAddress(&ptr);
     if (ptr->AddStream(id()) != 0) {
-        CHECK(false) << id() << " fail to add stream to host socket";
+        // The host socket can fail while the stream is being established.
         return -1;
     }
 
@@ -829,7 +887,7 @@ int Stream::SetHostSocket(Socket* host_socket) {
 
 void Stream::FillSettings(StreamSettings *settings) {
     settings->set_stream_id(id());
-    settings->set_need_feedback(_cur_buf_size > 0);
+    settings->set_need_feedback(_need_feedback);
     settings->set_writable(_options.handler != nullptr);
 }
 
@@ -839,7 +897,8 @@ void OnIdleTimeout(void *arg) {
 }
 
 void Stream::StartIdleTimer() {
-    if (_options.idle_timeout_ms < 0) {
+    if (_options.idle_timeout_ms < 0 || Failed() ||
+        (_server_accepted_stream && !_connected.load(butil::memory_order_acquire))) {
         return;
     }
     _start_idle_timer_us = butil::gettimeofday_us();
@@ -856,6 +915,7 @@ void Stream::StopIdleTimer() {
     }
     if (_idle_timer != 0) {
         bthread_timer_del(_idle_timer);
+        _idle_timer = 0;
     }
 }
 
@@ -912,9 +972,8 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     CHECK(!_remote_settings.IsInitialized());
     CHECK(_host_socket != nullptr);
     std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
-    ParseResult pr = policy::ParseRpcMessage(response_buffer, nullptr, true, nullptr);
+    ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
-        CHECK(false);
         Close(EPROTO, "Fail to parse rpc response message");
         return;
     }

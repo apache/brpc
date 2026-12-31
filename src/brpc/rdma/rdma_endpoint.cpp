@@ -21,6 +21,7 @@
 #include <gflags/gflags.h>
 
 #include <memory>
+#include <string>
 #include "butil/fd_guard.h"
 #include "butil/logging.h"                   // CHECK, LOG
 #include "bthread/bthread.h"
@@ -40,13 +41,19 @@ namespace brpc {
 namespace rdma {
 
 extern bool g_skip_rdma_init;
+#if defined(UNIT_TEST)
 // Fault injection for hardware-free handshake tests.
-bool g_fail_resource_alloc_for_test = false;
+butil::atomic<bool> g_fail_resource_alloc_for_test{false};
+butil::atomic<bool> g_fail_srq_bringup_for_test{false};
+#endif
 
 DEFINE_bool(rdma_recv_zerocopy, true, "Enable zerocopy for receive side");
 DEFINE_int32(rdma_zerocopy_min_size, 512, "The minimal size for receive zerocopy");
 DEFINE_bool(rdma_trace_verbose, false, "Print log message verbosely");
 BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
+DEFINE_bool(rdma_connect_srq, false, "Prefer shared receive queues on outgoing v3 RDMA handshakes");
+DEFINE_bool(rdma_accept_srq, true, "Accept shared receive queues on incoming RDMA handshakes");
+BRPC_VALIDATE_GFLAG(rdma_accept_srq, brpc::PassValidate);
 DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
 
 RdmaEndpoint::RdmaEndpoint(Socket* s)
@@ -107,11 +114,12 @@ void RdmaEndpoint::SetOutgoingEce(const ibv_ece& ece) {
     _outgoing_ece = ece;
 }
 
-static int CheckConnectDeadline(Socket* socket, int64_t deadline_us) {
-    if (socket->Failed()) {
+int RdmaEndpoint::CheckConnectDeadline() const {
+    if (_socket->Failed()) {
         errno = ECANCELED;
         return -1;
     }
+    const int64_t deadline_us = _socket->_connect_deadline_us;
     if (deadline_us >= 0 && butil::gettimeofday_us() >= deadline_us) {
         errno = ETIMEDOUT;
         return -1;
@@ -121,7 +129,7 @@ static int CheckConnectDeadline(Socket* socket, int64_t deadline_us) {
 
 int RdmaEndpoint::ReconnectForHandshake() {
     Socket* s = _socket;
-    if (CheckConnectDeadline(s, s->_connect_deadline_us) != 0) {
+    if (CheckConnectDeadline() != 0) {
         return -1;
     }
     timespec deadline = butil::microseconds_to_timespec(s->_connect_deadline_us);
@@ -131,7 +139,7 @@ int RdmaEndpoint::ReconnectForHandshake() {
         s->_connect_deadline_us >= 0 ? &deadline : nullptr,
         nullptr, nullptr, /*check_failed=*/true));
     if (new_fd < 0 ||
-        CheckConnectDeadline(s, s->_connect_deadline_us) != 0) {
+        CheckConnectDeadline() != 0) {
         return -1;
     }
     if (ReplaceHandshakeFd(new_fd.release()) != 0) {
@@ -159,7 +167,7 @@ int RdmaEndpoint::ReplaceHandshakeFd(int fd) {
     // after registration, before committing ownership of the new connection.
     // The handshake's Socket reference prevents recycling or health-check
     // reset while we undo the replacement.
-    if (CheckConnectDeadline(s, s->_connect_deadline_us) != 0) {
+    if (CheckConnectDeadline() != 0) {
         int saved_errno = errno;
         if (s->_transport->HasOnEdgeTrigger()) {
             s->_io_event.RemoveConsumer(new_fd);
@@ -189,11 +197,17 @@ ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** data, size_t count) {
 int RdmaEndpoint::AllocateResources() {
     CHECK(!_connection);
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
+#if defined(UNIT_TEST)
         if (g_fail_resource_alloc_for_test) {
             errno = EINVAL;
             return -1;
         }
+#endif
         return 0;
+    }
+    if (FLAGS_rdma_use_polling &&
+        !InitPollingModeWithTag(_socket->_io_event.bthread_tag())) {
+        return -1;
     }
     _connection = CreateRdmaConnection(
         _socket, _queue_mode, _socket->_io_event.bthread_tag());
@@ -206,6 +220,32 @@ void RdmaEndpoint::DeallocateResources() {
     if (connection) {
         connection->Detach();
     }
+}
+
+int RdmaEndpoint::PrepareUpgradeResources(RdmaQueueMode mode) {
+    if (_queue_mode != mode) {
+        DeallocateResources();
+        SelectQueueMode(mode);
+    }
+    return _connection ? 0 : AllocateResources();
+}
+
+int RdmaEndpoint::NegotiateUpgradeResources(
+    const ParsedHello& remote, bool server) {
+    if ((_queue_mode == RdmaQueueMode::SHARED_RQ) !=
+        (remote.srq_protocol == 1)) {
+        errno = EPROTO;
+        return -1;
+    }
+    return BringUpQp(remote, server);
+}
+
+bool RdmaEndpoint::CommitUpgrade() {
+    if (_connection && !_connection->CommitHandshake()) {
+        errno = ERDMA;
+        return false;
+    }
+    return true;
 }
 
 int RdmaEndpoint::StartCqEvents() {
@@ -236,6 +276,12 @@ int RdmaEndpoint::BringUpQp(const ParsedHello& remote, bool is_server) {
     }
 
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
+#if defined(UNIT_TEST)
+        if (_queue_mode == RdmaQueueMode::SHARED_RQ && g_fail_srq_bringup_for_test) {
+            errno = ERDMA;
+            return -1;
+        }
+#endif
         return 0;
     }
     return _connection->Activate(remote, is_server, &_outgoing_ece);
@@ -249,7 +295,7 @@ bool RdmaEndpoint::OwnsConnection(const RdmaConnection* connection) const {
 }
 
 int RdmaEndpoint::Deliver(RdmaConnection* source, butil::IOBuf* data,
-                          ssize_t bytes, InputMessageClosure& last_msg) {
+                          ssize_t bytes, InputMessageClosure* last_msg) {
     if (!OwnsConnection(source)) {
         errno = ENOTCONN;
         return -1;
@@ -271,10 +317,6 @@ void RdmaEndpoint::DebugInfo(std::ostream& os, butil::StringPiece connector) con
 }
 
 int RdmaEndpoint::GlobalInitialize() {
-    if (!ValidateSrqOptions()) {
-        errno = EINVAL;
-        return -1;
-    }
     g_rdma_recv_block_size = GetRdmaBlockSize() - IOBUF_BLOCK_HEADER_LEN;
     if (g_rdma_recv_block_size <= 0) {
         LOG(ERROR) << "rdma_recv_block_type incorrect "

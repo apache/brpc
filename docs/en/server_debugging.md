@@ -42,7 +42,7 @@ The possible reason may be the poor performance of single server or uneven distr
 
 ### exclude the suspect of uneven distribution to upstreams
 
-Enter qps at [vars]((http://localhost:8765/vars) page of different services to check whether qps is as expected, just like this:
+Enter qps at [vars](http://localhost:8765/vars) page of different services to check whether qps is as expected, just like this:
 
 ![img](../images/bthread_creation_qps.png)
 

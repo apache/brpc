@@ -410,7 +410,7 @@ no known issues.
 bRPC uses some protobuf internal APIs, which may be changed upstream.
 Please [submit issue](https://github.com/apache/brpc/issues) if you have any problem.
 
-[#2406](https://github.com/apache/brpc/pull/2406) and [#2493](https://github.com/apache/brpc/pull/2493) in [version 1.8.0]((https://github.com/apache/brpc/releases/tag/1.8.0)) introduce some proto3 syntax, so currently bRPC is no longer compatible with pb 2.x version. If you want to use pb 2.x version, you can use bRPC version before 1.8.0.
+[#2406](https://github.com/apache/brpc/pull/2406) and [#2493](https://github.com/apache/brpc/pull/2493) in [version 1.8.0](https://github.com/apache/brpc/releases/tag/1.8.0) introduce some proto3 syntax, so currently bRPC is no longer compatible with pb 2.x version. If you want to use pb 2.x version, you can use bRPC version before 1.8.0.
 
 ## gflags: 2.0-2.2.2
 
@@ -456,9 +456,13 @@ It is recommended to use the latest possible version of libunwind.
 
 no known issues.
 
-## flatbuffers: 25.2.10
+## FlatBuffers 2.0.0 and later
 
-Optional and disabled by default. bRPC uses FlatBuffers builder internals, so only this version is accepted; see [FlatBuffers messages](flatbuffers.md) for using another version.
+Optional and disabled by default. The [FlatBuffers RPC build](flatbuffers.md)
+requires C++17 or later. At build time, bRPC generates FRPC metadata with
+`flatc` matching the FlatBuffers headers. Select it with `-DFLATC_EXECUTABLE`
+in CMake or `FLATC` when running `config_brpc.sh`.
+Only the standalone service generator `brpc_flatc` links `libflatbuffers`.
 
 # Track instances
 

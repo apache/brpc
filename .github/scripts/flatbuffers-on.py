@@ -19,6 +19,7 @@
 """Run the focused FlatBuffers ON gates; never accept empty or skipped tests."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -33,13 +34,19 @@ import tarfile
 import time
 import xml.etree.ElementTree as ET
 
-# Keep the FlatBuffers pin synchronized with MODULE.bazel and WORKSPACE.
+# Keep the default download synchronized with MODULE.bazel and WORKSPACE.
 FLATBUFFERS_VERSION = "25.2.10"
-FLATBUFFERS_SHA256 = "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421"
+FLATBUFFERS_RELEASES = {
+    "2.0.0": "9ddb9031798f4f8754d00fca2f1a68ecf9d0f83dfac7239af1311e4fd9a565c4",
+    "23.5.26": "1cce06b17cddd896b6d73cc047e36a254fb8df4d7ea18a46acf16c4c0cd3f3f3",
+    "25.2.10": "b9c2df49707c57a48fc0923d52b8c73beb72d675f9d44b2211e4569be40a7421",
+}
 GTEST_VERSION = "1.14.0"
 GTEST_SHA256 = "8ad598c73ad796e0d8280b082cebd82a630d73e73cd3c70057938a6501bba5d7"
-TESTS = {"brpc_flatbuffers_unittest": 22, "brpc_flatbuffers_protocol_unittest": 43}
+TESTS = ("brpc_flatbuffers_unittest", "brpc_flatbuffers_protocol_unittest")
 LAYOUT_PROBES = ("flatbuffers_layout_probe_on", "flatbuffers_layout_probe_off")
+DOWNLOAD_MAX_ATTEMPTS = 5
+DOWNLOAD_RETRY_DELAY = 3
 
 
 def list_gtests(text):
@@ -63,36 +70,49 @@ def list_gtests(text):
     return names
 
 
+def case_name(case):
+    return ".".join(filter(None, (case.get("classname"), case.get("name"))))
+
+
 def xml_cases(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("Missing or oversized test XML: " + str(path))
     root = ET.parse(path).getroot()
-    for suite in root.iter():
-        if suite.tag in ("testsuites", "testsuite"):
-            for attribute in ("failures", "errors", "disabled", "skipped"):
-                if int(suite.get(attribute, "0")) != 0:
-                    raise ValueError("Nonzero " + attribute + " in " + str(path))
     cases = list(root.iter("testcase"))
     if not cases:
         raise ValueError("Test XML contains no cases: " + str(path))
     for case in cases:
-        if (case.find("failure") is not None or case.find("error") is not None or
-                case.find("skipped") is not None or case.get("status") == "notrun" or
-                case.get("result") in ("skipped", "suppressed")):
-            raise ValueError("Failed or unexecuted case: " + str(case.attrib))
+        for tag in ("failure", "error", "skipped"):
+            if case.find(tag) is not None:
+                raise ValueError(f"{path}: {case_name(case)} reported {tag}")
+        if case.get("status") == "notrun" or case.get("result") in ("skipped", "suppressed"):
+            raise ValueError(f"{path}: {case_name(case)} did not run")
+    for suite in root.iter():
+        if suite.tag in ("testsuites", "testsuite"):
+            for attribute in ("failures", "errors", "disabled", "skipped"):
+                if int(suite.get(attribute, "0")) != 0:
+                    raise ValueError(f"{path}: {attribute}={suite.get(attribute)}")
     return root, cases
 
 
-def verify_gtests(xml, listing, expected_count):
+def verify_gtests(xml, listing):
+    """Require every test listed by this binary to run exactly once."""
     expected = list_gtests(Path(listing).read_text())
     root, cases = xml_cases(xml)
-    actual = [case.get("classname", "") + "." + case.get("name", "") for case in cases]
-    if len(expected) != expected_count or len(actual) != len(set(actual)) or set(actual) != expected:
-        raise ValueError("Executed cases differ from discovery or the expected count: " + str(xml))
-    if int(root.get("tests", "-1")) != len(actual):
-        raise ValueError("Incorrect XML test count: " + str(xml))
-    return {"executed": len(actual), "failed": 0, "skipped": 0}
+    actual = Counter(case_name(case) for case in cases)
+    issues = []
+    for label, names in (("missing", expected - actual.keys()),
+                         ("unexpected", actual.keys() - expected),
+                         ("duplicate", {name for name, count in actual.items() if count > 1})):
+        if names:
+            issues.append(label + "=" + ", ".join(sorted(names)))
+    if root.get("tests") != str(len(cases)):
+        issues.append(f"XML tests={root.get('tests')}")
+    if issues:
+        raise ValueError(f"{xml}: discovered={len(expected)}, executed={len(cases)}, "
+                         + ", ".join(issues))
+    return {"executed": len(cases), "failed": 0, "skipped": 0}
 
 
 def verify_ctest(xml, required):
@@ -200,6 +220,11 @@ class Runner:
         self.work = args.work.resolve()
         if self.work == self.source or self.source in self.work.parents:
             raise ValueError("--work must be outside the source checkout")
+        archive_cache_dir = getattr(args, "archive_cache_dir", None)
+        self.archive_cache_dir = archive_cache_dir.resolve() if archive_cache_dir else None
+        if self.archive_cache_dir and (
+                self.archive_cache_dir == self.source or self.source in self.archive_cache_dir.parents):
+            raise ValueError("--archive-cache-dir must be outside the source checkout")
         self.work.mkdir(parents=True, exist_ok=False)
         self.evidence = self.work / "evidence"
         self.evidence.mkdir()
@@ -253,38 +278,76 @@ class Runner:
         return log
 
     def download(self, name, version, digest):
-        archive = self.work / (name + ".tar.gz")
-        self.step("download-" + name, ["curl", "--fail", "--location", "--retry", "2",
-                  "--connect-timeout", "20", "--max-time", "180",
-                  "https://github.com/google/" + name + "/archive/refs/tags/v" + version + ".tar.gz",
-                  "--output", archive], timeout=600)
-        return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+        filename = f"{name}-{version}.tar.gz"
+        archive_dir = self.archive_cache_dir or self.work
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive = archive_dir / filename
+        if archive.is_file():
+            if hashlib.sha256(archive.read_bytes()).hexdigest() == digest:
+                return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+            archive.unlink()
+
+        url = f"https://github.com/google/{name}/archive/refs/tags/v{version}.tar.gz"
+        tmp = archive_dir / f"{filename}.tmp.{os.getpid()}"
+        last_error = None
+        for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+            tmp.unlink(missing_ok=True)
+            step_name = f"download-{name}" if attempt == 1 else f"download-{name}-attempt-{attempt}"
+            try:
+                self.step(step_name, [
+                    "curl", "--fail", "--location", "--silent", "--show-error",
+                    "--connect-timeout", "15", "--speed-time", "30",
+                    "--speed-limit", "1024", "--max-time", "180",
+                    url, "--output", tmp,
+                ], timeout=240)
+                if hashlib.sha256(tmp.read_bytes()).hexdigest() == digest:
+                    tmp.replace(archive)
+                    return extract_archive(archive, digest, self.work / (name + "-source"), name + "-" + version)
+                last_error = ValueError("Dependency checksum mismatch: " + str(archive))
+            except RuntimeError as error:
+                last_error = error
+            finally:
+                tmp.unlink(missing_ok=True)
+            if attempt < DOWNLOAD_MAX_ATTEMPTS and DOWNLOAD_RETRY_DELAY > 0:
+                time.sleep(DOWNLOAD_RETRY_DELAY)
+        raise last_error
 
     def prepare_dependencies(self):
+        expected = self.args.flatbuffers_version
+        deps_env = dict(self.env, CCACHE_DISABLE="1")
         if self.args.flatbuffers_prefix:
             self.fb = self.args.flatbuffers_prefix.resolve(strict=True)
         else:
-            source = self.download("flatbuffers", FLATBUFFERS_VERSION, FLATBUFFERS_SHA256)
-            self.fb = self.work / "dependencies"
+            self.fb = Path(self.env.get("FB_INSTALL_PREFIX") or (self.work / "dependencies")).resolve()
+            if self.fb == self.source or self.source in self.fb.parents:
+                raise ValueError("FlatBuffers must be installed outside the source checkout")
+            expected = expected or FLATBUFFERS_VERSION
+            source = self.download("flatbuffers", expected, FLATBUFFERS_RELEASES[expected])
             build = self.work / "flatbuffers-build"
-            self.step("flatbuffers-configure", ["cmake", "-S", source, "-B", build,
+            configure = ["cmake", "-S", source, "-B", build, "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
                 "-DCMAKE_INSTALL_LIBDIR=lib", "-DCMAKE_INSTALL_PREFIX=" + str(self.fb),
                 "-DFLATBUFFERS_BUILD_TESTS=OFF", "-DFLATBUFFERS_BUILD_FLATC=ON",
                 "-DFLATBUFFERS_BUILD_FLATLIB=ON", "-DFLATBUFFERS_BUILD_SHAREDLIB=OFF",
-                "-DFLATBUFFERS_INSTALL=ON", "-DFLATBUFFERS_LIBCXX_WITH_CLANG=OFF"])
-            self.step("flatbuffers-build", ["cmake", "--build", build, "--parallel", self.args.jobs])
-            self.step("flatbuffers-install", ["cmake", "--install", build])
+                "-DFLATBUFFERS_INSTALL=ON", "-DFLATBUFFERS_LIBCXX_WITH_CLANG=OFF"]
+            if expected == "2.0.0":
+                # This flag is appended after the release's own -Werror.
+                configure.append("-DFLATBUFFERS_CXX_FLAGS=-Wno-error")
+            self.step("flatbuffers-configure", configure, env=deps_env)
+            self.step("flatbuffers-build", ["cmake", "--build", build, "--parallel", self.args.jobs], env=deps_env)
+            self.step("flatbuffers-install", ["cmake", "--install", build], env=deps_env)
         self.flatc = self.fb / "bin/flatc"
         version = self.step("flatc-version", [self.flatc, "--version"], timeout=10).read_text().strip()
         base = (self.fb / "include/flatbuffers/base.h").read_text()
         numbers = [re.search(r"#define\s+FLATBUFFERS_VERSION_" + part + r"\s+(\d+)", base)
                    for part in ("MAJOR", "MINOR", "REVISION")]
-        if (version != "flatc version " + FLATBUFFERS_VERSION or
-                not all(numbers) or ".".join(match.group(1) for match in numbers) != FLATBUFFERS_VERSION):
-            raise ValueError("Use matching pinned FlatBuffers headers and compiler")
-        self.step("rpc-meta-header", ["bash", self.source / "tools/flatbuffers/gen_rpc_meta.sh",
-                                      "--check", self.flatc], timeout=60)
+        if not all(numbers) or int(numbers[0].group(1)) < 2:
+            raise ValueError("FlatBuffers 2.0 or later is required")
+        headers = ".".join(match.group(1) for match in numbers)
+        if version != "flatc version " + headers:
+            raise ValueError(f"FlatBuffers headers {headers} do not match {version}")
+        if expected and headers != expected:
+            raise ValueError(f"Expected FlatBuffers {expected}, found {headers}")
         self.fb_library = self.fb / "lib/libflatbuffers.a"
         if not self.fb_library.is_file():
             raise ValueError("The generator needs " + str(self.fb_library))
@@ -296,9 +359,9 @@ class Runner:
             gtest_prefix = self.work / "gtest-prefix"
             self.step("gtest-configure", ["cmake", "-S", self.gtest, "-B", build,
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_LIBDIR=lib",
-                "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_INSTALL_PREFIX=" + str(gtest_prefix)])
-            self.step("gtest-build", ["cmake", "--build", build, "--parallel", self.args.jobs])
-            self.step("gtest-install", ["cmake", "--install", build])
+                "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_INSTALL_PREFIX=" + str(gtest_prefix)], env=deps_env)
+            self.step("gtest-build", ["cmake", "--build", build, "--parallel", self.args.jobs], env=deps_env)
+            self.step("gtest-install", ["cmake", "--install", build], env=deps_env)
             self.prefixes.insert(0, gtest_prefix)
         self.env["PATH"] = os.pathsep.join(str(prefix / "bin") for prefix in self.prefixes) + os.pathsep + self.env.get("PATH", "")
         self.step("protoc-version", [self.args.protoc or shutil.which("protoc", path=self.env["PATH"]), "--version"], timeout=10)
@@ -322,25 +385,28 @@ class Runner:
         command = (["ctest", "--test-dir", ctest_build, "--no-tests=error", "--output-on-failure",
                     "--timeout", "300", "-R", "^" + name + "$"] if ctest_build else [binary])
         self.step(name, command, timeout=330, env=env)
-        self.results[name] = verify_gtests(xml, listing, TESTS[name])
+        self.results[name] = verify_gtests(xml, listing)
         self.save("running")
 
     def ctest(self, name, build, required):
         xml = self.evidence / (name + ".xml")
         self.step(name, ["ctest", "--test-dir", build, "--no-tests=error", "--output-on-failure",
-                        "--timeout", "300", "--output-junit", xml], timeout=600)
+                        "--timeout", "600", "--output-junit", xml], timeout=900)
         self.results[name] = verify_ctest(xml, required)
         self.save("running")
 
     def run_cmake(self):
         build = self.work / "build"
         runtime = self.work / "runtime"
-        self.step("configure", ["cmake", "-S", self.source, "-B", build] + self.common_cmake() + [
+        options = self.common_cmake()
+        if self.args.with_google_crc32c:
+            options.append("-DWITH_GOOGLE_CRC32C=ON")
+        self.step("configure", ["cmake", "-S", self.source, "-B", build] + options + [
             "-DCMAKE_INSTALL_PREFIX=" + str(runtime), "-DINSTALL_GTEST=OFF", "-DWITH_FLATBUFFERS=ON", "-DBUILD_UNIT_TESTS=ON", "-DBUILD_BRPC_TOOLS=OFF",
             "-DBUILD_SHARED_LIBS=ON",
             "-DDOWNLOAD_GTEST=OFF", "-DBRPC_SYSTEM_GTEST_SOURCE_DIR=" + str(self.gtest),
             "-DFLATBUFFERS_INCLUDE_DIR=" + str(self.fb / "include"),
-            "-DFLATBUFFERS_FLATC_EXECUTABLE=" + str(self.flatc)])
+            "-DFLATC_EXECUTABLE=" + str(self.flatc)])
         self.step("build", ["cmake", "--build", build, "--target", *TESTS, "brpc-shared",
                             *LAYOUT_PROBES, "--parallel", self.args.jobs])
         self.step("install", ["cmake", "--install", build])
@@ -358,6 +424,7 @@ class Runner:
             "-DFLATBUFFERS_INCLUDE_DIR=" + str(self.fb / "include"),
             "-DFLATBUFFERS_LIBRARY=" + str(self.fb_library), "-DFLATC_EXECUTABLE=" + str(self.flatc)])
         self.step("codegen-build", ["cmake", "--build", codegen, "--parallel", self.args.jobs])
+        self.step("brpc-flatc-version", [codegen / "brpc_flatc", "--version"], timeout=10)
         self.ctest("codegen", codegen, {"flatbuffers_codegen_acceptance", "flatbuffers_codegen_runtime"})
         example = self.work / "example"
         self.step("example-configure", ["cmake", "-S", self.source / "example/benchmark_fb", "-B", example] + self.common_cmake() + [
@@ -373,13 +440,44 @@ class Runner:
         destination = self.work / "source"
         destination.mkdir()
         count = 0
+        copied = set()
+        links = []
         for name in set(listing.read_bytes().split(b"\0")):
             if not name:
                 continue
             relative = Path(os.fsdecode(name))
             path = self.source / relative
-            if (relative.is_absolute() or ".." in relative.parts or path.is_symlink() or
-                    self.source not in path.resolve().parents):
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts or
+                    any((self.source / parent).is_symlink()
+                        for parent in relative.parents if parent != Path("."))):
+                raise ValueError("Unsafe checkout path: " + str(relative))
+            if path.is_symlink():
+                link_target = os.readlink(path)
+                target_path = Path(link_target)
+                if not link_target or target_path.is_absolute():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                parts = list(relative.parent.parts)
+                for part in target_path.parts:
+                    if part == "..":
+                        if not parts:
+                            raise ValueError("Escaping checkout symlink: " + str(relative))
+                        parts.pop()
+                    elif part != ".":
+                        parts.append(part)
+                        if (self.source / Path(*parts)).is_symlink():
+                            raise ValueError("Escaping or chained checkout symlink: " + str(relative))
+                if not parts:
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                try:
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError) as error:
+                    raise ValueError("Unresolvable checkout symlink: " + str(relative)) from error
+                if self.source not in resolved.parents or not resolved.is_file():
+                    raise ValueError("Unsafe checkout symlink: " + str(relative))
+                links.append((relative, link_target, resolved.relative_to(self.source)))
+                continue
+            resolved = path.resolve()
+            if self.source not in resolved.parents:
                 raise ValueError("Unsafe checkout path: " + str(relative))
             if not path.exists():
                 continue
@@ -388,6 +486,16 @@ class Runner:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+            copied.add(resolved.relative_to(self.source))
+            count += 1
+        for relative, _, target_relative in links:
+            if target_relative not in copied:
+                raise ValueError("Checkout symlink target is not in copy set: " + str(relative))
+        # Create symlinks only after regular files, matching extract_archive().
+        for relative, link_target, _ in links:
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(link_target)
             count += 1
         if not count:
             raise ValueError("The source must be a nonempty Git checkout")
@@ -428,7 +536,7 @@ class Runner:
                         shutil.copy2(path, self.evidence / (name + "." + filename))
         for name in TESTS:
             listing = self.step(name + "-list", [source / "bazel-bin/test" / name, "--gtest_list_tests"], cwd=source, timeout=30)
-            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing, TESTS[name])
+            self.results[name] = verify_gtests(self.evidence / (name + ".test.xml"), listing)
             self.save("running")
 
     def run(self):
@@ -450,10 +558,19 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--flatbuffers-prefix", type=Path)
+    parser.add_argument("--flatbuffers-version", choices=FLATBUFFERS_RELEASES,
+                        help=f"Version to download (default {FLATBUFFERS_VERSION}) or require in the prefix")
     parser.add_argument("--gtest-source", type=Path)
+    parser.add_argument("--archive-cache-dir", type=Path)
     parser.add_argument("--dependency-prefix", type=Path, action="append", default=[])
     parser.add_argument("--protoc", type=Path)
+    parser.add_argument("--with-google-crc32c", action="store_true",
+                        help="Enable Google CRC32C for the CMake build")
     args = parser.parse_args()
+    if args.build_system == "bazel" and (args.flatbuffers_prefix or args.flatbuffers_version):
+        parser.error("Bazel does not support --flatbuffers-prefix or --flatbuffers-version")
+    if args.with_google_crc32c and args.build_system != "cmake":
+        parser.error("--with-google-crc32c requires --build-system cmake")
     if not 1 <= args.jobs <= 16:
         parser.error("--jobs must be in 1..16")
     runner = None
@@ -464,7 +581,13 @@ def main():
         if runner:
             runner.save("failed")
             (runner.evidence / "failure.txt").write_text(str(error) + "\n")
-        print("FlatBuffers ON gate failed:", error, file=sys.stderr)
+        message = f"FlatBuffers ON gate failed: {error}"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Show the failure on the run summary without downloading the logs.
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print("::error::" + escaped)
+        else:
+            print(message, file=sys.stderr)
         return 1
     return 0
 

@@ -65,17 +65,86 @@ const HandshakeRegistration* HandshakeRegistration::Find(SocketMode mode) {
     return nullptr;
 }
 
-HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
+HandshakeRegistration::HelloMatch HandshakeRegistration::MatchHello(
+    const butil::IOBuf& input) {
     for (const auto* registration : Registrations()) {
         for (const auto* frame : registration->hello_frames) {
             if (MatchesMagic(input, *frame) &&
                 (!registration->match_hello_fields ||
                  registration->match_hello_fields(input))) {
-                return registration->server;
+                return {registration->server, frame};
             }
         }
     }
-    return nullptr;
+    return {};
+}
+
+StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
+                                     const FrameSpec* hello,
+                                     HandshakeSession* session) {
+    if (hello) {
+        const auto frame =
+            FrameCodec::ParseBufferedFrame(source, *hello, nullptr);
+        if (frame == FRAME_NEED_MORE) {
+            return STEP_NEED_MORE;
+        }
+        butil::IOBuf reply;
+        if (frame != FRAME_OK || reply.append(DeclinedHello(*hello)) != 0 ||
+            socket->Write(&reply) != 0) {
+            return STEP_ERROR;
+        }
+    }
+    if (!WaitForDeclineAck()) {
+        if (session) {
+            session->PublishFallback();
+        }
+        return STEP_FALLBACK;
+    }
+    const StepResult ack = ConsumeAck(source);
+    if (ack == STEP_NEED_MORE) {
+        if (session) {
+            session->set_phase(ACK_WAIT);
+        } else if (hello) {
+            auto* context = ServerHandshakeContext::Create(this);
+            if (!context) {
+                return STEP_ERROR;
+            }
+            socket->reset_parsing_context(context);
+        }
+        return STEP_NEED_MORE;
+    }
+    socket->reset_parsing_context(nullptr);
+    if (ack == STEP_OK && !AcceptPositiveAck()) {
+        return STEP_ERROR;
+    }
+    if (session) {
+        session->PublishFallback();
+    }
+    return STEP_FALLBACK;
+}
+
+ParseResult ParseFallbackHandshake(butil::IOBuf* source, Socket* socket) {
+    auto& processor = socket->fd_input_processor();
+    if (!processor.CanProbeHandshake()) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    auto* context = dynamic_cast<ServerHandshakeContext*>(socket->parsing_context());
+    HandshakeRegistration::HelloMatch hello{};
+    if (context) {
+        hello.adapter = context->adapter();
+    } else if (!socket->parsing_context() && !source->empty()) {
+        hello = HandshakeRegistration::MatchHello(*source);
+    }
+    if (!hello.adapter) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    const auto result = hello.adapter->Decline(source, socket, hello.frame);
+    if (result == STEP_NEED_MORE) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    }
+    processor.FinishHandshake();
+    return MakeParseError(result == STEP_ERROR ? PARSE_ERROR_ABSOLUTELY_WRONG
+                                               : PARSE_ERROR_TRY_OTHERS);
 }
 
 // InputMessenger may call this entry repeatedly while bytes arrive. Keep all
@@ -84,16 +153,17 @@ HandshakeAdapter* HandshakeRegistration::MatchHello(const butil::IOBuf& input) {
 // context retains that selected adapter while waiting for the peer extension
 // or ACK, whose frames have no protocol magic of their own.
 ParseResult HandshakeAdapter::ExecuteServerHandshake(
-    butil::IOBuf* source, Socket* socket) {
-    const StepResult result = RunServerStep(source, socket);
+    butil::IOBuf* source, Socket* socket, HandshakeSession& session,
+    const FrameSpec* hello) {
+    const StepResult result = RunServerStep(source, socket, session, hello);
     if (result == STEP_NEED_MORE) {
-        const int phase = GetSession(socket)->phase(butil::memory_order_acquire);
+        const int phase = session.phase(butil::memory_order_acquire);
         if ((phase == ACK_WAIT || phase == EXTENSION_WAIT) &&
             socket->parsing_context() == nullptr) {
             ServerHandshakeContext* context =
                 ServerHandshakeContext::Create(this);
             if (context == nullptr) {
-                GetSession(socket)->MarkFailed();
+                session.MarkFailed();
                 return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
             }
             socket->reset_parsing_context(context);
@@ -105,7 +175,7 @@ ParseResult HandshakeAdapter::ExecuteServerHandshake(
     if (result == STEP_ERROR) {
         return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
     }
-    if (GetSession(socket)->phase(butil::memory_order_acquire) == ESTABLISHED) {
+    if (session.phase(butil::memory_order_acquire) == ESTABLISHED) {
         // Do not hand this TCP control stream to ordinary RPC parsers. The
         // outer transport event handler stops reading once upgrade completes.
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);

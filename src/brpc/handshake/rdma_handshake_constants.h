@@ -68,13 +68,6 @@ inline const handshake::FrameSpec& RdmaHelloFrameSpec(int version) {
     return version == 2 ? v2 : v3;
 }
 
-inline const handshake::FrameSpec& RdmaAckFrameSpec() {
-    static const handshake::FrameSpec spec(
-        nullptr, 0, HELLO_ACK_LEN, HELLO_ACK_LEN,
-        handshake::FrameSpec::FIXED);
-    return spec;
-}
-
 }  // namespace rdma
 }  // namespace brpc
 

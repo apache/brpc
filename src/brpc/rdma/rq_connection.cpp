@@ -20,6 +20,7 @@
 #include <new>
 #include <unordered_set>
 #include <gflags/gflags.h>
+#include "butil/debug/leak_annotations.h"
 #include "butil/fd_utility.h"
 #include "butil/logging.h"                   // CHECK, LOG
 #include "butil/sys_byteorder.h"             // HostToNet,NetToHost
@@ -66,7 +67,6 @@ DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_bool(rdma_disable_bthread);
-DECLARE_bool(rdma_use_srq);
 
 extern const size_t RESERVED_WR_NUM = 3;
 // Inline size asked for at QP creation, and on Mellanox/NVIDIA NICs the
@@ -124,7 +124,7 @@ std::function<void()> RdmaResource::PrepareAsyncEvent(ibv_event_type type) {
     };
 }
 
-static void DeleteRdmaResource(RdmaResource* resource) {
+static void UnregisterRdmaResource(RdmaResource* resource) {
     // Stop all virtual callbacks and wait for in-flight callback capture before
     // entering the destructor. Unregistering each CQ only when it is destroyed
     // would allow PrepareAsyncEvent to race with object destruction.
@@ -132,6 +132,10 @@ static void DeleteRdmaResource(RdmaResource* resource) {
     UnregisterRdmaAsyncEventContext(resource->polling_cq);
     UnregisterRdmaAsyncEventContext(resource->send_cq);
     UnregisterRdmaAsyncEventContext(resource->recv_cq);
+}
+
+static void DeleteRdmaResource(RdmaResource* resource) {
+    UnregisterRdmaResource(resource);
     delete resource;
 }
 
@@ -159,7 +163,6 @@ RqConnection::RqConnection(Socket* s)
     , _resource(nullptr)
     , _send_cq_events(0)
     , _recv_cq_events(0)
-    , _cq_sid(INVALID_SOCKET_ID)
     , _sq_size(FLAGS_rdma_sq_size)
     , _rq_size(FLAGS_rdma_rq_size)
     , _remote_recv_block_size(0)
@@ -191,9 +194,18 @@ RqConnection::RqConnection(Socket* s)
     }
 }
 
+void RqConnection::Destroy(RqConnection* conn) {
+    conn->Close();
+    if (conn->_unfenced) {
+        ANNOTATE_LEAKING_OBJECT_PTR(conn);
+        return;
+    }
+    delete conn;
+}
 
 std::shared_ptr<RqConnection> RqConnection::Create(Socket* socket) {
-    auto connection = std::shared_ptr<RqConnection>(new RqConnection(socket));
+    std::shared_ptr<RqConnection> connection(
+        new RqConnection(socket), &RqConnection::Destroy);
     if (connection->Initialize() != 0) {
         const int saved_errno = errno;
         connection.reset();
@@ -245,15 +257,22 @@ int RqConnection::Activate(const ParsedHello& peer, bool is_server,
 }
 
 void RqConnection::Close(int error) {
-    _closed.store(true, butil::memory_order_release);
-    DeallocateResources();
-    _sbuf.clear();
-    _rbuf.clear();
-    _rbuf_data.clear();
-    _received.clear();
-    if (error) {
+    if (_closed.exchange(true, butil::memory_order_acq_rel)) {
+        return;
+    }
+    const bool notify = error != 0 && RecordFailure();
+    if (DeallocateResources()) {
+        _sbuf.clear();
+        _rbuf.clear();
+        _rbuf_data.clear();
+        _received.clear();
+    } else {
+        // Keep buffers pinned while the QP may still access them.
+        _unfenced = true;
+    }
+    if (notify) {
         SocketUniquePtr socket;
-        if (Socket::Address(_sid, &socket) == 0) {
+        if (Socket::Address(_sid, &socket) == 0 && CanNotifySocketFailure()) {
             socket->SetFailed(error, "Private RQ connection closed: %s", berror(error));
         }
     }
@@ -264,12 +283,9 @@ void RqConnection::FailFromAsyncEvent() {
     if (Socket::Address(_sid, &socket) != 0) {
         return;
     }
-    // Address first so health-check Reset cannot pass its reference barrier
-    // between checking `_closed` and failing the Socket. Every Reset closes
-    // the old connection before reviving the same SocketId.
-    // Do not read the endpoint's `_connection` here. Async errors can also
-    // arrive during Initialize, before the handshake publishes that pointer.
-    if (!_closed.load(butil::memory_order_acquire)) {
+    // Holding the Socket reference prevents health-check reset. RecordFailure
+    // arbitrates with commit, including before the endpoint publishes this QP.
+    if (!_closed.load(butil::memory_order_acquire) && RecordFailure()) {
         socket->SetFailed(ERDMA, "RDMA QP/CQ asynchronous error");
     }
 }
@@ -285,6 +301,13 @@ bool RqConnection::IsWritable() {
 }
 
 ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
+    // An earlier writer may have failed mid-frame after Socket::Write's check.
+    if (_socket->Failed()) {
+        if (_socket->ConductError(INVALID_BTHREAD_ID) >= 0) {
+            errno = EFAILEDSOCKET;
+        }
+        return -1;
+    }
     if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
         // Just for UT
         errno = EAGAIN;
@@ -299,19 +322,32 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
     CHECK(from != nullptr);
     CHECK(ndata > 0);
 
-    size_t total_len = 0;
+    size_t posted_bytes = 0;
+    // Socket cancels only the bytes still in its write requests on failure.
+    // Account for the posted prefix and cancel the bytes cut into the failed WR.
+    auto settle_failed_send = [this, &posted_bytes](butil::IOBuf* unposted_slot) {
+        if (posted_bytes != 0) {
+            _socket->AddOutputBytes(posted_bytes);
+        }
+        // Release references held by the unposted WR immediately and
+        // leave the slot empty since _sq_current did not advance.
+        const size_t unposted_bytes = unposted_slot->size();
+        if (unposted_bytes != 0) {
+            unposted_slot->clear();
+            _socket->CancelUnwrittenBytes(unposted_bytes);
+        }
+    };
     size_t current = 0;
-    uint32_t remote_rq_window_size =
-        _remote_rq_window_size.load(butil::memory_order_relaxed);
-    uint32_t sq_window_size =
-        _sq_window_size.load(butil::memory_order_relaxed);
+    bool unsignaled_has_user_data = false;
+    uint32_t remote_rq_window_size = _remote_rq_window_size.load(butil::memory_order_relaxed);
+    uint32_t sq_window_size = _sq_window_size.load(butil::memory_order_acquire);
     ibv_send_wr wr;
     int max_sge = GetRdmaMaxSge();
     ibv_sge sglist[max_sge];
     while (current < ndata) {
         if (remote_rq_window_size == 0 || sq_window_size == 0) {
             // There is no space left in SQ or remote RQ.
-            if (total_len > 0) {
+            if (posted_bytes > 0) {
                 break;
             } else {
                 errno = EAGAIN;
@@ -325,29 +361,31 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
         wr.sg_list = sglist;
         wr.opcode = IBV_WR_SEND_WITH_IMM;
 
-        butil::IOBuf* data = from[current];
         size_t sge_index = 0;
         bool in_pool = true;
-        while (sge_index < (uint32_t)max_sge &&
-                this_len < _remote_recv_block_size) {
+        while (current < ndata) {
+            butil::IOBuf* data = from[current];
+            // Skip drained and trailing empty inputs before checking WR limits
+            // so current == ndata even when the last byte or SGE fills the WR.
             if (data->empty()) {
-                // The current IOBuf is empty, find next one
                 ++current;
-                if (current == ndata) {
-                    break;
-                }
-                data = from[current];
                 continue;
             }
+            if (sge_index == static_cast<size_t>(max_sge) ||
+                this_len == _remote_recv_block_size) {
+                break;
+            }
 
-            ssize_t len = CutRdmaSges(data, sglist, &sge_index, to, max_sge,
-                                      _remote_recv_block_size - this_len, &in_pool);
+            ssize_t len = CutRdmaSges(data, max_sge, _remote_recv_block_size - this_len,
+                                      sglist, &sge_index, to, &in_pool, &unsignaled_has_user_data);
             if (len < 0) {
+                const int saved_errno = errno;
+                settle_failed_send(to);
+                errno = saved_errno;
                 return -1;
             }
             CHECK(len > 0);
             this_len += len;
-            total_len += len;
         }
         if (this_len == 0) {
             continue;
@@ -391,42 +429,44 @@ ssize_t RqConnection::Send(butil::IOBuf** from, size_t ndata) {
 
         // Avoid too much send completion event to reduce the CPU overhead
         ++_sq_unsignaled;
-        if (_sq_unsignaled >= _local_window_capacity / 4) {
+        // Retire user blocks even if no more SENDs follow this batch.
+        const bool end_of_batch =
+            current == ndata || remote_rq_window_size == 1 || sq_window_size == 1;
+        if (_sq_unsignaled >= _local_window_capacity / 4 ||
+            (unsignaled_has_user_data && end_of_batch)) {
             // Refer to:
             // http::www.rdmamojo.com/2014/06/30/working-unsignaled-completions/
             wr.send_flags |= IBV_SEND_SIGNALED;
             wr.wr_id = _sq_unsignaled;
             _sq_unsignaled = 0;
+            unsignaled_has_user_data = false;
         }
 
+        // A peer ACK or local completion can return credit before
+        // ibv_post_send returns. Debit both windows before publishing the WR.
+        remote_rq_window_size =
+            _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
+        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_acquire) - 1;
         ibv_send_wr* bad = nullptr;
         int err = ibv_post_send(_resource->qp, &wr, &bad);
         if (err != 0) {
-            // We use other way to guarantee the Send Queue is not full.
-            // So we just consider this error as an unrecoverable error.
             std::ostringstream oss;
             Debug(oss, ", ");
             LOG(WARNING) << "Fail to ibv_post_send: " << berror(err) << " " << oss.str();
-            errno = err;
+            settle_failed_send(to);
+            // Socket retries EAGAIN, but this WR already consumed data and credits.
+            errno = (err == EAGAIN ? ERDMA : err);
             return -1;
         }
 
+        posted_bytes += this_len;
         ++_sq_current;
         if (_sq_current == _sq_size - RESERVED_WR_NUM) {
             _sq_current = 0;
         }
-
-        // Update `_remote_rq_window_size' and `_sq_window_size'. Note that
-        // `_remote_rq_window_size' and `_sq_window_size' will never be negative.
-        // Because there is at most one thread can enter this function for each
-        // Socket, and the other thread of HandleCompletion can only add these
-        // counters.
-        remote_rq_window_size =
-            _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
-        sq_window_size = _sq_window_size.fetch_sub(1, butil::memory_order_relaxed) - 1;
     }
 
-    return total_len;
+    return posted_bytes;
 }
 
 int RqConnection::SendAck(int num) {
@@ -457,6 +497,7 @@ int RqConnection::SendImm(uint32_t imm) {
         // We use other way to guarantee the Send Queue is not full.
         // So we just consider this error as an unrecoverable error.
         LOG(WARNING) << "Fail to ibv_post_send: " << berror(err) << " " << oss.str();
+        errno = err;
         return -1;
     }
 
@@ -468,14 +509,12 @@ int RqConnection::SendImm(uint32_t imm) {
 }
 
 ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
-    bool zero_copy = FLAGS_rdma_recv_zerocopy;
     switch (wc.opcode) {
     case IBV_WC_SEND: {  // send completion
         if (wc.wr_id == 0) {
             _sq_imm_window_size += 1;
             // If there are any unacknowledged recvs, send an ack.
-            SendAck(0);
-            return 0;
+            return SendAck(0);
         }
         // Update SQ window.
         uint16_t wnd_to_update = wc.wr_id;
@@ -485,42 +524,47 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
                 _sq_sent = 0;
             }
         }
-        butil::subtle::MemoryBarrier();
-
-        _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_relaxed);
-        if (_remote_rq_window_size.load(butil::memory_order_relaxed) >=
-            _local_window_capacity / 8) {
-            // Do not wake up writing thread right after polling IBV_WC_SEND.
-            // Otherwise the writing thread may switch to background too quickly.
+        // Publish the _sbuf clears when returning SQ credits. Send() uses
+        // load(acquire) on entry and fetch_sub(acquire) for its next
+        // iteration. If either reads from this release or its release
+        // sequence, the clears happen before the writer reuses those slots,
+        // even when it needs no wakeup.
+        uint16_t old_sq = _sq_window_size.fetch_add(wnd_to_update, butil::memory_order_release);
+        // Only a previously empty window can unblock the writer. The same
+        // CQ consumer handles both SQ completions and remote RQ credits.
+        if (old_sq == 0 && _remote_rq_window_size.load(butil::memory_order_relaxed) > 0) {
             _socket->WakeAsEpollOut();
         }
         return 0;
     }
     case IBV_WC_RECV: {  // recv completion
-        // Please note that only the first wc.byte_len bytes is valid
+        if (wc.byte_len > g_rdma_recv_block_size) {
+            errno = EPROTO;
+            return -1;
+        }
+        // A pure ACK leaves the posted buffer untouched. Reuse it in place.
+        const bool zero_copy = wc.byte_len > 0 && FLAGS_rdma_recv_zerocopy &&
+            wc.byte_len >= static_cast<uint32_t>(FLAGS_rdma_zerocopy_min_size);
         if (wc.byte_len > 0) {
-            if (wc.byte_len < (uint32_t)FLAGS_rdma_zerocopy_min_size) {
-                zero_copy = false;
-            }
             CHECK(_receiving_enabled);
             butil::IOBuf& read_buf = _received;
             if (zero_copy) {
                 _rbuf[_rq_received].cutn(&read_buf, wc.byte_len);
             } else {
-                // Copy data when the receive data is really small
-                read_buf.append(_rbuf_data[_rq_received], wc.byte_len);
+                const size_t before = read_buf.size();
+                if (read_buf.append(_rbuf_data[_rq_received], wc.byte_len) != 0) {
+                    // append may have filled a partial block before allocation failed.
+                    read_buf.pop_back(read_buf.size() - before);
+                    errno = ENOMEM;
+                    return -1;
+                }
             }
         }
         if ((wc.wc_flags & IBV_WC_WITH_IMM) != 0 && wc.imm_data > 0) {
             // Update window
             uint32_t acks = butil::NetToHost32(wc.imm_data);
-            uint32_t wnd_thresh = _local_window_capacity / 8;
-            uint32_t remote_rq_window_size =
-                _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
-            if (_sq_window_size.load(butil::memory_order_relaxed) > 0 &&
-                (remote_rq_window_size >= wnd_thresh || acks >= wnd_thresh)) {
-                // Do not wake up writing thread right after _remote_rq_window_size > 0.
-                // Otherwise the writing thread may switch to background too quickly.
+            uint16_t old_rq = _remote_rq_window_size.fetch_add(acks, butil::memory_order_relaxed);
+            if (old_rq == 0 && _sq_window_size.load(butil::memory_order_relaxed) > 0) {
                 _socket->WakeAsEpollOut();
             }
         }
@@ -528,8 +572,8 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
         if (PostRecv(1, zero_copy) < 0) {
             return -1;
         }
-        if (wc.byte_len > 0) {
-            SendAck(1);
+        if (wc.byte_len > 0 && SendAck(1) != 0) {
+            return -1;
         }
         return wc.byte_len;
     }
@@ -546,10 +590,13 @@ ssize_t RqConnection::HandleCompletion(ibv_wc& wc) {
 int RqConnection::DoPostRecv(void* block, size_t block_size) {
     ibv_recv_wr wr;
     memset(&wr, 0, sizeof(wr));
-    ibv_sge sge;
+    ibv_sge sge{};
     sge.addr = (uint64_t)block;
     sge.length = block_size;
-    sge.lkey = GetRegionId(block);
+    if (block != nullptr && !GetPoolLKey(block, block_size, &sge.lkey)) {
+        errno = ERDMAMEM;
+        return -1;
+    }
     wr.num_sge = 1;
     wr.sg_list = &sge;
 
@@ -557,6 +604,7 @@ int RqConnection::DoPostRecv(void* block, size_t block_size) {
     int err = ibv_post_recv(_resource->qp, &wr, &bad);
     if (err != 0) {
         LOG(WARNING) << "Fail to ibv_post_recv: " << berror(err);
+        errno = err;
         return -1;
     }
     return 0;
@@ -775,10 +823,6 @@ int RqConnection::Initialize() {
 }
 
 int RqConnection::EnableReceive() {
-    if (_cq_sid != INVALID_SOCKET_ID) {
-        // Already started.
-        return 0;
-    }
     if (_resource == nullptr) {
         if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
             // For UT: AllocateResources() succeeds without allocating anything.
@@ -789,6 +833,10 @@ int RqConnection::EnableReceive() {
         errno = ERDMA;
         return -1;
     }
+    // Two TCP callbacks can both observe ESTABLISHED before either publishes _cq_sid.
+    if (_receiving_enabled.exchange(true, butil::memory_order_acq_rel)) {
+        return 0;
+    }
 
     // Attach the owning context before publishing the CQ fd. A failed
     // Socket::Create must never ambiguously own/delete the context.
@@ -796,67 +844,87 @@ int RqConnection::EnableReceive() {
     options.keytable_pool = _socket->_keytable_pool;
     options.bthread_tag = _socket->_io_event.bthread_tag();
     options.on_edge_triggered_events = PollCq;
-    if (Socket::Create(options, &_cq_sid) < 0) {
+    SocketId cq_id;
+    if (Socket::Create(options, &cq_id) < 0) {
         PLOG(WARNING) << "Fail to create socket for cq";
         return -1;
     }
     SocketUniquePtr cq_socket;
-    if (Socket::Address(_cq_sid, &cq_socket) != 0) {
+    if (Socket::Address(cq_id, &cq_socket) != 0) {
         errno = ENOTCONN;
         return -1;
     }
     cq_socket->set_user(new CqContext(shared_from_this()));
-    _receiving_enabled = true;
+    _cq_sid.store(cq_id, butil::memory_order_release);
     if (!FLAGS_rdma_use_polling &&
         cq_socket->ResetFileDescriptor(_resource->comp_channel->fd) != 0) {
         return -1;
     }
-    if (FLAGS_rdma_use_polling) {
-        PollerAddCqSid();
+    if (FLAGS_rdma_use_polling && PollerAddCqSid() != 0) {
+        const int error = errno;
+        _receiving_enabled = false;
+        _cq_sid = INVALID_SOCKET_ID;
+        cq_socket->SetFailed();
+        errno = error;
+        return -1;
     }
 
     return 0;
 }
 
-void RqConnection::DeallocateResources() {
+bool RqConnection::DeallocateResources() {
     if (_resource == nullptr) {
-        return;
+        return true;
     }
     if (FLAGS_rdma_use_polling) {
         PollerRemoveCqSid();
     }
     // Stop publishing callbacks before destroying the channel fd. Queued
     // callbacks still own their CqContext and reject the detached connection.
+    const SocketId cq_id = _cq_sid.exchange(INVALID_SOCKET_ID, butil::memory_order_release);
     SocketUniquePtr cq_socket;
-    if (_cq_sid != INVALID_SOCKET_ID &&
-        Socket::AddressFailedAsWell(_cq_sid, &cq_socket) >= 0) {
+    if (cq_id != INVALID_SOCKET_ID &&
+        Socket::AddressFailedAsWell(cq_id, &cq_socket) >= 0) {
         if (!FLAGS_rdma_use_polling) {
             cq_socket->_io_event.RemoveConsumer(cq_socket->_fd);
         }
         cq_socket->_fd = -1;  // The verbs channel owns and closes this fd.
         cq_socket->SetFailed();
     }
-    _cq_sid = INVALID_SOCKET_ID;
+    _receiving_enabled.store(false, butil::memory_order_release);
     if (_resource->send_cq != nullptr) {
         IbvAckCqEvents(_resource->send_cq, _send_cq_events);
     }
     if (_resource->recv_cq != nullptr) {
         IbvAckCqEvents(_resource->recv_cq, _recv_cq_events);
     }
+    _send_cq_events = 0;
+    _recv_cq_events = 0;
 
     // Destroy activated QPs directly. RESET plus an empty CQ cannot prove that
     // async events have drained, so an old QP must not be rebound to another
     // SocketId. The preallocated pool keeps only unused resources.
-    DeleteRdmaResource(_resource);
+    UnregisterRdmaResource(_resource);
+    if (_resource->qp != nullptr) {
+        const int err = IbvDestroyQp(_resource->qp);
+        if (err == 0) {
+            _resource->qp = nullptr;
+        } else {
+            ibv_qp_attr attr{};
+            attr.qp_state = IBV_QPS_RESET;
+            const int reset = IbvModifyQp(_resource->qp, &attr, IBV_QP_STATE);
+            if (reset != 0) {
+                LOG(ERROR) << "Cannot fence RDMA QP, destroy failed (" << berror(err)
+                           << ") and RESET failed (" << berror(reset)
+                           << "), pinning connection";
+                return false;
+            }
+            // RESET fenced DMA. The resource destructor retries QP destruction.
+        }
+    }
+    delete _resource;
     _resource = nullptr;
-
-    // Detach everything from this connection so that the function is
-    // idempotent: it is called both when the endpoint is reset/destroyed
-    // and when AllocateResources() fails halfway.
-    _receiving_enabled = false;
-    _cq_sid = INVALID_SOCKET_ID;
-    _send_cq_events = 0;
-    _recv_cq_events = 0;
+    return true;
 }
 
 static const int MAX_CQ_EVENTS = 128;
@@ -929,15 +997,17 @@ void RqConnection::PollCq(Socket* m) {
     auto connection = context->connection;
     auto* c = connection.get();
     SocketUniquePtr s;
-    if (Socket::Address(c->_sid, &s) < 0) {
+    if (Socket::Address(c->_sid, &s) < 0 ||
+        c->_closed.load(butil::memory_order_acquire) ||
+        m->id() != c->_cq_sid.load(butil::memory_order_acquire)) {
         return;
     }
     auto* transport = RdmaTransport::Get(s);
     RdmaEndpoint* ep = transport->GetRdmaEp();
-    if (m->id() != c->_cq_sid || !ep->OwnsConnection(c)) {
+    if (!ep->OwnsConnection(c)) {
         return;
     }
-    CHECK(c->_receiving_enabled);
+    CHECK(c->_receiving_enabled.load(butil::memory_order_relaxed));
 
     bool send = false;
     ibv_cq* cq = c->_resource->recv_cq;
@@ -1033,7 +1103,7 @@ void RqConnection::PollCq(Socket* m) {
                               << wc[i].status << "): " << s->description();
                 s->SetFailed(ERDMA, "RDMA completion error(%d) from %s: %s",
                              wc[i].status, s->description().c_str(), berror(ERDMA));
-                continue;
+                return;
             }
 
             ssize_t nr = c->HandleCompletion(wc[i]);
@@ -1042,6 +1112,7 @@ void RqConnection::PollCq(Socket* m) {
                 PLOG(WARNING) << "Fail to handle RDMA completion: " << s->description();
                 s->SetFailed(saved_errno, "Fail to handle rdma completion from %s: %s",
                              s->description().c_str(), berror(saved_errno));
+                return;
             } else if (nr > 0) {
                 bytes += nr;
             }
@@ -1053,7 +1124,7 @@ void RqConnection::PollCq(Socket* m) {
 
         // Just call PrcessNewMessage once for all of these CQEs.
         // Otherwise it may call too many bthread_flush to affect performance.
-        if (ep->Deliver(c, &c->_received, bytes, last_msg) < 0) {
+        if (ep->Deliver(c, &c->_received, bytes, &last_msg) < 0) {
             return;
         }
     }
@@ -1078,7 +1149,7 @@ void RqConnection::Debug(std::ostream& os, butil::StringPiece connector) const {
 
 int RqConnection::GlobalInitialize() {
     g_rdma_resource_mutex = new bthread::Mutex;
-    for (int i = 0; !FLAGS_rdma_use_srq && i < FLAGS_rdma_prepared_qp_cnt; ++i) {
+    for (int i = 0; i < FLAGS_rdma_prepared_qp_cnt; ++i) {
         RdmaResource* res = AllocateQpCq(FLAGS_rdma_prepared_qp_size,
                                          FLAGS_rdma_prepared_qp_size);
         if (!res) {
@@ -1191,7 +1262,7 @@ int RqConnection::PollingModeInitialize(bthread_tag_t tag,
             poller->init_fn();
         }
 
-        while (running->load(std::memory_order_relaxed)) {
+        while (running->load(butil::memory_order_relaxed)) {
             while (poller->op_queue.Dequeue(op)) {
                 if (op.type == CqSidOp::ADD) {
                     cq_sids.emplace(op.sid);
@@ -1286,71 +1357,50 @@ void RqConnection::PollingModeRelease(bthread_tag_t tag) {
         return;
     }
     auto& group = _poller_groups[tag];
-    std::unique_lock<bthread::Mutex> lock(group.lifecycle_mutex);
-    if (group.state == PollerGroup::FAILED) {
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    // Preserve the original creation error, including after final shutdown.
+    if (group.state == PollerGroup::FAILED ||
+        group.state == PollerGroup::RELEASED) {
         return;
     }
     group.state = PollerGroup::RELEASED;
     group.error = ESHUTDOWN;
     group.running.store(false, butil::memory_order_relaxed);
-
-    // Callbacks can request shutdown. An external caller joins the group.
-    const bthread_t self = bthread_self();
-    bool has_pollers = false;
-    for (const auto& poller : group.pollers) {
-        if (poller.tid != INVALID_BTHREAD) {
-            if (poller.tid == self) {
-                return;
-            }
-            has_pollers = true;
-        }
-    }
-    if (group.joining) {
-        group.joined.wait(lock, [&group] { return !group.joining; });
-        return;
-    }
-    if (!has_pollers) {
-        return;
-    }
-
-    group.joining = true;
-    lock.unlock();
-    for (const auto& poller : group.pollers) {
+    for (auto& poller : group.pollers) {
         if (poller.tid != INVALID_BTHREAD) {
             bthread_join(poller.tid, nullptr);
+            poller.tid = INVALID_BTHREAD;
         }
     }
-    lock.lock();
-    for (auto& poller : group.pollers) {
-        poller.tid = INVALID_BTHREAD;
-    }
-    group.joining = false;
-    group.joined.notify_all();
 }
 
-void RqConnection::PollerAddCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID) {
-        return;
+int RqConnection::PollerAddCqSid() {
+    const SocketId cq_id = _cq_sid.load(butil::memory_order_relaxed);
+    const auto tag = _socket->_io_event.bthread_tag();
+    auto& group = _poller_groups[tag];
+    BAIDU_SCOPED_LOCK(group.lifecycle_mutex);
+    if (group.state != PollerGroup::STARTED) {
+        errno = ESHUTDOWN;
+        return -1;
     }
 
-    _poller_tag = bthread_self_tag();
-    auto index = butil::fmix32(_cq_sid) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
-    auto& poller = pollers[index];
-    poller.op_queue.Enqueue(CqSidOp{_cq_sid, CqSidOp::ADD});
+    _poller_tag = tag;
+    const auto index = butil::fmix32(cq_id) % group.pollers.size();
+    auto& poller = group.pollers[index];
+    poller.op_queue.Enqueue(CqSidOp{cq_id, CqSidOp::ADD});
+    return 0;
 }
 
 void RqConnection::PollerRemoveCqSid() {
-    if (_cq_sid == INVALID_SOCKET_ID || _poller_tag == BTHREAD_TAG_INVALID) {
+    const SocketId cq_id = _cq_sid.load(butil::memory_order_relaxed);
+    if (cq_id == INVALID_SOCKET_ID || _poller_tag == BTHREAD_TAG_INVALID) {
         return;
     }
 
-    auto index = butil::fmix32(_cq_sid) % FLAGS_rdma_poller_num;
-    auto& group = _poller_groups[_poller_tag];
-    auto& pollers = group.pollers;
+    auto& pollers = _poller_groups[_poller_tag].pollers;
+    auto index = butil::fmix32(cq_id) % pollers.size();
     auto& poller = pollers[index];
-    poller.op_queue.Enqueue(CqSidOp{_cq_sid, CqSidOp::REMOVE});
+    poller.op_queue.Enqueue(CqSidOp{cq_id, CqSidOp::REMOVE});
     _poller_tag = BTHREAD_TAG_INVALID;
 }
 

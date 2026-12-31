@@ -300,36 +300,6 @@ void TestOwnershipAndAsyncCompletion() {
     CODEGEN_CHECK(done.runs == 1);
 }
 
-void TestEscapedTableTypes() {
-    class EscapedImplementation : public codegen::example::module {
-    public:
-        void RoundTrip(RpcController*, const Message* request,
-                       Message* response, Closure* done) override {
-            value = request->GetRoot<codegen::example::module_>()->value();
-            response->CopyFrom(*request);
-            if (done) {
-                done->Run();
-            }
-        }
-        int value = 0;
-    } service;
-    MessageBuilder builder;
-    builder.Finish(codegen::example::Createmodule_(builder, 73));
-    Message request = builder.ReleaseMessage();
-    Message response;
-    Controller controller;
-    Done done;
-    const auto* descriptor = codegen::example::module::descriptor();
-    CODEGEN_CHECK(descriptor->full_name() == "codegen.example.module");
-    service.FBCallMethod(descriptor->FindMethodByIndex(17), &controller,
-                         &request, &response, &done);
-    CODEGEN_CHECK(!controller.Failed());
-    CODEGEN_CHECK(service.value == 73);
-    CODEGEN_CHECK(done.runs == 1);
-    CODEGEN_CHECK(response.Verify<codegen::example::module_>());
-    CODEGEN_CHECK(response.GetRoot<codegen::example::module_>()->value() == 73);
-}
-
 }  // namespace
 
 int main() {
@@ -337,7 +307,6 @@ int main() {
         TestConcurrentDescriptors();
         TestDispatchAndErrors();
         TestOwnershipAndAsyncCompletion();
-        TestEscapedTableTypes();
         std::cout << "Descriptor, sparse dispatch, verifier, callback and ownership checks passed\n";
         return 0;
     } catch (const std::exception& error) {

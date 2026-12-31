@@ -26,12 +26,6 @@ ifeq ($(SYSTEM),Darwin)
   GTEST_STATIC_LINKINGS := $(filter %libgtest.a %libgtest_main.a,$(STATIC_LINKINGS))
 endif
 
-#required by butil/crc32.cc to boost performance for 10x
-ifeq ($(shell test $(GCC_VERSION) -ge 40400; echo $$?),0)
-  ifeq ($(shell uname -p),i386)  #note: i386 is processor family type, not the 32-bit x86 arch
-    CXXFLAGS+=-msse4 -msse4.2
-  endif
-endif
 ifeq ($(CC),gcc)
   # FIXME(jge): not solved yet
  ifeq ($(shell test $(GCC_VERSION) -ge 70000; echo $$?),0)
@@ -52,6 +46,7 @@ ifeq ($(SYSTEM),Darwin)
 endif
 
 TEST_BUTIL_SOURCES = \
+    arena_unittest.cc \
     at_exit_unittest.cc \
     atomicops_unittest.cc \
     base64_unittest.cc \
@@ -244,7 +239,6 @@ else ifeq ($(SYSTEM),Darwin)
 endif
 
 ifeq ($(WITH_FLATBUFFERS),1)
-FLATC ?= flatc
 FLATBUFFERS_TEST_HEADER = $(FLATBUFFERS_TEST_GEN_DIR)/flatbuffers_message_generated.h
 FLATBUFFERS_TEST_HDRPATHS = -I$(FLATBUFFERS_TEST_GEN_DIR) $(HDRPATHS)
 FLATBUFFERS_TEST_TARGETS = brpc_flatbuffers_unittest brpc_flatbuffers_protocol_unittest
@@ -252,13 +246,15 @@ ifeq ($(WITH_RDMA),1)
 FLATBUFFERS_TEST_TARGETS += brpc_flatbuffers_rdma_unittest
 endif
 
-$(FLATBUFFERS_TEST_HEADER):flatbuffers_message.fbs
+$(FLATBUFFERS_TEST_HEADER): flatbuffers_message.fbs ../config.mk $(FLATC)
 	@mkdir -p $(FLATBUFFERS_TEST_GEN_DIR)
 	$(FLATC) --cpp -o $(FLATBUFFERS_TEST_GEN_DIR) $<
 
 $(FLATBUFFERS_TEST_TARGETS:=.o):%.o:%.cpp $(FLATBUFFERS_TEST_HEADER) | libbrpc.dbg.$(SOEXT)
 	@echo "> Compiling $@"
 	$(CXX) -c $(FLATBUFFERS_TEST_HDRPATHS) $(CXXFLAGS) $< -o $@
+
+brpc_flatbuffers_protocol_unittest.o: ../src/brpc/policy/flatbuffers_rpc_meta.fbs ../config.mk $(FLATC)
 
 $(FLATBUFFERS_TEST_TARGETS): %: %.o | libbrpc.dbg.$(SOEXT)
 	@echo "> Linking $@"

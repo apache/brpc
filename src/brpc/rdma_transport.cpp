@@ -41,7 +41,6 @@ void RdmaTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
     _on_edge_trigger = nullptr;
-    _rdma_state = RDMA_UNKNOWN;
     _rdma_ep = new rdma::RdmaEndpoint(socket);
 }
 
@@ -49,14 +48,12 @@ void RdmaTransport::Release() {
     if (_rdma_ep) {
         delete _rdma_ep;
         _rdma_ep = nullptr;
-        _rdma_state = RDMA_UNKNOWN;
     }
 }
 
 int RdmaTransport::Reset(int32_t expected_nref) {
     if (_rdma_ep) {
         _rdma_ep->Reset();
-        _rdma_state = RDMA_UNKNOWN;
     }
     return 0;
 }
@@ -65,51 +62,9 @@ std::shared_ptr<AppConnect> RdmaTransport::Connect() {
     return _default_connect;
 }
 
-void RdmaTransport::SetHighSpeedAvailable(bool available) {
-    _rdma_state = available ? RDMA_ON : RDMA_OFF;
-}
-
-int RdmaTransport::PrepareUpgradeResources(rdma::RdmaQueueMode mode) {
-    if (_rdma_ep->_queue_mode != mode) {
-        _rdma_ep->DeallocateResources();
-        _rdma_ep->SelectQueueMode(mode);
-    }
-    return _rdma_ep->_connection ? 0 : _rdma_ep->AllocateResources();
-}
-
-int RdmaTransport::NegotiateUpgradeResources(
-    const rdma::ParsedHello& remote, bool server) {
-    if ((_rdma_ep->_queue_mode == rdma::RdmaQueueMode::SHARED_RQ) !=
-        (remote.srq_protocol == 1)) {
-        errno = EPROTO;
-        return -1;
-    }
-    return _rdma_ep->BringUpQp(remote, server);
-}
-
-int RdmaTransport::StartUpgradeEvents() {
-    return _rdma_ep->StartCqEvents();
-}
-
-std::unique_ptr<rdma::RdmaHandshakeAdapter>
-RdmaTransport::CreateClientHandshakeAdapter() {
-    return rdma::CreateClientHandshakeAdapter(_rdma_ep);
-}
-
-std::vector<std::unique_ptr<rdma::RdmaHandshakeAdapter>>
-RdmaTransport::CreateServerHandshakeAdapters() {
-    return rdma::CreateServerHandshakeAdapters(_rdma_ep);
-}
-
-void RdmaTransport::ActivateUpgrade() {
-    SetHighSpeedAvailable(true);
-}
-
-void RdmaTransport::DeactivateUpgrade() {
-    SetHighSpeedAvailable(false);
-    if (_rdma_ep != nullptr) {
-        _rdma_ep->Reset();
-    }
+bool RdmaTransport::UpgradeActive() const {
+    const int phase = AdapterTransport::Get(_socket)->handshake_phase();
+    return phase == handshake::ESTABLISHED;
 }
 
 int RdmaTransport::CutFromIOBuf(butil::IOBuf* buf) {
@@ -122,32 +77,28 @@ ssize_t RdmaTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
     return _rdma_ep->CutFromIOBufList(buf, ndata);
 }
 
-int RdmaTransport::WaitEpollOut(butil::atomic<int> *_epollout_butex,
-                                    bool pollin, const timespec duetime) {
-    if (_rdma_state == RDMA_ON) {
-        const int expected_val = _epollout_butex->load(butil::memory_order_acquire);
-        CHECK(_rdma_ep != nullptr);
-        if (!_rdma_ep->IsWritable()) {
-            g_vars->nwaitepollout << 1;
-            if (bthread::butex_wait(_epollout_butex, expected_val, &duetime) < 0) {
-                if (errno != EAGAIN && errno != ETIMEDOUT) {
-                    const int saved_errno = errno;
-                    PLOG(WARNING) << "Fail to wait rdma window of " << _socket;
-                    _socket->SetFailed(saved_errno, "Fail to wait rdma window of %s: %s",
-                                       _socket->description().c_str(),
-                                       berror(saved_errno));
-                }
-                if (_socket->Failed()) {
-                    // NOTE:
-                    // Different from TCP, we cannot find the RDMA channel
-                    // failed by writing to it. Thus we must check if it
-                    // is already failed here.
-                    return 1;
-                }
-            }
-        }
+int RdmaTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
+                                bool /*pollin*/, const timespec duetime) {
+    // OnFailed() increments this sequence before waking writers. Check the
+    // socket after the snapshot so an earlier failure cannot leave us asleep.
+    int expected_val = epollout_butex->load(butil::memory_order_acquire);
+    if (_socket->Failed()) {
+        return 1;
     }
-    return 0;
+    CHECK(_rdma_ep != nullptr);
+    if (_rdma_ep->IsWritable()) {
+        return 0;
+    }
+    g_vars->nwaitepollout << 1;
+    if (bthread::butex_wait(epollout_butex, expected_val, &duetime) < 0 &&
+        errno != EAGAIN && errno != ETIMEDOUT) {
+        int saved_errno = errno;
+        PLOG(WARNING) << "Fail to wait rdma window of " << _socket;
+        _socket->SetFailed(saved_errno, "Fail to wait rdma window of %s: %s",
+                           _socket->description().c_str(), berror(saved_errno));
+    }
+    // A wake from OnFailed() can make butex_wait return success.
+    return _socket->Failed() ? 1 : 0;
 }
 
 void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
@@ -166,8 +117,8 @@ void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 
-void RdmaTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+void RdmaTransport::QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                                 int* num_bthread_created) {
     if (last_msg && !rdma::FLAGS_rdma_use_polling) {
         return;
     }
@@ -202,7 +153,7 @@ void RdmaTransport::QueueMessage(InputMessageClosure& input_msg,
 }
 
 void RdmaTransport::Debug(std::ostream &os) {
-    if (_rdma_state == RDMA_ON && _rdma_ep) {
+    if (UpgradeActive() && _rdma_ep) {
         _rdma_ep->DebugInfo(os);
     }
 }

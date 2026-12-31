@@ -68,10 +68,11 @@ class UrmaEndpoint;
 namespace ubring {
     class UBShmEndpoint;
 }
+class Socket;
 namespace handshake {
 class SocketHandshakeIO;
+ParseResult ParseFallbackHandshake(butil::IOBuf*, Socket*);
 }
-class Socket;
 class AuthContext;
 class EventDispatcher;
 class Stream;
@@ -352,6 +353,7 @@ friend void DereferenceSocket(Socket*);
 friend class Transport;
 friend class AdapterTransport;
 friend class handshake::SocketHandshakeIO;
+friend ParseResult handshake::ParseFallbackHandshake(butil::IOBuf*, Socket*);
 friend class TcpTransport;
 friend class RdmaTransport;
 friend class UrmaTransport;
@@ -440,7 +442,9 @@ public:
     };
 
     // True if write of socket is shutdown.
-    bool IsWriteShutdown() const { return _is_write_shutdown; }
+    bool IsWriteShutdown() const {
+        return _is_write_shutdown.load(butil::memory_order_relaxed);
+    }
 
     int Write(butil::IOBuf *msg, const WriteOptions* options = nullptr);
 
@@ -570,9 +574,9 @@ public:
     // Return 0 on success, error code on failure.
     int FightAuthentication(int* auth_error);
 
-    // Set the authentication result and signal all the waiters.
-    // This function can only be called after a successfule
-    // `FightAuthentication', otherwise it's regarded as an error
+    // Publish the authentication result and wake all waiters. A nonzero
+    // error_code also fails the socket before the waiters are woken.
+    // Only the winner of FightAuthentication() may call this method.
     void SetAuthentication(int error_code);
 
     // Returns true iff authentication over this socket has completed
@@ -594,8 +598,12 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) {
+        _preferred_index.store(index, butil::memory_order_relaxed);
+    }
+    int preferred_index() const {
+        return _preferred_index.load(butil::memory_order_relaxed);
+    }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -726,6 +734,10 @@ public:
 private:
     int ConductError(bthread_id_t);
     int StartWrite(WriteRequest*, const WriteOptions&);
+
+    void SetWriteShutdown(bool shutdown) {
+        _is_write_shutdown.store(shutdown, butil::memory_order_relaxed);
+    }
 
     // Create a Socket according to `options', put the identifier into `id'.
     // Returns 0 on success, -1 otherwise.
@@ -910,10 +922,11 @@ private:
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.
     int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int64_t> _reset_fd_real_us;      // Wall-clock us when _fd was reset.
+    butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
-    butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
+    butil::atomic<uint64_t> _fd_version;
 
     // Address of peer. Initialized by SocketOptions.remote_side.
     butil::EndPoint _remote_side;
@@ -954,7 +967,7 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()
@@ -1066,7 +1079,7 @@ private:
     // Storing data that are not flushed into `fd' yet.
     butil::atomic<WriteRequest*> _write_head;
 
-    bool _is_write_shutdown;
+    butil::atomic<bool> _is_write_shutdown;
 
     butil::Mutex _stream_mutex;
     std::set<StreamId> *_stream_set;

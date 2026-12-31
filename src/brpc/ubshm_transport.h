@@ -25,12 +25,8 @@
 #include "brpc/ubshm/ubr_data_format.h"
 
 namespace brpc {
-namespace handshake {
-struct HandshakeRegistration;
-}
 class UBShmTransport : public Transport {
 friend class TransportFactory;
-friend struct handshake::HandshakeRegistration;
 friend class ubring::UBShmEndpoint;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
@@ -42,7 +38,8 @@ public:
     int WaitEpollOut(butil::atomic<int>* epollout_butex,
                      bool pollin, timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
-    void QueueMessage(InputMessageClosure& inputMsg, int* num_bthread_created, bool last_msg) override;
+    void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                      int* num_bthread_created) override;
     void Debug(std::ostream &os) override;
     ubring::UBShmEndpoint* GetUBShmEp() {
         CHECK(_ub_ep != nullptr);
@@ -50,36 +47,15 @@ public:
     }
     static UBShmTransport* Get(const Socket* socket);
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
-    int PrepareUpgradeResources(ubring::SHM* local_trx_shm,
-                                const char* shm_name);
-    int NegotiateUpgradeResources(ubring::SHM* local_trx_shm,
-                                  const char* shm_name,
-                                  uint64_t remote_shm_len,
-                                  ubring::UbrDataFormat format);
-    int PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
-                                      ubring::SHM* local_trx_shm,
-                                      ubring::UbrDataFormat format);
-    void ActivateUpgrade();
-    void DeactivateUpgrade();
-    void FinishUpgrade();
-    bool UpgradeActive() const { return _ub_state == UB_ON; }
-    bool UpgradeReady() const { return _ub_ep != nullptr; }
+    static bool UpgradeReady(const Transport* t) {
+        return static_cast<const UBShmTransport*>(t)->_ub_ep != nullptr;
+    }
+    bool UpgradeActive() const;
 private:
-    void SetHighSpeedAvailable(bool available);
-
     static bool OptionsAvailableForUB(const ChannelOptions* opt);
     static bool OptionsAvailableOverUB(const ServerOptions* opt);
 private:
-    // The on/off state of UB
-    enum UBState {
-        UB_ON,
-        UB_OFF,
-        UB_UNKNOWN
-    };
-    // The UBShmEndpoint
     ubring::UBShmEndpoint* _ub_ep = nullptr;
-    // Should use UB or not
-    UBState _ub_state;
 };
 } // namespace brpc
 #endif // BRPC_WITH_UBRING

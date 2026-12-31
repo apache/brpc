@@ -86,20 +86,40 @@ public:
     virtual void Close(int error = 0) = 0;
     virtual void Debug(std::ostream& out, butil::StringPiece connector = "\n") const = 0;
 
-    // Endpoint reset revokes notifications from this connection before closing
-    // it. Health checks may later revive the same `SocketId` with a new QP.
+    bool CommitHandshake() {
+        State expected = HANDSHAKING;
+        return _state.compare_exchange_strong(expected, COMMITTED,
+                                              butil::memory_order_acq_rel);
+    }
+
     void Detach() {
-        _detached.store(true, butil::memory_order_release);
+        _state.store(DETACHED, butil::memory_order_release);
         Close();
     }
 
     bool detached() const {
-        return _detached.load(butil::memory_order_acquire);
+        return _state.load(butil::memory_order_acquire) == DETACHED;
+    }
+
+protected:
+    // A provisional QP error rejects a later commit. Only a committed QP
+    // can fail the Socket, which handshake fallback may keep using.
+    bool RecordFailure() {
+        State expected = HANDSHAKING;
+        if (_state.compare_exchange_strong(expected, HANDSHAKE_FAILED,
+                                           butil::memory_order_acq_rel)) {
+            return false;
+        }
+        return expected == COMMITTED;
+    }
+
+    bool CanNotifySocketFailure() const {
+        return _state.load(butil::memory_order_acquire) == COMMITTED;
     }
 
 private:
-    // Separate from transport close, which may itself need to report an error.
-    butil::atomic<bool> _detached{false};
+    enum State { HANDSHAKING, HANDSHAKE_FAILED, COMMITTED, DETACHED };
+    butil::atomic<State> _state{HANDSHAKING};
 };
 
 RdmaLocalInfo DefaultRdmaLocalInfo(RdmaQueueMode mode);
@@ -126,10 +146,11 @@ void QueryNegotiatedEce(ibv_qp* qp, const ParsedHello& peer,
                         bool is_server, bool use_ece,
                         butil::optional<ibv_ece>* outgoing_ece);
 
-// Registered-memory SGE conversion shared by both data paths.
-ssize_t CutRdmaSges(butil::IOBuf* from, ibv_sge* sges, size_t* index,
-                   butil::IOBuf* keepalive, size_t max_sge, size_t max_bytes,
-                   bool* in_pool, bool* has_user_data = nullptr);
+// Cut up to max_bytes into SGEs and retain their blocks in keepalive.
+// Clear *in_pool for non-pool memory and set *has_user_data for user blocks.
+ssize_t CutRdmaSges(butil::IOBuf* from, size_t max_sge, size_t max_bytes,
+                    ibv_sge* sges, size_t* index, butil::IOBuf* keepalive,
+                    bool* in_pool, bool* has_user_data);
 bool ShouldPostInline(bool in_pool, size_t length, uint32_t inline_size);
 }  // namespace rdma
 }  // namespace brpc

@@ -24,6 +24,7 @@
 #include "brpc/controller.h"
 #include "brpc/server.h"
 #include "brpc/checksum.h"
+#include "brpc/global.h"
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/policy/crc32c_checksum.h"
 #include "butil/iobuf.h"
@@ -48,6 +49,30 @@ TEST_F(ChecksumAttachmentTest, verify_succeeds_when_body_only) {
 
     brpc::ChecksumIn verify_in{&body, &cntl, nullptr};
     EXPECT_TRUE(brpc::policy::Crc32cVerify(verify_in));
+}
+
+TEST_F(ChecksumAttachmentTest, crc32c_wire_value_matches_known_vector) {
+    char first[] = "123";
+    char second[] = "456";
+    brpc::Controller cntl;
+    butil::IOBuf body;
+    butil::IOBuf attachment;
+    // Give each fragment its own backing block without taking ownership.
+    auto no_op_deleter = [](void*) {};
+    ASSERT_EQ(0, body.append_user_data(first, sizeof(first) - 1, no_op_deleter));
+    ASSERT_EQ(0, body.append_user_data(second, sizeof(second) - 1, no_op_deleter));
+    ASSERT_EQ(2u, body.backing_block_num());
+    ASSERT_EQ(0, attachment.append("789"));
+
+    // CRC32C("123456789") = 0xe3069283, masked and encoded in network order.
+    const std::string wire_value("\xc7\x8a\xb0\xe5", 4);
+    brpc::ChecksumIn in{&body, &cntl, &attachment};
+    brpc::ControllerPrivateAccessor accessor(&cntl);
+    brpc::policy::Crc32cCompute(in);
+    EXPECT_EQ(wire_value, accessor.checksum_value());
+
+    accessor.set_checksum_value(wire_value);
+    EXPECT_TRUE(brpc::policy::Crc32cVerify(in));
 }
 
 TEST_F(ChecksumAttachmentTest, verify_rejects_invalid_checksum_lengths) {
@@ -124,6 +149,43 @@ TEST_F(ChecksumAttachmentTest, verify_fails_when_body_and_attachment_swapped) {
 
     brpc::ChecksumIn verify_in{&part_b, &cntl, &part_a};
     EXPECT_FALSE(brpc::policy::Crc32cVerify(verify_in));
+}
+
+// ---------------------------------------------------------------------
+// VerifyDataChecksum() must not report success for a checksum type this
+// build has no handler for. ChecksumType reaches it from the int32
+// `checksum_type' field of the request/response meta (see
+// baidu_rpc_meta.proto), i.e. straight off the wire.
+// ---------------------------------------------------------------------
+class ChecksumTypeTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        // Registers the handler of CHECKSUM_TYPE_CRC32C.
+        brpc::GlobalInitializeOrDie();
+    }
+};
+
+TEST_F(ChecksumTypeTest, verify_rejects_unsupported_checksum_type) {
+    brpc::Controller cntl;
+    butil::IOBuf body;
+    body.append("request body");
+    brpc::ChecksumIn in{&body, &cntl, nullptr};
+
+    // A type nobody registered carries no checksum value either, so there is
+    // nothing to verify against and the data must not be accepted. Covers
+    // values inside and outside the handler table.
+    for (int type : {2, 7, 1023, 1024, 123456, -1}) {
+        EXPECT_FALSE(brpc::VerifyDataChecksum(
+                         in, static_cast<brpc::ChecksumType>(type)))
+            << "checksum_type=" << type;
+    }
+
+    // CHECKSUM_TYPE_NONE still means "no checksum was asked for".
+    EXPECT_TRUE(brpc::VerifyDataChecksum(in, brpc::CHECKSUM_TYPE_NONE));
+
+    // A registered type keeps verifying the value it computed.
+    brpc::ComputeDataChecksum(in, brpc::CHECKSUM_TYPE_CRC32C);
+    EXPECT_TRUE(brpc::VerifyDataChecksum(in, brpc::CHECKSUM_TYPE_CRC32C));
 }
 
 // ---------------------------------------------------------------------

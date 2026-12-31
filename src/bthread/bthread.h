@@ -161,10 +161,10 @@ extern int bthread_getattr(bthread_t bt, bthread_attr_t* attr);
 // positive, normal workers grow lazily and their current count may be lower.
 extern int bthread_getconcurrency(void);
 
-// Set normal concurrency to `num`. After a successful call,
-// `bthread_getconcurrency()` shall return new set number, but workers may
-// take some time to quit or create.
-// NOTE: currently concurrency cannot be reduced after any bthread created.
+// Set normal concurrency to `num`. Existing normal workers cannot be removed.
+// With `-bthread_min_concurrency > 0`, the unused part of the limit can be
+// reduced as long as `num` is at least both the configured minimum and the
+// current number of normal workers.
 extern int bthread_setconcurrency(int num);
 
 // Get the current normal concurrency of `tag`.

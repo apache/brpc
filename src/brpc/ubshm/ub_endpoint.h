@@ -23,7 +23,6 @@
 #include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/socket.h"
 #include "bthread/mutex.h"
-#include "bthread/condition_variable.h"
 #include "brpc/ubshm/ubr_data_format.h"
 #include "brpc/ubshm/shm/shm_def.h"
 #include "brpc/ubshm/ub_helper.h"
@@ -38,9 +37,6 @@
 namespace brpc {
 class Socket;
 class UBShmTransport;
-namespace handshake {
-class UBShmServerHandshakeAdapter;
-}
 namespace ubring {
 
 DECLARE_int32(ub_poller_num);
@@ -55,7 +51,6 @@ bool BuildServerShmName(const char* peer_name,
 class BAIDU_CACHELINE_ALIGNMENT UBShmEndpoint : public SocketUser {
 friend class Socket;
 friend class ::brpc::UBShmTransport;
-friend class ::brpc::handshake::UBShmServerHandshakeAdapter;
 
 public:
     explicit UBShmEndpoint(Socket* s);
@@ -68,20 +63,14 @@ public:
     static void GlobalRelease();
 
     // Reset the endpoint (for next use)
-    void Reset(bool abort_upgrade = false);
-    void SetNegotiatedDataFormat(UbrDataFormat format) {
-        _negotiated_data_format = format;
-    }
-    UbrDataFormat negotiated_data_format() const {
-        return _negotiated_data_format;
-    }
-
+    void Reset();
+    bool CommitUpgrade();
     // Cut data from the given IOBuf list and use UBRING to send
     // Return bytes cut if success, -1 if failed and errno set
     ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
 
     // Whether the endpoint can send more data
-    bool IsWritable() const;
+    bool IsWritable();
 
     // Start receiving only after the TCP handshake parser has returned.
     void StartReceiveEvents();
@@ -112,7 +101,6 @@ public:
 
     static void PollingModeRelease(bthread_tag_t tag);
 
-private:
     // Allocate resources
     // Return 0 if success, -1 if failed and errno set
     int AllocateClientResources(SHM* local_trx_shm, const char* shm_name);
@@ -120,23 +108,48 @@ private:
     int AllocateServerResources(SHM* remote_trx_shm, SHM* local_trx_shm,
                                 UbrDataFormat format);
 
+    int MapRemoteShm(SHM* local, const char* name, uint64_t len, UbrDataFormat format);
+    void UnlinkLocalShm();
+
+private:
     // Release resources
-    void DeallocateResources(bool abort_upgrade = false);
+    void DeallocateResources();
 
-    // Poll CQ and get the work completion
-    static void PollIn(UBShmEndpoint* ep, uint32_t ep_event);
 
-    static void PollOut(UBShmEndpoint* ep, uint32_t ep_event);
+    // Releases the synthetic poller socket of a failed allocation. Nothing was
+    // registered for it, so DeallocateResources() will not do it.
+    void ReleasePollerSocket(SocketId poller_sid);
+
+    // Mark the ring in use so that it is not destroyed while it is read or
+    // written. Return false when the endpoint has no usable ring, i.e. it is
+    // not allocated yet or it is being released. Each successful call must be
+    // paired with ReleaseRing(). DeallocateResources() waits for the users.
+    bool AcquireRing(UBRing** ring);
+
+    // Stop using the ring returned by AcquireRing().
+    void ReleaseRing();
+    // Poll inbound and outbound UBRing events of `ring', which belongs to `s'
+    // and `ep'.
+    static void PollIn(UBShmEndpoint* ep, Socket* s, UBRing* ring,
+                       uint32_t ep_event);
+
+    static void PollOut(Socket* s, UBRing* ring);
+
 
     // Not owner
     Socket* _socket;
     SocketId _socket_id;
-    UbrDataFormat _negotiated_data_format{UBR_DATA_FORMAT_NONE};
+    // Pollers and writers pin the ring with AcquireRing() during use.
+    butil::atomic<UBRing*> _ub_ring{nullptr};
+    // Number of threads currently using _ub_ring. DeallocateResources() waits
+    // until it drops to zero; ReleaseRing() only touches this counter, so the
+    // endpoint may destroy its state as soon as the counter reads zero.
+    butil::atomic<int> _ring_ref{0};
+    // Set while the endpoint does not hand out _ub_ring. See AcquireRing().
+    butil::atomic<bool> _ring_closed{false};
 
-    // ub resource
-    ubring::UBRing* _ub_ring{nullptr};
-
-    SocketId _poller_sid;
+    // Synthetic SocketId registered with the UBRing poller.
+    butil::atomic<SocketId> _poller_sid{INVALID_SOCKET_ID};
 
     DISALLOW_COPY_AND_ASSIGN(UBShmEndpoint);
 
@@ -170,23 +183,50 @@ private:
         std::function<void()> init_fn;
         std::function<void()> release_fn;
     };
+    std::vector<Poller>& SocketPollers();
+
     // Poller group
     struct BAIDU_CACHELINE_ALIGNMENT PollerGroup {
-        PollerGroup() : pollers(FLAGS_ub_poller_num), running(false) {}
+        PollerGroup();
         bthread::Mutex mutex;
         std::vector<Poller> pollers;
-        std::atomic<bool> running;
-        bool stopping{false};
-        bthread::ConditionVariable stopped;
-        void Stop(std::unique_lock<bthread::Mutex>& lock);
+        butil::atomic<bool> running{false};
+        bthread::Mutex startup;
+        void Stop();
     };
     static std::vector<PollerGroup> _poller_groups;
 
     butil::atomic<bool> _receive_events_started{false};
 
-    void PollerRegisterEvent(PollerSidOp::OpType op, uint32_t events = EPOLLET);
+    // The poller serving _poller_sid. It is chosen when the ring is allocated
+    // and reused by MOD/REMOVE, which must reach the same op queue as ADD:
+    // bthread_self_tag() at MOD/REMOVE time may name another poller group, and
+    // the stale sid would be left in the original poller set for ever.
+    butil::atomic<Poller*> _poller{nullptr};
+
+    // Serializes registering events with DeallocateResources(), which enqueues
+    // the REMOVE of the registration: an ADD/MOD that was captured before the
+    // release must not be enqueued after that REMOVE.
+    butil::Mutex _poller_mutex;
+
+    void PollerRegisterEvent(PollerSidOp::OpType op,
+                             uint32_t events = EPOLLET);
+
+    // Enqueues an op for the current registration. The caller holds
+    // _poller_mutex.
+    void EnqueuePollerOp(PollerSidOp::OpType op, uint32_t events);
 };
 
+#ifdef UNIT_TEST
+typedef void (*PollerHook)(UBShmEndpoint*);
+
+// Called by the poller after it resolved an endpoint and took a reference on
+// its ring, before it polls it. A test can let the poller stop there to use the
+// ring of the endpoint from another thread, e.g. to release the endpoint while
+// the poller is inside it. It is an atomic pointer because the poller reads it
+// while a test installs or clears it.
+butil::atomic<PollerHook>& PollerHookForTest();
+#endif
 }  // namespace ubring
 }  // namespace brpc
 

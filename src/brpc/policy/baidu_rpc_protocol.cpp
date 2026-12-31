@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <vector>
 #include <google/protobuf/descriptor.h>         // MethodDescriptor
 #include <google/protobuf/message.h>            // Message
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -328,6 +329,33 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
         sock->SetFailed();
         return;
     }
+
+    // Bind the whole batch before advertising any stream IDs. A client may
+    // send a frame on any of them as soon as it receives the response.
+    std::vector<StreamUniquePtr> response_stream_ptrs(response_stream_ids.size());
+    for (size_t i = 0; i < response_stream_ids.size(); ++i) {
+        const StreamId id = response_stream_ids[i];
+        StreamUniquePtr& stream = response_stream_ptrs[i];
+        if (Stream::Address(id, &stream) == 0 &&
+            stream->SetHostSocket(sock) == 0) {
+            continue;
+        }
+        const bool socket_failed = sock->Failed();
+        if (socket_failed || !cntl->Failed()) {
+            cntl->SetFailed(EINVAL, "Fail to bind stream=%" PRIu64 " to %s",
+                            id, sock->description().c_str());
+        }
+        Stream::SetFailed(response_stream_ids, cntl->ErrorCode(),
+                          "%s", cntl->ErrorText().c_str());
+        if (socket_failed) {
+            return;
+        }
+        // A local stream can close while the RPC socket is still usable.
+        // Send an error response without a partial list of stream IDs.
+        response_stream_ptrs.clear();
+        break;
+    }
+
     bool append_body = false;
     butil::IOBuf res_body;
     // `res' can be nullptr here, in which case we don't serialize it
@@ -371,27 +399,12 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
         meta.set_attachment_size(attached_size);
     }
     StreamId response_stream_id = INVALID_STREAM_ID;
-    StreamUniquePtr stream_ptr;
-    if (!response_stream_ids.empty()) {
+    if (!response_stream_ptrs.empty()) {
         response_stream_id = response_stream_ids[0];
-        if (Stream::Address(response_stream_id, &stream_ptr) == 0) {
-            Stream* s = stream_ptr.get();
-            StreamSettings *stream_settings = meta.mutable_stream_settings();
-            s->FillSettings(stream_settings);
-            if (s->SetHostSocket(sock) != 0) {
-                cntl->SetFailed(EINVAL, "Fail to bind stream=%" PRIu64
-                                " to %s", response_stream_id,
-                                sock->description().c_str());
-                Stream::SetFailed(response_stream_ids, EINVAL,
-                                  "%s", cntl->ErrorText().c_str());
-                return;
-            }
-            for (size_t i = 1; i < response_stream_ids.size(); ++i) {
-                stream_settings->mutable_extra_stream_ids()->Add(response_stream_ids[i]);
-            }
-        } else {
-            LOG(WARNING) << "Stream=" << response_stream_id 
-                         << " was closed before sending response";
+        StreamSettings* stream_settings = meta.mutable_stream_settings();
+        response_stream_ptrs[0]->FillSettings(stream_settings);
+        for (size_t i = 1; i < response_stream_ids.size(); ++i) {
+            stream_settings->add_extra_stream_ids(response_stream_ids[i]);
         }
     }
 
@@ -440,28 +453,9 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
             return;
         }
 
-        // Now it's ok the mark these server-side streams as connected as all the
-        // written user data would follower the RPC response.
-        // Reuse stream_ptr to avoid address first stream id again
-        if (stream_ptr) {
-            stream_ptr->SetConnected();
-        }
-        for (size_t i = 1; i < response_stream_ids.size(); ++i) {
-            StreamId extra_stream_id = response_stream_ids[i];
-            StreamUniquePtr extra_stream_ptr;
-            if (Stream::Address(extra_stream_id, &extra_stream_ptr) == 0) {
-                Stream* extra_stream = extra_stream_ptr.get();
-                if (extra_stream->SetHostSocket(sock) == 0) {
-                    extra_stream->SetConnected();
-                } else {
-                    Stream::SetFailed(extra_stream_id, EINVAL,
-                                      "Fail to bind stream to %s",
-                                      sock->description().c_str());
-                }
-            } else {
-                LOG(WARNING) << "Stream=" << extra_stream_id
-                             << " was closed before sending response";
-            }
+        // Queue the response before flushing any pending stream writes.
+        for (const auto& stream : response_stream_ptrs) {
+            stream->SetConnected();
         }
     } else{
         // Have the risk of unlimited pending responses, in which case, tell

@@ -12,11 +12,58 @@
 
 #include "butil/crc32c.h"
 
-#include <string.h>
 #include <stdint.h>
-#ifdef __SSE4_2__
-#include <nmmintrin.h>
+#include <string.h>
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && \
+    !defined(IOS_CROSS_COMPILE)
+#if !defined(__clang__) ||                                              \
+    (defined(__apple_build_version__) && __clang_major__ >= 8) ||       \
+    (!defined(__apple_build_version__) &&                               \
+     (__clang_major__ > 3 ||                                            \
+      (__clang_major__ == 3 && __clang_minor__ >= 7)))
+#define BUTIL_X86_64_CRC32_ENABLED 1
+#if defined(__SSE2__) &&                                                \
+    (!defined(__clang__) ||                                             \
+     (defined(__apple_build_version__) && __clang_major__ >= 8) ||      \
+     (!defined(__apple_build_version__) &&                              \
+      (__clang_major__ > 3 ||                                           \
+       (__clang_major__ == 3 && __clang_minor__ >= 8))))
+#define BUTIL_X86_64_PCLMUL_ENABLED 1
+#include <emmintrin.h>
+#include <wmmintrin.h>
+#endif  // defined(__SSE2__) && (GCC || Clang >= 3.8)
+#endif  // GCC || Clang >= 3.7 (Apple Clang >= 8)
+#endif  // __x86_64__ && (clang || gcc) && !IOS_CROSS_COMPILE
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && \
+    defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&       \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) &&                       \
+    !defined(__AARCH64EB__) && !defined(__ARM_BIG_ENDIAN) &&             \
+    !defined(__BIG_ENDIAN__)
+#define BUTIL_ARM64_CRC32_ENABLED 1
+#if defined(__ARM_NEON)
+#define BUTIL_ARM64_PMULL_ENABLED 1
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("crc,aes"))), \
+                             apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("+crc+crypto")
 #endif
+#include <arm_neon.h>
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+#endif  // defined(__ARM_NEON)
+#if defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#undef ALIGN
+#endif
+#endif  // little-endian __aarch64__ && (clang || gcc)
 #include "butil/build_config.h"
 
 namespace butil {
@@ -290,6 +337,14 @@ static const uint32_t table3_[256] = {
 // Lower-level versions of Get... that read directly from a character buffer
 // without any bounds checking.
 
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
+static inline uint16_t DecodeFixed16(const char* ptr) {
+  uint16_t result;
+  memcpy(&result, ptr, sizeof(result));
+  return result;
+}
+#endif
+
 static inline uint32_t DecodeFixed32(const char* ptr) {
 #if defined(ARCH_CPU_LITTLE_ENDIAN) && ARCH_CPU_LITTLE_ENDIAN
     // Load the raw bytes
@@ -317,19 +372,22 @@ inline uint64_t DecodeFixed64(const char* ptr) {
 #endif
 }
 
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
+static inline uint16_t LE_LOAD16(const uint8_t* p) {
+  return DecodeFixed16(reinterpret_cast<const char*>(p));
+}
+#endif
+
 // Used to fetch a naturally-aligned 32-bit word in little endian byte-order
 static inline uint32_t LE_LOAD32(const uint8_t *p) {
   return DecodeFixed32(reinterpret_cast<const char*>(p));
 }
 
-#ifdef __SSE4_2__
-#ifdef __LP64__
+#if defined(BUTIL_ARM64_CRC32_ENABLED) || defined(BUTIL_X86_64_CRC32_ENABLED)
 static inline uint64_t LE_LOAD64(const uint8_t *p) {
   return DecodeFixed64(reinterpret_cast<const char*>(p));
 }
 #endif
-#endif
-
 static inline void Slow_CRC32(uint64_t* l, uint8_t const **p) {
   uint32_t c = static_cast<uint32_t>(*l ^ LE_LOAD32(*p));
   *p += 4;
@@ -346,29 +404,6 @@ static inline void Slow_CRC32(uint64_t* l, uint8_t const **p) {
   table0_[c >> 24];
 }
 
-static inline void Fast_CRC32(uint64_t* l, uint8_t const **p) {
-#ifdef __SSE4_2__
-#ifdef __LP64__
-  *l = _mm_crc32_u64(*l, LE_LOAD64(*p));
-  *p += 8;
-#else
-  *l = _mm_crc32_u32(static_cast<unsigned int>(*l), LE_LOAD32(*p));
-  *p += 4;
-  *l = _mm_crc32_u32(static_cast<unsigned int>(*l), LE_LOAD32(*p));
-  *p += 4;
-#endif
-#else
-  Slow_CRC32(l, p);
-#endif
-}
-
-class FastCRC32Functor {
-public:
-  inline void operator()(uint64_t* l, uint8_t const **p) const {
-    return Fast_CRC32(l , p);
-  }
-};
-
 class SlowCRC32Functor {
 public:
   inline void operator()(uint64_t* l, uint8_t const **p) const {
@@ -376,49 +411,55 @@ public:
   }
 };
 
-template<typename CRC32Functor>
+template <typename CRC32Functor>
 uint32_t ExtendImpl(uint32_t crc, const char* buf, size_t size) {
-  CRC32Functor CRC32;
+    if (size == 0) {
+        return crc;
+    }
+    CRC32Functor CRC32;
 
-  const uint8_t *p = reinterpret_cast<const uint8_t *>(buf);
-  const uint8_t *e = p + size;
-  uint64_t l = crc ^ 0xffffffffu;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    const uint8_t* e = p + size;
+    uint64_t l = crc ^ 0xffffffffu;
 
 // Align n to (1 << m) byte boundary
-#define ALIGN(n, m)     ((n + ((1 << m) - 1)) & ~((1 << m) - 1))
+#define ALIGN(n, m)                                       \
+    (((n) + ((static_cast<uintptr_t>(1U) << (m)) - 1U)) & \
+     ~((static_cast<uintptr_t>(1U) << (m)) - 1U))
 
-#define STEP1 do {                              \
-    int c = (l & 0xff) ^ *p++;                  \
-    l = table0_[c] ^ (l >> 8);                  \
-} while (0)
+#define STEP1                                                               \
+    do {                                                                    \
+        const uint32_t c =                                                  \
+            static_cast<uint32_t>(l & 0xffU) ^ static_cast<uint32_t>(*p++); \
+        l = table0_[c] ^ (l >> 8);                                          \
+    } while (0)
 
-
-  // Point x at first 16-byte aligned byte in string.  This might be
-  // just past the end of the string.
-  const uintptr_t pval = reinterpret_cast<uintptr_t>(p);
-  const uint8_t* x = reinterpret_cast<const uint8_t*>(ALIGN(pval, 4));
-  if (x <= e) {
-    // Process bytes until finished or p is 16-byte aligned
-    while (p != x) {
-      STEP1;
+    // Point x at first 16-byte aligned byte in string.  This might be
+    // just past the end of the string.
+    const uintptr_t pval = reinterpret_cast<uintptr_t>(p);
+    const uint8_t* x = reinterpret_cast<const uint8_t*>(ALIGN(pval, 4));
+    if (x <= e) {
+        // Process bytes until finished or p is 16-byte aligned
+        while (p != x) {
+            STEP1;
+        }
     }
-  }
-  // Process bytes 16 at a time
-  while ((e-p) >= 16) {
-    CRC32(&l, &p);
-    CRC32(&l, &p);
-  }
-  // Process bytes 8 at a time
-  while ((e-p) >= 8) {
-    CRC32(&l, &p);
-  }
-  // Process the last few bytes
-  while (p != e) {
-    STEP1;
-  }
+    // Process bytes 16 at a time
+    while ((e - p) >= 16) {
+        CRC32(&l, &p);
+        CRC32(&l, &p);
+    }
+    // Process bytes 8 at a time
+    while ((e - p) >= 8) {
+        CRC32(&l, &p);
+    }
+    // Process the last few bytes
+    while (p != e) {
+        STEP1;
+    }
 #undef STEP1
 #undef ALIGN
-  return static_cast<uint32_t>(l ^ 0xffffffffu);
+    return static_cast<uint32_t>(l ^ 0xffffffffu);
 }
 
 #if defined(__riscv) && (__riscv_xlen == 64) && (defined(__riscv_zbc) || defined(__riscv_zvbc))
@@ -798,68 +839,673 @@ static bool is_zvbc() {
 
 #endif  // __riscv && __riscv_xlen == 64 && (__riscv_zbc || __riscv_zvbc)
 
-// Detect if SSE4.2 or not.
-#ifdef __SSE4_2__
-static bool isSSE42() {
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(IOS_CROSS_COMPILE)
-  uint32_t c_;
-  uint32_t d_;
-  __asm__("cpuid" : "=c"(c_), "=d"(d_) : "a"(1) : "ebx");
-  return c_ & (1U << 20);  // copied from CpuId.h in Folly.
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+static uint32_t X86CpuidLeaf1Ecx() {
+    static const uint32_t cached_ecx = []() {
+        uint32_t max_leaf = 0;
+        uint32_t ebx = 0;
+        uint32_t ecx = 0;
+        uint32_t edx = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "0"(0), "2"(0));
+        if (max_leaf < 1U) {
+            return 0U;
+        }
+        uint32_t eax = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "0"(1), "2"(0));
+        return ecx;
+    }();
+    return cached_ecx;
+}
+
+static bool isSSE42() { return (X86CpuidLeaf1Ecx() & (1U << 20)) != 0; }
+
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+static bool isPCLMULQDQ() { return (X86CpuidLeaf1Ecx() & (1U << 1)) != 0; }
+#endif
+
+#if (defined(__clang__) && __clang_major__ >= 14) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 7)
+#define BUTIL_X86_64_TARGET_SSE42 __attribute__((target("sse4.2,crc32")))
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#define BUTIL_X86_64_TARGET_SSE42_PCLMUL \
+    __attribute__((target("sse4.2,crc32,pclmul")))
+#endif
 #else
-  return false;
+#define BUTIL_X86_64_TARGET_SSE42 __attribute__((target("sse4.2")))
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#define BUTIL_X86_64_TARGET_SSE42_PCLMUL \
+    __attribute__((target("sse4.2,pclmul")))
+#endif
+#endif
+
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u8(uint32_t crc,
+                                                            uint8_t v) {
+    return __builtin_ia32_crc32qi(crc, v);
+}
+
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u16(uint32_t crc,
+                                                             uint16_t v) {
+    return __builtin_ia32_crc32hi(crc, v);
+}
+
+BUTIL_X86_64_TARGET_SSE42 static inline uint32_t X86Crc32u32(uint32_t crc,
+                                                             uint32_t v) {
+    return __builtin_ia32_crc32si(crc, v);
+}
+
+BUTIL_X86_64_TARGET_SSE42 static inline uint64_t X86Crc32u64(uint64_t crc,
+                                                             uint64_t v) {
+    return __builtin_ia32_crc32di(crc, v);
+}
+
+BUTIL_X86_64_TARGET_SSE42 static uint32_t X86ExtendCrc32(uint32_t crc,
+                                                         const char* buf,
+                                                         size_t size) {
+    if (size == 0) {
+        return crc;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    uint64_t l = crc ^ 0xffffffffU;
+
+    if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7U) != 0) {
+        if (reinterpret_cast<uintptr_t>(p) & 1U) {
+            l = X86Crc32u8(static_cast<uint32_t>(l), *p++);
+            --size;
+        }
+        if (reinterpret_cast<uintptr_t>(p) & 2U) {
+            l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
+            p += 2;
+            size -= 2;
+        }
+        if (reinterpret_cast<uintptr_t>(p) & 4U) {
+            l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
+            p += 4;
+            size -= 4;
+        }
+    }
+
+    while (size >= 32) {
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        l = X86Crc32u64(l, LE_LOAD64(p + 8));
+        l = X86Crc32u64(l, LE_LOAD64(p + 16));
+        l = X86Crc32u64(l, LE_LOAD64(p + 24));
+        p += 32;
+        size -= 32;
+    }
+
+    while (size >= 8) {
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        p += 8;
+        size -= 8;
+    }
+
+    if (size & 4U) {
+        l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
+        p += 4;
+    }
+    if (size & 2U) {
+        l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
+        p += 2;
+    }
+    if (size & 1U) {
+        l = X86Crc32u8(static_cast<uint32_t>(l), *p);
+    }
+
+    return static_cast<uint32_t>(l ^ 0xffffffffU);
+}
+
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+BUTIL_X86_64_TARGET_SSE42_PCLMUL static uint32_t X86ExtendCrc32Pclmul(
+    uint32_t crc, const char* buf, size_t size) {
+    if (size == 0) {
+        return crc;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    uint64_t l = crc ^ 0xffffffffU;
+
+    if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7U) != 0) {
+        if (reinterpret_cast<uintptr_t>(p) & 1U) {
+            l = X86Crc32u8(static_cast<uint32_t>(l), *p++);
+            --size;
+        }
+        if (reinterpret_cast<uintptr_t>(p) & 2U) {
+            l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
+            p += 2;
+            size -= 2;
+        }
+        if (reinterpret_cast<uintptr_t>(p) & 4U) {
+            l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
+            p += 4;
+            size -= 4;
+        }
+    }
+
+    // Reflected CRC32C (Castagnoli polynomial 0x82f63b78) shift constants
+    // x^(8 * bytes - 64) mod P(x), so X86Crc32u64(0, clmul(crc, k)) advances
+    // `crc` by `bytes` zero bytes.
+    static constexpr size_t kLargeStripeBytes = 336;
+    static constexpr size_t kLargeBlockBytes = 3 * kLargeStripeBytes;  // 1008
+    static constexpr uint32_t kShift672 = 0xcec3662eU;
+    static constexpr uint32_t kShift336 = 0xa60ce07bU;
+
+    while (size >= kLargeBlockBytes) {
+        uint64_t crc0 = l;
+        uint64_t crc1 = 0;
+        uint64_t crc2 = 0;
+        for (size_t i = 0; i < kLargeStripeBytes / 8; ++i) {
+            crc0 = X86Crc32u64(crc0, LE_LOAD64(p + i * 8));
+            crc1 = X86Crc32u64(crc1, LE_LOAD64(p + kLargeStripeBytes + i * 8));
+            crc2 = X86Crc32u64(crc2,
+                               LE_LOAD64(p + 2 * kLargeStripeBytes + i * 8));
+        }
+        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift672));
+        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift336));
+        const __m128i v0 = _mm_cvtsi64_si128(static_cast<int64_t>(crc0));
+        const __m128i v1 = _mm_cvtsi64_si128(static_cast<int64_t>(crc1));
+        const __m128i t0 = _mm_clmulepi64_si128(v0, k0, 0x00);
+        const __m128i t1 = _mm_clmulepi64_si128(v1, k1, 0x00);
+        l = X86Crc32u64(0, static_cast<uint64_t>(
+                               _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
+            crc2;
+        p += kLargeBlockBytes;
+        size -= kLargeBlockBytes;
+    }
+
+    static constexpr size_t kSmallStripeBytes = 64;
+    static constexpr size_t kSmallBlockBytes = 3 * kSmallStripeBytes;  // 192
+    static constexpr uint32_t kShift128 = 0x0d3b6092U;
+    static constexpr uint32_t kShift64 = 0x9e4addf8U;
+
+    while (size >= kSmallBlockBytes) {
+        uint64_t crc0 = l;
+        uint64_t crc1 = 0;
+        uint64_t crc2 = 0;
+        for (size_t i = 0; i < kSmallStripeBytes / 8; ++i) {
+            crc0 = X86Crc32u64(crc0, LE_LOAD64(p + i * 8));
+            crc1 = X86Crc32u64(crc1, LE_LOAD64(p + kSmallStripeBytes + i * 8));
+            crc2 = X86Crc32u64(crc2,
+                               LE_LOAD64(p + 2 * kSmallStripeBytes + i * 8));
+        }
+        const __m128i k0 = _mm_cvtsi32_si128(static_cast<int>(kShift128));
+        const __m128i k1 = _mm_cvtsi32_si128(static_cast<int>(kShift64));
+        const __m128i v0 = _mm_cvtsi64_si128(static_cast<int64_t>(crc0));
+        const __m128i v1 = _mm_cvtsi64_si128(static_cast<int64_t>(crc1));
+        const __m128i t0 = _mm_clmulepi64_si128(v0, k0, 0x00);
+        const __m128i t1 = _mm_clmulepi64_si128(v1, k1, 0x00);
+        l = X86Crc32u64(0, static_cast<uint64_t>(
+                               _mm_cvtsi128_si64(_mm_xor_si128(t0, t1)))) ^
+            crc2;
+        p += kSmallBlockBytes;
+        size -= kSmallBlockBytes;
+    }
+
+    while (size >= 32) {
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        l = X86Crc32u64(l, LE_LOAD64(p + 8));
+        l = X86Crc32u64(l, LE_LOAD64(p + 16));
+        l = X86Crc32u64(l, LE_LOAD64(p + 24));
+        p += 32;
+        size -= 32;
+    }
+
+    while (size >= 8) {
+        l = X86Crc32u64(l, LE_LOAD64(p));
+        p += 8;
+        size -= 8;
+    }
+
+    if (size & 4U) {
+        l = X86Crc32u32(static_cast<uint32_t>(l), LE_LOAD32(p));
+        p += 4;
+    }
+    if (size & 2U) {
+        l = X86Crc32u16(static_cast<uint32_t>(l), LE_LOAD16(p));
+        p += 2;
+    }
+    if (size & 1U) {
+        l = X86Crc32u8(static_cast<uint32_t>(l), *p);
+    }
+
+    return static_cast<uint32_t>(l ^ 0xffffffffU);
+}
+#endif  // defined(BUTIL_X86_64_PCLMUL_ENABLED)
+
+#undef BUTIL_X86_64_TARGET_SSE42
+#if defined(BUTIL_X86_64_TARGET_SSE42_PCLMUL)
+#undef BUTIL_X86_64_TARGET_SSE42_PCLMUL
+#endif
+#endif  // defined(BUTIL_X86_64_CRC32_ENABLED)
+
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+#if defined(__clang__)
+#define BUTIL_CRC32_TARGET_CRC __attribute__((target("crc")))
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+#define BUTIL_CRC32_TARGET_CRC_PMULL __attribute__((target("crc,aes")))
+#endif
+#elif defined(__GNUC__)
+#define BUTIL_CRC32_TARGET_CRC __attribute__((target("+crc")))
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+#define BUTIL_CRC32_TARGET_CRC_PMULL __attribute__((target("+crc+crypto")))
+#endif
+#endif
+
+static bool isArmCrc32() {
+  static const bool supported = []() {
+#if defined(__linux__)
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1UL << 7)
+#endif
+    return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+#elif defined(__APPLE__)
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("hw.optional.armv8_crc32", &val, &len, nullptr, 0) == 0) {
+      return val != 0;
+    }
+    return false;
+#else
+    return false;
+#endif
+  }();
+  return supported;
+}
+
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+static bool isArmPmull() {
+  static const bool supported = []() {
+#if defined(__linux__)
+#ifndef HWCAP_PMULL
+#define HWCAP_PMULL (1UL << 4)
+#endif
+    return (getauxval(AT_HWCAP) & HWCAP_PMULL) != 0;
+#elif defined(__APPLE__)
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &len, nullptr, 0) ==
+        0) {
+      return val != 0;
+    }
+    return false;
+#else
+    return false;
+#endif
+  }();
+  return supported;
+}
+#endif  // defined(BUTIL_ARM64_PMULL_ENABLED)
+
+BUTIL_CRC32_TARGET_CRC
+static inline uint32_t ArmCrc32cb(uint32_t crc, uint8_t data) {
+#if defined(__clang__)
+  return __builtin_arm_crc32cb(crc, data);
+#elif defined(__GNUC__)
+  return __builtin_aarch64_crc32cb(crc, data);
 #endif
 }
+
+BUTIL_CRC32_TARGET_CRC
+static inline uint32_t ArmCrc32ch(uint32_t crc, uint16_t data) {
+#if defined(__clang__)
+  return __builtin_arm_crc32ch(crc, data);
+#elif defined(__GNUC__)
+  return __builtin_aarch64_crc32ch(crc, data);
 #endif
+}
+
+BUTIL_CRC32_TARGET_CRC
+static inline uint32_t ArmCrc32cw(uint32_t crc, uint32_t data) {
+#if defined(__clang__)
+  return __builtin_arm_crc32cw(crc, data);
+#elif defined(__GNUC__)
+  return __builtin_aarch64_crc32cw(crc, data);
+#endif
+}
+
+BUTIL_CRC32_TARGET_CRC
+static inline uint32_t ArmCrc32cd(uint32_t crc, uint64_t data) {
+#if defined(__clang__)
+  return __builtin_arm_crc32cd(crc, data);
+#elif defined(__GNUC__)
+  return __builtin_aarch64_crc32cx(crc, data);
+#endif
+}
+
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+BUTIL_CRC32_TARGET_CRC_PMULL
+static inline uint64_t ArmVmullP64(uint64_t a, uint64_t b) {
+  return static_cast<uint64_t>(
+      vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b)));
+}
+#endif  // defined(BUTIL_ARM64_PMULL_ENABLED)
+
+BUTIL_CRC32_TARGET_CRC
+static uint32_t Arm64ExtendCrc32(uint32_t crc, const char* buf, size_t size) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+  uint32_t c = crc ^ 0xffffffffU;
+
+  if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
+    if (reinterpret_cast<uintptr_t>(p) & 1) {
+      c = ArmCrc32cb(c, *p++);
+      --size;
+    }
+    if (reinterpret_cast<uintptr_t>(p) & 2) {
+      c = ArmCrc32ch(c, LE_LOAD16(p));
+      p += 2;
+      size -= 2;
+    }
+    if (reinterpret_cast<uintptr_t>(p) & 4) {
+      c = ArmCrc32cw(c, LE_LOAD32(p));
+      p += 4;
+      size -= 4;
+    }
+  }
+
+  while (size >= 32) {
+    c = ArmCrc32cd(c, LE_LOAD64(p));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 8));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 16));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 24));
+    p += 32;
+    size -= 32;
+  }
+  while (size >= 8) {
+    c = ArmCrc32cd(c, LE_LOAD64(p));
+    p += 8;
+    size -= 8;
+  }
+  if (size & 4) {
+    c = ArmCrc32cw(c, LE_LOAD32(p));
+    p += 4;
+  }
+  if (size & 2) {
+    c = ArmCrc32ch(c, LE_LOAD16(p));
+    p += 2;
+  }
+  if (size & 1) {
+    c = ArmCrc32cb(c, *p);
+  }
+  return c ^ 0xffffffffU;
+}
+
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+BUTIL_CRC32_TARGET_CRC_PMULL
+static uint32_t Arm64ExtendCrc32Pmull(uint32_t crc, const char* buf,
+                                      size_t size) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+  uint32_t c = crc ^ 0xffffffffU;
+
+  if (size >= 8 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
+    if (reinterpret_cast<uintptr_t>(p) & 1) {
+      c = ArmCrc32cb(c, *p++);
+      --size;
+    }
+    if (reinterpret_cast<uintptr_t>(p) & 2) {
+      c = ArmCrc32ch(c, LE_LOAD16(p));
+      p += 2;
+      size -= 2;
+    }
+    if (reinterpret_cast<uintptr_t>(p) & 4) {
+      c = ArmCrc32cw(c, LE_LOAD32(p));
+      p += 4;
+      size -= 4;
+    }
+  }
+
+  // Reflected CRC32C (Castagnoli polynomial 0x82f63b78) shift constants
+  // x^(8 * bytes - 64) mod P(x), so ArmCrc32cd(0, ArmVmullP64(crc, k))
+  // advances `crc` by `bytes` zero bytes.
+  static constexpr size_t kLargeStripeBytes = 336;
+  static constexpr size_t kLargeBlockBytes = 3 * kLargeStripeBytes;  // 1008
+  static constexpr uint32_t kShift672 = 0xcec3662eU;
+  static constexpr uint32_t kShift336 = 0xa60ce07bU;
+
+  while (size >= kLargeBlockBytes) {
+    uint32_t crc0 = c;
+    uint32_t crc1 = 0;
+    uint32_t crc2 = 0;
+    const uint8_t* p0 = p;
+    const uint8_t* p1 = p + kLargeStripeBytes;
+    const uint8_t* p2 = p + 2 * kLargeStripeBytes;
+    for (size_t i = 0; i < kLargeStripeBytes / 8; ++i) {
+      crc0 = ArmCrc32cd(crc0, LE_LOAD64(p0));
+      crc1 = ArmCrc32cd(crc1, LE_LOAD64(p1));
+      crc2 = ArmCrc32cd(crc2, LE_LOAD64(p2));
+      p0 += 8;
+      p1 += 8;
+      p2 += 8;
+    }
+    const uint64_t t0 = ArmVmullP64(crc0, kShift672);
+    const uint64_t t1 = ArmVmullP64(crc1, kShift336);
+    c = crc2 ^ ArmCrc32cd(0, t0 ^ t1);
+    p += kLargeBlockBytes;
+    size -= kLargeBlockBytes;
+  }
+
+  static constexpr size_t kSmallStripeBytes = 64;
+  static constexpr size_t kSmallBlockBytes = 3 * kSmallStripeBytes;  // 192
+  static constexpr uint32_t kShift128 = 0x0d3b6092U;
+  static constexpr uint32_t kShift64 = 0x9e4addf8U;
+
+  while (size >= kSmallBlockBytes) {
+    uint32_t crc0 = c;
+    uint32_t crc1 = 0;
+    uint32_t crc2 = 0;
+    const uint8_t* p0 = p;
+    const uint8_t* p1 = p + kSmallStripeBytes;
+    const uint8_t* p2 = p + 2 * kSmallStripeBytes;
+    for (size_t i = 0; i < kSmallStripeBytes / 8; ++i) {
+      crc0 = ArmCrc32cd(crc0, LE_LOAD64(p0));
+      crc1 = ArmCrc32cd(crc1, LE_LOAD64(p1));
+      crc2 = ArmCrc32cd(crc2, LE_LOAD64(p2));
+      p0 += 8;
+      p1 += 8;
+      p2 += 8;
+    }
+    const uint64_t t0 = ArmVmullP64(crc0, kShift128);
+    const uint64_t t1 = ArmVmullP64(crc1, kShift64);
+    c = crc2 ^ ArmCrc32cd(0, t0 ^ t1);
+    p += kSmallBlockBytes;
+    size -= kSmallBlockBytes;
+  }
+
+  while (size >= 32) {
+    c = ArmCrc32cd(c, LE_LOAD64(p));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 8));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 16));
+    c = ArmCrc32cd(c, LE_LOAD64(p + 24));
+    p += 32;
+    size -= 32;
+  }
+  while (size >= 8) {
+    c = ArmCrc32cd(c, LE_LOAD64(p));
+    p += 8;
+    size -= 8;
+  }
+  if (size & 4) {
+    c = ArmCrc32cw(c, LE_LOAD32(p));
+    p += 4;
+  }
+  if (size & 2) {
+    c = ArmCrc32ch(c, LE_LOAD16(p));
+    p += 2;
+  }
+  if (size & 1) {
+    c = ArmCrc32cb(c, *p);
+  }
+  return c ^ 0xffffffffU;
+}
+#endif  // defined(BUTIL_ARM64_PMULL_ENABLED)
+
+#undef BUTIL_CRC32_TARGET_CRC
+#if defined(BUTIL_CRC32_TARGET_CRC_PMULL)
+#undef BUTIL_CRC32_TARGET_CRC_PMULL
+#endif
+#endif  // defined(BUTIL_ARM64_CRC32_ENABLED)
 
 typedef uint32_t (*Function)(uint32_t, const char*, size_t);
 
-#if defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_zbc) && defined(__riscv_zvbc)
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_zbc) && \
+    defined(__riscv_zvbc)
 // Both Zbc and Zvbc: scalar is cheaper for small inputs, the vector fold
 // wins from ~256 B on.
 static constexpr size_t kRiscvVclmulThresholdBytes = 256;
 static uint32_t RiscvExtend(uint32_t crc, const char* buf, size_t size) {
-  return (size >= kRiscvVclmulThresholdBytes ? rv_crc32c_vclmul : rv_crc32c_clmul)(crc, buf, size);
+    return (size >= kRiscvVclmulThresholdBytes
+                ? rv_crc32c_vclmul
+                : rv_crc32c_clmul)(crc, buf, size);
 }
 #endif
 
 static inline Function Choose_Extend() {
-#ifdef __SSE4_2__
-  if (isSSE42()) {
-    return (Function)ExtendImpl<FastCRC32Functor>;
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    if (isSSE42()) {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+        if (isPCLMULQDQ()) {
+            return &X86ExtendCrc32Pclmul;
+        }
+#endif
+        return &X86ExtendCrc32;
+    }
+#endif
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+  if (isArmCrc32()) {
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+    if (isArmPmull()) {
+      return (Function)Arm64ExtendCrc32Pmull;
+    }
+#endif
+    return (Function)Arm64ExtendCrc32;
   }
 #endif
-#if defined(__riscv) && (__riscv_xlen == 64) && (defined(__riscv_zbc) || defined(__riscv_zvbc))
+#if defined(__riscv) && (__riscv_xlen == 64) && \
+    (defined(__riscv_zbc) || defined(__riscv_zvbc))
 #if defined(__riscv_zbc) && defined(__riscv_zvbc)
-  {
-    static const bool has_zbc = is_zbc();
-    static const bool has_zvbc = is_zvbc();
-    if (has_zbc && has_zvbc) {
-      return (Function)RiscvExtend;
+    {
+        static const bool has_zbc = is_zbc();
+        static const bool has_zvbc = is_zvbc();
+        if (has_zbc && has_zvbc) {
+            return (Function)RiscvExtend;
+        }
+        if (has_zvbc) {
+            return (Function)rv_crc32c_vclmul;
+        }
+        if (has_zbc) {
+            return (Function)rv_crc32c_clmul;
+        }
     }
-    if (has_zvbc) {
-      return (Function)rv_crc32c_vclmul;
-    }
-    if (has_zbc) {
-      return (Function)rv_crc32c_clmul;
-    }
-  }
 #elif defined(__riscv_zvbc)
-  if (is_zvbc()) {
-    return (Function)rv_crc32c_vclmul;
-  }
+    if (is_zvbc()) {
+        return (Function)rv_crc32c_vclmul;
+    }
 #elif defined(__riscv_zbc)
-  if (is_zbc()) {
-    return (Function)rv_crc32c_clmul;
-  }
+    if (is_zbc()) {
+        return (Function)rv_crc32c_clmul;
+    }
 #endif
 #endif
-  return (Function)ExtendImpl<SlowCRC32Functor>;
+    return (Function)ExtendImpl<SlowCRC32Functor>;
 }
 
+#if defined(__x86_64__)
+bool IsX86Crc32CompiledForTest() {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool IsX86PclmulCompiledForTest() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool IsX86PclmulSelectedForTest() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    return Choose_Extend() == reinterpret_cast<Function>(X86ExtendCrc32Pclmul);
+#else
+    return false;
+#endif
+}
+
+uint32_t X86ExtendCrc32ForTest(uint32_t crc, const char* buf, size_t size) {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    if (isSSE42()) {
+        return X86ExtendCrc32(crc, buf, size);
+    }
+#endif
+    return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
+}
+
+uint32_t X86ExtendCrc32PclmulForTest(uint32_t crc, const char* buf,
+                                     size_t size) {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    if (isSSE42() && isPCLMULQDQ()) {
+        return X86ExtendCrc32Pclmul(crc, buf, size);
+    }
+#endif
+    return X86ExtendCrc32ForTest(crc, buf, size);
+}
+#endif  // defined(__x86_64__)
+
+#if defined(__aarch64__)
+bool IsArm64Crc32CompiledForTest() {
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool IsArm64PmullCompiledForTest() {
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool IsArm64PmullSelectedForTest() {
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+  return Choose_Extend() == reinterpret_cast<Function>(Arm64ExtendCrc32Pmull);
+#else
+  return false;
+#endif
+}
+
+uint32_t Arm64ExtendCrc32ForTest(uint32_t crc, const char* buf, size_t size) {
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+  if (isArmCrc32()) {
+    return Arm64ExtendCrc32(crc, buf, size);
+  }
+#endif
+  return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
+}
+
+uint32_t Arm64ExtendCrc32PmullForTest(uint32_t crc, const char* buf,
+                                      size_t size) {
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+  if (isArmCrc32() && isArmPmull()) {
+    return Arm64ExtendCrc32Pmull(crc, buf, size);
+  }
+#endif
+  return Arm64ExtendCrc32ForTest(crc, buf, size);
+}
+#endif  // defined(__aarch64__)
+
 bool IsFastCrc32Supported() {
-#ifdef __SSE4_2__
-  if (isSSE42()) return true;
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    if (isSSE42()) return true;
+#endif
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+  if (isArmCrc32()) return true;
 #endif
 #if defined(__riscv) && (__riscv_xlen == 64) && (defined(__riscv_zbc) || defined(__riscv_zvbc))
 #if defined(__riscv_zvbc)
@@ -872,10 +1518,61 @@ bool IsFastCrc32Supported() {
   return false;
 }
 
+#if defined(BUTIL_ARM64_CRC32_ENABLED)
+#undef BUTIL_ARM64_CRC32_ENABLED
+#endif
+#if defined(BUTIL_ARM64_PMULL_ENABLED)
+#undef BUTIL_ARM64_PMULL_ENABLED
+#endif
+
 uint32_t Extend(uint32_t crc, const char* buf, size_t size) {
   static Function ChosenExtend = Choose_Extend();
   return ChosenExtend(crc, buf, size);
 }
+
+#if defined(UNIT_TEST)
+namespace internal {
+
+uint32_t ExtendSlowForTesting(uint32_t crc, const char* buf, size_t size) {
+    return ExtendImpl<SlowCRC32Functor>(crc, buf, size);
+}
+
+#if defined(__x86_64__)
+bool IsSse42SupportedForTesting() {
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+    return isSSE42();
+#else
+    return false;
+#endif
+}
+
+bool IsPclmulqdqSupportedForTesting() {
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+    return isSSE42() && isPCLMULQDQ();
+#else
+    return false;
+#endif
+}
+
+uint32_t ExtendSse42ForTesting(uint32_t crc, const char* buf, size_t size) {
+    return X86ExtendCrc32ForTest(crc, buf, size);
+}
+
+uint32_t ExtendSse42PclmulForTesting(uint32_t crc, const char* buf,
+                                     size_t size) {
+    return X86ExtendCrc32PclmulForTest(crc, buf, size);
+}
+#endif  // defined(__x86_64__)
+
+}  // namespace internal
+#endif  // defined(UNIT_TEST)
+
+#if defined(BUTIL_X86_64_CRC32_ENABLED)
+#undef BUTIL_X86_64_CRC32_ENABLED
+#endif
+#if defined(BUTIL_X86_64_PCLMUL_ENABLED)
+#undef BUTIL_X86_64_PCLMUL_ENABLED
+#endif
 
 }  // namespace crc32c
 }  // namespace butil

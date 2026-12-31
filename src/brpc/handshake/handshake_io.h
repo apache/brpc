@@ -38,8 +38,6 @@ public:
 
     virtual int ReadExact(void* data, size_t len) = 0;
     virtual int WriteAll(const void* data, size_t len) = 0;
-    // Restore data before any buffered input.
-    virtual int PushBack(const void* data, size_t len) = 0;
 };
 
 // The caller retains the Socket for the duration of each I/O operation.
@@ -53,7 +51,6 @@ public:
 
     int ReadExact(void* data, size_t len) override;
     int WriteAll(const void* data, size_t len) override;
-    int PushBack(const void* data, size_t len) override;
 
 private:
     int GetWaitDeadline(timespec* deadline) const;

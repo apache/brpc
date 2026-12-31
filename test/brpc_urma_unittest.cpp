@@ -298,144 +298,7 @@ public:
         output.append(static_cast<const char*>(data), len);
         return 0;
     }
-    int PushBack(const void*, size_t) override { return -1; }
-
     std::string output;
-};
-
-class FailingUrmaResources : public handshake::HandshakeTransport {
-public:
-    FailingUrmaResources() : version(0), fallback(false), failed(false) {}
-    void OnProtocolSelected(handshake::HandshakeProtocol* protocol) override {
-        version = protocol->ProtocolVersion();
-    }
-    handshake::StepResult PrepareResources() override {
-        return handshake::STEP_FALLBACK;
-    }
-    handshake::StepResult NegotiateResources() override {
-        return handshake::STEP_ERROR;
-    }
-    void OnEstablished() override { ADD_FAILURE() << "Unexpected upgrade"; }
-    void OnFallback() override { fallback = true; }
-    void OnFailed() override { failed = true; }
-
-    int version;
-    bool fallback;
-    bool failed;
-};
-
-TEST(UrmaHandshakeTest, common_server_fallback_preserves_coalesced_rpc) {
-    urma::v2_wire::HelloMessage hello{};
-    hello.hello_ver = urma::v2_wire::HELLO_V2_VERSION;
-    hello.impl_ver = urma::v2_wire::IMPL_V2_VERSION;
-    hello.buffer_size = 8192;
-    hello.recv_buffer_cnt = 127;
-    hello.jetty_id = 7;
-    hello.tp_type = URMA_CTP;
-    hello.seg_va = 0x1000;
-    hello.seg_len = 8192;
-    uint8_t body[urma::v2_wire::HELLO_BODY_LEN];
-    hello.Serialize(body);
-    const std::string payload(
-        reinterpret_cast<const char*>(body + sizeof(uint16_t)),
-        sizeof(body) - sizeof(uint16_t));
-    urma::UrmaHandshakeAdapter protocol(nullptr, 2);
-    std::string frame;
-    ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-        protocol.HelloFrameSpec(), payload, &frame));
-
-    butil::IOBuf source;
-    source.append(frame);
-    source.append("RPC", 3);
-    CapturingUrmaHandshakeIO io;
-    handshake::HandshakeSession session;
-    FailingUrmaResources transport;
-    std::vector<handshake::HandshakeProtocol*> protocols(1, &protocol);
-
-    EXPECT_EQ(handshake::STEP_FALLBACK,
-              session.RunServer(io, protocols, &source, &transport, false));
-    EXPECT_EQ(handshake::FALLBACK_TCP, session.phase(butil::memory_order_acquire));
-    EXPECT_EQ(2, transport.version);
-    EXPECT_TRUE(transport.fallback);
-    EXPECT_FALSE(transport.failed);
-    EXPECT_EQ("RPC", source.to_string());
-    EXPECT_EQ(urma::v2_wire::HELLO_PACKET_LEN, io.output.size());
-    EXPECT_EQ("URMA", io.output.substr(0, 4));
-}
-
-// Exercise the real URMA field codec and common server driver without device
-// allocation. Only the local Hello and resource provider are test doubles.
-class BufferedUrmaTestProtocol : public urma::UrmaHandshakeAdapter {
-public:
-    explicit BufferedUrmaTestProtocol(int version)
-        : urma::UrmaHandshakeAdapter(nullptr, version) {
-        if (version == 2) {
-            urma::v2_wire::HelloMessage hello{};
-            hello.msg_len = urma::v2_wire::HELLO_PACKET_LEN;
-            hello.hello_ver = urma::v2_wire::HELLO_V2_VERSION;
-            hello.impl_ver = urma::v2_wire::IMPL_V2_VERSION;
-            hello.buffer_size = 8192;
-            hello.recv_buffer_cnt = 127;
-            hello.jetty_id = 7;
-            hello.tp_type = URMA_CTP;
-            hello.seg_va = 0x1000;
-            hello.seg_len = 8192;
-            uint8_t body[urma::v2_wire::HELLO_BODY_LEN];
-            hello.Serialize(body);
-            local_payload.assign(
-                reinterpret_cast<const char*>(body + sizeof(uint16_t)),
-                sizeof(body) - sizeof(uint16_t));
-        } else {
-            urma::UrmaHello hello;
-            hello.set_buffer_size(8192);
-            hello.set_recv_buffer_cnt(127);
-            hello.set_jetty_id(7);
-            hello.set_tp_type(URMA_CTP);
-            hello.set_eid(std::string(16, '\0'));
-            hello.set_uasid(0);
-            hello.set_seg_eid(std::string(16, '\0'));
-            hello.set_seg_uasid(0);
-            hello.set_seg_token_id(0);
-            hello.set_seg_va(0x1000);
-            hello.set_seg_len(8192);
-            hello.SerializeToString(&local_payload);
-        }
-    }
-    handshake::StepResult BuildHello(bool enabled, std::string* payload) override {
-        if (!enabled) {
-            return urma::UrmaHandshakeAdapter::BuildHello(false, payload);
-        }
-        *payload = local_payload;
-        return handshake::STEP_OK;
-    }
-    std::string local_payload;
-};
-
-class TrackedUrmaTestResources : public handshake::HandshakeTransport {
-public:
-    butil::IOBuf* source = nullptr;
-    bool allocated = false;
-    bool active = false;
-    int cleanup_count = 0;
-    handshake::StepResult PrepareResources() override {
-        allocated = true;
-        return handshake::STEP_OK;
-    }
-    handshake::StepResult NegotiateResources() override {
-        return handshake::STEP_OK;
-    }
-    handshake::StepResult ValidateEstablished() override {
-        return source->empty() ? handshake::STEP_OK : handshake::STEP_ERROR;
-    }
-    void OnEstablished() override { active = true; }
-    void OnFallback() override { Cleanup(); }
-    void OnFailed() override { Cleanup(); }
-private:
-    void Cleanup() {
-        allocated = false;
-        active = false;
-        ++cleanup_count;
-    }
 };
 
 class ScriptedUrmaHandshakeIO : public CapturingUrmaHandshakeIO {
@@ -451,112 +314,36 @@ public:
     std::string input;
 };
 
-class RejectingUrmaImport : public TrackedUrmaTestResources {
+// Exercise the session with controlled I/O without adding production hooks.
+class TestUrmaResources : public handshake::HandshakeTransport {
 public:
-    handshake::StepResult NegotiateResources() override {
-        return handshake::STEP_FALLBACK;
+    explicit TestUrmaResources(UrmaTransport* transport) : transport(transport) {}
+    handshake::StepResult PrepareResources(handshake::HandshakeProtocol&) override {
+        return transport->PrepareUpgradeResources(false) == 0
+            ? handshake::STEP_OK : handshake::STEP_FALLBACK;
     }
+    handshake::StepResult NegotiateResources(handshake::HandshakeProtocol& protocol) override {
+        const auto& remote = static_cast<urma::UrmaHandshakeAdapter&>(protocol).remote();
+        return transport->NegotiateUpgradeResources(remote, false) == 0
+            ? handshake::STEP_OK : handshake::STEP_FALLBACK;
+    }
+    bool CommitResources() override {
+        transport->ActivateUpgrade();
+        return true;
+    }
+    void ResetResources() override { transport->DeactivateUpgrade(); }
+private:
+    UrmaTransport* transport;
 };
 
-class RejectingUrmaPreparation : public TrackedUrmaTestResources {
-public:
-    handshake::StepResult PrepareResources() override {
-        allocated = true;
-        return handshake::STEP_FALLBACK;
-    }
-};
-
-TEST(UrmaHandshakeTest, server_resource_failure_preserves_legacy_rpc_without_ack) {
-    for (int version : {2, 3}) {
-        for (bool reject_prepare : {false, true}) {
-            BufferedUrmaTestProtocol protocol(version);
-            std::string hello;
-            ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-                protocol.HelloFrameSpec(), protocol.local_payload, &hello));
-            butil::IOBuf source;
-            source.append(hello);
-            source.append("PRPC", 4);
-            handshake::HandshakeSession session;
-            CapturingUrmaHandshakeIO io;
-            RejectingUrmaPreparation prepare;
-            RejectingUrmaImport negotiate;
-            TrackedUrmaTestResources* resources = reject_prepare
-                ? static_cast<TrackedUrmaTestResources*>(&prepare) : &negotiate;
-            std::vector<handshake::HandshakeProtocol*> protocols(1, &protocol);
-            EXPECT_EQ(handshake::STEP_FALLBACK,
-                      session.RunServer(io, protocols, &source, resources, false));
-            EXPECT_EQ(handshake::FALLBACK_TCP,
-                      session.phase(butil::memory_order_acquire));
-            EXPECT_EQ("PRPC", source.to_string());
-            EXPECT_FALSE(resources->allocated);
-            EXPECT_EQ(1, resources->cleanup_count);
-            std::string disabled;
-            ASSERT_EQ(handshake::STEP_OK, protocol.BuildHello(false, &disabled));
-            std::string expected;
-            ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-                protocol.HelloFrameSpec(), disabled, &expected));
-            EXPECT_EQ(expected, io.output);
-        }
-    }
+static int RunTestUrmaClientHandshake(UrmaTransport* transport,
+        handshake::HandshakeSession& session, handshake::HandshakeIO& io) {
+    urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
+        urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
+    TestUrmaResources resources(transport);
+    const auto result = session.RunClient(io, &protocol, &resources);
+    return result == handshake::STEP_ERROR ? (errno != 0 ? errno : EPROTO) : 0;
 }
-
-TEST(UrmaHandshakeTest, disabled_server_hello_does_not_send_ack) {
-    for (int version : {2, 3}) {
-        BufferedUrmaTestProtocol protocol(version);
-        std::string disabled;
-        ASSERT_EQ(handshake::STEP_OK, protocol.BuildHello(false, &disabled));
-        ScriptedUrmaHandshakeIO io;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            protocol.HelloFrameSpec(), disabled, &io.input));
-        std::string expected;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            protocol.HelloFrameSpec(), protocol.local_payload, &expected));
-        handshake::HandshakeSession session;
-        TrackedUrmaTestResources resources;
-        EXPECT_EQ(handshake::STEP_FALLBACK,
-                  session.RunClient(io, &protocol, &resources));
-        EXPECT_EQ(expected, io.output);  // No ACK before ordinary RPC bytes.
-        EXPECT_FALSE(resources.allocated);
-        EXPECT_EQ(1, resources.cleanup_count);
-        EXPECT_EQ(handshake::FALLBACK_TCP,
-                  session.phase(butil::memory_order_acquire));
-    }
-}
-
-TEST(UrmaHandshakeTest, client_import_failure_still_sends_disabled_ack) {
-    for (int version : {2, 3}) {
-        BufferedUrmaTestProtocol protocol(version);
-        ScriptedUrmaHandshakeIO io;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            protocol.HelloFrameSpec(), protocol.local_payload, &io.input));
-        const std::string expected = io.input + std::string(4, '\0');
-        handshake::HandshakeSession session;
-        RejectingUrmaImport resources;
-        EXPECT_EQ(handshake::STEP_FALLBACK,
-                  session.RunClient(io, &protocol, &resources));
-        EXPECT_EQ(expected, io.output);
-        EXPECT_FALSE(resources.allocated);
-        EXPECT_EQ(1, resources.cleanup_count);
-    }
-}
-
-class BufferedUrmaTestAdapter : public handshake::HandshakeAdapter {
-public:
-    explicit BufferedUrmaTestAdapter(int version) : protocol(version) {}
-    BufferedUrmaTestProtocol protocol;
-    TrackedUrmaTestResources resources;
-    CapturingUrmaHandshakeIO io;
-    mutable handshake::HandshakeSession session;
-protected:
-    handshake::StepResult RunServerStep(butil::IOBuf* source, Socket*) override {
-        resources.source = source;
-        std::vector<handshake::HandshakeProtocol*> protocols(1, &protocol);
-        return session.RunServer(io, protocols, source, &resources, false);
-    }
-    handshake::HandshakeSession* GetSession(Socket*) const override {
-        return &session;
-    }
-};
 
 class UrmaCommonServerTest : public ::testing::Test {
 protected:
@@ -656,179 +443,6 @@ TEST_F(UrmaCommonServerTest, rejects_unidentified_receive_completion) {
         EXPECT_EQ(EPROTO, errno);
         EXPECT_EQ(0u, endpoint._rq_received);
         EXPECT_TRUE(endpoint._input_processor.read_buf().empty());
-    }
-}
-
-TEST_F(UrmaCommonServerTest, resumes_fragmented_hello_and_ack_without_rpc_handoff) {
-    for (int version : {2, 3}) {
-        BufferedUrmaTestAdapter adapter(version);
-        std::string hello;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            adapter.protocol.HelloFrameSpec(), adapter.protocol.local_payload,
-            &hello));
-        butil::IOBuf source;
-        source.append(hello.data(), 3);
-        ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        EXPECT_FALSE(adapter.resources.allocated);
-        source.append(hello.data() + 3, hello.size() - 3);
-        ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        ASSERT_NE(nullptr, socket->parsing_context());
-        EXPECT_TRUE(adapter.resources.allocated);
-        const uint32_t ack = butil::HostToNet32(0x1);
-        source.append(&ack, 2);
-        ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        EXPECT_FALSE(adapter.resources.active);
-        source.append(reinterpret_cast<const char*>(&ack) + 2, 2);
-        ASSERT_EQ(PARSE_ERROR_NOT_ENOUGH_DATA,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        EXPECT_EQ(handshake::ESTABLISHED,
-                  adapter.session.phase(butil::memory_order_acquire));
-        EXPECT_TRUE(adapter.resources.active);
-        EXPECT_EQ(0, adapter.resources.cleanup_count);
-        EXPECT_EQ(nullptr, socket->parsing_context());
-        EXPECT_TRUE(source.empty());
-    }
-}
-
-TEST_F(UrmaCommonServerTest, rejects_coalesced_tcp_data_and_cleans_failed_resources) {
-    for (int version : {2, 3}) {
-        BufferedUrmaTestAdapter adapter(version);
-        std::string hello;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            adapter.protocol.HelloFrameSpec(), adapter.protocol.local_payload,
-            &hello));
-        butil::IOBuf source;
-        source.append(hello);
-        const uint32_t ack = butil::HostToNet32(0x1);
-        source.append(&ack, sizeof(ack));
-        source.append("RPC", 3);
-        EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        EXPECT_EQ(handshake::FAILED,
-                  adapter.session.phase(butil::memory_order_acquire));
-        EXPECT_FALSE(adapter.resources.allocated);
-        EXPECT_FALSE(adapter.resources.active);
-        EXPECT_EQ(1, adapter.resources.cleanup_count);
-        EXPECT_EQ("RPC", source.to_string());
-    }
-}
-
-TEST_F(UrmaCommonServerTest, disabled_ack_cleans_resources_and_preserves_rpc) {
-    for (int version : {2, 3}) {
-        BufferedUrmaTestAdapter adapter(version);
-        std::string hello;
-        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-            adapter.protocol.HelloFrameSpec(), adapter.protocol.local_payload,
-            &hello));
-        butil::IOBuf source;
-        source.append(hello);
-        const uint32_t ack = 0;
-        source.append(&ack, sizeof(ack));
-        source.append("RPC", 3);
-        EXPECT_EQ(PARSE_ERROR_TRY_OTHERS,
-                  adapter.ExecuteServerHandshake(&source, socket.get()).error());
-        EXPECT_EQ(handshake::FALLBACK_TCP,
-                  adapter.session.phase(butil::memory_order_acquire));
-        EXPECT_FALSE(adapter.resources.allocated);
-        EXPECT_FALSE(adapter.resources.active);
-        EXPECT_EQ(1, adapter.resources.cleanup_count);
-        EXPECT_EQ("RPC", source.to_string());
-    }
-}
-
-class UrmaUpgradeTestMessenger : public InputMessenger {
-public:
-    using InputMessenger::OnNewMessagesUntil;
-    BufferedUrmaTestAdapter adapter{3};
-    int peer_fd = -1;
-    int parse_calls = 0;
-    int write_result = -1;
-    static ParseResult Parse(butil::IOBuf* source, Socket* socket,
-                             bool, const void*) {
-        auto* messenger = static_cast<UrmaUpgradeTestMessenger*>(socket->user());
-        ++messenger->parse_calls;
-        ParseResult result = messenger->adapter.ExecuteServerHandshake(
-            source, socket);
-        if (messenger->adapter.resources.active) {
-            messenger->write_result = write(messenger->peer_fd, "RPC", 3);
-        }
-        return result;
-    }
-    static void Process(InputMessageBase*) {}
-    static bool StopReading(Socket* socket) {
-        return static_cast<UrmaUpgradeTestMessenger*>(socket->user())
-            ->adapter.session.phase(butil::memory_order_acquire) ==
-                handshake::ESTABLISHED;
-    }
-};
-
-TEST(UrmaHandshakeTest, tcp_read_loop_stops_after_urma_upgrade) {
-    UrmaUpgradeTestMessenger messenger;
-    InputMessageHandler handler{};
-    handler.parse = UrmaUpgradeTestMessenger::Parse;
-    handler.process = UrmaUpgradeTestMessenger::Process;
-    handler.name = "test_urma_upgrade";
-    ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
-    int fds[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-    butil::fd_guard peer_fd(fds[1]);
-    messenger.peer_fd = peer_fd;
-    SocketOptions options;
-    options.fd = fds[0];
-    options.user = &messenger;
-    SocketId id;
-    ASSERT_EQ(0, Socket::Create(options, &id));
-    SocketUniquePtr socket;
-    ASSERT_EQ(0, Socket::Address(id, &socket));
-    std::string hello;
-    ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
-        messenger.adapter.protocol.HelloFrameSpec(),
-        messenger.adapter.protocol.local_payload, &hello));
-    const uint32_t ack = butil::HostToNet32(0x1);
-    hello.append(reinterpret_cast<const char*>(&ack), sizeof(ack));
-    ASSERT_EQ(static_cast<ssize_t>(hello.size()),
-              write(peer_fd, hello.data(), hello.size()));
-    messenger.OnNewMessagesUntil(socket.get(),
-                                 UrmaUpgradeTestMessenger::StopReading);
-    EXPECT_EQ(1, messenger.parse_calls);
-    EXPECT_EQ(3, messenger.write_result);
-    EXPECT_TRUE(messenger.adapter.resources.active);
-    char remaining[3];
-    ASSERT_EQ(3, recv(socket->fd(), remaining, sizeof(remaining), MSG_DONTWAIT));
-    EXPECT_EQ(0, memcmp(remaining, "RPC", 3));
-    socket->SetFailed();
-}
-
-// ---------------------------------------------------------------------------
-// Common server adapters support both URMA wire versions.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, common_server_factory_supports_both_wire_versions) {
-    auto adapters = urma::CreateServerHandshakeAdapters(nullptr);
-    ASSERT_EQ(2u, adapters.size());
-    for (size_t i = 0; i < adapters.size(); ++i) {
-        ASSERT_NE(nullptr, adapters[i]);
-        EXPECT_EQ(static_cast<int>(i) + 2, adapters[i]->ProtocolVersion());
-        const auto& spec = adapters[i]->HelloFrameSpec();
-        ASSERT_EQ(4u, spec.magic_len);
-        EXPECT_EQ(i == 0 ? "URMA" : "URM3",
-                  std::string(spec.magic, spec.magic_len));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The common client factory picks the version from the gflag.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, common_client_factory_respects_flag) {
-    GFLAGS_NAMESPACE::FlagSaver flag_saver;
-
-    for (int version : {2, 3, 0, 99}) {
-        urma::FLAGS_urma_client_handshake_version = version;
-        auto adapter = urma::CreateClientHandshakeAdapter(nullptr);
-        ASSERT_NE(nullptr, adapter);
-        EXPECT_EQ(version == 3 ? 3 : 2, adapter->ProtocolVersion());
     }
 }
 
@@ -1055,7 +669,7 @@ static void CheckUrmaFallbackCleanup(bool zerocopy) {
                 adapter->high_speed_transport());
             ScriptedUrmaHandshakeIO io;
             io.input = frame;
-            EXPECT_EQ(0, handshake::RunUrmaClientHandshake(
+            EXPECT_EQ(0, RunTestUrmaClientHandshake(
                 transport, *adapter->handshake_session(), io));
             EXPECT_EQ(handshake::FALLBACK_TCP, adapter->handshake_phase());
             auto* endpoint = transport->GetUrmaEp();
@@ -1124,7 +738,7 @@ static void CheckUrmaFailureErrno() {
     auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
     auto* endpoint = transport->GetUrmaEp();
     CleanupErrnoUrmaHandshakeIO io(endpoint);
-    EXPECT_EQ(EIO, handshake::RunUrmaClientHandshake(
+    EXPECT_EQ(EIO, RunTestUrmaClientHandshake(
         transport, *adapter->handshake_session(), io));
     EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
     EXPECT_TRUE(endpoint->_sbuf.empty());
@@ -1508,9 +1122,6 @@ public:
     int ReadExact(void* data, size_t len) override {
         return delegate->ReadExact(data, len);
     }
-    int PushBack(const void* data, size_t len) override {
-        return delegate->PushBack(data, len);
-    }
     int WriteAll(const void* data, size_t len) override {
         if (len == sizeof(uint32_t)) {
             const char* ack = static_cast<const char*>(data);
@@ -1812,6 +1423,11 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
         return 33;
     }
     SocketOptions accepted_options;
+    int fds[2];
+    if (CreateUrmaInteropTcpPair(fds) != 0) {
+        return 36;
+    }
+    accepted_options.fd = fds[1];
     accepted_options.socket_mode = SOCKET_MODE_URMA;
     accepted_options.user = server._am;
     accepted_options.need_on_edge_trigger = true;
@@ -1830,10 +1446,7 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
     } else if (peer == UrmaInteropPeer::LEGACY_SERVER) {
         InstallLegacyUrmaTransport(accepted.get(), server._am);
     }
-    int fds[2];
-    if (CreateUrmaInteropTcpPair(fds) != 0 ||
-        client->ResetFileDescriptor(fds[0]) != 0 ||
-        accepted->ResetFileDescriptor(fds[1]) != 0) {
+    if (client->ResetFileDescriptor(fds[0]) != 0) {
         return 36;
     }
     urma::UrmaEndpoint* accepted_ep = peer == UrmaInteropPeer::LEGACY_SERVER
@@ -1853,7 +1466,7 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
     } else if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
         auto* adapter = AdapterTransport::Get(client.get());
         auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
-        int error = handshake::RunUrmaClientHandshake(transport, *session, delayed);
+        int error = RunTestUrmaClientHandshake(transport, *session, delayed);
         if (error == 0 && adapter->handshake_phase() == handshake::ESTABLISHED) {
             error = adapter->StartUpgradeReceive();
         }

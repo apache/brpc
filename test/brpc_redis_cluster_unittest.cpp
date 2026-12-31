@@ -1311,6 +1311,66 @@ TEST_F(RedisClusterChannelTest, hashtag_keys_route_for_multi_key_commands) {
     ASSERT_EQ(0, _meta->moved_error_calls.load(std::memory_order_relaxed));
 }
 
+TEST_F(RedisClusterChannelTest, mget_returns_nil_for_non_string_key) {
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const std::string key = FindKeyForNode(0);
+    _meta->forced_error_by_key[key] =
+        "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("mget %s", key.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(2, resp.reply_size());
+    ASSERT_TRUE(resp.reply(0).is_array());
+    ASSERT_EQ(1u, resp.reply(0).size());
+    ASSERT_TRUE(resp.reply(0)[0].is_nil()) << resp.reply(0)[0];
+    ASSERT_TRUE(resp.reply(1).is_error());
+}
+
+TEST_F(RedisClusterChannelTest, mget_preserves_order_for_mixed_key_types) {
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const auto keys0 = FindKeysForNode(0, 2);
+    const auto keys1 = FindKeysForNode(1, 2);
+    ASSERT_EQ(2u, keys0.size());
+    ASSERT_EQ(2u, keys1.size());
+    const std::string& first = keys0[0];
+    const std::string& missing = keys0[1];
+    const std::string& non_string = keys1[0];
+    const std::string& second = keys1[1];
+    _meta->forced_error_by_key[non_string] =
+        "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("set %s first", first.c_str()));
+    ASSERT_TRUE(req.AddCommand("set %s second", second.c_str()));
+    ASSERT_TRUE(req.AddCommand("mget %s %s %s %s", first.c_str(), non_string.c_str(),
+                               second.c_str(), missing.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(3, resp.reply_size());
+    const brpc::RedisReply& values = resp.reply(2);
+    ASSERT_TRUE(values.is_array());
+    ASSERT_EQ(4u, values.size());
+    ASSERT_TRUE(values[0].is_string());
+    EXPECT_EQ("first", values[0].data());
+    EXPECT_TRUE(values[1].is_nil()) << values[1];
+    ASSERT_TRUE(values[2].is_string());
+    EXPECT_EQ("second", values[2].data());
+    EXPECT_TRUE(values[3].is_nil()) << values[3];
+}
+
 TEST_F(RedisClusterChannelTest, missing_key_get_returns_nil_reply) {
     brpc::RedisClusterChannel channel;
     InitChannel(&channel);

@@ -122,7 +122,6 @@ FrameResult FrameCodec::Encode(const FrameSpec& spec,
 }
 
 FrameResult FrameCodec::ReadFrame(HandshakeIO* io, const FrameSpec& spec,
-                                  bool push_back_on_not_mine,
                                   std::string* payload,
                                   std::string* received_magic) {
     if (io == nullptr || payload == nullptr ||
@@ -143,10 +142,6 @@ FrameResult FrameCodec::ReadFrame(HandshakeIO* io, const FrameSpec& spec,
     }
     if (spec.magic_len != 0 &&
         memcmp(header.data(), spec.magic, spec.magic_len) != 0) {
-        if (push_back_on_not_mine &&
-            io->PushBack(header.data(), spec.magic_len) < 0) {
-            return FRAME_IO_ERROR;
-        }
         return FRAME_NOT_MINE;
     }
 
@@ -175,7 +170,7 @@ FrameResult FrameCodec::ParseBufferedFrame(butil::IOBuf* input,
     if (magic_matched != nullptr) {
         *magic_matched = false;
     }
-    if (input == nullptr || payload == nullptr ||
+    if (input == nullptr ||
         (spec.magic_len != 0 && spec.magic == nullptr)) {
         return FRAME_PROTOCOL_ERROR;
     }
@@ -184,8 +179,8 @@ FrameResult FrameCodec::ParseBufferedFrame(butil::IOBuf* input,
         return FRAME_NEED_MORE;
     }
     std::string header(header_len, '\0');
-    if (spec.magic_len != 0) {
-        input->copy_to(&header[0], spec.magic_len);
+    if (header_len != 0) {
+        input->copy_to(&header[0], header_len);
     }
     if (spec.magic_len != 0 &&
         memcmp(header.data(), spec.magic, spec.magic_len) != 0) {
@@ -197,9 +192,6 @@ FrameResult FrameCodec::ParseBufferedFrame(butil::IOBuf* input,
     if (input->size() < header_len) {
         return FRAME_NEED_MORE;
     }
-    if (header_len != 0) {
-        input->copy_to(&header[0], header_len);
-    }
     size_t frame_len = 0;
     FrameResult result = DecodeLength(spec, header.data(), &frame_len);
     if (result != FRAME_OK) {
@@ -209,9 +201,13 @@ FrameResult FrameCodec::ParseBufferedFrame(butil::IOBuf* input,
         return FRAME_NEED_MORE;
     }
 
-    std::string frame(frame_len, '\0');
-    input->cutn(&frame[0], frame_len);
-    payload->assign(frame.data() + header_len, frame_len - header_len);
+    if (payload) {
+        input->pop_front(header_len);
+        payload->clear();
+        input->cutn(payload, frame_len - header_len);
+    } else {
+        input->pop_front(frame_len);
+    }
     return FRAME_OK;
 }
 

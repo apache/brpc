@@ -18,7 +18,6 @@
 #include "brpc/transport_handshake.h"
 
 #include <errno.h>
-#include <cstring>
 
 #include "butil/logging.h"
 #include "butil/object_pool.h"
@@ -27,31 +26,15 @@
 namespace brpc {
 namespace handshake {
 
-namespace {
+static constexpr uint32_t ACK_OK = 1;
 
-const size_t COMMON_ACK_SIZE = sizeof(uint32_t);
-const uint32_t COMMON_ACK_OK = 0x1;
-
-}  // namespace
-
-StepResult HandshakeProtocol::BuildAck(bool enabled, std::string* payload) {
-    CHECK(payload != nullptr);
-    const uint32_t flags = butil::HostToNet32(enabled ? COMMON_ACK_OK : 0);
-    payload->assign(reinterpret_cast<const char*>(&flags), sizeof(flags));
-    return STEP_OK;
-}
-
-StepResult HandshakeProtocol::ParseAck(const std::string& payload,
-                                       bool* enabled) {
-    CHECK(enabled != nullptr);
-    if (payload.size() != COMMON_ACK_SIZE) {
-        errno = EPROTO;
-        return STEP_ERROR;
+StepResult ConsumeAck(butil::IOBuf* input) {
+    uint32_t flags;
+    if (input->size() < sizeof(flags)) {
+        return STEP_NEED_MORE;
     }
-    uint32_t flags = 0;
-    memcpy(&flags, payload.data(), sizeof(flags));
-    *enabled = (butil::NetToHost32(flags) & COMMON_ACK_OK) != 0;
-    return STEP_OK;
+    input->cutn(&flags, sizeof(flags));
+    return (butil::NetToHost32(flags) & ACK_OK) ? STEP_OK : STEP_FALLBACK;
 }
 
 const FrameSpec& HandshakeProtocol::ExtensionFrameSpec() const {
@@ -78,7 +61,9 @@ void ServerHandshakeContext::Destroy() {
 static StepResult FinishWithFailure(HandshakeSession* session,
                                     HandshakeTransport* transport) {
     const int saved_errno = errno != 0 ? errno : EPROTO;
-    transport->OnFailed();
+    if (transport != nullptr) {
+        transport->ResetResources();
+    }
     session->MarkFailed();
     errno = saved_errno;
     return STEP_ERROR;
@@ -86,7 +71,10 @@ static StepResult FinishWithFailure(HandshakeSession* session,
 
 static StepResult FinishWithFallback(HandshakeSession* session,
                                      HandshakeTransport* transport) {
-    session->PublishFallback([transport]() { transport->OnFallback(); });
+    if (transport != nullptr) {
+        transport->ResetResources();
+    }
+    session->PublishFallback();
     return STEP_FALLBACK;
 }
 
@@ -116,48 +104,16 @@ StepResult HandshakeSession::SendHello(
 }
 
 StepResult HandshakeSession::ReceiveHello(
-    HandshakeIO& io, HandshakeProtocol* protocol, butil::IOBuf* input,
-    bool push_back_on_not_mine, bool* magic_matched) {
+    HandshakeProtocol* protocol, butil::IOBuf* input, bool* magic_matched) {
     std::string payload;
-    const FrameResult frame_result = input != nullptr
-        ? FrameCodec::ParseBufferedFrame(
-              input, protocol->HelloFrameSpec(), &payload, magic_matched)
-        : FrameCodec::ReadFrame(
-              &io, protocol->HelloFrameSpec(), push_back_on_not_mine,
-              &payload);
+    const FrameResult frame_result = FrameCodec::ParseBufferedFrame(
+        input, protocol->HelloFrameSpec(), &payload, magic_matched);
     const StepResult result = ConvertFrameResult(frame_result);
     if (result != STEP_OK) {
         return result;
     }
     set_protocol_version(protocol->ProtocolVersion());
     return protocol->ParseHello(payload);
-}
-
-StepResult HandshakeSession::SendAck(
-    HandshakeIO& io, HandshakeProtocol* protocol, bool enabled) {
-    std::string payload;
-    const StepResult result = protocol->BuildAck(enabled, &payload);
-    if (result != STEP_OK) {
-        return result;
-    }
-    return ConvertFrameResult(
-        FrameCodec::WriteFrame(&io, protocol->AckFrameSpec(), payload));
-}
-
-StepResult HandshakeSession::ReceiveAck(
-    HandshakeIO& io, HandshakeProtocol* protocol, butil::IOBuf* input,
-    bool* enabled) {
-    std::string payload;
-    const FrameResult frame_result = input != nullptr
-        ? FrameCodec::ParseBufferedFrame(
-              input, protocol->AckFrameSpec(), &payload)
-        : FrameCodec::ReadFrame(
-              &io, protocol->AckFrameSpec(), false, &payload);
-    const StepResult result = ConvertFrameResult(frame_result);
-    if (result != STEP_OK) {
-        return result;
-    }
-    return protocol->ParseAck(payload, enabled);
 }
 
 StepResult HandshakeSession::SendExtension(
@@ -173,50 +129,37 @@ StepResult HandshakeSession::SendExtension(
 }
 
 StepResult HandshakeSession::ReceiveExtension(
-    HandshakeIO& io, HandshakeProtocol* protocol, butil::IOBuf* input) {
+    HandshakeProtocol* protocol, butil::IOBuf* input) {
     std::string payload;
-    const FrameResult frame_result = input != nullptr
-        ? FrameCodec::ParseBufferedFrame(
-              input, protocol->ExtensionFrameSpec(), &payload)
-        : FrameCodec::ReadFrame(
-              &io, protocol->ExtensionFrameSpec(), false, &payload);
+    const FrameResult frame_result = FrameCodec::ParseBufferedFrame(
+        input, protocol->ExtensionFrameSpec(), &payload);
     const StepResult result = ConvertFrameResult(frame_result);
     return result == STEP_OK ? protocol->ParseExtension(payload) : result;
 }
 
 StepResult HandshakeSession::SelectAndReceiveHello(
-    HandshakeIO& io, const std::vector<HandshakeProtocol*>& protocols,
-    butil::IOBuf* input, bool push_back_on_not_mine,
+    std::initializer_list<HandshakeProtocol*> protocols, butil::IOBuf* input,
     HandshakeProtocol** selected) {
-    CHECK(!protocols.empty());
+    CHECK(protocols.size() != 0);
     CHECK(selected != nullptr);
-    if (input == nullptr) {
-        // A blocking byte stream cannot try a second codec after consuming
-        // bytes from the fd. Such protocols must select a single codec before
-        // entering the common session.
-        CHECK_EQ(1UL, protocols.size());
-        *selected = protocols.front();
-        return ReceiveHello(io, *selected, nullptr, push_back_on_not_mine);
-    }
-
     bool need_more = false;
-    for (size_t i = 0; i < protocols.size(); ++i) {
+    for (auto* candidate : protocols) {
         bool magic_matched = false;
         const StepResult result = ReceiveHello(
-            io, protocols[i], input, false, &magic_matched);
+            candidate, input, &magic_matched);
         if (result == STEP_NOT_MINE) {
             continue;
         }
         if (result == STEP_NEED_MORE) {
             if (magic_matched) {
-                *selected = protocols[i];
-                set_protocol_version(protocols[i]->ProtocolVersion());
+                *selected = candidate;
+                set_protocol_version(candidate->ProtocolVersion());
                 return STEP_NEED_MORE;
             }
             need_more = true;
             continue;
         }
-        *selected = protocols[i];
+        *selected = candidate;
         return result;
     }
     return need_more ? STEP_NEED_MORE : STEP_NOT_MINE;
@@ -225,54 +168,63 @@ StepResult HandshakeSession::SelectAndReceiveHello(
 StepResult HandshakeSession::RunClient(
     HandshakeIO& io, HandshakeProtocol* protocol,
     HandshakeTransport* transport) {
+    HelloRead hello;
+    const auto result = RunClientAttempt(io, protocol, transport, &hello);
+    return FinishClient(result, transport);
+}
+
+StepResult HandshakeSession::FinishClient(
+    StepResult result, HandshakeTransport* transport) {
+    if (result == STEP_OK) {
+        MarkEstablished();
+        return STEP_OK;
+    }
+    return result == STEP_FALLBACK ? FinishWithFallback(this, transport)
+                                   : FinishWithFailure(this, transport);
+}
+
+StepResult HandshakeSession::RunClientAttempt(
+    HandshakeIO& io, HandshakeProtocol* protocol,
+    HandshakeTransport* transport, HelloRead* hello) {
     CHECK(protocol != nullptr);
     CHECK(transport != nullptr);
-    transport->OnProtocolSelected(protocol);
     // A client handshake runs once on a potentially reused bthread. Do not
     // let an errno left by earlier work override this handshake's result.
     errno = 0;
 
-    StepResult result;
-    for (;;) {
-        set_protocol_version(protocol->ProtocolVersion());
-        set_phase(PREPARING);
-        result = transport->PrepareResources();
-        if (result == STEP_FALLBACK) {
-            return FinishWithFallback(this, transport);
-        }
-        if (result != STEP_OK) {
-            return FinishWithFailure(this, transport);
-        }
-        set_phase(HELLO_SEND);
-        const bool hello_sent = SendHello(io, protocol, true) == STEP_OK;
-        FrameResult frame = FRAME_IO_ERROR;
-        std::string magic;
-        if (hello_sent) {
-            set_phase(HELLO_WAIT);
-            std::string payload;
-            frame = FrameCodec::ReadFrame(
-                &io, protocol->HelloFrameSpec(), false, &payload, &magic);
-            if (frame == FRAME_OK) {
-                result = protocol->ParseHello(payload);
-                break;
-            }
-            if (frame == FRAME_NOT_MINE || frame == FRAME_NEED_MORE ||
-                frame == FRAME_PROTOCOL_ERROR) {
-                errno = EPROTO;
-            }
-        }
-        protocol = transport->RetryClientHello(protocol, hello_sent, frame, magic);
-        if (protocol == nullptr) {
-            return FinishWithFailure(this, transport);
-        }
-        transport->OnProtocolSelected(protocol);
-        errno = 0;
+    set_protocol_version(protocol->ProtocolVersion());
+    set_phase(PREPARING);
+    StepResult result = transport->PrepareResources(*protocol);
+    if (result == STEP_FALLBACK) {
+        return STEP_FALLBACK;
     }
+    if (result != STEP_OK) {
+        return STEP_ERROR;
+    }
+
+    set_phase(HELLO_SEND);
+    if (SendHello(io, protocol, true) != STEP_OK) {
+        return STEP_ERROR;
+    }
+    set_phase(HELLO_WAIT);
+    std::string payload;
+    hello->frame = FrameCodec::ReadFrame(
+        &io, protocol->HelloFrameSpec(), &payload, &hello->magic);
+    if (hello->frame != FRAME_OK) {
+        if (hello->frame != FRAME_IO_ERROR) {
+            errno = EPROTO;
+        }
+        return STEP_ERROR;
+    }
+
+    const StepResult hello_result = protocol->ParseHello(payload);
+    hello->accepted = hello_result == STEP_OK;
+    result = hello_result;
     if (result == STEP_NOT_MINE || result == STEP_NEED_MORE) {
         errno = EPROTO;
     }
     if (result != STEP_OK && result != STEP_FALLBACK) {
-        return FinishWithFailure(this, transport);
+        return STEP_ERROR;
     }
     bool enabled = result == STEP_OK;
     if (!enabled && !protocol->AckDisabledHello()) {
@@ -282,43 +234,42 @@ StepResult HandshakeSession::RunClient(
     if (enabled && protocol->HasExtension()) {
         set_phase(EXTENSION_SEND);
         if (SendExtension(io, protocol, true) != STEP_OK) {
-            return FinishWithFailure(this, transport);
+            return STEP_ERROR;
         }
         set_phase(EXTENSION_WAIT);
-        result = ReceiveExtension(io, protocol, nullptr);
+        result = ConvertFrameResult(FrameCodec::ReadFrame(
+            &io, protocol->ExtensionFrameSpec(), &payload));
+        if (result == STEP_OK) {
+            result = protocol->ParseExtension(payload);
+        }
         if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
+            return STEP_ERROR;
         }
         enabled = result == STEP_OK;
     }
 
     if (enabled) {
         set_phase(NEGOTIATING);
-        result = transport->NegotiateResources();
+        result = transport->NegotiateResources(*protocol);
         if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
+            return STEP_ERROR;
         }
-        enabled = result == STEP_OK;
+        enabled = result == STEP_OK && transport->CommitResources();
     }
 
     set_phase(ACK_SEND);
-    if (SendAck(io, protocol, enabled) != STEP_OK) {
-        return FinishWithFailure(this, transport);
+    const uint32_t ack = butil::HostToNet32(enabled ? ACK_OK : 0);
+    if (io.WriteAll(&ack, sizeof(ack)) != 0) {
+        return STEP_ERROR;
     }
 
-    if (enabled) {
-        transport->OnEstablished();
-        MarkEstablished();
-        return STEP_OK;
-    }
-    return FinishWithFallback(this, transport);
+    return enabled ? STEP_OK : STEP_FALLBACK;
 }
 
 StepResult HandshakeSession::RunServer(
-    HandshakeIO& io, const std::vector<HandshakeProtocol*>& protocols,
-    butil::IOBuf* input, HandshakeTransport* transport,
-    bool fallback_on_not_mine) {
-    CHECK(!protocols.empty());
+    HandshakeIO& io, std::initializer_list<HandshakeProtocol*> protocols,
+    butil::IOBuf* input, HandshakeTransport* transport) {
+    CHECK(protocols.size() != 0);
     CHECK(transport != nullptr);
 
     // Once TCP fallback has been published, subsequent bytes are application
@@ -329,16 +280,15 @@ StepResult HandshakeSession::RunServer(
         return STEP_NOT_MINE;
     }
 
+    auto fail = [&] {
+        return FinishWithFailure(this, _local_enabled ? transport : nullptr);
+    };
     HandshakeProtocol* selected = nullptr;
     if (previous_phase != ACK_WAIT && previous_phase != EXTENSION_WAIT) {
         _local_enabled = false;
         set_phase(HELLO_WAIT);
-        StepResult result = SelectAndReceiveHello(
-            io, protocols, input, fallback_on_not_mine, &selected);
+        StepResult result = SelectAndReceiveHello(protocols, input, &selected);
         if (result == STEP_NOT_MINE) {
-            if (fallback_on_not_mine) {
-                return FinishWithFallback(this, transport);
-            }
             set_phase(UNINITIALIZED);
             return STEP_NOT_MINE;
         }
@@ -352,48 +302,36 @@ StepResult HandshakeSession::RunServer(
             return FinishWithFailure(this, transport);
         }
         CHECK(selected != nullptr);
-        transport->OnProtocolSelected(selected);
-        if (result == STEP_FALLBACK && selected->AckDisabledHello()) {
-            // Publish the disabled transport state immediately. The server
-            // still sends a disabled hello and consumes the peer ACK before
-            // publishing the terminal FALLBACK_TCP phase.
-            transport->OnFallback();
-        }
-        bool enabled = result == STEP_OK;
-
-        if (enabled) {
+        if (result == STEP_OK) {
             set_phase(PREPARING);
-            result = transport->PrepareResources();
-            if (result != STEP_OK && result != STEP_FALLBACK) {
-                return FinishWithFailure(this, transport);
+            result = transport->PrepareResources(*selected);
+            if (result == STEP_OK) {
+                set_phase(NEGOTIATING);
+                result = transport->NegotiateResources(*selected);
             }
-            enabled = result == STEP_OK;
         }
-
-        if (enabled) {
-            set_phase(NEGOTIATING);
-            result = transport->NegotiateResources();
-            if (result != STEP_OK && result != STEP_FALLBACK) {
-                return FinishWithFailure(this, transport);
-            }
-            enabled = result == STEP_OK;
+        if (result == STEP_FALLBACK) {
+            // Release partial resources before waiting for the peer's ACK.
+            transport->ResetResources();
+        } else if (result != STEP_OK) {
+            return FinishWithFailure(this, transport);
         }
 
         set_phase(HELLO_SEND);
-        _local_enabled = enabled;
-        if (SendHello(io, selected, enabled) != STEP_OK) {
-            return FinishWithFailure(this, transport);
+        _local_enabled = result == STEP_OK;
+        if (SendHello(io, selected, _local_enabled) != STEP_OK) {
+            return fail();
         }
-        if (!enabled && !selected->AckDisabledHello()) {
+        if (!_local_enabled && !selected->AckDisabledHello()) {
             return FinishWithFallback(this, transport);
         }
-        set_phase(enabled && selected->HasExtension()
+        set_phase(_local_enabled && selected->HasExtension()
                       ? EXTENSION_WAIT
                       : ACK_WAIT);
     } else {
-        for (size_t i = 0; i < protocols.size(); ++i) {
-            if (protocols[i]->ProtocolVersion() == protocol_version()) {
-                selected = protocols[i];
+        for (auto* candidate : protocols) {
+            if (candidate->ProtocolVersion() == protocol_version()) {
+                selected = candidate;
                 break;
             }
         }
@@ -401,50 +339,41 @@ StepResult HandshakeSession::RunServer(
     }
 
     if (phase(butil::memory_order_acquire) == EXTENSION_WAIT) {
-        StepResult result = ReceiveExtension(io, selected, input);
+        StepResult result = ReceiveExtension(selected, input);
         if (result == STEP_NEED_MORE) {
             return STEP_NEED_MORE;
         }
         if (result != STEP_OK && result != STEP_FALLBACK) {
-            return FinishWithFailure(this, transport);
+            return fail();
         }
         if (result == STEP_FALLBACK) {
+            transport->ResetResources();
             _local_enabled = false;
         }
         set_phase(EXTENSION_SEND);
         if (SendExtension(io, selected, _local_enabled) != STEP_OK) {
-            return FinishWithFailure(this, transport);
+            return fail();
         }
         set_phase(ACK_WAIT);
     }
 
-    // Always try the ACK callback once. For a non-blocking server it returns
-    // STEP_NEED_MORE when the ACK has not arrived; when Hello and ACK are
-    // coalesced in the input buffer this consumes the ACK without waiting for
-    // another socket edge.
-    bool peer_enabled = false;
-    StepResult result = ReceiveAck(io, selected, input, &peer_enabled);
-    if (result == STEP_NEED_MORE) {
+    // The ACK may already be buffered with the hello or extension.
+    const StepResult ack = ConsumeAck(input);
+    if (ack == STEP_NEED_MORE) {
         return STEP_NEED_MORE;
     }
-    if (result == STEP_ERROR || result == STEP_NOT_MINE) {
-        return FinishWithFailure(this, transport);
+    if (ack == STEP_FALLBACK) {
+        return FinishWithFallback(this, _local_enabled ? transport : nullptr);
     }
-    if (result == STEP_FALLBACK) {
-        return FinishWithFallback(this, transport);
-    }
-    if (!peer_enabled) {
-        return FinishWithFallback(this, transport);
-    }
-    if (!_local_enabled) {
+    // After a positive ACK, the TCP stream carries no application bytes.
+    if (!_local_enabled || !input->empty()) {
         errno = EPROTO;
-        return FinishWithFailure(this, transport);
-    }
-    if (transport->ValidateEstablished() != STEP_OK) {
-        return FinishWithFailure(this, transport);
+        return fail();
     }
 
-    transport->OnEstablished();
+    if (!transport->CommitResources()) {
+        return fail();
+    }
     MarkEstablished();
     return STEP_OK;
 }

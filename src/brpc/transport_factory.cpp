@@ -17,7 +17,12 @@
 
 #include "brpc/transport_factory.h"
 #include "brpc/adapter_transport.h"
-#include "brpc/handshake/handshake_adapter.h"
+#include "brpc/handshake/rdma_handshake.h"
+#include "brpc/handshake/ubshm_handshake.h"
+#include "brpc/rdma_transport.h"
+#include "brpc/ubshm_transport.h"
+#include "brpc/handshake/urma_handshake.h"
+#include "brpc/urma_transport.h"
 
 namespace brpc {
 
@@ -26,23 +31,52 @@ int TransportFactory::ContextInitOrDie(
     if (mode == SOCKET_MODE_TCP) {
         return 0;
     }
-    const auto* registration = handshake::HandshakeRegistration::Find(mode);
-    if (registration && registration->upgrade) {
-        return registration->upgrade->init_context(server_or_not, options);
+#if BRPC_WITH_URMA
+    if (mode == SOCKET_MODE_URMA) {
+        return UrmaTransport::ContextInitOrDie(server_or_not, options);
     }
+#endif
+#if BRPC_WITH_RDMA
+    if (mode == SOCKET_MODE_RDMA) {
+        return RdmaTransport::ContextInitOrDie(server_or_not, options);
+    }
+#endif
+#if BRPC_WITH_UBRING
+    if (mode == SOCKET_MODE_UBRING) {
+        return UBShmTransport::ContextInitOrDie(server_or_not, options);
+    }
+#endif
     LOG(ERROR) << "Unknown transport type " << mode;
     return 1;
 }
 
 std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
     if (mode == SOCKET_MODE_TCP) {
-        return std::unique_ptr<Transport>(new AdapterTransport(nullptr));
+        return std::make_unique<TcpTransport>();
     }
-    const auto* registration = handshake::HandshakeRegistration::Find(mode);
-    if (registration && registration->upgrade) {
-        return std::unique_ptr<Transport>(
-            new AdapterTransport(registration->upgrade));
+#if BRPC_WITH_RDMA
+    if (mode == SOCKET_MODE_RDMA) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{},
+            handshake::GetRdmaHandshakeRegistration(),
+            std::make_unique<RdmaTransport>());
     }
+#endif
+#if BRPC_WITH_UBRING
+    if (mode == SOCKET_MODE_UBRING) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{},
+            handshake::GetUBShmHandshakeRegistration(),
+            std::make_unique<UBShmTransport>());
+    }
+#endif
+#if BRPC_WITH_URMA
+    if (mode == SOCKET_MODE_URMA) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{}, handshake::GetUrmaHandshakeRegistration(),
+            std::make_unique<UrmaTransport>());
+    }
+#endif
     LOG(ERROR) << "Unknown transport type " << mode;
     return nullptr;
 }

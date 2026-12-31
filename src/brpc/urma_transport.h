@@ -44,8 +44,8 @@ public:
     int WaitEpollOut(butil::atomic<int>* epollout_butex, bool pollin,
                      const timespec duetime) override;
     void ProcessEvent(bthread_attr_t attr) override;
-    void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created,
-                      bool last_msg) override;
+    void QueueMessage(InputMessageClosure& input_msg, bool last_msg,
+                      int* num_bthread_created) override;
     void Debug(std::ostream& os) override;
 
     urma::UrmaEndpoint* GetUrmaEp() {
@@ -55,14 +55,15 @@ public:
 
     static int ContextInitOrDie(bool server_or_not, const void* options);
 
-    bool UpgradeReady() const { return _urma_ep != nullptr; }
+    static bool UpgradeReady(const Transport* transport) {
+        return static_cast<const UrmaTransport*>(transport)->_urma_ep != nullptr;
+    }
     int PrepareUpgradeResources(bool server_side);
     int NegotiateUpgradeResources(const urma::UrmaConnectionInfo& remote,
                                   bool server_side);
     void ActivateUpgrade();
     int StartUpgradeEvents();
     void DeactivateUpgrade();
-    void SetHighSpeedAvailable(bool available);
 
 private:
     static bool OptionsAvailableForUrma(const ChannelOptions* opt);

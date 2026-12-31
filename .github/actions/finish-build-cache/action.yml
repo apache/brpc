@@ -1,0 +1,28 @@
+name: Finish compiler cache
+description: Upload ccache only when enough new results survived cleanup
+
+runs:
+  using: composite
+  steps:
+    - name: Show ccache statistics
+      if: always() && env.BRPC_CCACHE_LIMIT != ''
+      continue-on-error: true
+      shell: bash
+      run: ccache --show-stats
+
+    - name: Measure new ccache results
+      id: stats
+      if: job.status == 'success' && env.BRPC_CCACHE_KEY != ''
+      continue-on-error: true
+      shell: bash
+      run: python3 .github/scripts/ccache_control.py finish
+
+    - uses: actions/cache/save@v6
+      if: >-
+        job.status == 'success' && steps.stats.outputs.save == 'true' &&
+        env.BRPC_CCACHE_KEY != '' && github.repository == 'apache/brpc' &&
+        github.event_name == 'push' && github.ref == 'refs/heads/master'
+      continue-on-error: true
+      with:
+        path: ~/.cache/ccache
+        key: ${{ env.BRPC_CCACHE_KEY }}

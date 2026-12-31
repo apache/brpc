@@ -110,8 +110,6 @@ TEST_P(UrmaTcpFallbackTest, fragmented_legacy_hello_needs_no_ack) {
               policy::ParseTransportHandshake(&source, socket.get(), false,
                                                nullptr).error());
     EXPECT_TRUE(source.empty());
-    EXPECT_EQ(handshake::FALLBACK_TCP,
-              AdapterTransport::Get(socket.get())->handshake_phase());
     EXPECT_EQ(nullptr, socket->parsing_context());
     CheckDisabledReply();
     // Legacy clients send RPC bytes immediately, without a four-byte ACK.
@@ -130,8 +128,6 @@ TEST_P(UrmaTcpFallbackTest, preserves_rpc_coalesced_after_rejected_hello) {
               policy::ParseTransportHandshake(&source, socket.get(), false,
                                                nullptr).error());
     EXPECT_EQ("PRPC", source.to_string());
-    EXPECT_EQ(handshake::FALLBACK_TCP,
-              AdapterTransport::Get(socket.get())->handshake_phase());
     CheckDisabledReply();
 }
 
@@ -148,8 +144,6 @@ TEST_P(UrmaTcpFallbackTest, rejects_bad_frame_length) {
     EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG,
               policy::ParseTransportHandshake(&source, socket.get(), false,
                                                nullptr).error());
-    EXPECT_EQ(handshake::FAILED,
-              AdapterTransport::Get(socket.get())->handshake_phase());
 }
 
 TEST_P(UrmaTcpFallbackTest, unsupported_hello_never_establishes_urma) {
@@ -162,15 +156,10 @@ TEST_P(UrmaTcpFallbackTest, unsupported_hello_never_establishes_urma) {
     }
     butil::IOBuf source;
     source.append(hello);
-    EXPECT_EQ(GetParam() == 2 ? PARSE_ERROR_TRY_OTHERS
-                              : PARSE_ERROR_ABSOLUTELY_WRONG,
+    EXPECT_EQ(PARSE_ERROR_TRY_OTHERS,
               policy::ParseTransportHandshake(&source, socket.get(), false,
                                                nullptr).error());
-    EXPECT_EQ(GetParam() == 2 ? handshake::FALLBACK_TCP : handshake::FAILED,
-              AdapterTransport::Get(socket.get())->handshake_phase());
-    if (GetParam() == 2) {
-        CheckDisabledReply();
-    }
+    CheckDisabledReply();
 }
 
 INSTANTIATE_TEST_SUITE_P(WireVersions, UrmaTcpFallbackTest,

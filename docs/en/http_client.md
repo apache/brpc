@@ -119,7 +119,7 @@ If user does not set host header and the URL does not have host either, for exam
 
 If user does not set host header and the URL does not have host as well, for example "/index.html?name=value", and the address initialized by the channel doesn't contain domain name. framework sets `Host` header with IP and port of the target server. A http server at 10.46.188.39:8989 should see `Host: 10.46.188.39:8989`.
 
-The header is named ":authority" in h2.
+The header is named ":authority" in h2. Set `Host` for h2 as well, framework sends it as ":authority".
 
 # Common usages
 

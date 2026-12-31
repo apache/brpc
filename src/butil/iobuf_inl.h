@@ -43,6 +43,18 @@ void SubmitIOBufSample(IOBuf::Block* block, int64_t ref);
 
 const uint16_t IOBUF_BLOCK_FLAGS_USER_DATA = 1 << 0;
 const uint16_t IOBUF_BLOCK_FLAGS_SAMPLED = 1 << 1;
+// Kind zero is the opaque metadata exposed by get_first_data_meta().
+const uint16_t IOBUF_BLOCK_META_SHIFT = 2;
+const uint16_t IOBUF_BLOCK_META_MASK = 0x7 << IOBUF_BLOCK_META_SHIFT;
+
+struct IOBufPrivateAccessor {
+    static int append_user_data(IOBuf* buf, void* data, size_t size,
+                                UserDataDeleter deleter, uint64_t meta, uint16_t kind);
+
+    static const IOBuf::BlockRef* block_ref(const IOBuf& buf, size_t i) {
+        return buf._pref_at(i);
+    }
+};
 
 inline ssize_t IOBuf::cut_into_file_descriptor(int fd, size_t size_hint) {
     return pcut_into_file_descriptor(fd, -1, size_hint);
@@ -143,11 +155,11 @@ inline bool IOBuf::empty() const {
 
 inline size_t IOBuf::length() const {
     return _small() ?
-        (_sv.refs[0].length + _sv.refs[1].length) : _bv.nbytes;
+        (static_cast<size_t>(_sv.refs[0].length) + _sv.refs[1].length) : _bv.nbytes;
 }
 
 inline bool IOBuf::_small() const {
-    return _bv.magic >= 0;
+    return _bv.magic != BIG_VIEW_MAGIC;
 }
 
 inline size_t IOBuf::_ref_num() const {
@@ -215,7 +227,8 @@ inline void IOBuf::_move_back_ref(const BlockRef& r) {
 ////////////////  IOBufCutter ////////////////
 inline size_t IOBufCutter::remaining_bytes() const {
     if (_block) {
-        return (char*)_data_end - (char*)_data + _buf->size() - _buf->_front_ref().length;
+        const char* begin = _buf->backing_block(0).data();
+        return _buf->size() - (static_cast<const char*>(_data) - begin);
     } else {
         return _buf->size();
     }
@@ -223,7 +236,7 @@ inline size_t IOBufCutter::remaining_bytes() const {
 
 inline bool IOBufCutter::cut1(void* c) {
     if (_data == _data_end) {
-        if (!load_next_ref()) {
+        if (!ensure_readable_ref()) {
             return false;
         }
     }
@@ -234,11 +247,52 @@ inline bool IOBufCutter::cut1(void* c) {
 
 inline const void* IOBufCutter::fetch1() {
     if (_data == _data_end) {
-        if (!load_next_ref()) {
+        if (!ensure_readable_ref()) {
             return nullptr;
         }
     }
     return _data;
+}
+
+inline const void* IOBufCutter::fetch_contiguous_bytes(size_t n) const {
+    if (n == 0) {
+        return "";
+    }
+    if (_block) {
+        const char* data = static_cast<const char*>(_data);
+        const char* end = static_cast<const char*>(_data_end);
+        if (n <= static_cast<size_t>(end - data)) {
+            return data;
+        }
+        // An append may have extended this reference in place.
+        end = _buf->backing_block(0).end();
+        if (data != end) {
+            return n <= static_cast<size_t>(end - data) ? data : nullptr;
+        }
+    }
+    const size_t nref = _buf->_ref_num();
+    for (size_t i = _block ? 1 : 0; i < nref; ++i) {
+        const StringPiece block = _buf->backing_block(i);
+        if (!block.empty()) {
+            return n <= block.size() ? block.data() : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+inline const void* IOBufCutter::fetch(void* aux_buffer, size_t n) const {
+    if (n == 0) {
+        return aux_buffer;
+    }
+    if (const void* data = fetch_contiguous_bytes(n)) {
+        return data;
+    }
+    const size_t remaining = remaining_bytes();
+    if (n > remaining) {
+        return nullptr;
+    }
+    _buf->copy_to(aux_buffer, n, _buf->size() - remaining);
+    return aux_buffer;
 }
 
 inline size_t IOBufCutter::copy_to(void* out, size_t n) {
@@ -259,7 +313,8 @@ inline size_t IOBufCutter::pop_front(size_t n) {
             return saved_n;
         }
         n -= size;
-        if (!load_next_ref()) {
+        _data = _data_end;
+        if (!ensure_readable_ref()) {
             return saved_n - n;
         }
     } while (true);
@@ -454,9 +509,8 @@ void dec_g_blockmem();
 void inc_g_num_hit_tls_threshold();
 void dec_g_num_hit_tls_threshold();
 
-// Function pointers to allocate or deallocate memory for a IOBuf::Block
-extern void* (*blockmem_allocate)(size_t);
-extern void  (*blockmem_deallocate)(void*);
+extern butil::static_atomic<void* (*)(size_t)> blockmem_allocate;
+extern butil::static_atomic<void (*)(void*)> blockmem_deallocate;
 
 } // namespace iobuf
 
@@ -540,7 +594,7 @@ struct IOBuf::Block {
                 iobuf::dec_g_nblock();
                 iobuf::dec_g_blockmem();
                 this->~Block();
-                iobuf::blockmem_deallocate(this);
+                iobuf::blockmem_deallocate.load(butil::memory_order_acquire)(this);
             } else if (flags & IOBUF_BLOCK_FLAGS_USER_DATA) {
                 auto ext = get_user_data_extension();
                 ext->deleter(data);
@@ -630,7 +684,8 @@ inline IOBuf::Block* create_block(const size_t block_size) {
         LOG(FATAL) << "block_size=" << block_size << " is too large";
         return nullptr;
     }
-    char* mem = (char*)iobuf::blockmem_allocate(block_size);
+    auto allocate = iobuf::blockmem_allocate.load(butil::memory_order_acquire);
+    char* mem = static_cast<char*>(allocate(block_size));
     if (mem == nullptr) {
         return nullptr;
     }

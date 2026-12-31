@@ -18,10 +18,14 @@
 #ifndef BRPC_HANDSHAKE_UBSHM_HANDSHAKE_H
 #define BRPC_HANDSHAKE_UBSHM_HANDSHAKE_H
 
+#include <cstdint>
 #include "brpc/handshake/handshake_adapter.h"
 
 namespace brpc {
 namespace handshake {
+namespace ubshm_wire {
+constexpr uint16_t HELLO_VERSION = 3;
+}  // namespace ubshm_wire
 
 // Returns the adapter used by the common transport-handshake policy parser.
 // The concrete server executor is private to the implementation.
@@ -31,8 +35,6 @@ const HandshakeRegistration& GetUBShmHandshakeRegistration();
 }  // namespace brpc
 
 #if BRPC_WITH_UBRING
-
-#include <cstdint>
 #include <string>
 
 #include <gflags/gflags.h>
@@ -82,9 +84,10 @@ public:
         : _local_len(0), _server_reply(false), _remote(),
           _local_format(local_format) {}
 
-    int ProtocolVersion() const override { return 3; }
+    int ProtocolVersion() const override {
+        return handshake::ubshm_wire::HELLO_VERSION;
+    }
     const handshake::FrameSpec& HelloFrameSpec() const override;
-    const handshake::FrameSpec& AckFrameSpec() const override;
     handshake::StepResult BuildHello(
         bool enabled, std::string* payload) override;
     handshake::StepResult ParseHello(
@@ -96,10 +99,7 @@ public:
     handshake::StepResult ParseExtension(
         const std::string& payload) override;
 
-    void ConfigureClientHello(uint64_t len, const char* shm_name);
-    void ConfigureClientHello(const SHM& local_shm) {
-        ConfigureClientHello(local_shm.len, local_shm.name);
-    }
+    void ConfigureClientHello(const SHM& local_shm);
     void ConfigureServerReply(uint64_t len) {
         _local_len = len;
         _server_reply = true;
@@ -107,14 +107,7 @@ public:
     const HelloMessage& remote() const { return _remote; }
     UbrDataFormat local_format() const { return _local_format; }
 
-    handshake::StepResult BuildHello(
-        bool enabled, uint64_t len, const char* shm_name,
-        std::string* payload) const;
-    handshake::StepResult ParseHello(
-        const std::string& payload, HelloMessage* message) const;
-
 private:
-    bool NegotiationValid(const HelloMessage& message) const;
     uint64_t _local_len;
     std::string _local_name;
     bool _server_reply;

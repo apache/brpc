@@ -91,8 +91,9 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/jsonout DESTINATION ${CMAKE_CURRENT_BINARY
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/run_tests.sh DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 
 SET(TEST_BUTIL_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/abalist_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/aligned_memory_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arena_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/rapidjson_allocator_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/at_exit_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/atomicops_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/baidu_thread_local_unittest.cpp
@@ -216,12 +217,6 @@ endif()
 
 # Read module-owned sources from their targets, not parent-scope variables.
 get_target_property(BUTIL_SOURCES BUTIL_LIB SOURCES)
-# Source properties are directory-scoped; reuse production CRC32C settings.
-get_target_property(butil_crc32c_options BUTIL_LIB BRPC_CRC32C_COMPILE_OPTIONS)
-if(butil_crc32c_options)
-    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/butil/crc32c.cc
-        APPEND PROPERTY COMPILE_OPTIONS ${butil_crc32c_options})
-endif()
 get_target_property(BVAR_SOURCES BVAR_LIB SOURCES)
 set(SOURCES)
 foreach(component BVAR BTHREAD JSON2PB MCPACK2PB BRPC)
@@ -233,7 +228,7 @@ add_library(BUTIL_DEBUG_LIB OBJECT ${BUTIL_SOURCES})
 add_library(SOURCES_DEBUG_LIB OBJECT ${SOURCES})
 add_dependencies(SOURCES_DEBUG_LIB PROTO_LIB)
 target_link_libraries(BUTIL_DEBUG_LIB PRIVATE brpc_test_config)
-target_link_libraries(SOURCES_DEBUG_LIB PRIVATE brpc_test_config brpc_leveldb)
+target_link_libraries(SOURCES_DEBUG_LIB PRIVATE brpc_test_config brpc_leveldb brpc_crc32c)
 
 # shared library needs POSITION_INDEPENDENT_CODE
 set_property(TARGET ${BUTIL_DEBUG_LIB} PROPERTY POSITION_INDEPENDENT_CODE 1)
@@ -296,20 +291,15 @@ endforeach()
 
 # FlatBuffers tests use the release library, independently of the debug suite.
 if(WITH_FLATBUFFERS)
-    find_program(FLATBUFFERS_FLATC_EXECUTABLE NAMES flatc)
-    if(NOT FLATBUFFERS_FLATC_EXECUTABLE)
-        message(FATAL_ERROR
-            "FlatBuffers tests require an installed flatc; set FLATBUFFERS_FLATC_EXECUTABLE.")
-    endif()
     set(FLATBUFFERS_TEST_HEADER
         "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers_message_generated.h")
     add_custom_command(
         OUTPUT "${FLATBUFFERS_TEST_HEADER}"
-        COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --cpp
+        COMMAND "${FLATC_EXECUTABLE}" --cpp
                 -o "${CMAKE_CURRENT_BINARY_DIR}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers_message.fbs"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers_message.fbs"
-                "${FLATBUFFERS_FLATC_EXECUTABLE}"
+                "${FLATC_EXECUTABLE}"
         COMMENT "Generating FlatBuffers test messages"
         VERBATIM)
     foreach(FB_TEST brpc_flatbuffers_unittest brpc_flatbuffers_protocol_unittest)
@@ -320,6 +310,8 @@ if(WITH_FLATBUFFERS)
             brpc-static brpc_test_config gtest_main ${DYNAMIC_LIB})
         add_test(NAME ${FB_TEST} COMMAND ${FB_TEST})
     endforeach()
+
+    add_dependencies(brpc_flatbuffers_protocol_unittest PROTO_LIB)
 
     if(WITH_RDMA)
         # Requires real RDMA hardware; build and run explicitly, outside CTest.
@@ -390,6 +382,10 @@ if(BUILD_FUZZ_TESTS)
         fuzz_baidu_rpc fuzz_mongo fuzz_memcache
         fuzz_couchbase fuzz_streaming fuzz_http_parser fuzz_amf
         fuzz_rtmp)
+
+    if(WITH_THRIFT)
+        list(APPEND FUZZ_TARGETS fuzz_thrift)
+    endif()
 
 
     foreach(target ${FUZZ_TARGETS})

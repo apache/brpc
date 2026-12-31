@@ -45,7 +45,6 @@ void UBShmTransport::Init(Socket* socket, const SocketOptions& options) {
     _socket = socket;
     _default_connect = options.app_connect;
     _on_edge_trigger = nullptr;
-    _ub_state = UB_UNKNOWN;
     _ub_ep = new ubring::UBShmEndpoint(socket);
 }
 
@@ -53,14 +52,12 @@ void UBShmTransport::Release() {
     if (_ub_ep) {
         delete _ub_ep;
         _ub_ep = nullptr;
-        _ub_state = UB_UNKNOWN;
     }
 }
 
 int UBShmTransport::Reset(int32_t expected_nref) {
     if (_ub_ep) {
         _ub_ep->Reset();
-        _ub_state = UB_UNKNOWN;
     }
     return 0;
 }
@@ -69,47 +66,11 @@ std::shared_ptr<AppConnect> UBShmTransport::Connect() {
     return _default_connect;
 }
 
-void UBShmTransport::SetHighSpeedAvailable(bool available) {
-    _ub_state = available ? UB_ON : UB_OFF;
+bool UBShmTransport::UpgradeActive() const {
+    return AdapterTransport::Get(_socket)->handshake_phase() ==
+           handshake::ESTABLISHED;
 }
 
-int UBShmTransport::PrepareUpgradeResources(ubring::SHM* local_trx_shm,
-                                            const char* shm_name) {
-    return _ub_ep->AllocateClientResources(local_trx_shm, shm_name);
-}
-
-int UBShmTransport::NegotiateUpgradeResources(ubring::SHM* local_trx_shm,
-                                              const char* shm_name,
-                                              uint64_t remote_shm_len,
-                                              ubring::UbrDataFormat format) {
-    return _ub_ep->_ub_ring->UbrMapRemoteShm(
-        local_trx_shm, shm_name, remote_shm_len, format);
-}
-
-int UBShmTransport::PrepareServerUpgradeResources(ubring::SHM* remote_trx_shm,
-                                                  ubring::SHM* local_trx_shm,
-                                                  ubring::UbrDataFormat format) {
-    return _ub_ep->AllocateServerResources(
-        remote_trx_shm, local_trx_shm, format);
-}
-
-void UBShmTransport::ActivateUpgrade() {
-    SetHighSpeedAvailable(true);
-}
-
-void UBShmTransport::DeactivateUpgrade() {
-    const bool abort_upgrade = !UpgradeActive();
-    SetHighSpeedAvailable(false);
-    if (_ub_ep != nullptr) {
-        _ub_ep->Reset(abort_upgrade);
-    }
-}
-
-void UBShmTransport::FinishUpgrade() {
-    if (_ub_ep != nullptr && _ub_ep->_ub_ring != nullptr) {
-        _ub_ep->_ub_ring->UbrUnlinkLocalShm();
-    }
-}
 
 int UBShmTransport::CutFromIOBuf(butil::IOBuf* buf) {
     butil::IOBuf* data[1] = {buf};
@@ -121,36 +82,26 @@ ssize_t UBShmTransport::CutFromIOBufList(butil::IOBuf** buf, size_t ndata) {
     return _ub_ep->CutFromIOBufList(buf, ndata);
 }
 
-int UBShmTransport::WaitEpollOut(butil::atomic<int> *_epollout_butex,
-                                    bool pollin, const timespec duetime) {
-    if (_ub_state == UB_ON) {
-        const int expected_val = _epollout_butex->load(butil::memory_order_acquire);
-        CHECK(_ub_ep != nullptr);
-        if (!_ub_ep->IsWritable()) {
-            g_vars->nwaitepollout << 1;
-            _ub_ep->PollerRegisterEpollOut(pollin);
-            const int wait_rc =
-                bthread::butex_wait(_epollout_butex, expected_val, &duetime);
-            if (wait_rc < 0) {
-                if (errno != EAGAIN && errno != ETIMEDOUT) {
-                    const int saved_errno = errno;
-                    PLOG(WARNING) << "Fail to wait ub window of " << _socket;
-                    _socket->SetFailed(saved_errno, "Fail to wait ub window of %s: %s",
-                                       _socket->description().c_str(),
-                                       berror(saved_errno));
-                }
-                if (_socket->Failed()) {
-                    // NOTE:
-                    // Different from TCP, we cannot find the UB channel
-                    // failed by writing to it. Thus we must check if it
-                    // is already failed here.
-                    return 1;
-                }
-            }
-            _ub_ep->PollerUnRegisterEpollOut(pollin);
+int UBShmTransport::WaitEpollOut(butil::atomic<int>* epollout_butex,
+                                bool pollin, const timespec duetime) {
+    const int expected_val = epollout_butex->load(butil::memory_order_acquire);
+    if (_socket->Failed()) {
+        return 1;
+    }
+    CHECK(_ub_ep != nullptr);
+    if (!_ub_ep->IsWritable()) {
+        g_vars->nwaitepollout << 1;
+        _ub_ep->PollerRegisterEpollOut(pollin);
+        const int wait_rc =
+            bthread::butex_wait(epollout_butex, expected_val, &duetime);
+        const int saved_errno = errno;
+        _ub_ep->PollerUnRegisterEpollOut(pollin);
+        if (wait_rc < 0 && saved_errno != EAGAIN && saved_errno != ETIMEDOUT) {
+            _socket->SetFailed(saved_errno, "Fail to wait ub window of %s: %s",
+                               _socket->description().c_str(), berror(saved_errno));
         }
     }
-    return 0;
+    return _socket->Failed() ? 1 : 0;
 }
 
 void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
@@ -170,7 +121,7 @@ void UBShmTransport::ProcessEvent(bthread_attr_t attr) {
 }
 
 void UBShmTransport::QueueMessage(InputMessageClosure& input_msg,
-                                 int* num_bthread_created, bool last_msg) {
+                                 bool /*last_msg*/, int* num_bthread_created) {
     InputMessageBase* to_run_msg = input_msg.release();
     if (!to_run_msg) {
         return;

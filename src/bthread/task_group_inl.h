@@ -102,9 +102,15 @@ inline void TaskGroup::push_rq(bthread_t tid) {
 }
 
 inline void TaskGroup::flush_nosignal_tasks_remote() {
-    if (_remote_num_nosignal) {
-        _remote_rq._mutex.lock();
-        flush_nosignal_tasks_remote_locked(_remote_rq._mutex);
+    _remote_rq._mutex.lock();
+    flush_nosignal_tasks_remote_locked(_remote_rq._mutex);
+}
+
+inline void RemoteTaskBatch::flush() {
+    while (BAIDU_UNLIKELY(!_targets->empty())) {
+        TaskGroup* target = _targets->back();
+        _targets->pop_back();
+        target->flush_nosignal_tasks_remote();
     }
 }
 

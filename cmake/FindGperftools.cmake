@@ -48,14 +48,18 @@ find_path(GPERFTOOLS_INCLUDE_DIR
   NAMES gperftools/heap-profiler.h
   HINTS ${Gperftools_ROOT_DIR}/include)
 
-set(GPERFTOOLS_LIBRARIES ${GPERFTOOLS_TCMALLOC_AND_PROFILER})
-
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(
   Gperftools
   DEFAULT_MSG
-  GPERFTOOLS_LIBRARIES
+  GPERFTOOLS_TCMALLOC_AND_PROFILER
   GPERFTOOLS_INCLUDE_DIR)
+
+if(GPERFTOOLS_FOUND)
+  set(GPERFTOOLS_LIBRARIES ${GPERFTOOLS_TCMALLOC_AND_PROFILER})
+else()
+  set(GPERFTOOLS_LIBRARIES "")
+endif()
 
 mark_as_advanced(
   Gperftools_ROOT_DIR

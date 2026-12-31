@@ -8,8 +8,8 @@ RDMA、UBSHM 和 URMA 共用握手流程，以 TCP 交换控制帧。升级成�
 | 组件 | 职责 |
 | --- | --- |
 | `AdapterTransport` | 持有 TCP 与高速 Transport，启动握手、分发输入并选择数据面 |
-| `HandshakeSession` | 编排客户端和服务端流程，管理帧收发、增量解析和终态发布 |
-| `HandshakeProtocol` | 编解码 hello、ACK 和扩展帧，校验协议版本及字段 |
+| `HandshakeSession` | 编排单次握手，处理公共 ACK、增量解析和终态发布 |
+| `HandshakeProtocol` | 编解码 Hello 和扩展帧，校验协议版本及字段 |
 | `HandshakeTransport` | 准备和协商资源，处理升级、回退及失败清理 |
 | 各传输的 Endpoint | 管理传输资源和数据面 |
 
@@ -33,7 +33,7 @@ RDMA 和 UBSHM 各自声明 hello 帧规格及升级入口，由静态表统一�
 
 ## 协议兼容
 
-- RDMA 保持 v2/v3 wire format 和协议数值 ID `1`。公共握手使用枚举
+- RDMA 保持 v2/v3 wire format 和协议数值 ID `31`。公共握手使用枚举
   `PROTOCOL_RDMA_HANDSHAKE`，注册名称为 `rdma_handshake`。
 - UBSHM 使用 64 字节 v3 hello、4 字节网络序格式扩展和 4 字节 ACK。
   IPC 后端选择 `IPC_V2`，UBS 后端选择 `LEGACY_64`；格式相同则升级，否则

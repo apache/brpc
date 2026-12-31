@@ -255,6 +255,10 @@ public:
     // just like what redis-server does.
     // `args' is the array of request command. For example, "set somekey somevalue"
     // corresponds to args[0]=="set", args[1]=="somekey" and args[2]=="somevalue".
+    // Both `args' and the underlying string buffers referenced by its StringPiece
+    // elements are only valid during the current Run() call. Handlers that buffer
+    // commands across Run() calls (for example, batched or transaction handlers)
+    // must copy the argument strings instead of retaining StringPiece views.
     // `output', which should be filled by user, is the content that sent to client side.
     // Read brpc/src/redis_reply.h for more usage.
     // `flush_batched' indicates whether the user should flush all the results of
@@ -293,6 +297,8 @@ public:
     // which should return CONTINUE.
     // 5) An ending marker(exec) is found in transaction_handler.Run(), user exeuctes all
     // the commands and return OK. This Transation is done.
+    // Note: argument strings passed to Run() are not retained across reads; the
+    // transaction handler must copy any arguments it needs to keep until exec.
     virtual RedisCommandHandler* NewTransactionHandler();
 };
 

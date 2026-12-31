@@ -19,13 +19,23 @@
 
 #include "butil/logging.h"
 #include "brpc/adapter_transport.h"
+#include "brpc/handshake/handshake_adapter.h"
+#include "brpc/socket.h"
 
 namespace brpc {
 namespace policy {
 
 ParseResult ParseTransportHandshake(butil::IOBuf* source, Socket* socket,
                                     bool /*read_eof*/, const void* /*arg*/) {
-    return AdapterTransport::Get(socket)->ProcessUpgradeReadable(source);
+    if (socket->is_ssl()) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    const auto* registration =
+        handshake::HandshakeRegistration::Find(socket->socket_mode());
+    if (registration != nullptr && registration->run_client != nullptr) {
+        return AdapterTransport::Get(socket)->ProcessUpgradeReadable(source);
+    }
+    return handshake::ParseFallbackHandshake(source, socket);
 }
 
 void ProcessTransportHandshake(InputMessageBase* msg) {

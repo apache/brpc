@@ -69,9 +69,9 @@ public:
                               const std::string& payload,
                               std::string* frame);
     static FrameResult ReadFrame(HandshakeIO* io, const FrameSpec& spec,
-                                 bool push_back_on_not_mine,
                                  std::string* payload,
                                  std::string* received_magic = nullptr);
+    // A null payload consumes a complete frame without copying its body.
     static FrameResult ParseBufferedFrame(butil::IOBuf* input,
                                           const FrameSpec& spec,
                                           std::string* payload,

@@ -191,13 +191,6 @@ bool ValidHello(const ParsedHello& h) {
 
 namespace {
 
-const handshake::FrameSpec& UrmaAckFrameSpec() {
-    static const handshake::FrameSpec spec(
-        nullptr, 0, sizeof(uint32_t), sizeof(uint32_t),
-        handshake::FrameSpec::FIXED);
-    return spec;
-}
-
 void TranslateV2Hello(const v2_wire::HelloMessage& message,
                       ParsedHello* out) {
     out->buffer_size = message.buffer_size;
@@ -263,10 +256,6 @@ void FillV3Hello(const ParsedHello& p, UrmaHello* out) {
 
 const handshake::FrameSpec& UrmaHandshakeAdapter::HelloFrameSpec() const {
     return handshake::UrmaHelloFrameSpec(_version);
-}
-
-const handshake::FrameSpec& UrmaHandshakeAdapter::AckFrameSpec() const {
-    return UrmaAckFrameSpec();
 }
 
 handshake::StepResult UrmaHandshakeAdapter::BuildHello(
@@ -338,55 +327,63 @@ handshake::StepResult UrmaHandshakeAdapter::ParseHello(
     return handshake::STEP_OK;
 }
 
-std::unique_ptr<UrmaHandshakeAdapter> CreateClientHandshakeAdapter(
-    UrmaEndpoint* ep) {
-    return std::unique_ptr<UrmaHandshakeAdapter>(
-        new UrmaHandshakeAdapter(
-            ep, FLAGS_urma_client_handshake_version == 3 ? 3 : 2));
-}
-
-std::vector<std::unique_ptr<UrmaHandshakeAdapter> >
-CreateServerHandshakeAdapters(UrmaEndpoint* ep) {
-    std::vector<std::unique_ptr<UrmaHandshakeAdapter> > adapters;
-    adapters.emplace_back(new UrmaHandshakeAdapter(ep, 2));
-    adapters.emplace_back(new UrmaHandshakeAdapter(ep, 3));
-    return adapters;
-}
-
 }  // namespace urma
 
 namespace handshake {
-
 namespace {
 
-class UrmaClientHandshakeTransport : public HandshakeTransport {
+class UrmaHandshakeTransport : public HandshakeTransport {
 public:
-    UrmaClientHandshakeTransport(UrmaTransport* transport,
-                                urma::UrmaHandshakeAdapter* protocol)
-        : _transport(transport), _protocol(protocol) {}
+    UrmaHandshakeTransport(UrmaTransport* transport, bool server)
+        : _transport(transport), _server(server) {}
 
-    StepResult PrepareResources() override {
-        return _transport->PrepareUpgradeResources(false) == 0
+    StepResult PrepareResources(HandshakeProtocol&) override {
+        return _transport->PrepareUpgradeResources(_server) == 0
             ? STEP_OK : STEP_FALLBACK;
     }
-    StepResult NegotiateResources() override {
-        return _transport->NegotiateUpgradeResources(
-                   _protocol->remote(), false) == 0
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override {
+        const auto& remote = static_cast<urma::UrmaHandshakeAdapter&>(protocol).remote();
+        return _transport->NegotiateUpgradeResources(remote, _server) == 0
             ? STEP_OK : STEP_FALLBACK;
     }
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
+    bool CommitResources() override {
+        _transport->ActivateUpgrade();
+        return true;
+    }
+    void ResetResources() override { _transport->DeactivateUpgrade(); }
 
 private:
     UrmaTransport* _transport;
-    urma::UrmaHandshakeAdapter* _protocol;
+    bool _server;
 };
 
-int RunRegisteredUrmaClientHandshake(Transport* high_speed, Socket*,
-                                     HandshakeSession& session) {
-    return RunUrmaClientHandshake(static_cast<UrmaTransport*>(high_speed),
-                                  session, session.socket_io());
+class UrmaServerHandshakeAdapter : public HandshakeAdapter {
+protected:
+    const std::string& DeclinedHello(const FrameSpec& spec) const override {
+        return UrmaDeclinedHello(spec);
+    }
+    bool WaitForDeclineAck() const override { return false; }
+    StepResult RunServerStep(butil::IOBuf* source, Socket* socket,
+                             HandshakeSession& session, const FrameSpec* hello) override {
+        auto* adapter = AdapterTransport::Get(socket);
+        if (!adapter->upgrade_capable(SOCKET_MODE_URMA)) {
+            return Decline(source, socket, hello, &session);
+        }
+        auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
+        urma::UrmaHandshakeAdapter v2(transport->GetUrmaEp(), 2);
+        urma::UrmaHandshakeAdapter v3(transport->GetUrmaEp(), 3);
+        UrmaHandshakeTransport participant(transport, true);
+        return session.RunServer(session.socket_io(), {&v2, &v3}, source, &participant);
+    }
+};
+
+int RunUrmaClientHandshake(Transport* high_speed, Socket*, HandshakeSession& session) {
+    auto* transport = static_cast<UrmaTransport*>(high_speed);
+    urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
+        urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
+    UrmaHandshakeTransport participant(transport, false);
+    const auto result = session.RunClient(session.socket_io(), &protocol, &participant);
+    return result == STEP_ERROR ? (errno != 0 ? errno : EPROTO) : 0;
 }
 
 int StartUrmaReceive(Transport* high_speed) {
@@ -399,85 +396,14 @@ int StartUrmaReceive(Transport* high_speed) {
     return error;
 }
 
-class UrmaServerHandshakeTransport : public HandshakeTransport {
-public:
-    UrmaServerHandshakeTransport(UrmaTransport* transport,
-                                 butil::IOBuf* source)
-        : _transport(transport), _source(source), _protocol(nullptr) {}
-
-    void OnProtocolSelected(HandshakeProtocol* protocol) override {
-        _protocol = static_cast<urma::UrmaHandshakeAdapter*>(protocol);
-    }
-    StepResult PrepareResources() override {
-        if (_transport->PrepareUpgradeResources(true) == 0) {
-            return STEP_OK;
-        }
-        return STEP_FALLBACK;
-    }
-    StepResult NegotiateResources() override {
-        CHECK(_protocol != nullptr);
-        if (_transport->NegotiateUpgradeResources(
-                _protocol->remote(), true) == 0) {
-            return STEP_OK;
-        }
-        return STEP_FALLBACK;
-    }
-    void OnEstablished() override { _transport->ActivateUpgrade(); }
-    void OnFallback() override { _transport->DeactivateUpgrade(); }
-    void OnFailed() override { _transport->DeactivateUpgrade(); }
-    StepResult ValidateEstablished() override {
-        return _source->empty() ? STEP_OK : STEP_ERROR;
-    }
-
-private:
-    UrmaTransport* _transport;
-    butil::IOBuf* _source;
-    urma::UrmaHandshakeAdapter* _protocol;
-};
-
-class UrmaServerHandshakeAdapter : public HandshakeAdapter {
-protected:
-    StepResult RunServerStep(butil::IOBuf* source, Socket* socket) override {
-        AdapterTransport* adapter = AdapterTransport::Get(socket);
-        if (!adapter->upgrade_capable(SOCKET_MODE_URMA)) {
-            return RunUrmaFallbackServerHandshake(source, socket);
-        }
-        UrmaTransport* transport = static_cast<UrmaTransport*>(
-            adapter->high_speed_transport());
-        std::vector<std::unique_ptr<urma::UrmaHandshakeAdapter> > owned =
-            urma::CreateServerHandshakeAdapters(transport->GetUrmaEp());
-        std::vector<HandshakeProtocol*> protocols;
-        for (size_t i = 0; i < owned.size(); ++i) {
-            protocols.push_back(owned[i].get());
-        }
-        UrmaServerHandshakeTransport participant(transport, source);
-        auto* session = adapter->handshake_session();
-        return session->RunServer(session->socket_io(), protocols, source,
-                                  &participant, false);
-    }
-
-    HandshakeSession* GetSession(Socket* socket) const override {
-        return AdapterTransport::Get(socket)->handshake_session();
-    }
-};
-
 }  // namespace
-
-int RunUrmaClientHandshake(UrmaTransport* transport, HandshakeSession& session,
-                           HandshakeIO& io) {
-    auto protocol = urma::CreateClientHandshakeAdapter(transport->GetUrmaEp());
-    UrmaClientHandshakeTransport participant(transport, protocol.get());
-    const auto result = session.RunClient(io, protocol.get(), &participant);
-    return result == STEP_ERROR ? errno : 0;
-}
 
 const HandshakeRegistration& GetUrmaHandshakeRegistration() {
     static UrmaServerHandshakeAdapter server;
-    static const auto upgrade = HandshakeRegistration::ForTransport<UrmaTransport>(
-        urma::IsUrmaAvailable, RunRegisteredUrmaClientHandshake, StartUrmaReceive);
     static const HandshakeRegistration registration = {
-        SOCKET_MODE_URMA, &server,
-        {&UrmaHelloFrameSpec(2), &UrmaHelloFrameSpec(3)}, &upgrade, nullptr,
+        SOCKET_MODE_URMA, &server, {&UrmaHelloFrameSpec(2), &UrmaHelloFrameSpec(3)},
+        nullptr, UrmaTransport::UpgradeReady, urma::IsUrmaAvailable,
+        RunUrmaClientHandshake, StartUrmaReceive,
     };
     return registration;
 }
