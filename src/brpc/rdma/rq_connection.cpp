@@ -1117,8 +1117,9 @@ void RqConnection::PollCq(Socket* m) {
                 bytes += nr;
             }
         }
-        // Send CQE has no messages to process.
-        if (send) {
+        // SEND completions and zero-byte ACKs carry no new payload.
+        // Deliver would reparse buffered input and refresh _last_readtime_us.
+        if (send || bytes == 0) {
             continue;
         }
 
