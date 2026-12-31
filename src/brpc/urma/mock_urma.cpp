@@ -82,25 +82,20 @@ std::atomic<uint32_t> next_jetty_id{1};
 // Deterministic fault injection, exported only by the link-time mock.
 std::atomic<int> fail_jetty_delete{0};
 std::atomic<int> fail_jetty_delete_status{EBUSY};
-std::atomic<int> jetty_delete_success{0};
 std::atomic<int> fail_jfc_delete_consumed{0};
 std::atomic<int> jfc_delete_calls{0};
 std::atomic<int> jfc_invalid_delete_calls{0};
 std::atomic<bool> fail_jetty_import{false};
 std::atomic<int> fail_send_after{-1};
-std::atomic<int> fail_send_eagain_after{-1};
+std::atomic<int> fail_send_status{URMA_EINVAL};
 std::atomic<bool> hold_send_eagain{false};
 std::atomic<int> send_eagain_hits{0};
 std::atomic<bool> hold_send_imm_eagain{false};
 std::atomic<int> send_imm_eagain_hits{0};
 std::atomic<int> fail_send_imm_status_count{0};
 std::atomic<int> fail_send_imm_status{URMA_EINVAL};
-std::atomic<bool> pause_send{false};
-std::atomic<bool> send_entered{false};
 std::atomic<bool> pause_send_copy{false};
 std::atomic<bool> send_copy_entered{false};
-std::atomic<bool> pause_send_return{false};
-std::atomic<bool> send_return_entered{false};
 
 void PushCompletion(urma_jfc_t* jfc, JfcState* state,
                     const urma_cr_t& completion) {
@@ -370,11 +365,11 @@ urma_jfc_t *urma_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg) {
 }
 
 void brpc_urma_mock_fail_jfc_delete_consumed(int count) {
+    if (count > 0) {
+        jfc_delete_calls.store(0);
+        jfc_invalid_delete_calls.store(0);
+    }
     fail_jfc_delete_consumed.store(count);
-}
-void brpc_urma_mock_reset_jfc_delete_stats() {
-    jfc_delete_calls.store(0);
-    jfc_invalid_delete_calls.store(0);
 }
 int brpc_urma_mock_jfc_delete_calls() {
     return jfc_delete_calls.load();
@@ -517,12 +512,6 @@ void brpc_urma_mock_fail_jetty_delete_status(int count, int status) {
     fail_jetty_delete_status.store(status);
     fail_jetty_delete.store(count);
 }
-void brpc_urma_mock_reset_jetty_delete_success() {
-    jetty_delete_success.store(0);
-}
-int brpc_urma_mock_jetty_delete_success() {
-    return jetty_delete_success.load();
-}
 
 urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
     int failures = fail_jetty_delete.load();
@@ -538,7 +527,6 @@ urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
     jetty_id_map.erase(jetty->jetty_id.id);
     jetty_map.erase(jetty);
     delete jetty;
-    jetty_delete_success.fetch_add(1);
     return URMA_SUCCESS;
 }
 
@@ -604,26 +592,24 @@ urma_status_t urma_modify_jetty(urma_jetty_t *jetty, urma_jetty_attr_t *attr) {
     return URMA_SUCCESS;
 }
 
-void brpc_urma_mock_fail_send_after(int successful_wrs) {
+void brpc_urma_mock_fail_send_after(int successful_wrs, int status) {
+    fail_send_status.store(status);
     fail_send_after.store(successful_wrs);
 }
-void brpc_urma_mock_fail_send_eagain_after(int successful_wrs) {
-    fail_send_eagain_after.store(successful_wrs);
-}
 void brpc_urma_mock_hold_send_eagain(bool hold) {
+    if (hold) {
+        send_eagain_hits.store(0);
+    }
     hold_send_eagain.store(hold);
-}
-void brpc_urma_mock_reset_send_eagain_hits() {
-    send_eagain_hits.store(0);
 }
 int brpc_urma_mock_send_eagain_hits() {
     return send_eagain_hits.load();
 }
 void brpc_urma_mock_hold_send_imm_eagain(bool hold) {
+    if (hold) {
+        send_imm_eagain_hits.store(0);
+    }
     hold_send_imm_eagain.store(hold);
-}
-void brpc_urma_mock_reset_send_imm_eagain_hits() {
-    send_imm_eagain_hits.store(0);
 }
 int brpc_urma_mock_send_imm_eagain_hits() {
     return send_imm_eagain_hits.load();
@@ -632,26 +618,14 @@ void brpc_urma_mock_fail_send_imm_status(int count, int status) {
     fail_send_imm_status.store(status);
     fail_send_imm_status_count.store(count);
 }
-void brpc_urma_mock_pause_send(bool pause) {
-    if (pause) send_entered.store(false);
-    pause_send.store(pause);
-}
-bool brpc_urma_mock_send_entered() {
-    return send_entered.load();
-}
 void brpc_urma_mock_pause_send_copy(bool pause) {
-    if (pause) send_copy_entered.store(false);
+    if (pause) {
+        send_copy_entered.store(false);
+    }
     pause_send_copy.store(pause);
 }
 bool brpc_urma_mock_send_copy_entered() {
     return send_copy_entered.load();
-}
-void brpc_urma_mock_pause_send_return(bool pause) {
-    if (pause) send_return_entered.store(false);
-    pause_send_return.store(pause);
-}
-bool brpc_urma_mock_send_return_entered() {
-    return send_return_entered.load();
 }
 
 urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
@@ -677,16 +651,22 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
 
     for (urma_jfs_wr_t* current = wr; current; current = current->next) {
         if (current->opcode == URMA_OPC_SEND) {
-            send_entered.store(true);
-            while (pause_send.load()) usleep(1000);
             int remaining = fail_send_after.load();
             while (remaining >= 0) {
                 if (fail_send_after.compare_exchange_weak(
                         remaining, remaining - 1)) {
                     if (remaining == 0) {
+                        const auto status = static_cast<urma_status_t>(
+                            fail_send_status.load());
                         if (bad_wr) *bad_wr = current;
-                        errno = EIO;
-                        return URMA_EINVAL;
+                        if (status == URMA_EAGAIN) {
+                            send_eagain_hits.fetch_add(1);
+                            // Intentionally leave errno untouched to mirror
+                            // real providers that report URMA_EAGAIN via rc.
+                        } else {
+                            errno = EIO;
+                        }
+                        return status;
                     }
                     break;
                 }
@@ -695,20 +675,6 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                 send_eagain_hits.fetch_add(1);
                 if (bad_wr) *bad_wr = current;
                 return URMA_EAGAIN;
-            }
-            int eagain_remaining = fail_send_eagain_after.load();
-            while (eagain_remaining >= 0) {
-                if (fail_send_eagain_after.compare_exchange_weak(
-                        eagain_remaining, eagain_remaining - 1)) {
-                    if (eagain_remaining == 0) {
-                        send_eagain_hits.fetch_add(1);
-                        if (bad_wr) *bad_wr = current;
-                        // Intentionally leave errno untouched to mirror real
-                        // providers that return URMA_EAGAIN via rc only.
-                        return URMA_EAGAIN;
-                    }
-                    break;
-                }
             }
         } else if (current->opcode == URMA_OPC_SEND_IMM) {
             int status_failures = fail_send_imm_status_count.load();
@@ -806,10 +772,6 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
         // A TX CQE releases the application's last payload reference. The
         // simulated DMA above must finish before making that CQE visible.
         complete_send();
-        if (current->opcode == URMA_OPC_SEND) {
-            send_return_entered.store(true);
-            while (pause_send_return.load()) usleep(1000);
-        }
     }
     if (bad_wr) {
         *bad_wr = nullptr;
