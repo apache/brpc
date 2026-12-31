@@ -992,6 +992,7 @@ int Stream::SetFailed(const StreamIds& ids, int error_code, const char* reason_f
 }
 
 void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
+    std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     bool already_connected = false;
     {
         BAIDU_SCOPED_LOCK(_connect_mutex);
@@ -1003,7 +1004,6 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
         return;
     }
     CHECK(_host_socket != nullptr);
-    std::unique_ptr<butil::IOBuf> buf_guard(response_buffer);
     ParseResult pr = policy::ParseRpcMessage(response_buffer, _host_socket, true, nullptr);
     if (!pr.is_ok()) {
         if (pr.error() == PARSE_ERROR_NO_RESOURCE) {
@@ -1041,17 +1041,18 @@ void Stream::HandleRpcResponse(butil::IOBuf* response_buffer) {
     msg->_base_real_us = butil::gettimeofday_us();
     msg->_arg = nullptr; // ProcessStreamRpcResponse() don't need arg
     policy::ProcessStreamRpcResponse(msg);
-    bool connected = false;
+    bool established = false;
     {
         BAIDU_SCOPED_LOCK(_connect_mutex);
-        connected = _remote_settings.IsInitialized() &&
-                    _connected.load(butil::memory_order_relaxed) &&
-                    !Failed();
+        established = _remote_settings.IsInitialized() &&
+                      (_connected.load(butil::memory_order_relaxed) ||
+                       _error_code == 0);
     }
-    if (!connected) {
-        // The RPC response did not connect the stream, e.g. the RPC failed or
-        // the response was dropped. Discard frames queued behind it.
-        FailRpcResponse(EPROTO, "Rpc response did not establish the stream");
+    if (!established) {
+        // The RPC response did not establish the stream, e.g. the RPC failed
+        // or the response was dropped. Discard frames queued behind it without
+        // overwriting the error recorded on the stream.
+        _rpc_response_failed = true;
     }
 }
 

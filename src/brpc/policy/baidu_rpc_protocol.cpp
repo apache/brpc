@@ -958,7 +958,7 @@ static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
     if (rc != 0) {
         LOG_IF(ERROR, rc != EINVAL && rc != EPERM)
             << "Fail to lock correlation_id=" << cid << ": " << berror(rc);
-        if (remote_stream_id != INVALID_STREAM_ID) {
+        if (from_stream && remote_stream_id != INVALID_STREAM_ID) {
             SendStreamRst(msg->socket(), remote_stream_id);
             const auto & extra_stream_ids = meta.stream_settings().extra_stream_ids();
             for (int i = 0; i < extra_stream_ids.size(); ++i) {
@@ -973,8 +973,11 @@ static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
         LOG(WARNING) << "correlation_id=" << cid.value
                      << " of the response from " << *msg->socket()
                      << " does not match a request sent over it, drop it";
+        const bool raw_streaming =
+            !from_stream && cntl != nullptr &&
+            !ControllerPrivateAccessor(cntl).request_streams().empty();
         CHECK_EQ(0, bthread_id_unlock(cid));
-        if (remote_stream_id != INVALID_STREAM_ID) {
+        if (!raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
             SendStreamRst(msg->socket(), remote_stream_id);
             const auto& extra_stream_ids = meta.stream_settings().extra_stream_ids();
             for (int i = 0; i < extra_stream_ids.size(); ++i) {
@@ -985,7 +988,9 @@ static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
     }
 
     ControllerPrivateAccessor accessor(cntl);
-    if (remote_stream_id != INVALID_STREAM_ID) {
+    const bool raw_streaming =
+        !from_stream && !accessor.request_streams().empty();
+    if (!raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
         accessor.set_remote_stream_settings(
                 new StreamSettings(meta.stream_settings()));
     }
@@ -1012,8 +1017,7 @@ static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
                                   "%s", response_meta.error_text().c_str());
             break;
         } 
-        if (!from_stream && !accessor.request_streams().empty() &&
-            remote_stream_id != INVALID_STREAM_ID) {
+        if (raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
             // A successful response of a streaming RPC is carried by a DATA
             // frame of its first request stream.
             cntl->SetFailed(EPROTO,

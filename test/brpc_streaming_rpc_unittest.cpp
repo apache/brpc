@@ -19,6 +19,7 @@
 
 // Date: 2015/10/22 16:28:44
 
+#include <errno.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -399,6 +400,9 @@ static void WriteAll(int fd, const butil::IOBuf& buf) {
     size_t written = 0;
     while (written < data.size()) {
         ssize_t r = write(fd, data.data() + written, data.size() - written);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
         if (r <= 0) {
             return;
         }
@@ -485,6 +489,9 @@ public:
                 size_t n = 0;
                 while (n < sizeof(header)) {
                     ssize_t r = read(conn_fd, header + n, sizeof(header) - n);
+                    if (r < 0 && errno == EINTR) {
+                        continue;
+                    }
                     if (r <= 0) {
                         return;
                     }
@@ -494,10 +501,16 @@ public:
                 uint32_t meta_size = 0;
                 butil::RawUnpacker(header + 4)
                     .unpack32(body_size).unpack32(meta_size);
+                if (meta_size > body_size) {
+                    return;
+                }
                 std::string body(body_size, '\0');
                 n = 0;
                 while (n < body.size()) {
                     ssize_t r = read(conn_fd, &body[n], body.size() - n);
+                    if (r < 0 && errno == EINTR) {
+                        continue;
+                    }
                     if (r <= 0) {
                         return;
                     }
@@ -811,10 +824,17 @@ TEST_F(StreamingRpcTest, bind_request_streams_to_sending_socket) {
     brpc::SocketUniquePtr foreign_sock;
     ASSERT_EQ(0, brpc::Socket::Address(foreign_id, &foreign_sock));
 
+    StreamFailureRecorder handler;
+    brpc::StreamOptions stream_options;
+    stream_options.handler = &handler;
     brpc::Controller cntl;
+    const uint64_t call_id = cntl.call_id().value;
     brpc::StreamId request_stream;
-    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, nullptr));
-    BRPC_SCOPE_EXIT { brpc::StreamClose(request_stream); };
+    ASSERT_EQ(0, brpc::StreamCreate(&request_stream, cntl, &stream_options));
+    BRPC_SCOPE_EXIT {
+        brpc::StreamClose(request_stream);
+        EXPECT_TRUE(WaitForTrue(handler.closed, 2000));
+    };
     brpc::StreamUniquePtr stream;
     ASSERT_EQ(0, brpc::Stream::Address(request_stream, &stream));
 
@@ -823,7 +843,6 @@ TEST_F(StreamingRpcTest, bind_request_streams_to_sending_socket) {
     const google::protobuf::MethodDescriptor* method =
         test::EchoService::descriptor()->FindMethodByName("Echo");
     ASSERT_NE(nullptr, method);
-    const uint64_t call_id = 12345;
     brpc::policy::PackRpcRequest(&req_buf, nullptr, call_id, method, &cntl,
                                  butil::IOBuf(), nullptr);
     ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
