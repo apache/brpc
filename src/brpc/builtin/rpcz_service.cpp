@@ -21,6 +21,7 @@
 #include <gflags/gflags.h>
 #include "butil/string_printf.h"
 #include "butil/string_splitter.h"
+#include "butil/strings/string_number_conversions.h"
 #include "butil/macros.h"
 #include "butil/time.h"
 #include "brpc/closure_guard.h"        // ClosureGuard
@@ -419,7 +420,7 @@ public:
         , _min_response_size(std::numeric_limits<int>::min())
         , _log_id(0)
         , _check_log_id(false)
-        , _check_error_code(false)
+        , _error_filter(ALL)
         , _error_code(0)
     {}
 
@@ -438,17 +439,22 @@ public:
         _log_id = log_id;
     }
 
-    void CheckErrorCode(int error_code) {
-        _check_error_code = true;
-        _error_code = error_code;
+    bool ParseErrorCode(const std::string& value) {
+        if (value == "nonzero") {
+            _error_filter = NONZERO;
+            return true;
+        }
+        _error_filter = EXACT;
+        return butil::StringToInt(value, &_error_code);
     }
-    
+
     bool Keep(const BriefSpan& span) {
         return span.latency_us() >= _min_latency &&
             span.request_size() >= _min_request_size &&
             span.response_size() >= _min_response_size &&
             (!_check_log_id || span.log_id() == _log_id) &&
-            (!_check_error_code || span.error_code() == _error_code);
+            (_error_filter != EXACT || span.error_code() == _error_code) &&
+            (_error_filter != NONZERO || span.error_code() != 0);
     }
 
 private:
@@ -457,7 +463,7 @@ private:
     int _min_response_size;
     uint64_t _log_id;
     bool _check_log_id;
-    bool _check_error_code;
+    enum ErrorFilter { ALL, EXACT, NONZERO } _error_filter;
     int _error_code;
 };
 
@@ -651,17 +657,23 @@ void RpczService::default_method(::google::protobuf::RpcController* cntl_base,
         }
         const std::string* error_code_str =
             cntl->http_request().uri().GetQuery(ERROR_CODE_STR);
-        if (error_code_str) {
-            char* endptr;
-            filter.CheckErrorCode(strtol(error_code_str->c_str(), &endptr, 10));
+        if (error_code_str && !filter.ParseErrorCode(*error_code_str)) {
+            os << "Invalid error_code. Expected an integer or nonzero."
+               << (use_html ? "</body></html>" : "");
+            os.move_to(cntl->response_attachment());
+            return;
         }
         
         max_count = std::max(std::min(max_count, 10000), 1);
         std::deque<BriefSpan> spans;
         ListSpans(start_tm, max_count, &spans, &filter);
         if (spans.empty()) {
-            os << "Fail to find matched spans"
-               << (use_html ? "</body></html>" : "");
+            os << "Fail to find matched spans";
+            if (error_code_str) {
+                os << ". Only sampled spans are stored. This query scanned at most "
+                   << max_count << " spans (max_scan limit: 10000).";
+            }
+            os << (use_html ? "</body></html>" : "");
             os.move_to(cntl->response_attachment());
             return;
         }

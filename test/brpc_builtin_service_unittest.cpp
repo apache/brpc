@@ -21,6 +21,7 @@
 
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <gtest/gtest.h>
@@ -110,6 +111,9 @@ public:
                 static_cast<brpc::Controller*>(cntl_base);
         brpc::ClosureGuard done_guard(done);
         TRACEPRINTF("MyAnnotation: %ld", cntl->log_id());
+        if (req->server_fail()) {
+            cntl->SetFailed(req->server_fail(), "failed on purpose");
+        }
         if (req->sleep_us() > 0) {
             bthread_usleep(req->sleep_us());
         }
@@ -560,8 +564,100 @@ protected:
             // CheckContent(cntl, "rpcz.id_db");
             // CheckContent(cntl, "rpcz.time_db");
         }
-        
+
+        if (!hex && !use_html) {
+            TestRpczErrorCode(ep, &stub);
+        }
+
         StopAndJoin();
+    }
+
+    void TestRpczErrorCode(const butil::EndPoint& ep,
+                           test::EchoService_Stub* stub) {
+        brpc::ChannelOptions http_options;
+        http_options.protocol = brpc::PROTOCOL_HTTP;
+        brpc::Channel http_channel;
+        ASSERT_EQ(0, http_channel.Init(ep, &http_options));
+
+        const struct { int64_t log_id; int server_fail; } calls[] = {
+            {73001, 0}, {73002, brpc::EINTERNAL}, {73003, brpc::EEOF}, {73004, 0}};
+        for (const auto& call : calls) {
+            test::EchoRequest echo_req;
+            test::EchoResponse echo_res;
+            brpc::Controller echo_cntl;
+            echo_req.set_message("hello");
+            echo_req.set_server_fail(call.server_fail);
+            echo_cntl.set_log_id(call.log_id);
+            stub->Echo(&echo_cntl, &echo_req, &echo_res, nullptr);
+            EXPECT_EQ(call.server_fail != 0, echo_cntl.Failed());
+        }
+
+        auto fetch = [&](const std::string& query) {
+            brpc::Controller cntl;
+            cntl.http_request().uri() = "/rpcz" + query;
+            http_channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+            EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            return cntl.response_attachment().to_string();
+        };
+        auto has = [](const std::string& body, int64_t log_id) {
+            return body.find("log_id=" + std::to_string(log_id) + " ") !=
+                std::string::npos;
+        };
+
+        std::string all;
+        const auto has_all_calls = [&](const std::string& body) {
+            for (const auto& call : calls) {
+                if (!has(body, call.log_id)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int i = 0; i < 100 && !has_all_calls(all); ++i) {
+            usleep(100000);
+            all = fetch("?max_scan=10000");
+        }
+        ASSERT_TRUE(has_all_calls(all)) << all;
+
+        const std::string nonzero = fetch("?error_code=nonzero");
+        EXPECT_FALSE(has(nonzero, 73001)) << nonzero;
+        EXPECT_TRUE(has(nonzero, 73002)) << nonzero;
+        EXPECT_TRUE(has(nonzero, 73003)) << nonzero;
+        EXPECT_FALSE(has(nonzero, 73004)) << nonzero;
+        EXPECT_EQ(std::string::npos, nonzero.find("[OK]")) << nonzero;
+
+        const std::string zero = fetch("?error_code=0");
+        EXPECT_TRUE(has(zero, 73001)) << zero;
+        EXPECT_FALSE(has(zero, 73002)) << zero;
+        EXPECT_FALSE(has(zero, 73003)) << zero;
+        EXPECT_TRUE(has(zero, 73004)) << zero;
+
+        const std::string exact = fetch("?error_code=1014");
+        EXPECT_FALSE(has(exact, 73002)) << exact;
+        EXPECT_TRUE(has(exact, 73003)) << exact;
+
+        for (const char* value : {"abc", "1014x", "2147483648"}) {
+            const std::string invalid = fetch(std::string("?error_code=") + value);
+            EXPECT_NE(std::string::npos, invalid.find("Invalid error_code")) << invalid;
+            EXPECT_EQ(std::string::npos, invalid.find("log_id=")) << invalid;
+        }
+
+        const std::string combined = fetch("?error_code=nonzero&log_id=73003");
+        EXPECT_FALSE(has(combined, 73002)) << combined;
+        EXPECT_TRUE(has(combined, 73003)) << combined;
+
+        const std::string miss = fetch("?error_code=nonzero&log_id=73001");
+        EXPECT_FALSE(has(miss, 73001)) << miss;
+        EXPECT_NE(std::string::npos, miss.find("Fail to find matched spans"))
+            << miss;
+        EXPECT_NE(std::string::npos, miss.find("sampled")) << miss;
+        EXPECT_NE(std::string::npos, miss.find("max_scan")) << miss;
+
+        EXPECT_EQ("Fail to find matched spans", fetch("?min_latency=999999999"));
+
+        const std::string limited = fetch("?error_code=nonzero&max_scan=1");
+        EXPECT_GE(1, std::count(limited.begin(), limited.end(), '\n')) << limited;
+        EXPECT_LT(1, std::count(nonzero.begin(), nonzero.end(), '\n')) << nonzero;
     }
     
 private:

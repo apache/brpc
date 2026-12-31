@@ -1,4 +1,4 @@
-用户能通过/rpcz看到最近请求的详细信息，并可以插入注释（annotation），不同于tracing system（如[dapper](http://static.googleusercontent.com/media/research.google.com/en//pubs/archive/36356.pdf)）以全局视角看到整体系统的延时分布，rpcz更多是一个调试工具，虽然角色有所不同，但在brpc中rpcz和tracing的数据来源是一样的。当每秒请求数小于1万时，rpcz会记录所有的请求，超过1万时，rpcz会随机忽略一些请求把采样数控制在1万左右。rpcz可以淘汰时间窗口之前的数据，通过-span_keeping_seconds选项设置，默认1小时。[一个长期运行的例子](http://localhost:8765/rpcz)。
+用户能通过/rpcz看到最近请求的详细信息，并可以插入注释（annotation），不同于tracing system（如[dapper](http://static.googleusercontent.com/media/research.google.com/en//pubs/archive/36356.pdf)）以全局视角看到整体系统的延时分布，rpcz更多是一个调试工具，虽然角色有所不同，但在brpc中rpcz和tracing的数据来源是一样的。当每秒请求数小于1万时，rpcz会记录所有的请求，超过1万时，rpcz会随机忽略一些请求把采样数控制在1万左右。rpcz可以淘汰时间窗口之前的数据，通过 `-rpcz_keep_span_seconds` 选项设置，默认1小时。[一个长期运行的例子](http://localhost:8765/rpcz)。
 
 关于开销：我们的实现完全规避了线程竞争，开销极小，在qps 30万的测试场景中，观察不到明显的性能变化，对大部分应用而言应该是“free”的。即使采集了几千万条请求，rpcz也不会增加很多内存，一般在50兆以内。rpcz会占用一些磁盘空间（就像日志一样），如果设定为存一个小时的数据，一般在几百兆左右。
 
@@ -22,6 +22,12 @@
 ![img](../images/rpcz_5.png)
 
 如果只是brpc client或没有使用brpc，看[这里](dummy_server.md)。 
+
+## 只看失败的请求
+
+用 `/rpcz?error_code=nonzero` 查看错误码非零的请求。要查具体错误码，用 `/rpcz?error_code=1014`。设置 `error_code=0` 只显示成功的请求。其他非整数值会提示 `Invalid error_code`。
+
+rpcz 只保存采样到的请求，保留时间由 `-rpcz_keep_span_seconds` 控制。查询从指定的 `time`（默认当前时间）往前扫描，默认检查 100 条，未匹配的请求也计入扫描数。可以用 `/rpcz?error_code=nonzero&max_scan=10000` 把范围扩大到上限。查不到匹配记录时，仍有可能发生过这类错误。
 
 ## 数据展现
 
