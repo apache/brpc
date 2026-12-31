@@ -244,6 +244,10 @@ ParseResult ParseRedisMessage(butil::IOBuf* source, Socket* socket,
                     true /*must be the last message*/, &appender) != 0) {
             return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
         }
+        // The reply of this last command may itself exceed
+        // -socket_max_unwritten_bytes and is still sent; it drains as the
+        // peer reads. Overcrowding is checked before executing the next
+        // command, so at most one such reply is accepted per connection.
         if (WriteRedisReplies(socket, &appender) != 0) {
             return MakeParseError(PARSE_ERROR_NO_RESOURCE,
                                   "Fail to send redis reply");
