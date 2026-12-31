@@ -271,11 +271,11 @@ template <typename STRING_TYPE> class BasicStringPiece {
   }
 
   // Return the first/last character, UNDEFINED when StringPiece is empty.
-  char front() const { return *ptr_; }
-  char back() const { return *(ptr_ + length_ - 1); }
+  value_type front() const { return *ptr_; }
+  value_type back() const { return *(ptr_ + length_ - 1); }
   // Return the first/last character, 0 when StringPiece is empty.
-  char front_or_0() const { return length_ ? *ptr_ : '\0'; }
-  char back_or_0() const { return length_ ? *(ptr_ + length_ - 1) : '\0'; }
+  value_type front_or_0() const { return empty() ? value_type() : front(); }
+  value_type back_or_0() const { return empty() ? value_type() : back(); }
 
   const_iterator begin() const { return ptr_; }
   const_iterator end() const { return ptr_ + length_; }

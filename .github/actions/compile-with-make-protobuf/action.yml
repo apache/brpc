@@ -14,16 +14,36 @@ inputs:
 runs:
   using: "composite"
   steps:
+  - name: Remove the previous build and its compiler wrappers
+    shell: bash
+    run: |
+      git clean -xfd
+      rm -rf "$HOME/.cache/ccache" "$HOME/.cache/ccache-bin"
   - uses: ./.github/actions/setup-fixed-deps
+    id: deps
     with:
       profile: protobuf
       version: ${{ inputs.protobuf-version }}
       compiler: ${{ inputs.compiler }}
+      activate: 'false'
   - uses: ./.github/actions/setup-build-cache
+    env:
+      BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}
+      PROTOBUF_PREFIX: ${{ steps.deps.outputs.prefix }}
     with:
       kind: ccache
       cache-key: ${{ inputs.compiler }}-make-protobuf-${{ inputs.protobuf-version }}
   - uses: ./.github/actions/compile-with-make
+    id: build
+    env:
+      BRPC_DEPS_KEY: ${{ steps.deps.outputs.key }}
+      BRPC_DEPS_PREFIX: ${{ steps.deps.outputs.prefix }}
     with:
       options: --cc="$CC" --cxx="$CXX" --werror
       protobuf-cpp-version: ${{ inputs.protobuf-cpp-version }}
+  - name: Show ccache statistics after a failed build
+    if: failure() && steps.build.outcome == 'failure' && env.BRPC_CCACHE_LIMIT != ''
+    continue-on-error: true
+    shell: bash
+    run: ccache --show-stats
+  - uses: ./.github/actions/finish-build-cache

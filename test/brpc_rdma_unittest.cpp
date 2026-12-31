@@ -929,11 +929,16 @@ protected:
         return _connection->HandleCompletion(wc);
     }
 
-    ssize_t CompleteAck(uint16_t credits) {
+    static ibv_wc AckCompletion(uint16_t credits) {
         ibv_wc wc = {};
         wc.opcode = IBV_WC_RECV;
         wc.wc_flags = IBV_WC_WITH_IMM;
         wc.imm_data = butil::HostToNet32(credits);
+        return wc;
+    }
+
+    ssize_t CompleteAck(uint16_t credits) {
+        auto wc = AckCompletion(credits);
         return _connection->HandleCompletion(wc);
     }
 
@@ -997,14 +1002,20 @@ protected:
         };
         _pool_initialized = rdma::InitBlockPool(register_region, rdma::RdmaAccess::LOCAL_ONLY);
         ASSERT_TRUE(_pool_initialized);
+        constexpr size_t kMiB = 1024 * 1024;
+        const size_t block_size = rdma::GetRdmaBlockSize();
+        const size_t region_mb = (2 * block_size + kMiB - 1) / kMiB;
         void* block = nullptr;
-        ASSERT_EQ(0, posix_memalign(&block, 4096, 2 * 1024 * 1024));
-        ASSERT_EQ(block, rdma::UserExtendBlockPool(block, 2, 0));
+        ASSERT_EQ(0, posix_memalign(&block, block_size, region_mb * kMiB));
+        ASSERT_EQ(block, rdma::UserExtendBlockPool(block, region_mb, 0));
         memcpy(block, "data", 4);
         _connection->_receiving_enabled = true;
-        _connection->_rbuf_data[0] = block;
-        ASSERT_EQ(0, _connection->_rbuf[0].append_user_data(
-            block, rdma::g_rdma_recv_block_size, [](void*) {}));
+        for (int i = 0; i < 2; ++i) {
+            auto* data = static_cast<char*>(block) + i * block_size;
+            _connection->_rbuf_data[i] = data;
+            ASSERT_EQ(0, _connection->_rbuf[i].append_user_data(
+                data, rdma::g_rdma_recv_block_size, [](void*) {}));
+        }
     }
 
     void TearDown() override {
@@ -1014,8 +1025,10 @@ protected:
         }
     }
 
+    void PollBatch(std::vector<ibv_wc> batch);
     void CheckFailedReceiveBatch(ibv_wc last, int expected_error);
 
+    mutable int _parse_calls = 0;
     bool _pool_initialized = false;
 };
 
@@ -1044,6 +1057,7 @@ TEST_F(RdmaReceiveTest, pure_ack_reposts_untouched_buffer_without_allocation) {
     EXPECT_EQ(block, _connection->_rbuf_data[0]);
     EXPECT_EQ(rdma::g_rdma_recv_block_size, _connection->_rbuf[0].size());
     EXPECT_EQ(3, _connection->_remote_rq_window_size.load());
+    EXPECT_EQ(0, _connection->_new_rq_wrs.load());
     EXPECT_EQ(1, _connection->_rq_received);
     EXPECT_TRUE(_connection->_received.empty());
 }
@@ -1100,36 +1114,104 @@ TEST_F(RdmaReceiveTest, completion_propagates_repost_and_ack_errors) {
     EXPECT_EQ(1, _connection->_rq_received);
 }
 
-void RdmaReceiveTest::CheckFailedReceiveBatch(ibv_wc last, int expected_error) {
+void RdmaReceiveTest::PollBatch(std::vector<ibv_wc> batch) {
     GFLAGS_NAMESPACE::FlagSaver flags;
     rdma::FLAGS_rdma_use_polling = true;
-    rdma::FLAGS_rdma_cqe_poll_once = 2;
+    rdma::FLAGS_rdma_cqe_poll_once = batch.size();
+    InputMessenger messenger;
+    InputMessageHandler handler{};
+    handler.name = "count_parses";
+    handler.arg = this;
+    handler.parse = [](butil::IOBuf*, Socket*, bool, const void* arg) {
+        ++static_cast<const RdmaReceiveTest*>(arg)->_parse_calls;
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    };
+    handler.process = [](InputMessageBase*) {};
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
+
     SocketId cq_id;
     ASSERT_EQ(0, Socket::Create(SocketOptions(), &cq_id));
     SocketUniquePtr cq_socket;
     ASSERT_EQ(0, Socket::Address(cq_id, &cq_socket));
     cq_socket->set_user(new rdma::RqConnection::CqContext(_connection));
-    _connection->_cq_sid = cq_id;
+    _connection->_cq_sid.store(cq_id, butil::memory_order_release);
     ibv_cq cq{};
     cq.context = &_context;
-    cq.cq_context = &last;
+    cq.cq_context = &batch;
     _resource.polling_cq = &cq;
-    InputMessenger messenger;
     _socket->set_user(&messenger);
+    _socket->_last_readtime_us.store(0);
     BUTIL_SCOPE_EXIT {
         _socket->set_user(nullptr);
         _resource.polling_cq = nullptr;
         cq_socket->SetFailed();
     };
     _context.ops.poll_cq = [](ibv_cq* cq, int, ibv_wc* wc) {
-        wc[0] = {};
-        wc[0].opcode = IBV_WC_RECV;
-        wc[0].byte_len = 4;
-        wc[1] = *static_cast<ibv_wc*>(cq->cq_context);
-        return 2;
+        auto& batch = *static_cast<std::vector<ibv_wc>*>(cq->cq_context);
+        const int count = batch.size();
+        std::copy(batch.begin(), batch.end(), wc);
+        batch.clear();
+        return count;
     };
-
     rdma::RqConnection::PollCq(cq_socket.get());
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_skips_send_only_batch) {
+    ibv_wc send{};
+    send.opcode = IBV_WC_SEND;
+    send.wr_id = 1;
+    PollBatch({send});
+    EXPECT_FALSE(_socket->Failed());
+    EXPECT_EQ(1, _connection->_sq_window_size.load());
+    EXPECT_EQ(0, _socket->_last_readtime_us.load());
+    EXPECT_EQ(0, _parse_calls);
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_reposts_ack_without_delivery) {
+    ibv_sge posted{};
+    _qp.qp_context = &posted;
+    _context.ops.post_recv = [](ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr**) {
+        *static_cast<ibv_sge*>(qp->qp_context) = *wr->sg_list;
+        return 0;
+    };
+    const auto original = reinterpret_cast<uintptr_t>(_connection->_rbuf_data[0]);
+    PollBatch({AckCompletion(3)});
+    EXPECT_FALSE(_socket->Failed());
+    EXPECT_EQ(original, posted.addr);
+    EXPECT_EQ(3, _connection->_remote_rq_window_size.load());
+    EXPECT_EQ(0, _socket->_last_readtime_us.load());
+    EXPECT_EQ(0, _parse_calls);
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_ack_does_not_reparse_partial_input) {
+    auto& input = _ep->_input_processor.read_buf();
+    ASSERT_EQ(0, input.append("partial"));
+    PollBatch({AckCompletion(1)});
+    EXPECT_FALSE(_socket->Failed());
+    EXPECT_EQ(1, _connection->_rq_received);
+    EXPECT_EQ("partial", input.to_string());
+    EXPECT_EQ(0, _socket->_last_readtime_us.load());
+    EXPECT_EQ(0, _parse_calls);
+}
+
+TEST_F(RdmaReceiveTest, poll_cq_delivers_payload_with_ack) {
+    ibv_wc payload{};
+    payload.opcode = IBV_WC_RECV;
+    payload.byte_len = 4;
+    PollBatch({payload, AckCompletion(3)});
+    EXPECT_FALSE(_socket->Failed());
+    EXPECT_EQ(2, _connection->_rq_received);
+    EXPECT_EQ(3, _connection->_remote_rq_window_size.load());
+    EXPECT_EQ("data", _ep->_input_processor.read_buf().to_string());
+    EXPECT_GT(_socket->_last_readtime_us.load(), 0);
+    EXPECT_EQ(1, _parse_calls);
+}
+
+void RdmaReceiveTest::CheckFailedReceiveBatch(ibv_wc last, int expected_error) {
+    ibv_wc payload{};
+    payload.opcode = IBV_WC_RECV;
+    payload.byte_len = 4;
+    PollBatch({payload, last});
     ASSERT_TRUE(_socket->Failed());
     EXPECT_EQ(expected_error, _socket->non_zero_error_code());
     EXPECT_EQ(1, _connection->_rq_received);

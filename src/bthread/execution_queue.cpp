@@ -108,20 +108,24 @@ void ExecutionQueueBase::start_execute(TaskNode* node) {
 
     if (nullptr == _options.executor) {
         if (_options.use_pthread) {
+            std::unique_lock<butil::Mutex> lock(_mutex);
+            _current_head = node;
             if (_pthread_started) {
-                BAIDU_SCOPED_LOCK(_mutex);
-                _current_head = node;
                 _cond.Signal();
-            } else {
-                // Start the execution bthread in background once.
-                if (pthread_create(&_pid, nullptr,
-                                   _execute_tasks_pthread,
-                                   node) != 0) {
-                    PLOG(FATAL) << "Fail to create pthread";
-                    _execute_tasks(node);
-                }
-                _pthread_started = true;
+                return;
             }
+            pthread_t tid;
+            const int rc = pthread_create(
+                &tid, nullptr, _execute_tasks_pthread, this);
+            if (rc != 0) {
+                _current_head = nullptr;
+                lock.unlock();
+                LOG(ERROR) << "Fail to create pthread: " << berror(rc);
+                _execute_tasks(node);
+                return;
+            }
+            pthread_detach(tid);
+            _pthread_started = true;
         } else {
             bthread_t tid;
             // We start the execution bthread in background instead of foreground as
@@ -144,9 +148,13 @@ void ExecutionQueueBase::start_execute(TaskNode* node) {
 }
 
 void* ExecutionQueueBase::_execute_tasks(void* arg) {
+    _drain_tasks(static_cast<TaskNode*>(arg));
+    return nullptr;
+}
+
+bool ExecutionQueueBase::_drain_tasks(TaskNode* head) {
     ExecutionQueueVars* vars = get_execq_vars();
-    TaskNode* head = (TaskNode*)arg;
-    ExecutionQueueBase* m = (ExecutionQueueBase*)head->q;
+    ExecutionQueueBase* m = head->q;
     TaskNode* cur_tail = nullptr;
     bool destroy_queue = false;
     for (;;) {
@@ -193,9 +201,11 @@ void* ExecutionQueueBase::_execute_tasks(void* arg) {
             break;
         }
     }
+    vars->execq_active_count << -1;
     if (destroy_queue) {
         CHECK(m->_head.load(butil::memory_order_relaxed) == nullptr);
         CHECK(m->_stopped);
+        vars->execq_count << -1;
         // Add _join_butex by 2 to make it equal to the next version of the
         // ExecutionQueue from the same slot so that join with old id would
         // return immediately.
@@ -204,33 +214,28 @@ void* ExecutionQueueBase::_execute_tasks(void* arg) {
         //    the newest _join_butex
         m->_join_butex->fetch_add(2, butil::memory_order_release/*1*/);
         butex_wake_all(m->_join_butex);
-        vars->execq_count << -1;
         butil::return_resource(slot_of_id(m->_this_id));
     }
-    vars->execq_active_count << -1;
-    return nullptr;
+    return destroy_queue;
 }
 
 void* ExecutionQueueBase::_execute_tasks_pthread(void* arg) {
     butil::PlatformThread::SetNameSimple("ExecutionQueue");
-    auto head = (TaskNode*)arg;
-    auto m = (ExecutionQueueBase*)head->q;
-    m->_current_head = head;
-    while (true) {
-        BAIDU_SCOPED_LOCK(m->_mutex);
-        while (!m->_current_head) {
-            m->_cond.Wait();
+    auto* m = static_cast<ExecutionQueueBase*>(arg);
+    for (;;) {
+        TaskNode* head;
+        {
+            BAIDU_SCOPED_LOCK(m->_mutex);
+            while (!m->_current_head) {
+                m->_cond.Wait();
+            }
+            head = m->_current_head;
+            m->_current_head = nullptr;
         }
-        _execute_tasks(m->_current_head);
-        m->_current_head = nullptr;
-
-        int expected = _version_of_id(m->_this_id);
-        if (expected != m->_join_butex->load(butil::memory_order_relaxed)) {
-            // Execute queue has been stopped and stopped task has been executed, quit.
-            break;
+        if (_drain_tasks(head)) {
+            return nullptr;
         }
     }
-    return nullptr;
 }
 
 void ExecutionQueueBase::return_task_node(TaskNode* node) {
@@ -270,10 +275,6 @@ int ExecutionQueueBase::join(uint64_t id) {
             errno != EWOULDBLOCK && errno != EINTR) {
             return errno;
         }
-    }
-    // Join pthread if it's started.
-    if (m->_options.use_pthread && m->_pthread_started) {
-        pthread_join(m->_pid, nullptr);
     }
     return 0;
 }

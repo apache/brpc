@@ -53,7 +53,6 @@ DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_int32(rdma_srq_workers);
 DECLARE_int32(rdma_srq_depth);
 DECLARE_int32(rdma_srq_pool_blocks);
-DECLARE_int32(rdma_srq_pool_grow_blocks);
 DECLARE_int32(rdma_srq_tx_cq_size);
 DECLARE_int32(rdma_srq_control_reserve);
 extern int (*IbvQueryDevice)(ibv_context*, ibv_device_attr*);
@@ -246,7 +245,6 @@ protected:
         rdma::FLAGS_rdma_srq_workers = 1;
         rdma::FLAGS_rdma_srq_depth = 32;
         rdma::FLAGS_rdma_srq_pool_blocks = 256;
-        rdma::FLAGS_rdma_srq_pool_grow_blocks = 32;
         rdma::FLAGS_rdma_srq_window = 16;
         rdma::FLAGS_rdma_srq_sq_size = 32;
         rdma::FLAGS_rdma_srq_tx_cq_size = 128;

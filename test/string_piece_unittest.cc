@@ -655,7 +655,18 @@ TEST(StringPiece16Test, CheckSTL) {
   ASSERT_EQ(f.size(), 6U);
 }
 
+TEST(StringPiece16Test, FrontAndBackPreserveCodeUnits) {
+  const char16 chars[] = {0x0100, 0x4e2d};
+  const StringPiece16 piece(chars, 2);
+  EXPECT_EQ(chars[0], piece.front());
+  EXPECT_EQ(chars[1], piece.back());
+  EXPECT_EQ(chars[0], piece.front_or_0());
+  EXPECT_EQ(chars[1], piece.back_or_0());
 
+  const StringPiece16 empty;
+  EXPECT_EQ(0, empty.front_or_0());
+  EXPECT_EQ(0, empty.back_or_0());
+}
 
 TEST(StringPiece16Test, CheckConversion) {
   // Make sure that we can convert from UTF8 to UTF16 and back. We use a two

@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import ast
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -146,8 +147,8 @@ class SnapshotTest(TemporaryTest):
 
     def test_space_degrades_one_layer_at_a_time(self):
         with mock.patch.object(shutil, "disk_usage") as usage:
-            for layer in ("vendor", "core"):
-                usage.return_value.free = snapshot.SPACE_GIB[layer] * 1024**3
+            for layer, gib in (("vendor", 9), ("core", 8), ("external", 6)):
+                usage.return_value.free = gib * 1024**3
                 self.assertTrue(snapshot.available(self.base, layer))
                 usage.return_value.free -= 1
                 self.assertFalse(snapshot.available(self.base, layer))
@@ -166,7 +167,40 @@ class SnapshotTest(TemporaryTest):
         self.assertEqual(snapshot.bep_summary(path), "`test` has no build metrics")
 
 
+def module_calls(module, name):
+    for stmt in ast.parse(module.read_text()).body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        call = stmt.value
+        if isinstance(call.func, ast.Name) and call.func.id == name:
+            yield {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+
+
 class PolicyTest(TemporaryTest):
+    def test_root_and_example_share_direct_rules_cc(self):
+        for root in (ROOT, ROOT / policy.EXAMPLE):
+            module = root / "MODULE.bazel"
+            versions = []
+            for dep in module_calls(module, "bazel_dep"):
+                if dep["name"] == "rules_cc":
+                    self.assertFalse(dep.get("dev_dependency"), module)
+                    versions.append(dep["version"])
+            self.assertEqual(versions, ["0.2.16"], module)
+
+    def test_root_and_example_share_non_bcr_registries(self):
+        secretflow = "https://raw.githubusercontent.com/secretflow/bazel-registry/main"
+        babylon = "https://baidu.github.io/babylon/registry"
+        expected = [
+            dict(module_name="leveldb", registry=secretflow),
+            dict(module_name="openssl", version="3.3.2.bcr.1", registry=secretflow),
+            dict(module_name="libunwind", registry="https://raw.githubusercontent.com/apache/brpc/master/registry"),
+            dict(module_name="thrift", registry=babylon),
+            dict(module_name="libevent", registry=babylon),
+        ]
+        for root in (ROOT, ROOT / policy.EXAMPLE):
+            self.assertCountEqual(list(module_calls(root / "MODULE.bazel", "single_version_override")),
+                                  expected, root)
+
     def test_lockfiles_require_exact_restore(self):
         action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
         self.assertIn("inputs.layer != 'downloads' && steps.keys.outputs.repo-prefix || ''", action)
@@ -264,6 +298,13 @@ bazel_dep(
         self.assertEqual(len({k.vendor_prefix for k in keys.values()}), 4)
         self.assertEqual(keys["gcc-ut"].vendor_prefix, keys["rdma"].vendor_prefix)
         self.assertEqual(keys["clang-ut"].vendor_prefix, keys["clang-all"].vendor_prefix)
+        script = (ROOT / ".github/scripts/bazel_ci.sh").read_bytes()
+        for profile, k in keys.items():
+            base_recipe = policy.digest(k.deps.encode() + script)
+            if profile in ("clang-ut", "clang-all", "new-pb"):
+                self.assertNotEqual(k.recipe, base_recipe, profile)
+            else:
+                self.assertEqual(k.recipe, base_recipe, profile)
         self.assertIn("-b8.3.1-pb35.1-", keys["new-pb"].repo)
 
     def test_setup_matches_planner_and_pins_toolchain(self):
@@ -529,12 +570,19 @@ class ConsumerTest(TemporaryTest):
         self.disk = self.base / "work/disk"
         self.disk.mkdir(parents=True)
         self.env = dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}", RUNNER_TEMP=str(self.base),
+                        HOME=str(self.base), PYTHONPATH=str(self.base),
                         BRPC_BAZEL_DISK_CACHE=str(self.disk), GITHUB_STEP_SUMMARY=str(self.base / "report"))
+        # Run the real snapshot CLI with deterministic free space in the subprocess.
+        (self.base / "sitecustomize.py").write_text(
+            "import os, shutil\n"
+            "from types import SimpleNamespace\n"
+            "shutil.disk_usage = lambda path: SimpleNamespace(free=int(os.getenv('FREE_GIB', '6')) * 1024**3)\n")
         for name, script in {
             "sleep": 'echo "sleep $1" >> "$RUNNER_TEMP/log"',
             "bazel": """
 echo "$@" >> "$RUNNER_TEMP/log"
 pwd >> "$RUNNER_TEMP/cwd"
+if [[ -d $BRPC_BAZEL_DISK_CACHE ]]; then echo "$@" >> "$RUNNER_TEMP/with-disk"; fi
 cmd=$1
 if [[ $1 == --batch ]]; then cmd=$3; fi
 if [[ $cmd == "$RETRY" && $(grep -Fxc -- "$*" "$RUNNER_TEMP/log") -lt 4 ]]; then
@@ -543,8 +591,12 @@ fi
 if [[ $cmd == "$FAIL" ]]; then exit 42; fi
 if [[ $1 == test && -d $BRPC_BAZEL_DISK_CACHE ]]; then exit 43; fi
 for arg; do
-    if [[ $arg == --build_event_json_file=* ]]; then touch "${arg#*=}"; fi
+    if [[ $arg == --build_event_json_file=* ]]; then
+        echo '{"buildMetrics":{"actionSummary":{"runnerCount":[{"name":"disk cache hit","count":7}]}}}' > "${arg#*=}"
+        if [[ $CORRUPT_BEP == true ]]; then echo '{' > "${arg#*=}"; fi
+    fi
 done
+if [[ $cmd == build && $2 != --nobuild && $* == *" $FAIL_TARGET" ]]; then exit 42; fi
 """,
         }.items():
             path = self.base / name
@@ -555,7 +607,36 @@ done
         result = subprocess.run(
             [SCRIPTS / "bazel_ci.sh", *args], cwd=ROOT, capture_output=True, text=True,
             env=dict(self.env, BRPC_BAZEL_PROFILE=profile, **env))
+        self.stdout = result.stdout
         return result.returncode, (self.base / "log").read_text().splitlines()
+
+    def test_working_disk_selection(self):
+        action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
+        condition = action.split("USE_DISK: >-", 1)[1].split("${{", 1)[1].split("}}", 1)[0]
+        # These string comparisons and boolean operators also work in Bash [[ ... ]].
+        fields = ("inputs.cache-mode", "inputs.profile", "inputs.layer", "steps.parent.outputs.id",
+                  "steps.vendor-space.outputs.available", "steps.core-space.outputs.available")
+        for i, field in enumerate(fields, 1):
+            condition = condition.replace(field, f'"${i}"')
+        script = "[[ " + " ".join(condition.split()) + " ]]"
+
+        def check(expected, profile, mode="read", layer="", parent="", vendor="true", core="false"):
+            args = [mode, profile, layer, parent, vendor, core]
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", "-c", script, "USE_DISK", *args])
+                self.assertEqual(result.returncode, 0 if expected else 1)
+
+        for profile in policy.PROFILES:
+            check(profile in ("gcc-all", "clang-all"), profile)
+            check(False, profile, vendor="false")
+            check(True, profile, parent="restored")
+            check(False, profile, mode="none")
+        for profile in ("gcc-all", "clang-all"):
+            check(False, profile, "write", "downloads")
+            check(True, profile, "write", "vendor")
+            check(False, profile, "write", "vendor", vendor="false")
+            check(False, profile, "write", "core", parent="restored")
+            check(True, profile, "write", "core", parent="restored", core="true")
 
     def test_none_configures_toolchain_and_clears_disk(self):
         action = (ROOT / ".github/actions/setup-build-cache/action.yml").read_text()
@@ -625,21 +706,97 @@ done
         self.assertEqual(commands[-1].count("//test:"), 7)
         self.assertNotIn("--disk_cache", commands[-1])
         self.assertIn("--config=test --config=rdma", commands[-1])
+        self.assertFalse(self.disk.exists())
+        self.assertNotIn("clean --expunge", commands)
 
-    def test_all_options_use_same_flags_in_both_phases(self):
+    def test_all_options_reuse_prebuild_cache_only_for_external(self):
         status, commands = self.build("clang-all")
         self.assertEqual(status, 0)
+        self.assertTrue(self.disk.is_dir())
         prebuild, full = commands[-2:]
+        self.assertIn(f"--disk_cache={self.disk}", prebuild)
+        self.assertNotIn("--disk_cache", full)
         self.assertEqual(prebuild.split(" --disk_cache=")[0], full.split(" -- ")[0])
         self.assertIn("--define with_asan=true", full)
         self.assertIn("-- //:brpc //example/... //test:brpc_flatbuffers_rdma_unittest", full)
 
-    def test_external_fetch_and_build_use_example_workspace(self):
+        status, commands = self.build("clang-all", "external")
+        self.assertEqual(status, 0)
+        clean, fetch, build = commands[3:]
+        self.assertEqual(clean, "clean --expunge")
+        flags = full.split(" -- ")[0]
+        self.assertEqual(fetch, flags.replace("build ", "build --nobuild ", 1) + " -- //...")
+        self.assertEqual(build, f"{flags} --disk_cache={self.disk} "
+                         f"--build_event_json_file={self.base}/external.bep -- //...")
+        self.assertEqual((self.base / "cwd").read_text().splitlines()[-3:],
+                         [str(ROOT), str(ROOT / policy.EXAMPLE), str(ROOT / policy.EXAMPLE)])
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), commands)
+        self.assertIn("`external` recorded 7 disk cache hits", (self.base / "report").read_text())
+        self.assertFalse(self.disk.exists())
+
+    def test_low_space_after_prebuild_drops_cache_before_root(self):
+        status, commands = self.build("gcc-all", FREE_GIB="5")
+        self.assertEqual(status, 0)
+        self.assertIn("::notice::Skipping external due to low disk space", self.stdout)
+        self.assertFalse(self.disk.exists())
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), commands[:-1])
         status, commands = self.build("gcc-all", "external")
         self.assertEqual(status, 0)
-        self.assertTrue(commands[0].startswith("build --nobuild "))
-        self.assertEqual(commands[0].replace(" --nobuild", "", 1), commands[1])
-        self.assertEqual((self.base / "cwd").read_text().splitlines(), [str(ROOT / policy.EXAMPLE)] * 2)
+        self.assertEqual(commands[-3], "clean --expunge")
+        self.assertNotIn("--disk_cache", " ".join(commands[2:]))
+        self.assertFalse((self.base / "external.bep").exists())
+
+    def test_low_space_after_expunge_drops_cache_before_external(self):
+        status, root = self.build("gcc-all")
+        self.assertEqual(status, 0)
+        self.assertTrue(self.disk.is_dir())
+        status, commands = self.build("gcc-all", "external", FREE_GIB="5")
+        self.assertEqual(status, 0)
+        self.assertIn("::notice::Skipping external due to low disk space", self.stdout)
+        self.assertEqual(commands[len(root)], "clean --expunge")
+        self.assertEqual((self.base / "with-disk").read_text().splitlines(), root + ["clean --expunge"])
+        self.assertNotIn("--disk_cache", " ".join(commands[len(root):]))
+        self.assertTrue(commands[-1].endswith(" -- //..."))
+        self.assertFalse((self.base / "external.bep").exists())
+        self.assertFalse(self.disk.exists())
+
+    def test_all_options_failures_drop_cache_and_preserve_status(self):
+        for stage, failure in (("run", dict(FAIL="fetch")),
+                               ("run", dict(FAIL="build")),
+                               ("run", dict(FAIL_TARGET="//test:brpc_flatbuffers_rdma_unittest")),
+                               ("external", dict(FAIL="clean")),
+                               ("external", dict(FAIL="build"))):
+            with self.subTest(stage=stage, failure=failure):
+                self.disk.mkdir(exist_ok=True)
+                status, _ = self.build("gcc-all", stage, **failure)
+                self.assertEqual(status, 42)
+                self.assertFalse(self.disk.exists())
+
+    def test_failed_external_reports_metrics_and_preserves_exit_code(self):
+        status, _ = self.build("clang-all", "external", FAIL_TARGET="//...")
+        self.assertEqual(status, 42)
+        self.assertIn("`external` recorded 7 disk cache hits", (self.base / "report").read_text())
+        self.assertFalse(self.disk.exists())
+
+    def test_failed_external_with_corrupt_bep_preserves_exit_code(self):
+        status, _ = self.build("clang-all", "external", FAIL_TARGET="//...", CORRUPT_BEP="true")
+        self.assertEqual(status, 42)
+        self.assertIn(f"::warning::Could not summarize {self.base}/external.bep", self.stdout)
+        self.assertFalse(self.disk.exists())
+
+    def test_external_without_disk_still_expunges_root(self):
+        del self.env["BRPC_BAZEL_DISK_CACHE"]
+        for env in ({}, {"BRPC_BAZEL_DISK_CACHE": ""}):
+            with self.subTest(env=env):
+                status, commands = self.build("gcc-all", "external", **env)
+                self.assertEqual(status, 0)
+                self.assertNotIn("--disk_cache", " ".join(commands))
+                self.assertEqual(commands[-3], "clean --expunge")
+                self.assertTrue(commands[-2].startswith("build --nobuild "))
+                self.assertEqual(commands[-2].replace(" --nobuild", "", 1), commands[-1])
+        self.assertEqual((self.base / "cwd").read_text().splitlines(),
+                         [str(ROOT), str(ROOT / policy.EXAMPLE), str(ROOT / policy.EXAMPLE)] * 2)
+        self.assertFalse((self.base / "external.bep").exists())
 
     def test_linux_downloads_analyze_conditional_dependencies(self):
         status, commands = self.build("gcc-ut", "downloads")
@@ -728,6 +885,49 @@ done
             self.assertEqual(output.read_text(), expected)
         self.assertEqual((self.base / "log").read_text().splitlines()[1:6:2],
                          ["sleep 5", "sleep 15", "sleep 30"])
+
+    def test_linux_system_headers_stay_aligned_across_bazel_stages(self):
+        maintenance = (ROOT / ".github/workflows/ci-cache-maintenance.yml").read_text()
+        self.assertIn("if: runner.os == 'Linux' && matrix.layer != 'downloads'", maintenance)
+        linux_ci = (ROOT / ".github/workflows/ci-linux.yml").read_text()
+        for job in ("gcc-unittest-with-bazel", "clang-unittest-with-bazel",
+                    "clang-unittest-bazel-with-babylon-and-new-pb"):
+            section = linux_ci.split(f"  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertIn("uses: ./.github/actions/install-essential-dependencies", section)
+            self.assertIn('dev-packages: "false"', section)
+
+        action = (ROOT / ".github/actions/install-essential-dependencies/action.yml").read_text()
+        self.assertIn('  dev-packages:\n    description: Install system C++ development headers for Make/CMake builds\n'
+                      '    required: false\n    default: "true"\n', action)
+        self.assertIn("DEV_PACKAGES: ${{ inputs.dev-packages }}", action)
+        self.assertIn("EXTRA_PACKAGES: ${{ inputs.extra-packages }}", action)
+        script = textwrap.dedent(action.split("      run: |\n", 1)[1].split("\n      shell: bash", 1)[0])
+        for name in ("sudo", "apt-get"):
+            tool = self.base / name
+            tool.write_text('#!/usr/bin/env bash\nif [[ "${0##*/}" == sudo ]]; then exec "$@"; fi\n'
+                            'echo "$@" >> "$RUNNER_TEMP/apt"\n')
+            tool.chmod(0o755)
+
+        def run_install(dev_packages, extra=""):
+            apt_log = self.base / "apt"
+            apt_log.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT,
+                                    capture_output=True, text=True,
+                                    env=dict(self.env, DEV_PACKAGES=dev_packages, EXTRA_PACKAGES=extra))
+            return result, apt_log.read_text().splitlines() if apt_log.exists() else []
+
+        res, lines = run_install("false")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(lines, ["update", "install -y redis-server mysql-server libibverbs-dev"])
+
+        res, lines = run_install("true", "ccache\nclang-12")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(lines[0], "update")
+        for pkg in ("libprotobuf-dev", "libgflags-dev", "libleveldb-dev", "libssl-dev", "ccache", "clang-12"):
+            self.assertIn(pkg, lines[1].split())
+
+        res, _ = run_install("invalid")
+        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

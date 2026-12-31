@@ -722,6 +722,11 @@ int Socket::Create(const SocketOptions& options, SocketId* id) {
     return VersionedRefWithId<Socket>::Create(id, options);
 }
 
+int Socket::Create(const SocketOptions& options, SocketId* id,
+                   SocketUniquePtr* ptr) {
+    return VersionedRefWithId<Socket>::Create(id, ptr, options);
+}
+
 int Socket::OnCreated(const SocketOptions& options) {
     if (_io_event.Init((void*)id()) != 0) {
         LOG(ERROR) << "Fail to init IOEvent";
@@ -861,20 +866,14 @@ void Socket::BeforeRecycled() {
         _conn = nullptr;
         saved_conn->BeforeRecycle(this);
     }
-    if (_user) {
-        SocketUser* const saved_user = _user;
-        _user = nullptr;
-        saved_user->BeforeRecycle(this);
-    }
+    SocketUser* const saved_user = _user;
+    _user = nullptr;
+
     SharedPart* sp = _shared_part.exchange(nullptr, butil::memory_order_acquire);
     if (sp) {
         sp->RemoveRefManually();
     }
 
-    // Reset `_io_event' at the end.
-    BRPC_SCOPE_EXIT {
-        _io_event.Reset();
-    };
     const int prev_fd = _fd.exchange(-1, butil::memory_order_relaxed);
     if (ValidFileDescriptor(prev_fd)) {
         if (_transport->HasOnEdgeTrigger()) {
@@ -917,7 +916,14 @@ void Socket::BeforeRecycled() {
             ptr->ReleaseAdditionalReference();
         }
     }
+    _io_event.Reset();
     g_vars->nsocket << -1;
+
+    // Acceptor::Join() may return as soon as BeforeRecycle() notifies it.
+    // Close the listening fd and finish cleanup before waking the caller.
+    if (saved_user) {
+        saved_user->BeforeRecycle(this);
+    }
 }
 
 void Socket::OnFailed(int error_code, const std::string& error_text) {

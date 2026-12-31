@@ -1,18 +1,40 @@
+name: Install essential Linux dependencies
+description: Install integration test services and optional development packages
+
 inputs:
   extra-packages:
     description: Additional apt packages to install in the same transaction
     required: false
+  dev-packages:
+    description: Install system C++ development headers for Make/CMake builds
+    required: false
+    default: "true"
 
 runs:
   using: "composite"
   steps:
     - run: ulimit -c unlimited -S && sudo bash -c "echo 'core.%e.%p' > /proc/sys/kernel/core_pattern"
       shell: bash
-    - run: |
+    - env:
+        DEV_PACKAGES: ${{ inputs.dev-packages }}
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        packages=(redis-server mysql-server libibverbs-dev)
+        if [[ "$DEV_PACKAGES" == true ]]; then
+          packages+=(
+            git g++ make libssl-dev libgflags-dev
+            libprotobuf-dev libprotoc-dev protobuf-compiler libleveldb-dev
+          )
+        elif [[ "$DEV_PACKAGES" != false ]]; then
+          echo "Invalid dev-packages input: $DEV_PACKAGES" >&2
+          exit 1
+        fi
+        set -f
+        # shellcheck disable=SC2206
+        packages+=($EXTRA_PACKAGES)
+        set +f
         sudo apt-get update
-        sudo apt-get install -y git g++ make libssl-dev libgflags-dev \
-          libprotobuf-dev libprotoc-dev protobuf-compiler libleveldb-dev \
-          redis-server mysql-server libibverbs-dev ${{ inputs.extra-packages }}
+        sudo apt-get install -y "${packages[@]}"
       shell: bash
     - run: redis-server --version && mysqld --version
       shell: bash

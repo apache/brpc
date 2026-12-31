@@ -23,29 +23,40 @@ module(
 
 bazel_dep(name = 'protobuf', version = '27.3', repo_name = 'com_google_protobuf')
 bazel_dep(name = 'brpc', version = '1.17.0', repo_name = 'apache_brpc')
+# Bazel 7 Bzlmod registers toolchains breadth-first. A direct rules_cc dependency puts
+# @local_config_cc_toolchains ahead of implicit bazel_tools, matching bRPC's C++ action keys.
+bazel_dep(name = 'rules_cc', version = '0.2.16')
 
 local_path_override(
     module_name = "brpc",
     path = "../..",
 )
 
-# Overrides only take effect in the root module. When this example is built,
-# `brpc-example` is the root module and `brpc` is just a dependency, so the
-# same two overrides in brpc's root MODULE.bazel are ignored and have to be
-# repeated here. Keep them in sync with the root MODULE.bazel.
-#
-# leveldb is published only in the secretflow registry — not in BCR, nor in
-# the babylon / apache-brpc registries added by .bazelrc. And brpc declares
-# `openssl 3.3.2`, which exists there only as `3.3.2.bcr.1`, hence the
-# version rewrite.
+# Only the root module's overrides apply. Keep these in sync with bRPC's
+# MODULE.bazel so Bazel skips BCR lookups for modules hosted elsewhere.
+single_version_override(
+    module_name = "libunwind",
+    registry = "https://raw.githubusercontent.com/apache/brpc/master/registry",
+)
 
 single_version_override(
     module_name = "leveldb",
     registry = "https://raw.githubusercontent.com/secretflow/bazel-registry/main",
 )
 
+# bRPC requests OpenSSL 3.3.2, published as 3.3.2.bcr.1 in the SecretFlow registry.
 single_version_override(
     module_name = "openssl",
     version = "3.3.2.bcr.1",
     registry = "https://raw.githubusercontent.com/secretflow/bazel-registry/main",
+)
+
+single_version_override(
+    module_name = "thrift",
+    registry = "https://baidu.github.io/babylon/registry",
+)
+
+single_version_override(
+    module_name = "libevent",
+    registry = "https://baidu.github.io/babylon/registry",
 )

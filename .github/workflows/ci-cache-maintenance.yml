@@ -80,7 +80,7 @@ jobs:
           profile: ${{ matrix.profile }}
           layer: ${{ matrix.layer }}
       - name: Install RDMA headers
-        if: runner.os == 'Linux' && matrix.layer == 'core'
+        if: runner.os == 'Linux' && matrix.layer != 'downloads'
         run: sudo apt-get update && sudo apt-get install -y libibverbs-dev
       - name: Prepare and measure ${{ matrix.profile }} ${{ matrix.layer }}
         id: prepare
