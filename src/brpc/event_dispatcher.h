@@ -107,9 +107,9 @@ void StartGlobalEventDispatchers();
 // invoked, they must not block, throw, or synchronously register/unregister
 // callbacks (EDEADLK). poll_fn must be non-null.
 // Returns 0 on success, or -1 with errno for reported registration errors:
-// for example, EEXIST on duplicate registration, ENOMEM if preparing the
-// registration runs out of memory, and ESHUTDOWN if shutdown prevents a
-// dispatcher from acknowledging installation. The token changes only on success.
+// for example, EEXIST on duplicate registration and ESHUTDOWN if shutdown
+// prevents a dispatcher from acknowledging installation. The token changes
+// only on success.
 // Copying or destroying callback targets must not reenter registration or
 // unregistration. These operations may run under the per-tag lock.
 int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
@@ -207,10 +207,9 @@ public:
     // Start this dispatcher in a bthread.
     // Use |*thread_attr| (if it's not nullptr) as the attribute to
     // create bthreads running user callbacks.
-    // Returns 0 on success, -1 for reported startup errors. An exception after
-    // the scheduler has assigned a tid is fatal because submission may have
-    // already succeeded. Do not call from a bthread worker startup hook.
-    virtual int Start(const bthread_attr_t* thread_attr);
+    // Returns 0 on success, -1 for reported startup errors. Do not call from
+    // a bthread worker startup hook.
+    virtual int Start(const bthread_attr_t* thread_attr) noexcept;
 
     // True iff this dispatcher is running in a bthread
     bool Running() const;
@@ -254,7 +253,7 @@ public:
 private:
     DISALLOW_COPY_AND_ASSIGN(EventDispatcher);
 
-    static void InitializeGlobalDispatchers();
+    static void InitializeGlobalDispatchers() noexcept;
 
     // Calls Run()
     static void* RunThis(void* arg);
@@ -264,8 +263,8 @@ private:
 
     // Registration is serialized outside the hot path. Only the dispatcher
     // modifies its callbacks/context; commands synchronously acknowledge this.
-    // Each command is prepared before any shard changes and submitted once.
-    int SetPollingCallbacks(EventDispatcherPollingCommand& command) noexcept;
+    // A null state removes the callbacks, including on a finished dispatcher.
+    int SetPollingCallbacks(EventDispatcherPollingState* state) noexcept;
     // Slow path: called only when Run() observes a pending command.
     void ProcessPollingCommand();
     void RunPollingCallback();

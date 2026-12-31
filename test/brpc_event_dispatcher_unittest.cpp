@@ -23,7 +23,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
-#include <new>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -57,7 +56,6 @@ DECLARE_int32(event_dispatcher_num);
 namespace brpc {
 DECLARE_bool(usercode_in_pthread);
 extern decltype(&bthread_start_background) g_start_event_dispatcher_for_test;
-extern void (*g_prepare_polling_command_for_test)();
 }
 #endif
 
@@ -298,26 +296,6 @@ TEST(EventDispatcherDeathTest, concurrent_lazy_startup_with_limited_workers) {
             });
         }
     }
-}
-
-TEST(EventDispatcherDeathTest, dispatcher_submission_exception_is_fatal) {
-    set_threadsafe_death_test_style();
-    ASSERT_EXIT({
-        alarm(ISOLATED_TEST_TIMEOUT_SECONDS);
-        brpc::g_start_event_dispatcher_for_test = [](
-                bthread_t* tid, const bthread_attr_t* attr,
-                void* (*fn)(void*), void* arg) -> int {
-            const int rc = bthread_start_background(tid, attr, fn, arg);
-            if (rc != 0) {
-                return rc;
-            }
-            // The runner is already queued and the API did not report success.
-            throw std::bad_alloc();
-        };
-        brpc::EventDispatcher dispatcher;
-        dispatcher.Start(nullptr);
-    }, ::testing::KilledBySignal(SIGABRT),
-       "Cannot recover from interrupted dispatcher submission");
 }
 #endif  // UNIT_TEST
 
@@ -618,61 +596,6 @@ TEST(EventDispatcherDeathTest, polling_initialization_failure_rolls_back) {
         ASSERT_EQ(0, bthread_join(tid, nullptr));
     });
 }
-
-#if defined(UNIT_TEST)
-TEST(EventDispatcherDeathTest, polling_command_preparation_failure_is_atomic) {
-    run_isolated([] {
-        start_polling_test();
-        const int shards = FLAGS_event_dispatcher_num;
-        static int commands_until_failure = 0;
-        brpc::g_prepare_polling_command_for_test = [] {
-            if (--commands_until_failure == 0) {
-                throw std::bad_alloc();
-            }
-        };
-        auto reset_hook = butil::MakeScopeGuard([] {
-            brpc::g_prepare_polling_command_for_test = nullptr;
-        });
-        std::atomic<int> initialized{0};
-        std::atomic<int> released{0};
-        brpc::PollingCallbacks callbacks;
-        callbacks.init_fn = [&](brpc::PollingContext&) {
-            initialized.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        };
-        callbacks.poll_fn = [](brpc::PollingContext&) {};
-        callbacks.release_fn = [&](brpc::PollingContext&) {
-            released.fetch_add(1, std::memory_order_relaxed);
-        };
-        brpc::PollingRegistration registration;
-        // Fail while constructing a later install command, then while
-        // constructing a removal command. Neither may run any callback.
-        for (int fail_at : {shards, 2 * shards}) {
-            SCOPED_TRACE(fail_at);
-            commands_until_failure = fail_at;
-            const int rc = brpc::RegisterPollingCallbacksWithTag(
-                BTHREAD_TAG_DEFAULT, callbacks, &registration);
-            const int error = errno;
-            if (rc == 0) {
-                brpc::UnregisterPollingCallbacks(registration);
-            }
-            ASSERT_EQ(-1, rc);
-            EXPECT_EQ(ENOMEM, error);
-            EXPECT_EQ(0, initialized.load(std::memory_order_relaxed));
-            EXPECT_EQ(0, released.load(std::memory_order_relaxed));
-            EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(registration));
-            EXPECT_EQ(EINVAL, errno);
-        }
-        commands_until_failure = 2 * shards + 1;
-        ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
-            BTHREAD_TAG_DEFAULT, callbacks, &registration));
-        ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
-        EXPECT_EQ(1, commands_until_failure);
-        EXPECT_EQ(shards, initialized.load(std::memory_order_relaxed));
-        EXPECT_EQ(shards, released.load(std::memory_order_relaxed));
-    });
-}
-#endif  // UNIT_TEST
 
 void check_polling_reentrant_registration() {
     start_polling_test();

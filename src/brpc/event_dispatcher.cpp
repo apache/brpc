@@ -18,7 +18,6 @@
 #include <stdlib.h>                                  // `abort`, `atexit`
 #include <memory>
 #include <mutex>
-#include <new>
 #include <gflags/gflags.h>
 #include "butil/compat.h"
 #include "butil/fd_utility.h"                         // make_close_on_exec
@@ -52,7 +51,6 @@ DEFINE_bool(usercode_in_coroutine, false,
 #if defined(UNIT_TEST)
 decltype(&bthread_start_background) g_start_event_dispatcher_for_test =
     bthread_start_background;
-void (*g_prepare_polling_command_for_test)() = nullptr;
 #endif
 
 static EventDispatcher* g_edisp = nullptr;
@@ -66,28 +64,18 @@ static int g_edisp_num = 0;
 static bool g_edisp_use_polling = false;
 
 struct EventDispatcherPollingCommand {
-#if defined(UNIT_TEST)
-    EventDispatcherPollingCommand() {
-        if (g_prepare_polling_command_for_test) {
-            g_prepare_polling_command_for_test();
-        }
-    }
-#endif
-    EventDispatcherPollingState* state = nullptr;
+    explicit EventDispatcherPollingCommand(EventDispatcherPollingState* state)
+        : state(state) {}
+    EventDispatcherPollingState* const state;
     int rc = 0;
     bthread::CountdownEvent done;
 };
 
 struct EventDispatcherPollingState {
-    EventDispatcherPollingState(const PollingCallbacks& cb, uint64_t id, int n)
-        : callbacks(cb)
-        , id(id)
-        , detach_commands(std::make_unique<EventDispatcherPollingCommand[]>(n)) {}
+    EventDispatcherPollingState(const PollingCallbacks& cb, uint64_t id)
+        : callbacks(cb), id(id) {}
     const PollingCallbacks callbacks;
     const uint64_t id;
-    // Kept with the registration so neither rollback nor unregister has to
-    // allocate an acknowledgement after a shard starts using the callbacks.
-    std::unique_ptr<EventDispatcherPollingCommand[]> detach_commands;
 };
 
 struct EventDispatcherPollingGroup {
@@ -104,7 +92,7 @@ static void InitializeDispatcherMetrics() {
     g_edisp_write_lantency = new bvar::LatencyRecorder("event_dispatcher_write");
 }
 
-int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
+int EventDispatcher::Start(const bthread_attr_t* thread_attr) noexcept {
     RELEASE_ASSERT_VERBOSE(!bthread::IsInWorkerStartHook(),
                            "Cannot start an event dispatcher from a worker startup hook");
     std::lock_guard<butil::Mutex> lock(_startup_mutex);
@@ -134,22 +122,12 @@ int EventDispatcher::Start(const bthread_attr_t* thread_attr) {
     dispatcher_attr.flags &= ~(BTHREAD_INHERIT_SPAN | BTHREAD_NOSIGNAL);
     bthread_attr_set_name(&dispatcher_attr, "EventDispatcher::RunThis");
     bthread_t tid = INVALID_BTHREAD;
-    int rc;
-    try {
 #if defined(UNIT_TEST)
-        rc = g_start_event_dispatcher_for_test(
+    const int rc = g_start_event_dispatcher_for_test(
 #else
-        rc = bthread_start_background(
+    const int rc = bthread_start_background(
 #endif
-            &tid, &dispatcher_attr, RunThis, this);
-    } catch (...) {
-        // A tid is assigned before enqueueing, but worker growth can throw
-        // after enqueueing. Neither publishing the tid nor unwinding the
-        // dispatcher is safe when we cannot tell which side failed.
-        RELEASE_ASSERT_VERBOSE(tid == INVALID_BTHREAD,
-                               "Cannot recover from interrupted dispatcher submission");
-        throw;
-    }
+        &tid, &dispatcher_attr, RunThis, this);
     if (rc != 0) {
         LOG(FATAL) << "Fail to create event dispatcher bthread: " << berror(rc);
         return -1;
@@ -216,8 +194,8 @@ bool EventDispatcher::IsDispatcherThread() const {
 }
 
 int EventDispatcher::SetPollingCallbacks(
-    EventDispatcherPollingCommand& command) noexcept {
-    const auto* state = command.state;
+    EventDispatcherPollingState* state) noexcept {
+    EventDispatcherPollingCommand command(state);
     {
         BAIDU_SCOPED_LOCK(_polling_command_mutex);
         if (!_use_polling) {
@@ -322,7 +300,7 @@ static void StopAndJoinGlobalDispatchers() {
     }
 }
 
-void EventDispatcher::InitializeGlobalDispatchers() try {
+void EventDispatcher::InitializeGlobalDispatchers() noexcept {
     // All global shards share the same startup-only configuration.
     g_edisp_ntags = FLAGS_task_group_ntags;
     g_edisp_num = FLAGS_event_dispatcher_num;
@@ -372,10 +350,6 @@ void EventDispatcher::InitializeGlobalDispatchers() try {
     // Publish the dispatcher and polling groups only after all starts succeed.
     // Keep this set during shutdown so existing registrations can be removed.
     g_edisp_initialized.store(true, std::memory_order_release);
-} catch (...) {
-    // Do not let pthread_once retry after some of the shards have started.
-    LOG(FATAL) << "Exception during global event dispatcher startup";
-    abort();
 }
 
 void StartGlobalEventDispatchers() {
@@ -452,29 +426,14 @@ int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
         errno = EEXIST;
         return -1;
     }
-    std::unique_ptr<EventDispatcherPollingCommand[]> attach_commands;
-    std::unique_ptr<EventDispatcherPollingState> state;
-    try {
-        attach_commands = std::make_unique<EventDispatcherPollingCommand[]>(g_edisp_num);
-        state = std::make_unique<EventDispatcherPollingState>(
-            callbacks, group.next_id + 1, g_edisp_num);
-    } catch (const std::bad_alloc&) {
-        attach_commands.reset();
-        lock.unlock();
-        errno = ENOMEM;
-        return -1;
-    }
-    ++group.next_id;
+    auto state = std::make_unique<EventDispatcherPollingState>(callbacks, ++group.next_id);
     EventDispatcher* dispatchers = g_edisp + tag * g_edisp_num;
     for (int i = 0; i < g_edisp_num; ++i) {
-        attach_commands[i].state = state.get();
-        const int rc = dispatchers[i].SetPollingCallbacks(attach_commands[i]);
+        const int rc = dispatchers[i].SetPollingCallbacks(state.get());
         if (rc != 0) {
             for (int j = 0; j < i; ++j) {
-                RELEASE_ASSERT(dispatchers[j].SetPollingCallbacks(
-                    state->detach_commands[j]) == 0);
+                RELEASE_ASSERT(dispatchers[j].SetPollingCallbacks(nullptr) == 0);
             }
-            attach_commands.reset();
             state.reset();
             lock.unlock();
             errno = rc;
@@ -509,8 +468,7 @@ int UnregisterPollingCallbacks(PollingRegistration registration) {
     EventDispatcher* dispatchers =
         g_edisp + registration._tag * g_edisp_num;
     for (int i = 0; i < g_edisp_num; ++i) {
-        RELEASE_ASSERT(dispatchers[i].SetPollingCallbacks(
-            group.state->detach_commands[i]) == 0);
+        RELEASE_ASSERT(dispatchers[i].SetPollingCallbacks(nullptr) == 0);
     }
     group.state.reset();
     return 0;
