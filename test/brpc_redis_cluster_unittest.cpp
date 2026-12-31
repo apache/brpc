@@ -19,19 +19,24 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <poll.h>
+
 #include "bthread/bthread.h"
 #include <gtest/gtest.h>
 
 #include "bthread/countdown_event.h"
+#include "butil/fd_guard.h"
 #include "butil/synchronization/lock.h"
 #include "brpc/channel.h"
 #include "brpc/redis.h"
 #include "brpc/redis_cluster.h"
+#include "brpc/redis_command.h"
 #include "brpc/server.h"
 
 namespace {
@@ -454,6 +459,76 @@ private:
     bthread::CountdownEvent* _event;
 };
 
+class RedisWirePeer {
+public:
+    void Listen(std::string* endpoint) {
+        butil::EndPoint bound;
+        ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 0, &bound));
+        _listener.reset(butil::tcp_listen(bound));
+        ASSERT_GE(static_cast<int>(_listener), 0);
+        ASSERT_EQ(0, butil::get_local_side(_listener, &bound));
+        *endpoint = butil::endpoint2str(bound).c_str();
+    }
+
+    bool ReceiveGet(std::string* key) {
+        if (_socket < 0) {
+            if (!ConnectionPending(1000)) {
+                return false;
+            }
+            _socket.reset(accept(_listener, nullptr, nullptr));
+            if (_socket < 0) {
+                return false;
+            }
+        }
+        std::vector<butil::StringPiece> args;
+        brpc::ParseError err;
+        while ((err = _parser.Consume(_input, &args, &_arena)) ==
+                brpc::PARSE_ERROR_NOT_ENOUGH_DATA) {
+            pollfd fd = {_socket, POLLIN, 0};
+            if (poll(&fd, 1, 1000) <= 0 ||
+                _input.append_from_file_descriptor(_socket, 4096) <= 0) {
+                return false;
+            }
+        }
+        if (err != brpc::PARSE_OK || args.size() != 2 || args[0] != "get") {
+            return false;
+        }
+        *key = args[1].as_string();
+        _arena.clear();
+        return true;
+    }
+
+    bool ReceiveGet(const std::string& expected_key) {
+        std::string key;
+        return ReceiveGet(&key) && key == expected_key;
+    }
+
+    bool SendReplies(const std::string& resp) {
+        butil::IOBuf buf;
+        buf.append(resp);
+        while (!buf.empty()) {
+            if (buf.cut_into_file_descriptor(_socket) <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ConnectionPending(int timeout_ms) {
+        pollfd fd = {_listener, POLLIN, 0};
+        return poll(&fd, 1, timeout_ms) == 1;
+    }
+
+    void Disconnect() { _socket.reset(-1); }
+
+private:
+    butil::fd_guard _listener;
+    butil::fd_guard _socket;
+    butil::IOPortal _input;
+    brpc::RedisCommandParser _parser;
+    butil::Arena _arena;
+};
+
 class RedisClusterChannelTest : public testing::Test {
 protected:
     void SetUp() override {
@@ -539,6 +614,255 @@ protected:
     NodeData _node[2];
     brpc::Server _server[2];
 };
+
+class RedisClusterGetPipelineTest : public RedisClusterChannelTest {
+protected:
+    void InitWireChannel(brpc::RedisClusterChannel* channel,
+                         const brpc::RedisClusterChannelOptions& options) {
+        const std::string seed = _meta->endpoint[0];
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_NO_FATAL_FAILURE(_peer[i].Listen(&_meta->endpoint[i]));
+        }
+        ASSERT_EQ(0, channel->Init(seed, &options));
+    }
+
+    void ServeGetPipeline(const std::string& first, const std::string& other,
+                          const std::string& missing, bool expect_pipeline) {
+        ASSERT_TRUE(_peer[0].ReceiveGet(first));
+        const bool same_slot_before_reply = _peer[0].ReceiveGet(missing);
+        const bool other_slot_before_reply = same_slot_before_reply
+                ? _peer[1].ReceiveGet(other) : _peer[1].ConnectionPending(0);
+        EXPECT_EQ(expect_pipeline, same_slot_before_reply)
+            << "Second same-slot GET arrived before the first reply";
+        EXPECT_EQ(expect_pipeline, other_slot_before_reply)
+            << "GET on another slot arrived before the first reply";
+
+        if (same_slot_before_reply && other_slot_before_reply) {
+            ASSERT_TRUE(_peer[1].SendReplies("-WRONGTYPE wrong kind of value\r\n"));
+            ASSERT_TRUE(_peer[0].SendReplies("$3\r\nabc\r\n$-1\r\n"));
+        } else {
+            ASSERT_TRUE(_peer[0].SendReplies("$3\r\nabc\r\n"));
+            ASSERT_TRUE(_peer[1].ReceiveGet(other));
+            ASSERT_TRUE(_peer[1].SendReplies("-WRONGTYPE wrong kind of value\r\n"));
+            ASSERT_TRUE(_peer[0].ReceiveGet(missing));
+            ASSERT_TRUE(_peer[0].SendReplies("$-1\r\n"));
+        }
+    }
+
+    void CheckGetPipeline(bool enable_pipeline) {
+        brpc::RedisClusterChannel channel;
+        brpc::RedisClusterChannelOptions options;
+        options.enable_periodic_refresh = false;
+        options.channel_options.timeout_ms = 5000;
+        if (enable_pipeline) {
+            options.enable_get_pipeline = true;
+        }
+        ASSERT_NO_FATAL_FAILURE(InitWireChannel(&channel, options));
+
+        const std::string tag = FindHashTagForNode(0);
+        const std::string first = "first{" + tag + "}";
+        const std::string missing = "missing{" + tag + "}";
+        const std::string other = FindKeyForNode(1);
+        brpc::RedisRequest req;
+        brpc::RedisResponse resp;
+        brpc::Controller cntl;
+        ASSERT_TRUE(req.AddCommand("GET %s", first.c_str()));
+        ASSERT_TRUE(req.AddCommand("get %s", other.c_str()));
+        ASSERT_TRUE(req.AddCommand("get %s", missing.c_str()));
+
+        bthread::CountdownEvent event(1);
+        Done done(&event);
+        channel.CallMethod(nullptr, &cntl, &req, &resp, &done);
+        ServeGetPipeline(first, other, missing, enable_pipeline);
+        event.wait();
+
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(3, resp.reply_size());
+        EXPECT_EQ("abc", resp.reply(0).data());
+        EXPECT_TRUE(resp.reply(1).is_error());
+        EXPECT_STREQ("WRONGTYPE wrong kind of value", resp.reply(1).error_message());
+        EXPECT_TRUE(resp.reply(2).is_nil());
+    }
+
+    void ServePartialPipeline(const std::string& first, const std::string& second,
+                              const std::string& other) {
+        ASSERT_TRUE(_peer[0].ReceiveGet(first));
+        ASSERT_TRUE(_peer[0].ReceiveGet(second));
+        ASSERT_TRUE(_peer[1].ReceiveGet(other));
+        ASSERT_TRUE(_peer[1].SendReplies("$3\r\nabc\r\n"));
+        ASSERT_TRUE(_peer[0].SendReplies("$-1\r\n"));
+        _peer[0].Disconnect();
+    }
+
+    void ServeTwoWaves(const std::vector<std::string>& keys) {
+        std::set<std::string> outstanding(keys.begin(), keys.end());
+        std::string key;
+        std::string replies;
+        for (size_t i = 0; i < 16; ++i) {
+            ASSERT_TRUE(_peer[0].ReceiveGet(&key)) << i;
+            ASSERT_EQ(1u, outstanding.erase(key));
+            replies += "+" + key + "\r\n";
+        }
+        ASSERT_FALSE(_peer[0].ReceiveGet(&key))
+            << "Received a seventeenth slot before answering the first wave";
+        ASSERT_TRUE(_peer[0].SendReplies(replies));
+        ASSERT_EQ(1u, outstanding.size());
+        ASSERT_TRUE(_peer[0].ReceiveGet(*outstanding.begin()));
+        ASSERT_TRUE(_peer[0].SendReplies("+" + *outstanding.begin() + "\r\n"));
+    }
+
+    RedisWirePeer _peer[2];
+};
+
+TEST_F(RedisClusterGetPipelineTest, default_is_serial) {
+    CheckGetPipeline(false);
+}
+
+TEST_F(RedisClusterGetPipelineTest, same_slot_pipeline_and_concurrent_dispatch) {
+    CheckGetPipeline(true);
+}
+
+TEST_F(RedisClusterGetPipelineTest, transport_failure_does_not_retry_partial_pipeline) {
+    brpc::RedisClusterChannel channel;
+    brpc::RedisClusterChannelOptions options;
+    options.enable_periodic_refresh = false;
+    options.enable_get_pipeline = true;
+    options.channel_options.timeout_ms = 2000;
+    options.channel_options.max_retry = 3;
+    ASSERT_NO_FATAL_FAILURE(InitWireChannel(&channel, options));
+
+    const std::string tag = FindHashTagForNode(0);
+    const std::string first = "first{" + tag + "}";
+    const std::string second = "second{" + tag + "}";
+    const std::string other = FindKeyForNode(1);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("get %s", first.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", other.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", second.c_str()));
+
+    bthread::CountdownEvent event(1);
+    Done done(&event);
+    channel.CallMethod(nullptr, &cntl, &req, &resp, &done);
+    ServePartialPipeline(first, second, other);
+    event.wait();
+
+    EXPECT_TRUE(cntl.Failed());
+    EXPECT_NE(brpc::ERPCTIMEDOUT, cntl.ErrorCode()) << cntl.ErrorText();
+    EXPECT_EQ(0, resp.reply_size());
+    EXPECT_FALSE(_peer[0].ConnectionPending(0));
+}
+
+TEST_F(RedisClusterGetPipelineTest, slot_dispatch_is_bounded_across_waves) {
+    brpc::RedisClusterChannel channel;
+    brpc::RedisClusterChannelOptions options;
+    options.enable_periodic_refresh = false;
+    options.enable_get_pipeline = true;
+    options.channel_options.timeout_ms = 5000;
+    ASSERT_NO_FATAL_FAILURE(InitWireChannel(&channel, options));
+
+    std::set<int> slots;
+    std::vector<std::string> keys;
+    brpc::RedisRequest req;
+    for (const auto& key : FindKeysForNode(0, 34)) {
+        if (slots.insert(HashSlot(key)).second) {
+            keys.push_back(key);
+            ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+            if (keys.size() == 17) {
+                break;
+            }
+        }
+    }
+    ASSERT_EQ(17u, keys.size());
+
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    bthread::CountdownEvent event(1);
+    Done done(&event);
+    channel.CallMethod(nullptr, &cntl, &req, &resp, &done);
+    ServeTwoWaves(keys);
+    event.wait();
+
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(17, resp.reply_size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_EQ(keys[i], resp.reply(i).data());
+    }
+}
+
+TEST_F(RedisClusterChannelTest, get_pipeline_option_preserves_mixed_write_order) {
+    brpc::RedisClusterChannelOptions options;
+    options.enable_periodic_refresh = false;
+    options.enable_get_pipeline = true;
+    brpc::RedisClusterChannel channel;
+    ASSERT_EQ(0, channel.Init(SeedList(), &options));
+
+    const std::string key = FindKeyForNode(0);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+    ASSERT_TRUE(req.AddCommand("set %s value", key.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(3, resp.reply_size());
+    EXPECT_TRUE(resp.reply(0).is_nil());
+    EXPECT_EQ("OK", resp.reply(1).data());
+    EXPECT_EQ("value", resp.reply(2).data());
+}
+
+TEST_F(RedisClusterChannelTest, get_pipeline_handles_ask_and_moved) {
+    brpc::RedisClusterChannelOptions options;
+    options.enable_periodic_refresh = false;
+    options.enable_get_pipeline = true;
+    options.max_redirect = 1;
+    brpc::RedisClusterChannel channel;
+    ASSERT_EQ(0, channel.Init(SeedList(), &options));
+
+    const std::string tag = FindHashTagForNode(0);
+    const std::string ask = "ask{" + tag + "}";
+    const std::string moved = "moved{" + tag + "}";
+    const std::string local = "local{" + tag + "}";
+    const std::string other = FindKeyForNode(1);
+    _meta->enable_ask = true;
+    _meta->ask_key = ask;
+    _meta->owner_override[moved] = 1;
+    {
+        BAIDU_SCOPED_LOCK(_node[0].mutex);
+        _node[0].kv[local] = "local-value";
+    }
+    {
+        BAIDU_SCOPED_LOCK(_node[1].mutex);
+        _node[1].kv[ask] = "ask-value";
+        _node[1].kv[moved] = "moved-value";
+        _node[1].kv[other] = "other-value";
+    }
+
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("get %s", moved.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", other.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", local.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", ask.c_str()));
+    ASSERT_TRUE(req.AddCommand("get %s", moved.c_str()));
+    const int before_slots = _meta->slots_calls.load(std::memory_order_relaxed);
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(5, resp.reply_size());
+    EXPECT_EQ("moved-value", resp.reply(0).data());
+    EXPECT_EQ("other-value", resp.reply(1).data());
+    EXPECT_EQ("local-value", resp.reply(2).data());
+    EXPECT_EQ("ask-value", resp.reply(3).data());
+    EXPECT_EQ("moved-value", resp.reply(4).data());
+    EXPECT_EQ(2, _meta->moved_error_calls.load(std::memory_order_relaxed));
+    EXPECT_EQ(1, _meta->ask_error_calls.load(std::memory_order_relaxed));
+    EXPECT_EQ(before_slots + 1, _meta->slots_calls.load(std::memory_order_relaxed));
+}
 
 TEST_F(RedisClusterChannelTest, basic_routing_and_multi_key_commands) {
     brpc::RedisClusterChannel channel;

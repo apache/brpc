@@ -34,6 +34,7 @@ namespace brpc {
 namespace {
 
 static const size_t kRedisClusterSlotCount = 16384;
+static const size_t kMaxConcurrentGetBatches = 16;
 
 static const uint16_t kCrc16Table[256] = {
     0x0000,0x1021,0x2042,0x3063,0x4084,0x50A5,0x60C6,0x70E7,
@@ -137,13 +138,34 @@ static bool EncodeReply(const RedisReply& reply, butil::IOBuf* out) {
     return true;
 }
 
+static void ConfigureSubRequest(const Controller& parent,
+                                bool allow_transport_replay,
+                                Controller* sub_cntl) {
+    if (parent.timeout_ms() > 0) {
+        sub_cntl->set_timeout_ms(parent.timeout_ms());
+    }
+    if (!allow_transport_replay) {
+        sub_cntl->set_max_retry(0);
+        sub_cntl->set_backup_request_ms(-1);
+    }
+}
+
+static void SetSubRequestFailure(const std::string& endpoint,
+                                 const Controller& sub_cntl,
+                                 Controller* cntl) {
+    cntl->SetFailed(sub_cntl.ErrorCode(),
+                    "Redis cluster sub-request to %s failed: %s",
+                    endpoint.c_str(), sub_cntl.ErrorText().c_str());
+}
+
 }  // namespace
 
 RedisClusterChannelOptions::RedisClusterChannelOptions()
     : max_redirect(5)
     , refresh_interval_s(30)
     , enable_periodic_refresh(true)
-    , topology_refresh_timeout_ms(1000) {
+    , topology_refresh_timeout_ms(1000)
+    , enable_get_pipeline(false) {
     channel_options.protocol = brpc::PROTOCOL_REDIS;
 }
 
@@ -296,9 +318,18 @@ bool RedisClusterChannel::CallMethodImpl(Controller* cntl,
     }
 
     std::vector<butil::IOBuf> replies(commands.size());
-    for (size_t i = 0; i < commands.size(); ++i) {
-        if (!ExecuteCommand(commands[i], &replies[i], cntl)) {
+    if (_options.enable_get_pipeline && commands.size() > 1 &&
+        std::all_of(commands.begin(), commands.end(), [](const ParsedCommand& cmd) {
+            return cmd.args.size() == 2 && cmd.args[0] == "get";
+        })) {
+        if (!ExecuteGetPipeline(commands, &replies, cntl)) {
             return false;
+        }
+    } else {
+        for (size_t i = 0; i < commands.size(); ++i) {
+            if (!ExecuteCommand(commands[i], &replies[i], cntl)) {
+                return false;
+            }
         }
     }
 
@@ -343,6 +374,102 @@ bool RedisClusterChannel::ParseRequest(const RedisRequest& request,
             cmd.args.push_back(args[i].as_string());
         }
         commands->push_back(std::move(cmd));
+    }
+    return true;
+}
+
+bool RedisClusterChannel::ExecuteGetPipeline(
+        const std::vector<ParsedCommand>& commands,
+        std::vector<butil::IOBuf>* replies,
+        Controller* cntl) {
+    std::unordered_map<int, std::vector<size_t> > groups;
+    for (size_t i = 0; i < commands.size(); ++i) {
+        groups[HashSlot(commands[i].args[1])].push_back(i);
+    }
+
+    struct PendingBatch {
+        const std::vector<size_t>* indices;
+        std::string endpoint;
+        RedisRequest request;
+        RedisResponse response;
+        Controller controller;
+    };
+    bool topology_refresh_attempted = false;
+    auto group = groups.begin();
+    for (size_t remaining = groups.size(); remaining > 0;) {
+        const size_t count = std::min(remaining, kMaxConcurrentGetBatches);
+        remaining -= count;
+        std::vector<PendingBatch> batches(count);
+        size_t sent = 0;
+        for (; sent < count; ++sent, ++group) {
+            PendingBatch& batch = batches[sent];
+            batch.indices = &group->second;
+            const int slot = group->first;
+            if (!PickEndpointForSlot(slot, &batch.endpoint)) {
+                RefreshTopology();
+                if (!PickEndpointForSlot(slot, &batch.endpoint)) {
+                    cntl->SetFailed(EHOSTDOWN, "No endpoint found for slot %d", slot);
+                    break;
+                }
+            }
+            Channel* channel = GetOrCreateChannel(batch.endpoint);
+            if (channel == nullptr) {
+                cntl->SetFailed(EHOSTDOWN, "Fail to get channel for %s",
+                                batch.endpoint.c_str());
+                break;
+            }
+            for (size_t index : *batch.indices) {
+                const auto& args = commands[index].args;
+                const butil::StringPiece components[] = {args[0], args[1]};
+                if (!batch.request.AddCommandByComponents(components, 2)) {
+                    break;
+                }
+            }
+            if (batch.request.has_error()) {
+                cntl->SetFailed(EREQUEST, "Fail to build redis GET pipeline");
+                break;
+            }
+            ConfigureSubRequest(*cntl, false, &batch.controller);
+            channel->CallMethod(nullptr, &batch.controller, &batch.request,
+                                &batch.response, DoNothing());
+        }
+        for (size_t i = 0; i < sent; ++i) {
+            Join(batches[i].controller.call_id());
+        }
+        if (sent != count) {
+            return false;
+        }
+
+        for (const PendingBatch& batch : batches) {
+            if (batch.controller.Failed()) {
+                SetSubRequestFailure(batch.endpoint, batch.controller, cntl);
+                return false;
+            }
+            if (batch.response.reply_size() != batch.request.command_size()) {
+                cntl->SetFailed(ERESPONSE,
+                                "Unexpected redis response size=%d expected=%d",
+                                batch.response.reply_size(), batch.request.command_size());
+                return false;
+            }
+        }
+        for (const PendingBatch& batch : batches) {
+            for (size_t i = 0; i < batch.indices->size(); ++i) {
+                const size_t index = (*batch.indices)[i];
+                const RedisReply& reply = batch.response.reply(i);
+                RedirectInfo redirect;
+                if (reply.is_error() && ParseRedirectReply(reply.error_message(), &redirect)) {
+                    SingleCommandResult result;
+                    if (!FollowRedirects(commands[index].args, std::move(redirect), false,
+                                         &topology_refresh_attempted, &result, cntl)) {
+                        return false;
+                    }
+                    (*replies)[index].swap(result.encoded_reply);
+                } else if (!EncodeReply(reply, &(*replies)[index])) {
+                    cntl->SetFailed(ERESPONSE, "Fail to encode redis reply");
+                    return false;
+                }
+            }
+        }
     }
     return true;
 }
@@ -392,13 +519,13 @@ bool RedisClusterChannel::ExecuteSingleCommand(const std::vector<std::string>& a
     }
 
     std::string endpoint;
-    int key_slot = -1;
     if (forced_endpoint != nullptr) {
         endpoint = *forced_endpoint;
     } else if (!IsNoKeyCommand(args[0]) && args.size() >= 2) {
-        if (!PickEndpointForKey(args[1], &endpoint, &key_slot)) {
+        const int slot = HashSlot(args[1]);
+        if (!PickEndpointForSlot(slot, &endpoint)) {
             RefreshTopology();
-            if (!PickEndpointForKey(args[1], &endpoint, &key_slot)) {
+            if (!PickEndpointForSlot(slot, &endpoint)) {
                 cntl->SetFailed(EHOSTDOWN, "No endpoint found for key");
                 return false;
             }
@@ -413,28 +540,27 @@ bool RedisClusterChannel::ExecuteSingleCommand(const std::vector<std::string>& a
         }
     }
 
-    bool asking = false;
-    std::string next_endpoint = endpoint;
-    const int max_redirect = std::max(_options.max_redirect, 0);
-    for (int i = 0; i <= max_redirect; ++i) {
-        RedirectInfo redirect;
-        if (!SendToEndpoint(next_endpoint, args, asking, result, &redirect, cntl)) {
-            return false;
-        }
-        if (!redirect.valid) {
-            return true;
-        }
+    RedirectInfo redirect;
+    return SendToEndpoint(endpoint, args, false, true, result, &redirect, cntl) &&
+           (!redirect.valid ||
+            FollowRedirects(args, std::move(redirect), true, nullptr, result, cntl));
+}
 
-        if (!redirect.endpoint.empty()) {
-            next_endpoint = redirect.endpoint;
-            GetOrCreateChannel(next_endpoint);
-        }
+bool RedisClusterChannel::FollowRedirects(const std::vector<std::string>& args,
+                                          RedirectInfo redirect,
+                                          bool allow_transport_replay,
+                                          bool* topology_refresh_attempted,
+                                          SingleCommandResult* result,
+                                          Controller* cntl) {
+    const int max_redirect = std::max(_options.max_redirect, 0);
+    for (int i = 0; redirect.valid; ++i) {
+        const std::string endpoint = std::move(redirect.endpoint);
+        GetOrCreateChannel(endpoint);
         // ASK is a temporary redirection during slot migration and should not
         // overwrite the stable slot map. Only persist MOVED target.
         if (!redirect.asking &&
             redirect.slot >= 0 &&
-            redirect.slot < static_cast<int>(kRedisClusterSlotCount) &&
-            !redirect.endpoint.empty()) {
+            redirect.slot < static_cast<int>(kRedisClusterSlotCount)) {
             _db_slot_to_endpoint.Modify(
                 [](std::vector<std::string>& bg, int slot,
                    const std::string& endpoint) -> size_t {
@@ -444,17 +570,26 @@ bool RedisClusterChannel::ExecuteSingleCommand(const std::vector<std::string>& a
                     bg[slot] = endpoint;
                     return 1;
                 },
-                redirect.slot, redirect.endpoint);
+                redirect.slot, endpoint);
         }
 
-        if (!redirect.asking) {
+        if (!redirect.asking &&
+            (topology_refresh_attempted == nullptr || !*topology_refresh_attempted)) {
+            if (topology_refresh_attempted != nullptr) {
+                *topology_refresh_attempted = true;
+            }
             RefreshTopology();
         }
-        asking = redirect.asking;
+        if (i == max_redirect) {
+            cntl->SetFailed(ERESPONSE, "Too many redis cluster redirects");
+            return false;
+        }
+        if (!SendToEndpoint(endpoint, args, redirect.asking, allow_transport_replay,
+                            result, &redirect, cntl)) {
+            return false;
+        }
     }
-
-    cntl->SetFailed(ERESPONSE, "Too many redis cluster redirects");
-    return false;
+    return true;
 }
 
 bool RedisClusterChannel::ExecuteMGet(const ParsedCommand& cmd,
@@ -584,10 +719,9 @@ bool RedisClusterChannel::ExecuteEvalLike(const ParsedCommand& cmd,
             }
         }
 
-        int slot = -1;
-        if (!PickEndpointForKey(tag_key, &forced_endpoint, &slot)) {
+        if (!PickEndpointForSlot(first_slot, &forced_endpoint)) {
             RefreshTopology();
-            if (!PickEndpointForKey(tag_key, &forced_endpoint, &slot)) {
+            if (!PickEndpointForSlot(first_slot, &forced_endpoint)) {
                 cntl->SetFailed(EHOSTDOWN, "No endpoint found for eval/evalsha");
                 return false;
             }
@@ -605,26 +739,17 @@ bool RedisClusterChannel::ExecuteEvalLike(const ParsedCommand& cmd,
     return true;
 }
 
-bool RedisClusterChannel::PickEndpointForKey(const std::string& key,
-                                             std::string* endpoint,
-                                             int* slot) const {
-    const int key_slot = HashSlot(key);
-    if (key_slot < 0 || key_slot >= static_cast<int>(kRedisClusterSlotCount)) {
-        return false;
-    }
+bool RedisClusterChannel::PickEndpointForSlot(int slot, std::string* endpoint) const {
     butil::DoublyBufferedData<std::vector<std::string> >::ScopedPtr s;
     if (_db_slot_to_endpoint.Read(&s) != 0 ||
-        static_cast<size_t>(key_slot) >= s->size()) {
+        static_cast<size_t>(slot) >= s->size()) {
         return false;
     }
-    const std::string& mapped = (*s)[key_slot];
+    const std::string& mapped = (*s)[slot];
     if (mapped.empty()) {
         return false;
     }
     *endpoint = mapped;
-    if (slot != nullptr) {
-        *slot = key_slot;
-    }
     return true;
 }
 
@@ -645,6 +770,7 @@ bool RedisClusterChannel::PickAnyEndpoint(std::string* endpoint) const {
 bool RedisClusterChannel::SendToEndpoint(const std::string& endpoint,
                                          const std::vector<std::string>& args,
                                          bool asking,
+                                         bool allow_transport_replay,
                                          SingleCommandResult* result,
                                          RedirectInfo* redirect,
                                          Controller* cntl) {
@@ -684,15 +810,10 @@ bool RedisClusterChannel::SendToEndpoint(const std::string& endpoint,
 
     RedisResponse response;
     Controller sub_cntl;
-    if (cntl->timeout_ms() > 0) {
-        sub_cntl.set_timeout_ms(cntl->timeout_ms());
-    }
+    ConfigureSubRequest(*cntl, allow_transport_replay, &sub_cntl);
     channel->CallMethod(nullptr, &sub_cntl, &request, &response, nullptr);
     if (sub_cntl.Failed()) {
-        cntl->SetFailed(sub_cntl.ErrorCode(),
-                        "Redis cluster sub-request to %s failed: %s",
-                        endpoint.c_str(),
-                        sub_cntl.ErrorText().c_str());
+        SetSubRequestFailure(endpoint, sub_cntl, cntl);
         return false;
     }
 
@@ -722,7 +843,7 @@ bool RedisClusterChannel::SendToEndpoint(const std::string& endpoint,
         result->error_text.clear();
     }
 
-    ParseRedirectReply(*result, redirect);
+    ParseRedirectReply(result->error_text, redirect);
     return true;
 }
 
@@ -1019,18 +1140,18 @@ butil::StringPiece RedisClusterChannel::ExtractHashtag(const std::string& key) {
     return butil::StringPiece(key.data() + begin + 1, end - begin - 1);
 }
 
-bool RedisClusterChannel::ParseRedirectReply(const SingleCommandResult& result,
+bool RedisClusterChannel::ParseRedirectReply(const std::string& error_text,
                                              RedirectInfo* redirect) {
     redirect->valid = false;
     redirect->asking = false;
     redirect->slot = -1;
     redirect->endpoint.clear();
 
-    if (!result.is_error || result.error_text.empty()) {
+    if (error_text.empty()) {
         return false;
     }
 
-    std::vector<std::string> fields = SplitByWhitespace(result.error_text);
+    std::vector<std::string> fields = SplitByWhitespace(error_text);
     if (fields.size() < 3) {
         return false;
     }

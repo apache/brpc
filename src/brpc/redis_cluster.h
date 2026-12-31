@@ -44,6 +44,8 @@ struct RedisClusterChannelOptions {
     int refresh_interval_s;
     bool enable_periodic_refresh;
     int topology_refresh_timeout_ms;
+    // Batch requests consisting of multiple GET commands by hash slot.
+    bool enable_get_pipeline;
 };
 
 // Channel implementation for Redis Cluster.
@@ -101,6 +103,10 @@ private:
                       std::vector<ParsedCommand>* commands,
                       Controller* cntl) const;
 
+    bool ExecuteGetPipeline(const std::vector<ParsedCommand>& commands,
+                            std::vector<butil::IOBuf>* replies,
+                            Controller* cntl);
+
     bool ExecuteCommand(const ParsedCommand& cmd,
                         butil::IOBuf* encoded_reply,
                         Controller* cntl);
@@ -109,6 +115,13 @@ private:
                               const std::string* forced_endpoint,
                               SingleCommandResult* result,
                               Controller* cntl);
+
+    bool FollowRedirects(const std::vector<std::string>& args,
+                         RedirectInfo redirect,
+                         bool allow_transport_replay,
+                         bool* topology_refresh_attempted,
+                         SingleCommandResult* result,
+                         Controller* cntl);
 
     bool ExecuteMGet(const ParsedCommand& cmd,
                      butil::IOBuf* encoded_reply,
@@ -123,12 +136,13 @@ private:
                          butil::IOBuf* encoded_reply,
                          Controller* cntl);
 
-    bool PickEndpointForKey(const std::string& key, std::string* endpoint, int* slot) const;
+    bool PickEndpointForSlot(int slot, std::string* endpoint) const;
     bool PickAnyEndpoint(std::string* endpoint) const;
 
     bool SendToEndpoint(const std::string& endpoint,
                         const std::vector<std::string>& args,
                         bool asking,
+                        bool allow_transport_replay,
                         SingleCommandResult* result,
                         RedirectInfo* redirect,
                         Controller* cntl);
@@ -151,7 +165,7 @@ private:
     static uint16_t HashSlot(const std::string& key);
     // Returns a view into `key` that is valid while `key` remains alive.
     static butil::StringPiece ExtractHashtag(const std::string& key);
-    static bool ParseRedirectReply(const SingleCommandResult& result,
+    static bool ParseRedirectReply(const std::string& error_text,
                                    RedirectInfo* redirect);
 
     static bool BuildRedisRequest(const std::vector<std::string>& args,
