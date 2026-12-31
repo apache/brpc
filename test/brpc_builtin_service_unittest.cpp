@@ -21,7 +21,6 @@
 
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <gtest/gtest.h>
@@ -579,6 +578,14 @@ protected:
         brpc::Channel http_channel;
         ASSERT_EQ(0, http_channel.Init(ep, &http_options));
 
+        auto fetch = [&](const std::string& query) {
+            brpc::Controller cntl;
+            cntl.http_request().uri() = "/rpcz" + query;
+            http_channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+            EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            return cntl.response_attachment().to_string();
+        };
+        const std::string scan_query = "?error_code=nonzero&log_id=73002";
         const struct { int64_t log_id; int server_fail; } calls[] = {
             {73001, 0}, {73002, brpc::EINTERNAL}, {73003, brpc::EEOF}, {73004, 0}};
         for (const auto& call : calls) {
@@ -590,15 +597,23 @@ protected:
             echo_cntl.set_log_id(call.log_id);
             stub->Echo(&echo_cntl, &echo_req, &echo_res, nullptr);
             EXPECT_EQ(call.server_fail != 0, echo_cntl.Failed());
+
+            if (call.log_id == 73002) {
+                // A late span can become the newest entry in the time index.
+                // Wait for both sides of this failure before sending later RPCs.
+                std::string spans;
+                const auto indexed = [&] {
+                    return spans.find(" C trace=") != std::string::npos &&
+                           spans.find(" S trace=") != std::string::npos;
+                };
+                for (int i = 0; i < 100 && !indexed(); ++i) {
+                    usleep(100000);
+                    spans = fetch(scan_query + "&max_scan=10000");
+                }
+                ASSERT_TRUE(indexed()) << spans;
+            }
         }
 
-        auto fetch = [&](const std::string& query) {
-            brpc::Controller cntl;
-            cntl.http_request().uri() = "/rpcz" + query;
-            http_channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
-            EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
-            return cntl.response_attachment().to_string();
-        };
         auto has = [](const std::string& body, int64_t log_id) {
             return body.find("log_id=" + std::to_string(log_id) + " ") !=
                 std::string::npos;
@@ -655,9 +670,10 @@ protected:
 
         EXPECT_EQ("Fail to find matched spans", fetch("?min_latency=999999999"));
 
-        const std::string limited = fetch("?error_code=nonzero&max_scan=1");
-        EXPECT_GE(1, std::count(limited.begin(), limited.end(), '\n')) << limited;
-        EXPECT_LT(1, std::count(nonzero.begin(), nonzero.end(), '\n')) << nonzero;
+        const std::string matched = fetch(scan_query);
+        ASSERT_TRUE(has(matched, 73002)) << matched;
+        const std::string limited = fetch(scan_query + "&max_scan=1");
+        EXPECT_EQ(std::string::npos, limited.find("log_id=")) << limited;
     }
     
 private:
