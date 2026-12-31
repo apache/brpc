@@ -20,6 +20,7 @@
 // Date: Sun Jul 13 15:04:18 CST 2014
 
 #include <sys/types.h>
+#include <limits>
 #include <map>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
@@ -50,6 +51,7 @@ DECLARE_int64(detect_available_server_interval_ms);
 namespace policy {
 DECLARE_int32(chash_num_replicas);
 DECLARE_bool(consistent_hashing_enable_server_tag);
+DECLARE_int32(lalb_recv_queue_size);
 extern uint32_t CRCHash32(const char *key, size_t len);
 extern const char* GetHashName(uint32_t (*hasher)(const void* key, size_t len));
 }}
@@ -1493,6 +1495,155 @@ TEST_F(LoadBalancerTest, la_records_latency_with_consistent_time_source) {
     EXPECT_GT(avg_latency(), 0);
 
     ASSERT_EQ(0, brpc::Socket::SetFailed(id.id));
+}
+
+TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
+    GFLAGS_NAMESPACE::FlagSaver flags_saver;
+    std::string value;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption("lalb_recv_queue_size", &value));
+    EXPECT_EQ("128", value);
+
+    // Capacities below 2 cannot form a sliding window interval.
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "-1").empty());
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "0").empty());
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "1").empty());
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption("lalb_recv_queue_size", &value));
+    EXPECT_EQ("128", value);
+
+    auto get_weight = [](LALB& lb, brpc::SocketId sid) -> LALB::Weight* {
+        LALB::Servers* d = lb._db_servers._data;
+        size_t* pindex = d[0].server_map.seek(sid);
+        if (pindex == nullptr) {
+            return nullptr;
+        }
+        return d[0].weight_tree[*pindex].weight;
+    };
+
+    auto create_server = [](const char* addr, brpc::ServerId* id) {
+        butil::EndPoint ep;
+        ASSERT_EQ(0, str2endpoint(addr, &ep));
+        *id = brpc::ServerId(8888);
+        brpc::SocketOptions options;
+        options.remote_side = ep;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id->id));
+    };
+
+    // Flag changes apply only to newly created node weights.
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "16").empty());
+    LALB lalb;
+    brpc::ServerId id1;
+    create_server("192.168.1.10:8080", &id1);
+    ASSERT_TRUE(lalb.AddServer(id1));
+    LALB::Weight* w1 = get_weight(lalb, id1.id);
+    ASSERT_NE(nullptr, w1);
+    EXPECT_EQ(16u, w1->_time_q.capacity());
+
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "32").empty());
+    brpc::ServerId id2;
+    create_server("192.168.1.11:8080", &id2);
+    ASSERT_TRUE(lalb.AddServer(id2));
+    LALB::Weight* w2 = get_weight(lalb, id2.id);
+    ASSERT_NE(nullptr, w2);
+    EXPECT_EQ(16u, w1->_time_q.capacity());
+    EXPECT_EQ(32u, w2->_time_q.capacity());
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id1.id));
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id2.id));
+
+    // Direct C++ assignment bypassing the validator is clamped to 2.
+    brpc::policy::FLAGS_lalb_recv_queue_size = -1;
+    brpc::ServerId id_clamped;
+    create_server("192.168.1.14:8080", &id_clamped);
+    ASSERT_TRUE(lalb.AddServer(id_clamped));
+    LALB::Weight* w_clamped = get_weight(lalb, id_clamped.id);
+    ASSERT_NE(nullptr, w_clamped);
+    EXPECT_EQ(2u, w_clamped->_time_q.capacity());
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_clamped.id));
+
+    // Minimum valid capacity (2) keeps only the latest two samples.
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "2").empty());
+    LALB lalb_small;
+    brpc::ServerId id_small;
+    create_server("192.168.1.12:8080", &id_small);
+    ASSERT_TRUE(lalb_small.AddServer(id_small));
+    LALB::Weight* w_small = get_weight(lalb_small, id_small.id);
+    ASSERT_NE(nullptr, w_small);
+    EXPECT_EQ(2u, w_small->_time_q.capacity());
+
+    auto send_sample = [](LALB& lb, brpc::SocketId sid, int64_t simulated_latency_us) {
+        const int64_t begin_us = butil::gettimeofday_us() - simulated_latency_us;
+        brpc::SocketUniquePtr ptr;
+        brpc::LoadBalancer::SelectIn in = { begin_us, true, false, 0u, nullptr };
+        brpc::LoadBalancer::SelectOut out(&ptr);
+        ASSERT_EQ(0, lb.SelectServer(in, &out));
+        brpc::LoadBalancer::CallInfo ci = { begin_us, sid, 0, nullptr };
+        lb.Feedback(ci);
+    };
+
+    send_sample(lalb_small, id_small.id, 200000);
+    bthread_usleep(2000);
+    send_sample(lalb_small, id_small.id, 200000);
+    EXPECT_EQ(2u, w_small->_time_q.size());
+    EXPECT_GE(w_small->_avg_latency, 180000);
+
+    bthread_usleep(2000);
+    send_sample(lalb_small, id_small.id, 1000);
+    EXPECT_EQ(2u, w_small->_time_q.size());
+    EXPECT_GT(w_small->_avg_latency, 0);
+    EXPECT_LT(w_small->_avg_latency, 100000);
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_small.id));
+
+    // Capacities >= 18290 must not wrap uint64 in scaled_qps on LP64.
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "20000").empty());
+    LALB lalb_large;
+    brpc::ServerId id_large;
+    create_server("192.168.1.13:8080", &id_large);
+    ASSERT_TRUE(lalb_large.AddServer(id_large));
+    LALB::Weight* w_large = get_weight(lalb_large, id_large.id);
+    ASSERT_NE(nullptr, w_large);
+    const int64_t weight_scale = w_large->volatile_value();
+    ASSERT_EQ(20000u, w_large->_time_q.capacity());
+
+    for (int i = 0; i < 19999; ++i) {
+        send_sample(lalb_large, id_large.id, 1000);
+    }
+    bthread_usleep(1000);
+    send_sample(lalb_large, id_large.id, 1000);
+    ASSERT_EQ(20000u, w_large->_time_q.size());
+    const int64_t elapse_us =
+        w_large->_time_q.bottom()->end_time_us - w_large->_time_q.top()->end_time_us;
+    ASSERT_GT(elapse_us, 0);
+    ASSERT_GT(w_large->_avg_latency, 0);
+    const double expected_base_weight =
+        static_cast<double>(20000 - 1) * 1000000.0 * weight_scale /
+        elapse_us / w_large->_avg_latency;
+    EXPECT_NEAR(static_cast<double>(w_large->_base_weight),
+                expected_base_weight,
+                expected_base_weight * 0.05 + 1.0);
+
+    // With capacity 20000 and elapse_us <= 2, scaled_qps must saturate to INT64_MAX.
+    int64_t sat_elapse_us = 0;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        ASSERT_TRUE(w_large->_time_q.pop_bottom());
+        const int64_t now_us = butil::gettimeofday_us();
+        const int64_t begin_us = now_us - 1000;
+        w_large->_time_q.top()->end_time_us = now_us - 1;
+        w_large->_begin_time_count = 1;
+        w_large->_begin_time_sum = begin_us;
+        brpc::LoadBalancer::CallInfo ci = { begin_us, id_large.id, 0, nullptr };
+        lalb_large.Feedback(ci);
+        sat_elapse_us =
+            w_large->_time_q.bottom()->end_time_us - w_large->_time_q.top()->end_time_us;
+        if (sat_elapse_us >= 1 && sat_elapse_us <= 2) {
+            break;
+        }
+    }
+    ASSERT_GE(sat_elapse_us, 1);
+    ASSERT_LE(sat_elapse_us, 2);
+    ASSERT_EQ(20000u, w_large->_time_q.size());
+    ASSERT_GT(w_large->_avg_latency, 0);
+    EXPECT_EQ(std::numeric_limits<int64_t>::max() / w_large->_avg_latency,
+              w_large->_base_weight);
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_large.id));
 }
 
 TEST_F(LoadBalancerTest, la_selection_too_long) {

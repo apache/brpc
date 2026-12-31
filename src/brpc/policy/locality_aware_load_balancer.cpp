@@ -34,6 +34,14 @@ DEFINE_double(punish_inflight_ratio, 1.5, "Decrease weight proportionally if "
               "latency of the node times this ratio");
 DEFINE_double(punish_error_ratio, 1.2,
               "Multiply latencies caused by errors with this ratio");
+DEFINE_int32(lalb_recv_queue_size, 128,
+             "Capacity of the sample queue per node in LALB "
+             "(must be >= 2; takes effect for newly added nodes)");
+
+static bool ValidateRecvQueueSize(const char*, int32_t size) {
+    return size >= 2;
+}
+BRPC_VALIDATE_GFLAG(lalb_recv_queue_size, ValidateRecvQueueSize);
 
 static const int64_t DEFAULT_QPS = 1;
 static const size_t INITIAL_WEIGHT_TREE_SIZE = 128;
@@ -447,8 +455,16 @@ int64_t LocalityAwareLoadBalancer::Weight::Update(
         // calculated QPS is probably smaller).
         if (n == _time_q.capacity() ||
             end_time_us >= top_time_us + 1000000L/*1s*/) { 
-            // will not overflow.
-            scaled_qps = (n - 1) * 1000000L * WEIGHT_SCALE / (end_time_us - top_time_us);
+            // Use double to avoid uint64 wrap-around when capacity >= 18290 on LP64
+            // (uint32 wrap-around at >= 4296 on ILP32) and cap at INT64_MAX when
+            // elapse_us is small and capacity > 9145.
+            const int64_t max_scaled_qps = std::numeric_limits<int64_t>::max();
+            const double scaled_qps_d =
+                static_cast<double>(n - 1) * 1000000.0 * WEIGHT_SCALE /
+                (end_time_us - top_time_us);
+            scaled_qps = scaled_qps_d >= static_cast<double>(max_scaled_qps)
+                ? max_scaled_qps
+                : static_cast<int64_t>(scaled_qps_d);
             if (scaled_qps < WEIGHT_SCALE) {
                 scaled_qps = WEIGHT_SCALE;
             }
@@ -555,7 +571,7 @@ LocalityAwareLoadBalancer::Weight::Weight(int64_t initial_weight)
     , _old_index((size_t)-1L)
     , _old_weight(0)
     , _avg_latency(0)
-    , _time_q(_time_q_items, sizeof(_time_q_items), butil::NOT_OWN_STORAGE) {
+    , _time_q(static_cast<size_t>(std::max<int32_t>(FLAGS_lalb_recv_queue_size, 2))) {
 }
 
 LocalityAwareLoadBalancer::Weight::~Weight() {

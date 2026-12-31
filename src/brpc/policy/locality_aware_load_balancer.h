@@ -62,8 +62,6 @@ private:
     class Weight {
     friend class Servers;
     public:
-        static const int RECV_QUEUE_SIZE = 128;
-
         explicit Weight(int64_t initial_weight);
         ~Weight();
 
@@ -102,8 +100,6 @@ private:
         int64_t _old_weight;
         int64_t _avg_latency;
         butil::BoundedQueue<TimeInfo> _time_q;
-        // content of _time_q
-        TimeInfo _time_q_items[RECV_QUEUE_SIZE];
     };
 
     struct ServerInfo {
