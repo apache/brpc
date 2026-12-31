@@ -314,8 +314,8 @@ static bool IsRegularProfileFile(const std::string& path) {
     if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
         return false;
     }
-    // Follow symlinks and ensure the file really resides beneath
-    // rpc_profiling_dir.
+    // Parent symlinks are resolved for the containment check below, while
+    // the lstat() above already rejects a symlink in the final component.
     char* resolved_path = realpath(path.c_str(), nullptr);
     if (resolved_path == nullptr) {
         return false;
