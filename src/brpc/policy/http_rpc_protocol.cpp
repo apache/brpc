@@ -1255,6 +1255,16 @@ FindMethodPropertyByURI(const std::string& uri_path, const Server* server,
     return nullptr;
 }
 
+// True if ProcessHttpRequest() converts the HTTP body into the request
+// protobuf. Such methods need the full body before dispatch, so they must
+// not use progressive read; shared with CheckProgressiveRead().
+static bool MethodConvertsBodyToPb(const Server::MethodProperty* mp) {
+    return mp != nullptr &&
+           mp->method != nullptr &&
+           mp->params.allow_http_body_to_pb &&
+           mp->method->input_type()->field_count() > 0;
+}
+
 ParseResult ParseHttpMessage(butil::IOBuf *source, Socket *socket,
                              bool read_eof, const void* arg) {
     while (true) {
@@ -1320,7 +1330,12 @@ ParseResult ParseHttpMessage(butil::IOBuf *source, Socket *socket,
                     // NOTE: calling http_imsg->Destroy() is wrong which can only
                     // be called from ProcessHttpXXX
                     http_imsg->RemoveOneRefForStage2();
-                    socket->OnProgressiveReadCompleted();
+                    if (arg != nullptr) {
+                        // Server-side: reset before next request.
+                        socket->clear_read_progressive();
+                    } else {
+                        socket->OnProgressiveReadCompleted();
+                    }
                     return MakeMessage(nullptr);
                 } else {
                     return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
@@ -1363,7 +1378,12 @@ ParseResult ParseHttpMessage(butil::IOBuf *source, Socket *socket,
                 const ParseResult result = MakeMessage(http_imsg);
                 http_imsg->CheckProgressiveRead(arg, socket);
                 if (socket->is_read_progressive()) {
-                    socket->OnProgressiveReadCompleted();
+                    if (arg != nullptr) {
+                        // Server-side: reset before next request.
+                        socket->clear_read_progressive();
+                    } else {
+                        socket->OnProgressiveReadCompleted();
+                    }
                 }
                 return result;
             } else if (http_imsg->stage() >= HTTP_ON_HEADERS_COMPLETE) {
@@ -1580,6 +1600,15 @@ void ProcessHttpRequest(InputMessageBase *msg) {
         .set_request_protocol(is_http2 ? PROTOCOL_H2 : PROTOCOL_HTTP)
         .set_begin_time_us(msg->received_us())
         .move_in_server_receiving_sock(socket_guard);
+
+    // Install the readable progressive attachment on the Controller early so
+    // that any early return before dispatch (e.g. interceptor rejection) still
+    // lets ~Controller() attach the discard reader to consume the remaining
+    // body. Otherwise OnBody() keeps buffering and eventually spins waiting
+    // for a reader once the body exceeds -socket_max_unwritten_bytes.
+    if (imsg_guard->read_body_progressively()) {
+        accessor.set_readable_progressive_attachment(imsg_guard.get());
+    }
     
     // Read log-id. errno may be set when input to strtoull overflows.
     // atoi/atol/atoll don't support 64-bit integer and can't be used.
@@ -1751,8 +1780,7 @@ void ProcessHttpRequest(InputMessageBase *msg) {
         cntl->SetFailed("Fail to new req or res");
         return;
     }
-    if (mp->params.allow_http_body_to_pb &&
-        method->input_type()->field_count() > 0) {
+    if (MethodConvertsBodyToPb(mp)) {
         // A protobuf service. No matter if Content-type is set to
         // applcation/json or body is empty, we have to treat body as a json
         // and try to convert it to pb, which guarantees that a protobuf
@@ -1842,13 +1870,10 @@ void ProcessHttpRequest(InputMessageBase *msg) {
         } else {
             req_body.clear();
         }
-    } else {
-        if (imsg_guard->read_body_progressively()) {
-            accessor.set_readable_progressive_attachment(imsg_guard.get());
-        } else {
-            // A http server, just keep content as it is.
-            cntl->request_attachment().swap(req_body);
-        }
+    } else if (!imsg_guard->read_body_progressively()) {
+        // A http server, just keep content as it is. Progressive requests
+        // already installed the readable progressive attachment up front.
+        cntl->request_attachment().swap(req_body);
     }
 
     google::protobuf::Closure* done = new HttpResponseSenderAsDone(&resp_sender);
@@ -1909,10 +1934,19 @@ void HttpContext::CheckProgressiveRead(const void* arg, Socket *socket) {
         // arg == nullptr indicates not in server-end
         return;
     }
+    Server* const server = (Server *)arg;
+    // http_master_service handles non-internal-port requests directly from
+    // request_attachment() in ProcessHttpRequest() without a progressive
+    // reader; wait for the full body before dispatch in that case.
+    if (server->options().http_master_service &&
+        !IsInternalPort(*server, socket->local_side())) {
+        return;
+    }
     const Server::MethodProperty *const sp = FindMethodPropertyByURI(
-        header().uri().path(), (Server *)arg,
+        header().uri().path(), server,
         const_cast<std::string *>(&header().unresolved_path()));
-    if (sp != nullptr && sp->params.enable_progressive_read) {
+    if (sp != nullptr && sp->params.enable_progressive_read &&
+        !MethodConvertsBodyToPb(sp)) {
         set_read_body_progressively(true);
         socket->read_will_be_progressive(CONNECTION_TYPE_SHORT);
     }
