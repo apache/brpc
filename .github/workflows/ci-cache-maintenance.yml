@@ -18,6 +18,12 @@ on:
       - '.github/scripts/bazel_*'
       - '.github/scripts/ci_cache_gc.py'
       - '.github/workflows/ci-cache-maintenance.yml'
+  workflow_run:
+    workflows:
+      - Build and Test on Linux
+      - Build on Macos
+    branches: [master]
+    types: [completed]
   schedule:
     - cron: '17 */4 * * *'
   workflow_dispatch:
@@ -31,7 +37,12 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'apache/brpc' && github.ref == 'refs/heads/master'
+    if: >-
+      github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped'))
     runs-on: ubuntu-22.04
     permissions:
       contents: read
