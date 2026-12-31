@@ -1,3 +1,6 @@
+name: Install essential Linux dependencies
+description: Install integration test services and optional development packages
+
 inputs:
   extra-packages:
     description: Additional apt packages to install in the same transaction

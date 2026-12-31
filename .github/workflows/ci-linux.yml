@@ -5,10 +5,16 @@ on:
     branches: [ master ]
     paths-ignore:
       - '**.md'
+      - 'docs/**'
+      - '.asf.yaml'
+      - 'NOTICE'
   pull_request:
     branches: [ master ]
     paths-ignore:
       - '**.md'
+      - 'docs/**'
+      - '.asf.yaml'
+      - 'NOTICE'
 
 env:
   proc_num: $(nproc)
@@ -51,10 +57,16 @@ jobs:
               --with-bthread-tracer --with-asan
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/install-all-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         all-options: ${{ endsWith(matrix.name, '-all-options') }}
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       env:
         CC: ${{ matrix.cc }}
         CXX: ${{ matrix.cxx }}
@@ -64,12 +76,13 @@ jobs:
         ccache-options: ${{ matrix.make-options }}
 
     - name: Build
+      if: steps.filter.outputs.should-run == 'true'
       uses: ./.github/actions/compile-with-make
       with:
         options: --cc=${{ matrix.cc }} --cxx=${{ matrix.cxx }} ${{ matrix.make-options }}
 
     - uses: ./.github/actions/finish-build-cache
-      if: always()
+      if: always() && steps.filter.outputs.should-run == 'true'
 
   compile-with-cmake:
     name: compile-with-cmake (${{ matrix.name }})
@@ -105,10 +118,16 @@ jobs:
               -DWITH_BTHREAD_TRACER=ON -DWITH_ASAN=ON
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/install-all-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         all-options: ${{ endsWith(matrix.name, '-all-options') }}
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       env:
         CC: ${{ matrix.cc }}
         CXX: ${{ matrix.cxx }}
@@ -119,6 +138,7 @@ jobs:
         cmake-launcher: 'true'
 
     - name: Build
+      if: steps.filter.outputs.should-run == 'true'
       env:
         CMAKE_OPTIONS: ${{ matrix.cmake-options }}
       run: |
@@ -135,79 +155,93 @@ jobs:
         cmake --build build --target cmake_link_checks -j ${{env.proc_num}}
 
     - uses: ./.github/actions/finish-build-cache
-      if: always()
+      if: always() && steps.filter.outputs.should-run == 'true'
 
   compile-with-make-protobuf:
-    name: compile-with-make-protobuf (${{ matrix.compiler }}-${{ matrix.name }})
+    name: compile-with-make-protobuf (${{ matrix.compiler }})
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         include:
           - compiler: gcc
-            name: protobuf-3.5.1
-            protobuf-version: 3.5.1
-            protobuf-cpp-version: 3.5.1
-            cc: gcc
-            cxx: g++
-          - compiler: gcc
-            name: protobuf-3.12.4
-            protobuf-version: 3.12.4
-            protobuf-cpp-version: 3.12.4
-            cc: gcc
-            cxx: g++
-          - compiler: gcc
-            name: protobuf-21.12
-            protobuf-version: '21.12'
-            protobuf-cpp-version: 3.21.12
-            cc: gcc
             cxx: g++
           - compiler: clang
-            name: protobuf-3.5.1
-            protobuf-version: 3.5.1
-            protobuf-cpp-version: 3.5.1
-            cc: clang
             cxx: clang++
-          - compiler: clang
-            name: protobuf-3.12.4
-            protobuf-version: 3.12.4
-            protobuf-cpp-version: 3.12.4
-            cc: clang
-            cxx: clang++
-          - compiler: clang
-            name: protobuf-21.12
-            protobuf-version: '21.12'
-            protobuf-cpp-version: 3.21.12
-            cc: clang
-            cxx: clang++
+    env:
+      CC: ${{ matrix.compiler }}
+      CXX: ${{ matrix.cxx }}
+      BRPC_CCACHE_EXTRA_PROFILES: ${{ vars.BRPC_CCACHE_EXTRA_PROFILES }}
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         extra-packages: ccache
 
-    - name: Build
+    - name: Build with Protobuf 3.5.1
+      if: steps.filter.outputs.should-run == 'true'
+      id: pb351
+      continue-on-error: true
       uses: ./.github/actions/compile-with-make-protobuf
-      env:
-        BRPC_CCACHE_EXTRA_PROFILES: ${{ vars.BRPC_CCACHE_EXTRA_PROFILES }}
-        CC: ${{ matrix.cc }}
-        CXX: ${{ matrix.cxx }}
       with:
         compiler: ${{ matrix.compiler }}
-        protobuf-version: ${{ matrix.protobuf-version }}
-        protobuf-cpp-version: ${{ matrix.protobuf-cpp-version }}
+        protobuf-version: 3.5.1
+        protobuf-cpp-version: 3.5.1
 
-    - uses: ./.github/actions/finish-build-cache
-      if: always()
+    - name: Build with Protobuf 3.12.4
+      if: steps.filter.outputs.should-run == 'true'
+      id: pb3124
+      continue-on-error: true
+      uses: ./.github/actions/compile-with-make-protobuf
+      with:
+        compiler: ${{ matrix.compiler }}
+        protobuf-version: 3.12.4
+        protobuf-cpp-version: 3.12.4
+
+    - name: Build with Protobuf 21.12
+      if: steps.filter.outputs.should-run == 'true'
+      id: pb2112
+      continue-on-error: true
+      uses: ./.github/actions/compile-with-make-protobuf
+      with:
+        compiler: ${{ matrix.compiler }}
+        protobuf-version: '21.12'
+        protobuf-cpp-version: 3.21.12
+
+    - name: Summarize Protobuf builds
+      if: steps.filter.outputs.should-run == 'true'
+      run: |
+        status=0
+        report() {
+          echo "- Protobuf $1 $2" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$2" == success ]] || status=1
+        }
+        report 3.5.1 "${{ steps.pb351.outcome }}"
+        report 3.12.4 "${{ steps.pb3124.outcome }}"
+        report 21.12 "${{ steps.pb2112.outcome }}"
+        exit "$status"
 
   gcc-unittest-with-bazel:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
+    - name: Test CI path filter
+      if: steps.filter.outputs.should-run == 'true'
+      run: python3 -B .github/scripts/test_ci_path_filter.py
     - name: Test Bazel cache scripts
+      if: steps.filter.outputs.should-run == 'true'
       run: python3 -B .github/scripts/test_bazel_cache.py
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
@@ -217,30 +251,45 @@ jobs:
     # of skipping, without installing unused system -dev headers that alter
     # Clang's auto-generated @local_config_cc//:module.modulemap.
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
+      if: steps.filter.outputs.should-run == 'true'
 
   gcc-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
         profile: gcc-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
+      if: steps.filter.outputs.should-run == 'true'
     - name: root
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_ci.sh
     - name: external
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_ci.sh external
 
   clang-unittest-with-bazel:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
@@ -248,72 +297,100 @@ jobs:
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
+      if: steps.filter.outputs.should-run == 'true'
 
   clang-compile-with-bazel-all-options:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
         profile: clang-all
     - run: sudo apt-get update && sudo apt-get install -y  libibverbs-dev
+      if: steps.filter.outputs.should-run == 'true'
     - name: root
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_ci.sh
     - name: external
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_ci.sh external
 
   clang-unittest:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
     - name: Verify ccache policy
+      if: steps.filter.outputs.should-run == 'true'
       run: python3 -B .github/scripts/test_ccache_control.py
     - uses: ./.github/actions/init-ut-make-config
+      if: steps.filter.outputs.should-run == 'true'
       with:
         options: --with-bthread-tracer --with-rdma
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       env:
         CC: clang-12
         CXX: clang++-12
       with:
         kind: ccache
     - name: compile tests
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         cat config.mk
         cd test
         make -j ${{env.proc_num}}
     - name: run tests
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         cd test
         sh ./run_tests.sh
     - uses: ./.github/actions/finish-build-cache
-      if: always()
+      if: always() && steps.filter.outputs.should-run == 'true'
 
   clang-unittest-asan:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         extra-packages: ccache clang-12 lldb-12 lld-12 libgtest-dev cmake gdb libstdc++6-11-dbg
     - uses: ./.github/actions/init-ut-make-config
+      if: steps.filter.outputs.should-run == 'true'
       with:
         options: --with-bthread-tracer --with-asan
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       env:
         CC: clang-12
         CXX: clang++-12
       with:
         kind: ccache
     - name: Test C++14 optional with sanitizers
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         clang++-12 -std=c++14 -DBRPC_TEST_OPTIONAL_CXX14 \
           -fsanitize=address,undefined -fno-omit-frame-pointer -I src \
@@ -322,11 +399,13 @@ jobs:
           -o "$RUNNER_TEMP/optional-cxx14-unittest"
         "$RUNNER_TEMP/optional-cxx14-unittest"
     - name: compile tests
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         cat config.mk
         cd test
         make NEED_GPERFTOOLS=0 -j ${{env.proc_num}}
     - name: run tests
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         cd test
         # The redis integration tests (sanity/keys_with_spaces/incr_and_decr/by_components/auth)
@@ -335,7 +414,7 @@ jobs:
         # redis codec/server tests still run, and the full suite runs in clang-unittest.
         GTEST_FILTER='-RedisTest.sanity:RedisTest.keys_with_spaces:RedisTest.incr_and_decr:RedisTest.by_components:RedisTest.auth' sh ./run_tests.sh
     - uses: ./.github/actions/finish-build-cache
-      if: always()
+      if: always() && steps.filter.outputs.should-run == 'true'
 
   clang-unittest-bazel-with-babylon-and-new-pb:
     runs-on: ubuntu-22.04
@@ -347,9 +426,15 @@ jobs:
       USE_BAZEL_VERSION: "8.3.1"
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - name: Override protobuf version for testing
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_new_pb.sh
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
@@ -357,23 +442,32 @@ jobs:
     # Install redis-server/mysql-server so the forked-server integration tests
     # actually run under bazel (see gcc-unittest-with-bazel).
     - uses: ./.github/actions/install-essential-dependencies
+      if: steps.filter.outputs.should-run == 'true'
       with:
         dev-packages: "false"
     - run: .github/scripts/bazel_ci.sh
+      if: steps.filter.outputs.should-run == 'true'
 
   rdma-unittest:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+    - id: filter
+      run: python3 .github/scripts/ci_path_filter.py
     - name: Record kernel log timestamp
+      if: steps.filter.outputs.should-run == 'true'
       run: echo "KERNEL_LOG_SINCE=$(date '+%Y-%m-%d %H:%M:%S')" >> "${GITHUB_ENV}"
     - uses: ./.github/actions/setup-build-cache
+      if: steps.filter.outputs.should-run == 'true'
       with:
         kind: bazel
         cache-mode: read
         profile: rdma
     - name: Configure core dumps and install gdb
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         ulimit -c unlimited -S
         sudo bash -c "echo 'core.%e.%p' > /proc/sys/kernel/core_pattern"
@@ -381,11 +475,14 @@ jobs:
         sudo apt-get "${APT_OPTS[@]}" update
         sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends gdb
     - uses: ./.github/actions/install-soft-RoCE
+      if: steps.filter.outputs.should-run == 'true'
       with:
         rxe-device: rxe_0
     - name: Build RDMA unit tests
+      if: steps.filter.outputs.should-run == 'true'
       run: .github/scripts/bazel_ci.sh
     - name: Run RDMA unit tests over Soft-RoCE
+      if: steps.filter.outputs.should-run == 'true'
       run: |
         set -euo pipefail
         unset GTEST_FILTER GTEST_SHARD_INDEX GTEST_TOTAL_SHARDS GTEST_REPEAT
@@ -520,7 +617,7 @@ jobs:
           brpc_flatbuffers_rdma_unittest "${COMMON_FLAGS[@]}" \
           --rdma_memory_pool_initial_size_mb=128 --rdma_memory_pool_increase_size_mb=128
     - name: Show Soft-RoCE diagnostics and kernel log
-      if: always()
+      if: always() && steps.filter.outputs.should-run == 'true'
       run: |
         rdma link || true
         rdma res show || true

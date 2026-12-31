@@ -27,7 +27,7 @@ import re
 import shutil
 
 # Budget for the unpacked layer and its archive, in addition to the build.
-SPACE_GIB = {"vendor": 6 + 3, "core": 6 + 2}
+SPACE_GIB = {"vendor": 6 + 3, "core": 6 + 2, "external": 6}
 ENTRY = re.compile(r"(ac|cas)/([0-9a-f]{2})/\2[0-9a-f]{62}")
 
 
@@ -163,7 +163,7 @@ def main():
     commands.add_parser("bep").add_argument("file", type=Path)
     for command in ("space", "restore", "pack"):
         sub = commands.add_parser(command)
-        sub.add_argument("layer", choices=SPACE_GIB)
+        sub.add_argument("layer", choices=SPACE_GIB if command == "space" else ("vendor", "core"))
         if command == "restore":
             sub.add_argument("matched_key")
         if command != "space":

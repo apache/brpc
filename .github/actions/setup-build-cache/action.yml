@@ -58,7 +58,12 @@ runs:
         PROFILE: ${{ inputs.cache-key || github.job }}
         BUILD_OPTIONS: ${{ inputs.ccache-options }}
         CMAKE_LAUNCHER: ${{ inputs.cmake-launcher }}
-      run: python3 .github/scripts/ccache_control.py plan >> "$GITHUB_OUTPUT"
+      run: |
+        if [[ -n "$PROTOBUF_PREFIX" ]]; then
+          export PROTOC="$PROTOBUF_PREFIX/bin/protoc"
+          export LD_LIBRARY_PATH="$PROTOBUF_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        python3 .github/scripts/ccache_control.py plan >> "$GITHUB_OUTPUT"
 
     - name: Restore ccache
       if: inputs.kind == 'ccache' && steps.plan.outputs.persist == 'true'
@@ -208,7 +213,10 @@ runs:
       env:
         USE_DISK: >-
           ${{ inputs.cache-mode != 'none' &&
-              ((inputs.cache-mode == 'read' && steps.parent.outputs.id != '') ||
+              ((inputs.cache-mode == 'read' &&
+                (steps.parent.outputs.id != '' ||
+                 ((inputs.profile == 'gcc-all' || inputs.profile == 'clang-all') &&
+                  steps.vendor-space.outputs.available == 'true'))) ||
                (inputs.layer == 'vendor' && steps.vendor-space.outputs.available == 'true') ||
                (inputs.layer == 'core' && steps.core-space.outputs.available == 'true')) }}
       run: |
