@@ -42,7 +42,7 @@ PREFIXES = {
     "old-repo": ("Linux-bazel-repository-", "macOS-bazel-repository-"),
     "old-ccache": ("Linux-ccache-", "macOS-ccache-"),
 }
-DEFAULT_GC = {"old-disk", "vendor", "core"}
+DEFAULT_GC = {"old-disk", "vendor", "core", "ccache"}
 STRICT_GC = DEFAULT_GC | {"old-repo", "repo", "bazelisk"}
 
 
@@ -59,18 +59,29 @@ def slot(key):
         return re.sub(r"-[0-9a-f]{24}-", "-", key.rsplit("-", 1)[0])
     if kind == "repo":
         return key.rsplit("-", 1)[0]
+    if kind == "ccache":
+        return re.sub(r"-[0-9a-f]{40}$", "", key)
     return key
+
+
+def unique_entries(entries):
+    # Cache accesses can shift the same ID onto another page during pagination.
+    return {e["id"]: e for e in entries}.values()
 
 
 def inventory(entries):
     sizes = Counter()
-    for entry in entries:
+    for entry in unique_entries(entries):
         sizes[family(entry["key"])] += entry["size_in_bytes"]
     return sizes
 
 
+def creation_order(entry):
+    return entry["created_at"], entry["id"]
+
+
 def master_caches(entries):
-    return {e["key"]: e["size_in_bytes"] for e in sorted(entries, key=lambda e: e["created_at"])
+    return {e["key"]: e["size_in_bytes"] for e in sorted(entries, key=creation_order)
             if e["ref"] == MASTER}
 
 
@@ -101,6 +112,7 @@ def active_slot_keys(active, profiles):
 
 def collect(entries, now, strict, profiles=()):
     """Keep the current master recipe even after a rollback to an older generation."""
+    entries = unique_entries(entries)
     allowed = STRICT_GC if strict else DEFAULT_GC
     selected = active_slot_keys(master_caches(entries), profiles)
     protected = set(selected.values())
@@ -108,10 +120,18 @@ def collect(entries, now, strict, profiles=()):
     seen = {(MASTER, group) for group in selected}
     retained, deleted, dry_run = [], [], []
     pressure = []
-    for entry in sorted(entries, key=lambda e: e["created_at"], reverse=True):
+    for entry in sorted(entries, key=creation_order, reverse=True):
         key = entry["key"]
         kind = family(key)
         group = (entry["ref"], slot(key))
+        # PRs restore only the newest ccache generation for each prefix.
+        if kind == "ccache" and group in seen:
+            if kind in allowed:
+                deleted.append(entry["id"])
+            else:
+                dry_run.append(entry["id"])
+                retained.append(entry)
+            continue
         # Actions timestamps are UTC and can include sub-microsecond digits.
         idle = now - datetime.fromisoformat(entry["last_accessed_at"][:19]).replace(tzinfo=timezone.utc)
         retired = kind.startswith("old-") or (kind in ("vendor", "core", "repo") and group in seen)
@@ -145,6 +165,7 @@ def collect(entries, now, strict, profiles=()):
 
 def plan(entries, profiles):
     """Reserve the whole batch before dispatch. Count caches from every ref."""
+    entries = unique_entries(entries)
     used = sum(e["size_in_bytes"] for e in entries)
     active = master_caches(entries)
     profiles = tuple(profiles)
@@ -152,7 +173,7 @@ def plan(entries, profiles):
     resident = used
     slots = {}
     for key, size in active.items():
-        if family(key) in ("vendor", "core", "repo"):
+        if family(key) in ("vendor", "core", "repo", "ccache"):
             group = slot(key)
             if selected.get(group, key) != key:
                 resident -= size

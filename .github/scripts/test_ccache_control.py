@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 import ccache_control as cc
+import ci_cache_gc as gc
 import fixed_deps_manifest as deps
 
 
@@ -75,6 +76,11 @@ class ProfileTest(unittest.TestCase):
         self.assertRegex(plan["prefix"], r"^brpc-ci-v2-cc-linux-x64-cmake-gcc-default-[0-9a-f]{16}-[0-9a-f]{16}-$")
         self.assertEqual(plan["key"], plan["prefix"] + "abc")
         self.assertEqual(cc.cache_plan(dict(env, GITHUB_SHA="def"))["key"], plan["prefix"] + "def")
+        key = cc.cache_plan(dict(env, GITHUB_SHA="0ab9" * 10))["key"]
+        self.assertEqual(gc.slot(key), plan["prefix"][:-1])
+        for suffix in ("abc", "a" * 39, "a" * 41, "g" * 40, "A" * 40):
+            key = plan["prefix"] + suffix
+            self.assertEqual(gc.slot(key), key)
         self.assertEqual(cc.cache_plan(dict(env, CC="", CXX="", PROTOC="")),
                          cc.cache_plan(dict(env, CC="clang", CXX="clang++", PROTOC="protoc")))
         for name, value in (("CXX", "clang++"), ("BUILD_OPTIONS", "-DWITH_ASAN=ON"),

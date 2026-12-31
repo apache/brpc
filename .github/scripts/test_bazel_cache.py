@@ -338,20 +338,28 @@ bazel_dep(
 
 class PlannerTest(TemporaryTest):
     now = datetime(2026, 1, 12, tzinfo=timezone.utc)
+    next_cache_id = 1
 
     @classmethod
     def setUpClass(cls):
         cls.profiles = list(policy.planned_keys())
         cls.gcc = cls.profiles[0]
 
-    def cache(self, key, size=10, age=0, ref=gc.MASTER, cache_id=1):
+    def cache(self, key, size=10, age=0, ref=gc.MASTER, cache_id=None):
+        if cache_id is None:
+            cache_id = self.next_cache_id
+            self.next_cache_id += 1
         timestamp = (self.now - timedelta(days=age)).isoformat()
         return dict(id=cache_id, key=key, size_in_bytes=size * policy.MB, ref=ref,
                     created_at=timestamp, last_accessed_at=timestamp)
 
+    def ccache(self, sha, tcid="a", recipe="b", **kwargs):
+        key = f"brpc-ci-v2-cc-linux-x64-clang-unittest-{tcid * 16}-{recipe * 16}-{sha * 40}"
+        return self.cache(key, **kwargs)
+
     def test_gc_allowlist_ttl_and_strict(self):
         keys = ["Linux-bazel-disk-old", "macOS-bazel-disk-old", "brpc-ci-v2-bz-v-old",
-                "brpc-ci-v2-bz-c-old", "brpc-ci-v2-dep-x", "brpc-ci-v2-cc-x",
+                "brpc-ci-v2-bz-c-old", "brpc-ci-v2-cc-x", "brpc-ci-v2-dep-x",
                 "Linux-bazel-repository-x", "macOS-bazel-repository-x", "Linux-ccache-x",
                 "macOS-ccache-x", "brpc-ci-v2-repo-old", "brpc-ci-v2-bazelisk-old",
                 "x-Linux-bazel-disk-old", "brpc-ci-v2-depends-x"]
@@ -359,18 +367,100 @@ class PlannerTest(TemporaryTest):
         entries.append(self.cache("Linux-bazel-disk-new", cache_id=99))
         self.assertEqual(gc.inventory(entries)["other"], 20 * policy.MB)
         kept, deleted, dry = gc.collect(entries, self.now, False)
-        self.assertCountEqual(deleted, range(4))
-        self.assertCountEqual(dry, range(4, 12))
-        self.assertEqual(len(kept), 11)
+        self.assertCountEqual(deleted, range(5))
+        self.assertCountEqual(dry, range(5, 12))
+        self.assertEqual(len(kept), 10)
         kept, deleted, dry = gc.collect(entries, self.now, True)
-        self.assertCountEqual(deleted, [0, 1, 2, 3, 6, 7, 10, 11])
-        self.assertCountEqual(dry, [4, 5, 8, 9])
-        self.assertCountEqual([e["id"] for e in kept], [4, 5, 8, 9, 12, 13, 99])
+        self.assertCountEqual(deleted, [0, 1, 2, 3, 4, 6, 7, 10, 11])
+        self.assertCountEqual(dry, [5, 8, 9])
+        self.assertCountEqual([e["id"] for e in kept], [5, 8, 9, 12, 13, 99])
+
+    def test_superseded_ccache_is_deleted_immediately_by_creation_time(self):
+        previous = self.ccache("b", cache_id=2)
+        previous["created_at"] = (self.now - timedelta(seconds=1)).isoformat()
+        entries = [previous, self.ccache("a", cache_id=3),
+                   self.ccache("c", age=1 / 24, cache_id=1),
+                   self.ccache("b", age=2, ref="refs/pull/1/merge", cache_id=4)]
+        for strict in (False, True):
+            kept, deleted, dry = gc.collect(entries, self.now, strict)
+            self.assertCountEqual([e["id"] for e in kept], [3, 4])
+            self.assertCountEqual(deleted, [1, 2])
+            self.assertEqual(dry, [])
+
+    def test_superseded_ccache_respects_gc_allowlist(self):
+        entries = [self.ccache("c", cache_id=3), self.ccache("b", age=1 / 24, cache_id=2),
+                   self.ccache("a", age=7, cache_id=1)]
+        with mock.patch.object(gc, "DEFAULT_GC", gc.DEFAULT_GC - {"ccache"}):
+            self.assertEqual(gc.collect(entries, self.now, False), (entries, [], [2, 1]))
+
+    def test_ccache_creation_time_ties_and_duplicate_ids(self):
+        older = self.ccache("b", size=1000)
+        latest = self.ccache("a", size=800)
+        other = self.cache("unrelated", 6000)
+        for entries in ([older, latest], [latest, older], [latest, older, latest.copy()]):
+            self.assertEqual(gc.collect(entries, self.now, False), ([latest], [older["id"]], []))
+            self.assertEqual(gc.inventory(entries)["ccache"], 1800 * policy.MB)
+            # Only one copy of the higher ID's 800 MB leaves room for a 700 MB job.
+            self.assertTrue(gc.plan(entries + [other], [self.gcc]))
+
+    def test_expired_ccache_does_not_reactivate_a_recently_accessed_generation(self):
+        older = self.ccache("a", age=8, cache_id=1)
+        older["last_accessed_at"] = self.now.isoformat()
+        latest = self.ccache("b", age=7, cache_id=2)
+        self.assertEqual(gc.collect([older, latest], self.now, False), ([], [2, 1], []))
+
+    def test_ccache_slots_expire_only_after_seven_idle_days_under_pressure(self):
+        old_recipe = self.ccache("c", recipe="d", age=10, cache_id=3)
+        old_recipe["last_accessed_at"] = (self.now - timedelta(days=3)).isoformat()
+        entries = [self.ccache("a", age=1, cache_id=1),
+                   self.ccache("b", tcid="c", age=7, cache_id=2), old_recipe,
+                   self.cache("unrelated", policy.RESIDENT_MB, age=2, cache_id=4)]
+        before = self.now - timedelta(seconds=1)
+        for strict in (False, True):
+            self.assertEqual(gc.collect(entries, before, strict)[1:], ([], []))
+            kept, deleted, dry = gc.collect(entries, self.now, strict)
+            self.assertEqual((deleted, dry), ([2], []))
+            self.assertCountEqual([e["id"] for e in kept], [1, 3, 4])
+
+    def test_only_newest_ccache_counts_toward_resident_budget(self):
+        k = self.gcc
+        previous = self.ccache("b", size=800, age=1)
+        entries = [self.cache(k.bazelisk), self.cache(k.repo), self.cache(k.vendor_prefix + SOURCE),
+                   self.cache("unrelated", 6120), self.ccache("a", size=1000),
+                   previous, self.ccache("c", size=700, age=2)]
+        # The 350 MB core fills the resident budget. Both older generations fill rotation.
+        self.assertEqual([row["layer"] for row in gc.plan(entries, [k])], ["core"])
+        self.assertEqual(gc.plan(entries + [self.cache("more", 1)], [k]), [])
+        previous["size_in_bytes"] += policy.MB
+        self.assertEqual(gc.plan(entries, [k]), [])
+
+    def test_maintenance_after_master_push_including_partial_failure(self):
+        workflow = (ROOT / ".github/workflows/ci-cache-maintenance.yml").read_text()
+        triggers, jobs = workflow.split("\njobs:\n")
+        triggers, concurrency = triggers.split("\nconcurrency:\n")
+        self.assertIn("  workflow_run:\n"
+                      "    workflows:\n"
+                      "      - Build and Test on Linux\n"
+                      "      - Build on Macos\n"
+                      "    branches: [master]\n"
+                      "    types: [completed]\n", triggers)
+        plan = jobs.split("  plan:\n")[1].split("    runs-on:")[0]
+        gate = ("github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' && "
+                "(github.event_name != 'workflow_run' || "
+                "(github.event.workflow_run.event == 'push' && "
+                "github.event.workflow_run.conclusion != 'cancelled' && "
+                "github.event.workflow_run.conclusion != 'skipped'))")
+        self.assertEqual(" ".join(plan.split()), "if: >- " + gate)
+        self.assertEqual(" ".join(concurrency.split()),
+                         "group: >- ${{ " + gate + " && 'ci-cache-maintenance' || "
+                         "format('ci-cache-maintenance-skip-{0}', github.run_id) }} "
+                         "cancel-in-progress: false")
 
     def test_api_deletes_only_by_exact_id(self):
         entries = [self.cache("Linux-bazel-disk-x", 1000, age=8, cache_id=88),
                    self.cache("macOS-bazel-disk-y", 1000, age=9, cache_id=89),
-                   self.cache("brpc-ci-v2-cc-x", 6000, age=8, cache_id=37)]
+                   self.ccache("a", size=1000, age=10, cache_id=37),
+                   self.cache("brpc-ci-v2-dep-x", 6000, age=8, cache_id=38)]
         missing = subprocess.CalledProcessError(1, "gh", output="HTTP/1.1 404 Not Found\r\n\r\n")
         removed = subprocess.CompletedProcess("gh", 0, stdout="HTTP/2 204\n")
         with mock.patch.dict(os.environ, GITHUB_REPOSITORY="apache/brpc", GITHUB_SHA="a" * 40,
@@ -380,21 +470,22 @@ class PlannerTest(TemporaryTest):
                 mock.patch.object(gc, "planned_keys", return_value=[self.gcc]), \
                 mock.patch.object(subprocess, "check_output",
                                   side_effect=["a" * 40 + "\n", "\n".join(map(json.dumps, entries))]) as api, \
-                mock.patch.object(subprocess, "run", side_effect=[missing, removed]) as delete:
+                mock.patch.object(subprocess, "run", side_effect=[missing, removed, removed]) as delete:
             gc.main()
         self.assertIn("--paginate", api.call_args_list[1].args[0])
         self.assertEqual(delete.call_args_list, [
             mock.call(["gh", "api", "--include", "--silent", "--method", "DELETE",
                        f"repos/apache/brpc/actions/caches/{cache_id}"],
-                      stdout=subprocess.PIPE, text=True, check=True) for cache_id in (88, 89)])
+                      stdout=subprocess.PIPE, text=True, check=True) for cache_id in (88, 89, 37)])
         out = dict(line.split("=", 1) for line in (self.base / "out").read_text().splitlines())
         self.assertEqual(out["warmup"], "true")
         matrix = json.loads(out["matrix"])["include"]
         self.assertEqual([row["layer"] for row in matrix], ["downloads"])
-        self.assertIn("Removed 1, not found (404) 1, dry-run 1", out["summary"])
+        self.assertIn("Removed 2, not found (404) 1, dry-run 1", out["summary"])
         report = (self.base / "report").read_text()
         self.assertIn(out["summary"], report)
-        self.assertIn("Removed IDs [89]", report)
+        self.assertIn("Removed IDs [89, 37]", report)
+        self.assertIn("Dry-run IDs [38]", report)
         self.assertIn("Not found (404) IDs [88]", report)
 
     def test_delete_propagates_other_failures(self):
