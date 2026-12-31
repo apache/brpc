@@ -227,8 +227,8 @@ StepResult HandshakeSession::RunClientAttempt(
         return STEP_ERROR;
     }
     bool enabled = result == STEP_OK;
-    if (!enabled && !protocol->AckDisabledHello()) {
-        return FinishWithFallback(this, transport);
+    if (!enabled && !protocol->HelloFrameSpec().ack_on_decline) {
+        return STEP_FALLBACK;
     }
 
     if (enabled && protocol->HasExtension()) {
@@ -322,8 +322,8 @@ StepResult HandshakeSession::RunServer(
         if (SendHello(io, selected, _local_enabled) != STEP_OK) {
             return fail();
         }
-        if (!_local_enabled && !selected->AckDisabledHello()) {
-            return FinishWithFallback(this, transport);
+        if (!_local_enabled && !selected->HelloFrameSpec().ack_on_decline) {
+            return FinishWithFallback(this, nullptr);
         }
         set_phase(_local_enabled && selected->HasExtension()
                       ? EXTENSION_WAIT

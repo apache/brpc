@@ -24,8 +24,21 @@ namespace brpc {
 namespace handshake {
 
 const FrameSpec& UrmaHelloFrameSpec(int version) {
-    static const FrameSpec v2("URMA", 4, 86, 4096, FrameSpec::U16_TOTAL_LENGTH);
-    static const FrameSpec v3("URM3", 4, 8, 4104, FrameSpec::U32_BODY_LENGTH);
+    static const FrameSpec v2 = [] {
+        FrameSpec spec("URMA", 4, 86, 4096, FrameSpec::U16_TOTAL_LENGTH);
+        spec.ack_on_decline = false;
+        return spec;
+    }();
+    static const FrameSpec v3 = [] {
+        FrameSpec spec("URM3", 4, 8, 4104, FrameSpec::U32_BODY_LENGTH);
+        spec.ack_on_decline = false;
+        spec.validate_decline = [](const std::string& payload) {
+            urma::UrmaHello hello;
+            return hello.ParseFromString(payload) && hello.eid().size() == 16 &&
+                   hello.seg_eid().size() == 16;
+        };
+        return spec;
+    }();
     return version == 3 ? v3 : v2;
 }
 
@@ -63,7 +76,6 @@ protected:
     const std::string& DeclinedHello(const FrameSpec& spec) const override {
         return UrmaDeclinedHello(spec);
     }
-    bool WaitForDeclineAck() const override { return false; }
     StepResult RunServerStep(butil::IOBuf* source, Socket* socket,
                              HandshakeSession& session, const FrameSpec* hello) override {
         return Decline(source, socket, hello, &session);

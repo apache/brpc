@@ -314,37 +314,6 @@ public:
     std::string input;
 };
 
-// Exercise the session with controlled I/O without adding production hooks.
-class TestUrmaResources : public handshake::HandshakeTransport {
-public:
-    explicit TestUrmaResources(UrmaTransport* transport) : transport(transport) {}
-    handshake::StepResult PrepareResources(handshake::HandshakeProtocol&) override {
-        return transport->PrepareUpgradeResources(false) == 0
-            ? handshake::STEP_OK : handshake::STEP_FALLBACK;
-    }
-    handshake::StepResult NegotiateResources(handshake::HandshakeProtocol& protocol) override {
-        const auto& remote = static_cast<urma::UrmaHandshakeAdapter&>(protocol).remote();
-        return transport->NegotiateUpgradeResources(remote, false) == 0
-            ? handshake::STEP_OK : handshake::STEP_FALLBACK;
-    }
-    bool CommitResources() override {
-        transport->ActivateUpgrade();
-        return true;
-    }
-    void ResetResources() override { transport->DeactivateUpgrade(); }
-private:
-    UrmaTransport* transport;
-};
-
-static int RunTestUrmaClientHandshake(UrmaTransport* transport,
-        handshake::HandshakeSession& session, handshake::HandshakeIO& io) {
-    urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
-        urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
-    TestUrmaResources resources(transport);
-    const auto result = session.RunClient(io, &protocol, &resources);
-    return result == handshake::STEP_ERROR ? (errno != 0 ? errno : EPROTO) : 0;
-}
-
 class UrmaCommonServerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -447,39 +416,6 @@ TEST_F(UrmaCommonServerTest, rejects_unidentified_receive_completion) {
 }
 
 // ---------------------------------------------------------------------------
-// 4-byte ACK: HELLO_ACK_URMA_OK bit.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, ack_bit_is_urma_ok) {
-    // The ACK is a 4-byte big-endian flags word; bit 0 means "I want URMA".
-    // Verify the round-trip: host -> net -> host preserves the bit.
-    uint32_t flags = 0x1;  // HELLO_ACK_URMA_OK
-    uint32_t flags_be = butil::HostToNet32(flags);
-    uint32_t flags_back = butil::NetToHost32(flags_be);
-    EXPECT_EQ(flags, flags_back);
-    EXPECT_NE(0u, flags_back & 0x1);
-}
-
-// ---------------------------------------------------------------------------
-// ParsedHello field layout: covers the flattened segment (seg_* fields).
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, parsed_hello_segment_fields) {
-    urma::ParsedHello p{};
-    p.buffer_size = 8192;
-    p.recv_buffer_cnt = 127;
-    p.jetty_id = 42;
-    p.tp_type = 1;
-    p.seg_va = 0x1000;
-    p.seg_len = 0x100000;
-    p.seg_token_id = 7;
-    EXPECT_EQ(8192u, p.buffer_size);
-    EXPECT_EQ(127u, p.recv_buffer_cnt);
-    EXPECT_EQ(42u, p.jetty_id);
-    EXPECT_EQ(1u, p.tp_type);
-    EXPECT_EQ(0x1000u, p.seg_va);
-    EXPECT_EQ(0x100000u, p.seg_len);
-    EXPECT_EQ(7u, p.seg_token_id);
-}
-
 TEST(UrmaHandshakeTest, rejects_invalid_resource_and_window_values) {
     urma::ParsedHello hello;
     hello.buffer_size = 8192;
@@ -669,7 +605,7 @@ static void CheckUrmaFallbackCleanup(bool zerocopy) {
                 adapter->high_speed_transport());
             ScriptedUrmaHandshakeIO io;
             io.input = frame;
-            EXPECT_EQ(0, RunTestUrmaClientHandshake(
+            EXPECT_EQ(0, handshake::RunUrmaClientHandshake(
                 transport, *adapter->handshake_session(), io));
             EXPECT_EQ(handshake::FALLBACK_TCP, adapter->handshake_phase());
             auto* endpoint = transport->GetUrmaEp();
@@ -738,7 +674,7 @@ static void CheckUrmaFailureErrno() {
     auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
     auto* endpoint = transport->GetUrmaEp();
     CleanupErrnoUrmaHandshakeIO io(endpoint);
-    EXPECT_EQ(EIO, RunTestUrmaClientHandshake(
+    EXPECT_EQ(EIO, handshake::RunUrmaClientHandshake(
         transport, *adapter->handshake_session(), io));
     EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
     EXPECT_TRUE(endpoint->_sbuf.empty());
@@ -1466,7 +1402,7 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
     } else if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
         auto* adapter = AdapterTransport::Get(client.get());
         auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
-        int error = RunTestUrmaClientHandshake(transport, *session, delayed);
+        int error = handshake::RunUrmaClientHandshake(transport, *session, delayed);
         if (error == 0 && adapter->handshake_phase() == handshake::ESTABLISHED) {
             error = adapter->StartUpgradeReceive();
         }
@@ -1585,72 +1521,34 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
     return 0;
 }
 
-TEST_F(UrmaMockTest, legacy_client_exchanges_rpc_with_common_server) {
+TEST_F(UrmaMockTest, legacy_handshake_interoperability) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (int version : {2, 3}) {
-        for (bool polling : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "version=" << version
-                                              << " polling=" << polling);
-            ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(version, polling, false,
-                UrmaInteropPeer::LEGACY_CLIENT, UrmaFirstPacket::AFTER_ACK)),
-                ::testing::ExitedWithCode(0), "");
-        }
-    }
-}
-
-TEST_F(UrmaMockTest, common_client_exchanges_rpc_with_legacy_server) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (int version : {2, 3}) {
-        for (bool polling : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "version=" << version
-                                              << " polling=" << polling);
-            ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(version, polling, false,
-                UrmaInteropPeer::LEGACY_SERVER, UrmaFirstPacket::AFTER_ACK)),
-                ::testing::ExitedWithCode(0), "");
-        }
-    }
-}
-
-TEST_F(UrmaMockTest, first_urma_packet_waits_for_final_ack_byte) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (int version : {2, 3}) {
-        for (bool polling : {false, true}) {
-            for (bool zerocopy : {false, true}) {
-                SCOPED_TRACE(::testing::Message() << "version=" << version
-                    << " polling=" << polling << " zerocopy=" << zerocopy);
-                ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(version, polling, zerocopy,
-                    UrmaInteropPeer::COMMON, UrmaFirstPacket::BEFORE_LAST_ACK_BYTE)),
+    for (auto peer : {UrmaInteropPeer::LEGACY_CLIENT, UrmaInteropPeer::LEGACY_SERVER}) {
+        for (int version : {2, 3}) {
+            for (bool polling : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << static_cast<int>(peer)
+                             << ":" << version << ":" << polling);
+                ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(
+                    version, polling, false, peer, UrmaFirstPacket::AFTER_ACK)),
                     ::testing::ExitedWithCode(0), "");
             }
         }
     }
 }
 
-TEST_F(UrmaMockTest, first_urma_packet_after_ack_exchanges_rpc) {
+TEST_F(UrmaMockTest, first_packet_across_final_ack) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (int version : {2, 3}) {
-        for (bool polling : {false, true}) {
-            for (bool zerocopy : {false, true}) {
-                SCOPED_TRACE(::testing::Message() << "version=" << version
-                    << " polling=" << polling << " zerocopy=" << zerocopy);
-                ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(version, polling, zerocopy,
-                    UrmaInteropPeer::COMMON, UrmaFirstPacket::AFTER_ACK)),
-                    ::testing::ExitedWithCode(0), "");
-            }
-        }
-    }
-}
-
-TEST_F(UrmaMockTest, first_urma_packet_waits_for_ack_parser_to_exit) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (int version : {2, 3}) {
-        for (bool polling : {false, true}) {
-            for (bool zerocopy : {false, true}) {
-                SCOPED_TRACE(::testing::Message() << "version=" << version
-                    << " polling=" << polling << " zerocopy=" << zerocopy);
-                ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(version, polling, zerocopy,
-                    UrmaInteropPeer::COMMON, UrmaFirstPacket::IN_ACK_PARSER)),
-                    ::testing::ExitedWithCode(0), "");
+    for (auto order : {UrmaFirstPacket::BEFORE_LAST_ACK_BYTE,
+                       UrmaFirstPacket::IN_ACK_PARSER, UrmaFirstPacket::AFTER_ACK}) {
+        for (int version : {2, 3}) {
+            for (bool polling : {false, true}) {
+                for (bool zerocopy : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << static_cast<int>(order)
+                                 << ":" << version << ":" << polling << ":" << zerocopy);
+                    ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(
+                        version, polling, zerocopy, UrmaInteropPeer::COMMON, order)),
+                        ::testing::ExitedWithCode(0), "");
+                }
             }
         }
     }
@@ -1867,28 +1765,15 @@ static int RunUrmaMockCtpLargeRpc(bool zerocopy, bool polling) {
     return ok ? 0 : 24;
 }
 
-TEST_F(UrmaMockTest, ctp_large_copy_rpc_with_default_buffers) {
+TEST_F(UrmaMockTest, ctp_large_rpc_with_default_buffers) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(false, false)),
-                ::testing::ExitedWithCode(0), "");
-}
-
-TEST_F(UrmaMockTest, ctp_large_zerocopy_rpc_with_default_buffers) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(true, false)),
-                ::testing::ExitedWithCode(0), "");
-}
-
-TEST_F(UrmaMockTest, ctp_large_copy_rpc_with_polling) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(false, true)),
-                ::testing::ExitedWithCode(0), "");
-}
-
-TEST_F(UrmaMockTest, ctp_large_zerocopy_rpc_with_polling) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(true, true)),
-                ::testing::ExitedWithCode(0), "");
+    for (bool polling : {false, true}) {
+        for (bool zerocopy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << polling << ":" << zerocopy);
+            ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(zerocopy, polling)),
+                        ::testing::ExitedWithCode(0), "");
+        }
+    }
 }
 
 static int RunUrmaMalformedResponseTrace() {

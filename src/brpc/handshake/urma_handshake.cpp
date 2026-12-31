@@ -362,7 +362,6 @@ protected:
     const std::string& DeclinedHello(const FrameSpec& spec) const override {
         return UrmaDeclinedHello(spec);
     }
-    bool WaitForDeclineAck() const override { return false; }
     StepResult RunServerStep(butil::IOBuf* source, Socket* socket,
                              HandshakeSession& session, const FrameSpec* hello) override {
         auto* adapter = AdapterTransport::Get(socket);
@@ -377,13 +376,22 @@ protected:
     }
 };
 
-int RunUrmaClientHandshake(Transport* high_speed, Socket*, HandshakeSession& session) {
-    auto* transport = static_cast<UrmaTransport*>(high_speed);
+}  // namespace
+
+int RunUrmaClientHandshake(UrmaTransport* transport, HandshakeSession& session,
+                           HandshakeIO& io) {
     urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
         urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
     UrmaHandshakeTransport participant(transport, false);
-    const auto result = session.RunClient(session.socket_io(), &protocol, &participant);
+    const auto result = session.RunClient(io, &protocol, &participant);
     return result == STEP_ERROR ? (errno != 0 ? errno : EPROTO) : 0;
+}
+
+namespace {
+
+int RunUrmaClient(Transport* high_speed, Socket*, HandshakeSession& session) {
+    return RunUrmaClientHandshake(static_cast<UrmaTransport*>(high_speed),
+                                  session, session.socket_io());
 }
 
 int StartUrmaReceive(Transport* high_speed) {
@@ -403,7 +411,7 @@ const HandshakeRegistration& GetUrmaHandshakeRegistration() {
     static const HandshakeRegistration registration = {
         SOCKET_MODE_URMA, &server, {&UrmaHelloFrameSpec(2), &UrmaHelloFrameSpec(3)},
         nullptr, UrmaTransport::UpgradeReady, urma::IsUrmaAvailable,
-        RunUrmaClientHandshake, StartUrmaReceive,
+        RunUrmaClient, StartUrmaReceive,
     };
     return registration;
 }

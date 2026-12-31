@@ -40,6 +40,12 @@ const std::string& UrmaDeclinedHello(const FrameSpec& spec);
 #include "brpc/transport_handshake.h"
 
 namespace brpc {
+class UrmaTransport;
+namespace handshake {
+int RunUrmaClientHandshake(UrmaTransport* transport, HandshakeSession& session,
+                           HandshakeIO& io);
+}  // namespace handshake
+
 namespace urma {
 
 class UrmaEndpoint;
@@ -98,7 +104,6 @@ public:
         : _ep(ep), _version(version), _remote() {}
 
     int ProtocolVersion() const override { return _version; }
-    bool AckDisabledHello() const override { return false; }
     const handshake::FrameSpec& HelloFrameSpec() const override;
     handshake::StepResult BuildHello(bool enabled,
                                      std::string* payload) override;

@@ -50,7 +50,6 @@ protected:
     HandshakeAdapter() = default;
     virtual const std::string& DeclinedHello(const FrameSpec& spec) const = 0;
     virtual bool AcceptPositiveAck() const { return false; }
-    virtual bool WaitForDeclineAck() const { return true; }
     virtual StepResult RunServerStep(
         butil::IOBuf* source, Socket* socket, HandshakeSession& session,
         const FrameSpec* hello) = 0;

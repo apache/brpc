@@ -56,24 +56,6 @@ private:
     int _error{0};
 };
 
-// Legacy TCP handshake strategy used by interoperability tests.
-// v2 speaks binary; v3 speaks protobuf ("URM3").
-class UrmaHandshake {
-public:
-    virtual ~UrmaHandshake() = default;
-    virtual int ProtocolVersion() const = 0;
-
-    // Send our local hello over the TCP fd held by the endpoint.
-    // Returns 0 on success, -1 on failure (errno set).
-    virtual int SendLocalHello() = 0;
-
-    // Read the peer's hello and parse it into @out. Sets @negotiated to true
-    // if the peer is URMA-capable and the message validates; false (with
-    // return 0) to signal a graceful fall-back to TCP.
-    // Returns -1 on IO error (errno set).
-    virtual int ReceiveAndParseRemoteHello(ParsedHello* out, bool* negotiated) = 0;
-};
-
 class LegacyUrmaEndpoint : public UrmaEndpoint {
 public:
     explicit LegacyUrmaEndpoint(Socket* socket) : UrmaEndpoint(socket) {
@@ -83,6 +65,8 @@ public:
     ~LegacyUrmaEndpoint() override { bthread::butex_destroy(_read_butex); }
 
     int _handshake_version{0};
+    int SendHello();
+    int ReceiveHello(ParsedHello* out, bool* negotiated, bool read_magic);
 
     static constexpr State C_ALLOC_RES = static_cast<State>(0x1);
     static constexpr State C_HELLO_SEND = static_cast<State>(0x2);
@@ -111,61 +95,6 @@ public:
 private:
     butil::atomic<int>* _read_butex;
 };
-
-// v2 binary handshake (magic "URMA").
-class UrmaHandshakeClientV2 : public UrmaHandshake {
-public:
-    explicit UrmaHandshakeClientV2(LegacyUrmaEndpoint* ep) : _ep(ep) {}
-    int ProtocolVersion() const override { return 2; }
-    int SendLocalHello() override;
-    int ReceiveAndParseRemoteHello(ParsedHello* out, bool* negotiated) override;
-
-private:
-    LegacyUrmaEndpoint* _ep;
-};
-
-class UrmaHandshakeServerV2 : public UrmaHandshake {
-public:
-    explicit UrmaHandshakeServerV2(LegacyUrmaEndpoint* ep) : _ep(ep) {}
-    int ProtocolVersion() const override { return 2; }
-    int SendLocalHello() override;
-    int ReceiveAndParseRemoteHello(ParsedHello* out, bool* negotiated) override;
-
-private:
-    LegacyUrmaEndpoint* _ep;
-};
-
-// v3 protobuf handshake (magic "URM3").
-class UrmaHandshakeClientV3 : public UrmaHandshake {
-public:
-    explicit UrmaHandshakeClientV3(LegacyUrmaEndpoint* ep) : _ep(ep) {}
-    int ProtocolVersion() const override { return 3; }
-    int SendLocalHello() override;
-    int ReceiveAndParseRemoteHello(ParsedHello* out, bool* negotiated) override;
-
-private:
-    LegacyUrmaEndpoint* _ep;
-};
-
-class UrmaHandshakeServerV3 : public UrmaHandshake {
-public:
-    explicit UrmaHandshakeServerV3(LegacyUrmaEndpoint* ep) : _ep(ep) {}
-    int ProtocolVersion() const override { return 3; }
-    int SendLocalHello() override;
-    int ReceiveAndParseRemoteHello(ParsedHello* out, bool* negotiated) override;
-
-private:
-    LegacyUrmaEndpoint* _ep;
-};
-
-// Legacy client factory: picks v2/v3 via --urma_client_handshake_version.
-UrmaHandshake* CreateClientHandshake(LegacyUrmaEndpoint* ep);
-
-// Legacy server factory: dispatches on the first 4 bytes read from the TCP fd.
-// Returns nullptr if the magic is not "URMA"/"URM3" (caller falls back to TCP).
-// @magic is the first MAGIC_STR_LEN bytes already read from the fd.
-UrmaHandshake* CreateServerHandshakeByMagic(LegacyUrmaEndpoint* ep,
-                                             const uint8_t magic[v2_wire::MAGIC_STR_LEN]);
 
 // Drain @n bytes from the TCP fd (used when msg_len > HELLO_MSG_LEN_MIN).
 int DrainBytes(LegacyUrmaEndpoint* ep, size_t n);
@@ -392,117 +321,37 @@ int DrainBytes(LegacyUrmaEndpoint* ep, size_t n) {
 }
 
 // ============================================================================
-// v2 client / server.
-// ============================================================================
+// The legacy server has already consumed the magic when choosing a version.
+int LegacyUrmaEndpoint::ReceiveHello(ParsedHello* out, bool* negotiated,
+                                     bool read_magic) {
+    if (read_magic) {
+        uint8_t magic[4];
+        if (ReadFromFd(magic, sizeof(magic)) < 0) {
+            return -1;
+        }
+        if (memcmp(magic, _handshake_version == 3 ? "URM3" : "URMA", 4) != 0) {
+            PushBackToReadBuf(magic, sizeof(magic));
+            *negotiated = false;
+            return 0;
+        }
+    }
+    return _handshake_version == 3
+        ? ReadAndParseHelloV3(out, negotiated)
+        : ReadBodyAndNegotiate(this, out, negotiated);
+}
 
-int UrmaHandshakeClientV2::SendLocalHello() {
-    v2_wire::HelloMessage m;
-    _ep->FillLocalHelloV2(&m);
+int LegacyUrmaEndpoint::SendHello() {
+    if (_handshake_version == 3) {
+        UrmaHello msg;
+        FillLocalHelloV3(&msg);
+        return WriteHelloV3(msg);
+    }
+    v2_wire::HelloMessage msg;
+    FillLocalHelloV2(&msg);
     uint8_t packet[v2_wire::HELLO_PACKET_LEN];
-    std::memcpy(packet, "URMA", 4);
-    m.Serialize(packet + 4);
-    return _ep->WriteToFd(packet, v2_wire::HELLO_PACKET_LEN);
-}
-
-int UrmaHandshakeClientV2::ReceiveAndParseRemoteHello(ParsedHello* out,
-                                                      bool* negotiated) {
-    *negotiated = false;
-    uint8_t magic[v2_wire::MAGIC_STR_LEN];
-    if (_ep->ReadFromFd(magic, v2_wire::MAGIC_STR_LEN) < 0) {
-        return -1;
-    }
-    if (std::memcmp(magic, "URMA", 4) != 0) {
-        // Peer is not URMA-capable; push the magic back so the TCP input
-        // messenger can re-parse it.
-        _ep->PushBackToReadBuf(magic, v2_wire::MAGIC_STR_LEN);
-        return 0;
-    }
-    return ReadBodyAndNegotiate(_ep, out, negotiated);
-}
-
-int UrmaHandshakeServerV2::ReceiveAndParseRemoteHello(ParsedHello* out,
-                                                       bool* negotiated) {
-    return ReadBodyAndNegotiate(_ep, out, negotiated);
-}
-
-int UrmaHandshakeServerV2::SendLocalHello() {
-    v2_wire::HelloMessage m;
-    _ep->FillLocalHelloV2(&m);
-    auto* tp = static_cast<UrmaTransport*>(_ep->_socket->_transport.get());
-    if (tp->_urma_state.load(butil::memory_order_acquire) ==
-        UrmaTransport::URMA_OFF) {
-        // Tell the client we are not URMA-capable: zero the version fields so
-        // the client's version check fails and it falls back to TCP.
-        m.hello_ver = 0;
-        m.impl_ver = 0;
-        m.jetty_id = 0;
-        m.buffer_size = 0;
-    }
-    uint8_t packet[v2_wire::HELLO_PACKET_LEN];
-    std::memcpy(packet, "URMA", 4);
-    m.Serialize(packet + 4);
-    return _ep->WriteToFd(packet, v2_wire::HELLO_PACKET_LEN);
-}
-
-// ============================================================================
-// v3 protobuf ("URM3"). The protobuf (de)serialization lives on the endpoint
-// because it touches UrmaEndpoint private state; the classes here just call
-// FillLocalHelloV3 / WriteHelloV3 / ReadAndParseHelloV3.
-// ============================================================================
-
-int UrmaHandshakeClientV3::SendLocalHello() {
-    UrmaHello msg;
-    _ep->FillLocalHelloV3(&msg);
-    return _ep->WriteHelloV3(msg);
-}
-
-int UrmaHandshakeClientV3::ReceiveAndParseRemoteHello(ParsedHello* out,
-                                                      bool* negotiated) {
-    *negotiated = false;
-    uint8_t magic[v2_wire::MAGIC_STR_LEN];
-    if (_ep->ReadFromFd(magic, v2_wire::MAGIC_STR_LEN) < 0) {
-        return -1;
-    }
-    if (std::memcmp(magic, "URM3", 4) != 0) {
-        _ep->PushBackToReadBuf(magic, v2_wire::MAGIC_STR_LEN);
-        return 0;
-    }
-    return _ep->ReadAndParseHelloV3(out, negotiated);
-}
-
-int UrmaHandshakeServerV3::ReceiveAndParseRemoteHello(ParsedHello* out,
-                                                      bool* negotiated) {
-    return _ep->ReadAndParseHelloV3(out, negotiated);
-}
-
-int UrmaHandshakeServerV3::SendLocalHello() {
-    UrmaHello msg;
-    _ep->FillLocalHelloV3(&msg);
-    // v3 has no zero-out path; the client rejects jetty_id==0 via ValidHello.
-    return _ep->WriteHelloV3(msg);
-}
-
-// ============================================================================
-// Factories.
-// ============================================================================
-
-UrmaHandshake* CreateClientHandshake(LegacyUrmaEndpoint* ep) {
-    switch (FLAGS_urma_client_handshake_version) {
-    case 3: return new UrmaHandshakeClientV3(ep);
-    case 2:
-    default: return new UrmaHandshakeClientV2(ep);
-    }
-}
-
-UrmaHandshake* CreateServerHandshakeByMagic(LegacyUrmaEndpoint* ep,
-                                             const uint8_t magic[v2_wire::MAGIC_STR_LEN]) {
-    if (std::memcmp(magic, "URMA", 4) == 0) {
-        return new UrmaHandshakeServerV2(ep);
-    }
-    if (std::memcmp(magic, "URM3", 4) == 0) {
-        return new UrmaHandshakeServerV3(ep);
-    }
-    return nullptr;
+    memcpy(packet, "URMA", 4);
+    msg.Serialize(packet + 4);
+    return WriteToFd(packet, sizeof(packet));
 }
 
 static void TryReadOnTcpDuringUrmaEst(Socket* socket);
@@ -651,9 +500,8 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         return nullptr;
     }
     ep->_state = C_HELLO_SEND;
-    std::unique_ptr<UrmaHandshake> hs(CreateClientHandshake(ep));
-    ep->_handshake_version = hs->ProtocolVersion();
-    if (hs->SendLocalHello() < 0) {
+    ep->_handshake_version = FLAGS_urma_client_handshake_version == 3 ? 3 : 2;
+    if (ep->SendHello() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "send client hello");
         return nullptr;
@@ -661,7 +509,7 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     ep->_state = C_HELLO_WAIT;
     ParsedHello remote;
     bool negotiated = false;
-    if (hs->ReceiveAndParseRemoteHello(&remote, &negotiated) < 0) {
+    if (ep->ReceiveHello(&remote, &negotiated, true) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "read server hello");
         return nullptr;
@@ -706,17 +554,19 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         ep->FailHandshake(tp, saved_errno, "read client magic");
         return nullptr;
     }
-    std::unique_ptr<UrmaHandshake> hs(CreateServerHandshakeByMagic(ep, magic));
-    if (!hs) {
+    if (memcmp(magic, "URMA", 4) == 0) {
+        ep->_handshake_version = 2;
+    } else if (memcmp(magic, "URM3", 4) == 0) {
+        ep->_handshake_version = 3;
+    } else {
         // Not an URMA peer: push the magic back and fall back to TCP.
         ep->PushBackToReadBuf(magic, v2_wire::MAGIC_STR_LEN);
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
-    ep->_handshake_version = hs->ProtocolVersion();
     ParsedHello remote;
     bool negotiated = false;
-    if (hs->ReceiveAndParseRemoteHello(&remote, &negotiated) < 0) {
+    if (ep->ReceiveHello(&remote, &negotiated, false) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "read client hello");
         return nullptr;
@@ -752,7 +602,7 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         return nullptr;
     }
     ep->_state = S_HELLO_SEND;
-    if (hs->SendLocalHello() < 0) {
+    if (ep->SendHello() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "send server hello");
         return nullptr;

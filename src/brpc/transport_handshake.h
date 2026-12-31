@@ -86,9 +86,6 @@ public:
     virtual const FrameSpec& HelloFrameSpec() const = 0;
     virtual StepResult BuildHello(bool enabled, std::string* payload) = 0;
     virtual StepResult ParseHello(const std::string& payload) = 0;
-    // Legacy protocols can finish a declined hello without an ACK.
-    virtual bool AckDisabledHello() const { return true; }
-
     virtual bool HasExtension() const { return false; }
     virtual const FrameSpec& ExtensionFrameSpec() const;
     virtual StepResult BuildExtension(bool, std::string*) {

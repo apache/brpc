@@ -284,6 +284,40 @@ TEST(TransportHandshakeTest, adapter_retains_context_for_fragmented_extension) {
     EXPECT_EQ(nullptr, socket->parsing_context());
 }
 
+TEST(TransportHandshakeTest, decline_without_ack_resets_each_side_once) {
+    struct Protocol : TestHandshakeProtocol {
+        FrameSpec spec = FixedSpec("HS", 2, 4);
+        const FrameSpec& HelloFrameSpec() const override { return spec; }
+    } protocol;
+    protocol.spec.ack_on_decline = false;
+    struct IO : TestHandshakeIO {
+        std::string reply = "HSNO";
+        std::string output;
+        int ReadExact(void* data, size_t len) override {
+            if (len > reply.size()) {
+                return -1;
+            }
+            reply.copy(static_cast<char*>(data), len);
+            reply.erase(0, len);
+            return 0;
+        }
+        int WriteAll(const void* data, size_t len) override {
+            output.append(static_cast<const char*>(data), len);
+            return 0;
+        }
+    } io;
+    TestHandshakeTransport client, server;
+    HandshakeSession outgoing, incoming;
+    ASSERT_EQ(STEP_FALLBACK, outgoing.RunClient(io, &protocol, &client));
+    EXPECT_EQ(1, client.resets);
+    EXPECT_EQ("HSLO", io.output);
+    butil::IOBuf input;
+    input.append("HSNOPRPC", 8);
+    ASSERT_EQ(STEP_FALLBACK, incoming.RunServer(io, {&protocol}, &input, &server));
+    EXPECT_EQ(1, server.resets);
+    EXPECT_EQ("PRPC", input.to_string());
+}
+
 TEST(TransportHandshakeTest, server_releases_resources_before_decline_ack) {
     class DecliningTransport : public TestHandshakeTransport {
         StepResult NegotiateResources(HandshakeProtocol&) override {
@@ -713,7 +747,12 @@ TEST(TransportHandshakeTest, fragmented_decline_preserves_tcp_data) {
     const std::string payload(
         spec.min_frame_len - spec.magic_len - sizeof(uint16_t), '\0');
     ASSERT_EQ(FRAME_OK, FrameCodec::Encode(spec, payload, &hello));
-    const SocketMode modes[] = {SOCKET_MODE_TCP};
+    const SocketMode modes[] = {
+        SOCKET_MODE_TCP,
+#if BRPC_WITH_URMA
+        SOCKET_MODE_URMA,
+#endif
+    };
     for (auto mode : modes) {
         SCOPED_TRACE(mode);
         CheckDecline(mode, hello, true);

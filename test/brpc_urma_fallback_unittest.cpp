@@ -22,7 +22,6 @@
 
 #include "butil/fd_guard.h"
 #include "butil/sys_byteorder.h"
-#include "brpc/adapter_transport.h"
 #include "brpc/policy/transport_handshake_protocol.h"
 #include "brpc/socket.h"
 #include "brpc/urma/urma_handshake.pb.h"
@@ -156,10 +155,17 @@ TEST_P(UrmaTcpFallbackTest, unsupported_hello_never_establishes_urma) {
     }
     butil::IOBuf source;
     source.append(hello);
-    EXPECT_EQ(PARSE_ERROR_TRY_OTHERS,
-              policy::ParseTransportHandshake(&source, socket.get(), false,
-                                               nullptr).error());
-    CheckDisabledReply();
+    const auto result = policy::ParseTransportHandshake(
+        &source, socket.get(), false, nullptr).error();
+    if (GetParam() == 2) {
+        ASSERT_EQ(PARSE_ERROR_TRY_OTHERS, result);
+        CheckDisabledReply();
+    } else {
+        EXPECT_EQ(PARSE_ERROR_ABSOLUTELY_WRONG, result);
+        char byte;
+        EXPECT_EQ(-1, recv(peer, &byte, 1, MSG_DONTWAIT));
+        EXPECT_EQ(EAGAIN, errno);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(WireVersions, UrmaTcpFallbackTest,
