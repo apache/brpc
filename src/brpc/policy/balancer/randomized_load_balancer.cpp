@@ -21,22 +21,41 @@
 #include "bthread/prime_offset.h"
 #include "brpc/socket.h"
 #include "brpc/policy/balancer/randomized_load_balancer.h"
+#include "brpc/policy/balancer/indexed_server_list.h"
 #include "butil/strings/string_number_conversions.h"
 
 namespace brpc {
 namespace policy {
 
+bool RandomizedLoadBalancer::Add(Servers& bg, const ServerId& id) {
+    return IndexedServerListOperations<Servers>::Add(bg, id);
+}
+
+bool RandomizedLoadBalancer::Remove(Servers& bg, const ServerId& id) {
+    return IndexedServerListOperations<Servers>::Remove(bg, id);
+}
+
+size_t RandomizedLoadBalancer::BatchAdd(
+    Servers& bg, const std::vector<ServerId>& servers) {
+    return IndexedServerListOperations<Servers>::BatchAdd(bg, servers);
+}
+
+size_t RandomizedLoadBalancer::BatchRemove(
+    Servers& bg, const std::vector<ServerId>& servers) {
+    return IndexedServerListOperations<Servers>::BatchRemove(bg, servers);
+}
+
 bool RandomizedLoadBalancer::AddServer(const ServerId& id) {
-    return _db_servers.Modify(IndexedServerList::Add, id);
+    return _db_servers.Modify(Add, id);
 }
 
 bool RandomizedLoadBalancer::RemoveServer(const ServerId& id) {
-    return _db_servers.Modify(IndexedServerList::Remove, id);
+    return _db_servers.Modify(Remove, id);
 }
 
 size_t RandomizedLoadBalancer::AddServersInBatch(
     const std::vector<ServerId>& servers) {
-    const size_t n = _db_servers.Modify(IndexedServerList::BatchAdd, servers);
+    const size_t n = _db_servers.Modify(BatchAdd, servers);
     LOG_IF(ERROR, n != servers.size())
         << "Fail to AddServersInBatch, expected " << servers.size()
         << " actually " << n;
@@ -45,7 +64,7 @@ size_t RandomizedLoadBalancer::AddServersInBatch(
 
 size_t RandomizedLoadBalancer::RemoveServersInBatch(
     const std::vector<ServerId>& servers) {
-    const size_t n = _db_servers.Modify(IndexedServerList::BatchRemove, servers);
+    const size_t n = _db_servers.Modify(BatchRemove, servers);
     return n;
 }
 

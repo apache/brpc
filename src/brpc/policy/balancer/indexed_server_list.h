@@ -26,19 +26,57 @@
 namespace brpc {
 namespace policy {
 
-// ServerId set addressed by index. Add and Remove are callbacks for
-// DoublyBufferedData::Modify: the first argument is the background instance.
-// Used by round-robin, randomized, and dynamic-partition load balancers.
-struct IndexedServerList {
-    std::vector<ServerId> server_list;
-    std::map<ServerId, size_t> server_map;
+// Reuse list operations while preserving each balancer's own Servers type.
+// Its DoublyBufferedData specialization owns a separate TLS identifier space.
+template <typename Servers>
+struct IndexedServerListOperations {
+    static bool Add(Servers& bg, const ServerId& id) {
+        if (bg.server_list.capacity() < 128) {
+            bg.server_list.reserve(128);
+        }
+        std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
+        if (it != bg.server_map.end()) {
+            return false;
+        }
+        bg.server_map[id] = bg.server_list.size();
+        bg.server_list.push_back(id);
+        return true;
+    }
 
-    static bool Add(IndexedServerList& bg, const ServerId& id);
-    static bool Remove(IndexedServerList& bg, const ServerId& id);
-    static size_t BatchAdd(IndexedServerList& bg,
-                           const std::vector<ServerId>& servers);
-    static size_t BatchRemove(IndexedServerList& bg,
-                              const std::vector<ServerId>& servers);
+    static bool Remove(Servers& bg, const ServerId& id) {
+        std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
+        if (it != bg.server_map.end()) {
+            const size_t index = it->second;
+            bg.server_list[index] = bg.server_list.back();
+            bg.server_map[bg.server_list[index]] = index;
+            bg.server_list.pop_back();
+            bg.server_map.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    static size_t BatchAdd(
+        Servers& bg, const std::vector<ServerId>& servers) {
+        size_t count = 0;
+        for (size_t i = 0; i < servers.size(); ++i) {
+            if (Add(bg, servers[i])) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    static size_t BatchRemove(
+        Servers& bg, const std::vector<ServerId>& servers) {
+        size_t count = 0;
+        for (size_t i = 0; i < servers.size(); ++i) {
+            if (Remove(bg, servers[i])) {
+                ++count;
+            }
+        }
+        return count;
+    }
 };
 
 }  // namespace policy

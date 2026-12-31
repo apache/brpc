@@ -1525,18 +1525,44 @@ TEST_F(LoadBalancerTest, la_selection_too_long) {
     ASSERT_EQ(EHOSTDOWN, lb.SelectServer(in, &out));
 }
 
+// Keep these distinct: DBD assigns TLS IDs per template specialization.
+// Changing them to a shared type breaks clients compiled with older headers.
+static_assert(!std::is_same<brpc::policy::RandomizedLoadBalancer::Servers,
+                           brpc::policy::DynPartLoadBalancer::Servers>::value,
+              "random and dynpart must retain independent TLS ID spaces");
+static_assert(!std::is_same<brpc::policy::RoundRobinLoadBalancer::Servers,
+                           brpc::policy::RandomizedLoadBalancer::Servers>::value,
+              "rr must retain its original Servers type");
+
+TEST_F(LoadBalancerTest, independent_server_list_tls) {
+    brpc::policy::RandomizedLoadBalancer random;
+    brpc::policy::DynPartLoadBalancer dynpart;
+    brpc::policy::RoundRobinLoadBalancer rr;
+    brpc::SocketUniquePtr ptr;
+    brpc::LoadBalancer::SelectIn in{};
+    brpc::LoadBalancer::SelectOut out(&ptr);
+    ASSERT_EQ(ENODATA, random.SelectServer(in, &out));
+    ASSERT_EQ(ENODATA, dynpart.SelectServer(in, &out));
+    ASSERT_EQ(ENODATA, rr.SelectServer(in, &out));
+}
+
 TEST(IndexedServerListTest, add_remove_keeps_index) {
-    brpc::policy::IndexedServerList list;
+    struct Servers {
+        std::vector<brpc::ServerId> server_list;
+        std::map<brpc::ServerId, size_t> server_map;
+    };
+    using Operations = brpc::policy::IndexedServerListOperations<Servers>;
+    Servers list;
     const brpc::ServerId a(1, "a");
     const brpc::ServerId b(2, "b");
     const brpc::ServerId c(3, "c");
-    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, a));
-    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, b));
-    ASSERT_TRUE(brpc::policy::IndexedServerList::Add(list, c));
-    ASSERT_FALSE(brpc::policy::IndexedServerList::Add(list, a));
+    ASSERT_TRUE(Operations::Add(list, a));
+    ASSERT_TRUE(Operations::Add(list, b));
+    ASSERT_TRUE(Operations::Add(list, c));
+    ASSERT_FALSE(Operations::Add(list, a));
     ASSERT_GE(list.server_list.capacity(), 128u);
-    ASSERT_TRUE(brpc::policy::IndexedServerList::Remove(list, b));
-    ASSERT_FALSE(brpc::policy::IndexedServerList::Remove(list, b));
+    ASSERT_TRUE(Operations::Remove(list, b));
+    ASSERT_FALSE(Operations::Remove(list, b));
     ASSERT_EQ(2u, list.server_list.size());
     ASSERT_EQ(a, list.server_list[0]);
     ASSERT_EQ(c, list.server_list[1]);
@@ -1546,15 +1572,15 @@ TEST(IndexedServerListTest, add_remove_keeps_index) {
     std::vector<brpc::ServerId> batch;
     batch.push_back(brpc::ServerId(4));
     batch.push_back(a);
-    ASSERT_EQ(1u, brpc::policy::IndexedServerList::BatchAdd(list, batch));
+    ASSERT_EQ(1u, Operations::BatchAdd(list, batch));
     batch.pop_back();
-    ASSERT_EQ(1u, brpc::policy::IndexedServerList::BatchRemove(list, batch));
+    ASSERT_EQ(1u, Operations::BatchRemove(list, batch));
     ASSERT_EQ(2u, list.server_list.size());
 
-    butil::DoublyBufferedData<brpc::policy::IndexedServerList> db;
-    ASSERT_TRUE(db.Modify(brpc::policy::IndexedServerList::Add, a));
-    ASSERT_FALSE(db.Modify(brpc::policy::IndexedServerList::Add, a));
-    ASSERT_EQ(1u, db.Modify(brpc::policy::IndexedServerList::BatchAdd, batch));
+    butil::DoublyBufferedData<Servers> db;
+    ASSERT_TRUE(db.Modify(Operations::Add, a));
+    ASSERT_FALSE(db.Modify(Operations::Add, a));
+    ASSERT_EQ(1u, db.Modify(Operations::BatchAdd, batch));
 }
 
 TEST(WeightTagTest, parse_positive_tag_and_default_flag) {

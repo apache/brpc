@@ -19,9 +19,10 @@
 #ifndef BRPC_POLICY_DYNPART_LOAD_BALANCER_H
 #define BRPC_POLICY_DYNPART_LOAD_BALANCER_H
 
+#include <vector>                                      // std::vector
+#include <map>                                         // std::map
 #include "butil/containers/doubly_buffered_data.h"
 #include "brpc/load_balancer.h"
-#include "brpc/policy/balancer/indexed_server_list.h"
 
 
 namespace brpc {
@@ -42,7 +43,14 @@ public:
     void Describe(std::ostream&, const DescribeOptions& options) override;
 
 private:
-    typedef IndexedServerList Servers;
+    struct Servers {
+        std::vector<ServerId> server_list;
+        std::map<ServerId, size_t> server_map;
+    };
+    static bool Add(Servers& bg, const ServerId& id);
+    static bool Remove(Servers& bg, const ServerId& id);
+    static size_t BatchAdd(Servers& bg, const std::vector<ServerId>& servers);
+    static size_t BatchRemove(Servers& bg, const std::vector<ServerId>& servers);
 
     butil::DoublyBufferedData<Servers> _db_servers;
 };
