@@ -203,7 +203,8 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this option is nullptr, brpc::thread_local_data() is always nullptr.
-    // Not owned by Server. Keep it alive through Join() or a failed Start().
+    // Not owned by Server. Keep it alive through Join() or a failed Start()
+    // returns, or through Server destruction if relying on destructor cleanup.
     // Cleanup waits for admitted DestroyData() calls. A value returned too
     // late may skip destruction. DestroyData() must not wait for this Server's
     // cleanup to finish.
