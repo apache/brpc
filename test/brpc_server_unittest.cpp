@@ -3292,6 +3292,52 @@ TEST_F(ServerTest, too_big_message) {
     server.Join();
 }
 
+TEST_F(ServerTest, idl_alias_shares_method_concurrency) {
+    BlockingEchoService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    // echo.proto enables idl_support, so both names refer to the same method.
+    const brpc::Server& reader = server;
+    server.MaxConcurrencyOf(&service, "Echo") = 3;
+    EXPECT_EQ(3, reader.MaxConcurrencyOf("EchoService.Echo"));
+    server.MaxConcurrencyOf("EchoService.Echo") = 2;
+    EXPECT_EQ(2, reader.MaxConcurrencyOf("test.EchoService.Echo"));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.max_retry = 0;
+    options.timeout_ms = 10000;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+    test::EchoService_Stub stub(&channel);
+    test::EchoRequest block;
+    block.set_message(BLOCK_REQUEST);
+    test::EchoResponse responses[2];
+    brpc::Controller calls[2];
+    service._entered.reset(2);
+    for (int i = 0; i < 2; ++i) {
+        stub.Echo(&calls[i], &block, &responses[i], brpc::DoNothing());
+    }
+    {
+        BRPC_SCOPE_EXIT {
+            service._release.signal();
+            for (auto& call : calls) {
+                brpc::Join(call.call_id());
+            }
+        };
+        ASSERT_EQ(0, service._entered.timed_wait(butil::seconds_from_now(5)));
+        test::EchoRequest req;
+        req.set_message(EXP_REQUEST);
+        test::EchoResponse res;
+        brpc::Controller cntl;
+        stub.Echo(&cntl, &req, &res, nullptr);
+        EXPECT_EQ(brpc::ELIMIT, cntl.ErrorCode()) << cntl.ErrorText();
+    }
+    for (auto& call : calls) {
+        EXPECT_FALSE(call.Failed()) << call.ErrorText();
+    }
+}
+
 TEST_F(ServerTest, max_concurrency) {
     const bool saved_use_http_error_code =
         brpc::policy::FLAGS_use_http_error_code;

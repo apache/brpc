@@ -173,6 +173,12 @@ struct Server::FlatBuffersServiceMap {
 struct Server::FlatBuffersServiceMap {};
 #endif
 
+// An idl_support alias shares the full method's status. FlatBuffers methods
+// also have a separate status owner, but no protobuf descriptor.
+static bool IsIdlAlias(const Server::MethodProperty& mp) {
+    return mp.method != nullptr && !mp.own_method_status;
+}
+
 // Full name of a protobuf or FlatBuffers method property.
 static std::string MethodFullName(const Server::MethodProperty& mp) {
 #if BRPC_WITH_FLATBUFFERS
@@ -1314,7 +1320,7 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
 
     bool limiter_failed = false;
     ForEachMethodProperty([&](MethodProperty* mp) {
-        if (limiter_failed) {
+        if (limiter_failed || IsIdlAlias(*mp)) {
             return;
         }
         if (mp->is_builtin_service) {
@@ -2764,12 +2770,18 @@ AdaptiveMaxConcurrency& Server::MaxConcurrencyOf(MethodProperty* mp) {
         _failed_to_set_max_concurrency_of_method = true;
         return g_default_max_concurrency_of_method;
     }
+    if (IsIdlAlias(*mp)) {
+        return MaxConcurrencyOf(mp->method->full_name());
+    }
     return mp->max_concurrency;
 }
 
 int Server::MaxConcurrencyOf(const MethodProperty* mp) const {
     if (mp == nullptr || mp->status == nullptr) {
         return 0;
+    }
+    if (IsIdlAlias(*mp)) {
+        return MaxConcurrencyOf(mp->method->full_name());
     }
     return mp->max_concurrency;
 }
