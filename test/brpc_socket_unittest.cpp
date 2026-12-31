@@ -2647,7 +2647,7 @@ TEST_F(SocketTest, keepalive_input_message) {
 }
 
 TEST_F(SocketTest, socket_buffer_options_before_connect) {
-    gflags::FlagSaver flag_saver;
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
     const int buffer_size = 256 * 1024;
     brpc::FLAGS_socket_recv_buffer_size = buffer_size;
     brpc::FLAGS_socket_send_buffer_size = buffer_size;
@@ -2676,7 +2676,7 @@ TEST_F(SocketTest, socket_buffer_options_before_connect) {
 }
 
 TEST_F(SocketTest, socket_buffer_options_before_accept) {
-    gflags::FlagSaver flag_saver;
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
     const int buffer_size = 256 * 1024;
     brpc::FLAGS_socket_recv_buffer_size = buffer_size;
     brpc::FLAGS_socket_send_buffer_size = buffer_size;
