@@ -91,6 +91,9 @@ endif()
 
 add_library(butil_build_config INTERFACE)
 target_link_libraries(butil_build_config INTERFACE brpc_common_config)
+if(TARGET "${GFLAGS_LIBRARY}")
+    target_link_libraries(butil_build_config INTERFACE "${GFLAGS_LIBRARY}")
+endif()
 target_compile_definitions(butil_build_config INTERFACE ${BUTIL_DEFINITIONS})
 target_include_directories(butil_build_config BEFORE INTERFACE
     ${butil_generated_include_dir}

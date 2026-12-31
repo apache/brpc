@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-include(FindProtobuf)
-protobuf_generate_cpp(PROTO_SRC PROTO_HEADER view.proto)
+include(CompileProto)
+compile_proto(PROTO_HEADER PROTO_SRC "${CMAKE_CURRENT_BINARY_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}" view.proto)
 
 add_executable(rpc_view rpc_view.cpp ${PROTO_SRC})
 target_include_directories(rpc_view PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
