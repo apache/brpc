@@ -2387,7 +2387,7 @@ TEST_F(ServerTest, connection_limit_socket_creation_failure) {
     brpc::ServerOptions opt;
     opt.max_connections = 1;
     ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
-    brpc::Acceptor* acceptor = server._am;
+    brpc::Acceptor* acceptor = server._am.get();
     ASSERT_TRUE(acceptor->TryAcquireConnectionSlot());
 
     brpc::SocketOptions socket_opt;
@@ -2410,7 +2410,7 @@ TEST_F(ServerTest, connection_limit_socket_recycled_before_registration) {
     brpc::ServerOptions opt;
     opt.max_connections = 1;
     ASSERT_EQ(0, server.Start("127.0.0.1:0", &opt));
-    brpc::Acceptor* acceptor = server._am;
+    brpc::Acceptor* acceptor = server._am.get();
     ASSERT_TRUE(acceptor->TryAcquireConnectionSlot());
 
     brpc::SocketOptions socket_opt;

@@ -1704,7 +1704,7 @@ void* Controller::session_local_data() {
         return _session_local_data;
     }
     if (_server) {
-        SimpleDataPool* pool = _server->_session_local_data_pool;
+        SimpleDataPool* pool = _server->_session_local_data_pool.get();
         if (pool) {
             _session_local_data = pool->Borrow();
             return _session_local_data;

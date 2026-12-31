@@ -645,7 +645,7 @@ public:
     // never called
     time_t last_start_time() const { return _last_start_time; }
 
-    SimpleDataPool* session_local_data_pool() const { return _session_local_data_pool; }
+    SimpleDataPool* session_local_data_pool() const { return _session_local_data_pool.get(); }
 
     const ThreadLocalOptions& thread_local_options() const { return _tl_options; }
 
@@ -716,7 +716,7 @@ friend struct RevertServerStatus;
                            bool is_builtin_service,
                            const ServiceOptions& options);
 
-    int AddBuiltinService(google::protobuf::Service* service);
+    int AddBuiltinService(std::unique_ptr<google::protobuf::Service> service);
 
     // Remove all methods of `service' from internal structures.
     void RemoveMethodsOf(google::protobuf::Service* service);
@@ -736,7 +736,7 @@ friend struct RevertServerStatus;
     int ValidateEnabledProtocols(const ServerOptions& options) const;
 
     // Create acceptor with handlers of protocols.
-    Acceptor* BuildAcceptor();
+    std::unique_ptr<Acceptor> BuildAcceptor();
 
     int StartInternal(const butil::EndPoint& endpoint,
                       const PortRange& port_range,
@@ -840,7 +840,7 @@ friend struct RevertServerStatus;
     DISALLOW_COPY_AND_ASSIGN(Server);
 
     // Put frequently-accessed data pool at first.
-    SimpleDataPool* _session_local_data_pool;
+    std::unique_ptr<SimpleDataPool> _session_local_data_pool;
     ThreadLocalOptions _tl_options;
 
     Status _status;
@@ -849,8 +849,8 @@ friend struct RevertServerStatus;
     int _virtual_service_count;
     bool _failed_to_set_max_concurrency_of_method;
     bool _failed_to_set_ignore_eovercrowded;
-    Acceptor* _am;
-    Acceptor* _internal_am;
+    std::unique_ptr<Acceptor> _am;
+    std::unique_ptr<Acceptor> _internal_am;
     // ServerOptions.enabled_protocols used to build `_am'. Acceptors cache
     // their protocol handlers, so a different value cannot be applied by
     // restarting this Server.
@@ -880,12 +880,12 @@ friend struct RevertServerStatus;
     google::protobuf::Service* _first_service;
 
     // Store TabInfo of services inheriting Tabbed.
-    TabInfoList* _tab_info_list;
+    std::unique_ptr<TabInfoList> _tab_info_list;
 
     // Store url patterns for paths without exact service names, examples:
     //   *.flv => Method
     //   abc*  => Method
-    RestfulMap* _global_restful_map;
+    std::unique_ptr<RestfulMap> _global_restful_map;
 
     // Default certificate which can't be reloaded
     std::shared_ptr<SocketSSLContext> _default_ssl_ctx;

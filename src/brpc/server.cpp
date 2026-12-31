@@ -500,18 +500,13 @@ const std::string Server::ServiceProperty::service_name() const {
 }
 
 Server::Server(ProfilerLinker)
-    : _session_local_data_pool(nullptr)
-    , _status(UNINITIALIZED)
+    : _status(UNINITIALIZED)
     , _builtin_service_count(0)
     , _virtual_service_count(0)
     , _failed_to_set_max_concurrency_of_method(false)
     , _failed_to_set_ignore_eovercrowded(false)
-    , _am(nullptr)
-    , _internal_am(nullptr)
     , _in_start(false)
     , _first_service(nullptr)
-    , _tab_info_list(nullptr)
-    , _global_restful_map(nullptr)
     , _last_start_time(0)
     , _derivative_thread(INVALID_BTHREAD)
     , _keytable_pool(nullptr)
@@ -530,8 +525,6 @@ Server::~Server() {
     DestroyPreStartAllocations();
     ClearServices();
     FreeSSLContexts();
-    delete _session_local_data_pool;
-    _session_local_data_pool = nullptr;
 
     delete _options.nshead_service;
     _options.nshead_service = nullptr;
@@ -549,17 +542,6 @@ Server::~Server() {
 
     delete _options.rpc_pb_message_factory;
     _options.rpc_pb_message_factory = nullptr;
-
-    delete _am;
-    _am = nullptr;
-    delete _internal_am;
-    _internal_am = nullptr;
-
-    delete _tab_info_list;
-    _tab_info_list = nullptr;
-
-    delete _global_restful_map;
-    _global_restful_map = nullptr;
 
     if (!_options.pid_file.empty()) {
         unlink(_options.pid_file.c_str());
@@ -579,107 +561,107 @@ Server::~Server() {
 
 int Server::AddBuiltinServices() {
     // Firstly add services shown in tabs.
-    if (AddBuiltinService(new StatusService)) {
+    if (AddBuiltinService(std::make_unique<StatusService>())) {
         LOG(ERROR) << "Fail to add StatusService";
         return -1;
     }
-    if (AddBuiltinService(new VarsService)) {
+    if (AddBuiltinService(std::make_unique<VarsService>())) {
         LOG(ERROR) << "Fail to add VarsService";
         return -1;
     }
-    if (AddBuiltinService(new ConnectionsService)) {
+    if (AddBuiltinService(std::make_unique<ConnectionsService>())) {
         LOG(ERROR) << "Fail to add ConnectionsService";
         return -1;
     }
-    if (AddBuiltinService(new FlagsService)) {
+    if (AddBuiltinService(std::make_unique<FlagsService>())) {
         LOG(ERROR) << "Fail to add FlagsService";
         return -1;
     }
-    if (AddBuiltinService(new RpczService)) {
+    if (AddBuiltinService(std::make_unique<RpczService>())) {
         LOG(ERROR) << "Fail to add RpczService";
         return -1;
     }
-    if (AddBuiltinService(new HotspotsService)) {
+    if (AddBuiltinService(std::make_unique<HotspotsService>())) {
         LOG(ERROR) << "Fail to add HotspotsService";
         return -1;
     }
-    if (AddBuiltinService(new IndexService)) {
+    if (AddBuiltinService(std::make_unique<IndexService>())) {
         LOG(ERROR) << "Fail to add IndexService";
         return -1;
     }
 
     // Add other services.
-    if (AddBuiltinService(new VersionService(this))) {
+    if (AddBuiltinService(std::make_unique<VersionService>(this))) {
         LOG(ERROR) << "Fail to add VersionService";
         return -1;
     }
-    if (AddBuiltinService(new HealthService)) {
+    if (AddBuiltinService(std::make_unique<HealthService>())) {
         LOG(ERROR) << "Fail to add HealthService";
         return -1;
     }
-    if (AddBuiltinService(new ProtobufsService(this))) {
+    if (AddBuiltinService(std::make_unique<ProtobufsService>(this))) {
         LOG(ERROR) << "Fail to add ProtobufsService";
         return -1;
     }
-    if (AddBuiltinService(new BadMethodService)) {
+    if (AddBuiltinService(std::make_unique<BadMethodService>())) {
         LOG(ERROR) << "Fail to add BadMethodService";
         return -1;
     }
-    if (AddBuiltinService(new ListService(this))) {
+    if (AddBuiltinService(std::make_unique<ListService>(this))) {
         LOG(ERROR) << "Fail to add ListService";
         return -1;
     }
-    if (AddBuiltinService(new PrometheusMetricsService)) {
+    if (AddBuiltinService(std::make_unique<PrometheusMetricsService>())) {
         LOG(ERROR) << "Fail to add MetricsService";
         return -1;
     }
     if (FLAGS_enable_threads_service &&
-        AddBuiltinService(new ThreadsService)) {
+        AddBuiltinService(std::make_unique<ThreadsService>())) {
         LOG(ERROR) << "Fail to add ThreadsService";
         return -1;
     }
-    if (AddBuiltinService(new MemoryService)) {
+    if (AddBuiltinService(std::make_unique<MemoryService>())) {
         LOG(ERROR) << "Fail to add MemoryService";
         return -1;
     }
 
 #if !BRPC_WITH_GLOG
-    if (AddBuiltinService(new VLogService)) {
+    if (AddBuiltinService(std::make_unique<VLogService>())) {
         LOG(ERROR) << "Fail to add VLogService";
         return -1;
     }
 #endif
 
-    if (AddBuiltinService(new PProfService)) {
+    if (AddBuiltinService(std::make_unique<PProfService>())) {
         LOG(ERROR) << "Fail to add PProfService";
         return -1;
     }
     if (FLAGS_enable_dir_service &&
-        AddBuiltinService(new DirService)) {
+        AddBuiltinService(std::make_unique<DirService>())) {
         LOG(ERROR) << "Fail to add DirService";
         return -1;
     }
-    if (AddBuiltinService(new BthreadsService)) {
+    if (AddBuiltinService(std::make_unique<BthreadsService>())) {
         LOG(ERROR) << "Fail to add BthreadsService";
         return -1;
     }
-    if (AddBuiltinService(new IdsService)) {
+    if (AddBuiltinService(std::make_unique<IdsService>())) {
         LOG(ERROR) << "Fail to add IdsService";
         return -1;
     }
-    if (AddBuiltinService(new SocketsService)) {
+    if (AddBuiltinService(std::make_unique<SocketsService>())) {
         LOG(ERROR) << "Fail to add SocketsService";
         return -1;
     }
-    if (AddBuiltinService(new GetFaviconService)) {
+    if (AddBuiltinService(std::make_unique<GetFaviconService>())) {
         LOG(ERROR) << "Fail to add GetFaviconService";
         return -1;
     }
-    if (AddBuiltinService(new GetJsService)) {
+    if (AddBuiltinService(std::make_unique<GetJsService>())) {
         LOG(ERROR) << "Fail to add GetJsService";
         return -1;
     }
-    if (AddBuiltinService(new GrpcHealthCheckService)) {
+    if (AddBuiltinService(std::make_unique<GrpcHealthCheckService>())) {
         LOG(ERROR) << "Fail to add GrpcHealthCheckService";
         return -1;
     }
@@ -793,7 +775,7 @@ int Server::ValidateEnabledProtocols(const ServerOptions& options) const {
         features.push_back("ServerOptions.has_builtin_services is true");
         fixes.push_back("set ServerOptions.has_builtin_services=false");
     }
-    if (HasRestfulServices(_fullname_service_map, _global_restful_map)) {
+    if (HasRestfulServices(_fullname_service_map, _global_restful_map.get())) {
         features.push_back("restful services are added");
         fixes.push_back("remove the restful mappings");
     }
@@ -817,11 +799,11 @@ int Server::ValidateEnabledProtocols(const ServerOptions& options) const {
     return -1;
 }
 
-Acceptor* Server::BuildAcceptor() {
+std::unique_ptr<Acceptor> Server::BuildAcceptor() {
     std::unordered_set<std::string> whitelist;
     ParseEnabledProtocols(_options.enabled_protocols, &whitelist);
     const bool has_whitelist = !whitelist.empty();
-    Acceptor* acceptor = new Acceptor(_keytable_pool);
+    auto acceptor = std::make_unique<Acceptor>(_keytable_pool);
     InputMessageHandler handler;
     std::vector<Protocol> protocols;
     ListProtocols(&protocols);
@@ -845,8 +827,7 @@ Acceptor* Server::BuildAcceptor() {
         handler.name = protocols[i].name;
         if (acceptor->AddHandler(handler) != 0) {
             LOG(ERROR) << "Fail to add handler into Acceptor("
-                       << acceptor << ')';
-            delete acceptor;
+                       << acceptor.get() << ')';
             return nullptr;
         }
     }
@@ -1152,8 +1133,8 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
 
     if (_options.session_local_data_factory) {
         if (_session_local_data_pool == nullptr) {
-            _session_local_data_pool =
-                new SimpleDataPool(_options.session_local_data_factory);
+            _session_local_data_pool = std::make_unique<SimpleDataPool>(
+                _options.session_local_data_factory);
         } else {
             _session_local_data_pool->Reset(_options.session_local_data_factory);
         }
@@ -1198,8 +1179,8 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
         _options.bthread_init_fn != nullptr) {
         // Create some special bthreads to call the init functions. The
         // bthreads will not quit until all bthreads finish the init function.
-        BthreadInitArgs* init_args
-            = new BthreadInitArgs[_options.bthread_init_count];
+        auto init_args =
+            std::make_unique<BthreadInitArgs[]>(_options.bthread_init_count);
         size_t ncreated = 0;
         for (size_t i = 0; i < _options.bthread_init_count; ++i, ++ncreated) {
             init_args[i].bthread_init_fn = _options.bthread_init_fn;
@@ -1234,7 +1215,6 @@ int Server::StartInternal(const butil::EndPoint& endpoint,
                 ++num_failed_result;
             }
         }
-        delete [] init_args;
         if (ncreated != _options.bthread_init_count) {
             LOG(ERROR) << "Fail to create "
                        << _options.bthread_init_count - ncreated << " bthreads";
@@ -1601,8 +1581,7 @@ void Server::DestroyPreStartAllocations() {
     // Destroy data reserved through the caller's factory, which may be gone
     // after a failed Start(), and drop the pool so that it is never used
     // without a factory.
-    delete _session_local_data_pool;
-    _session_local_data_pool = nullptr;
+    _session_local_data_pool.reset();
     DestroyThreadLocalResources();
 }
 
@@ -1799,7 +1778,7 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
             const std::string& svc_name = mappings[i].path.service_name;
             if (svc_name.empty()) {
                 if (_global_restful_map == nullptr) {
-                    _global_restful_map = new RestfulMap("");
+                    _global_restful_map = std::make_unique<RestfulMap>("");
                 }
                 MethodProperty::OpaqueParams params;
                 params.is_tabbed = !!tabbed;
@@ -1834,9 +1813,12 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
                 RemoveService(service);
                 return -1;
             }
+            std::unique_ptr<RestfulMap> new_restful_map;
             RestfulMap* m = nullptr;
             if (sp == nullptr) {
-                m = new RestfulMap(mappings[i].path.service_name);
+                new_restful_map =
+                    std::make_unique<RestfulMap>(mappings[i].path.service_name);
+                m = new_restful_map.get();
             } else {
                 m = sp->restful_map;
             }
@@ -1851,9 +1833,6 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
                 LOG(ERROR) << "Fail to map `" << mappings[i].path << "' to `"
                            << sd->full_name() << '.' << mappings[i].method_name
                            << '\'';
-                if (sp == nullptr) {
-                    delete m;
-                }
                 RemoveService(service);
                 return -1;
             }
@@ -1866,8 +1845,10 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
                 mp->http_url->append(mappings[i].path.to_string());
             }
             if (sp == nullptr) {
-                ServiceProperty ss =
-                    { false, SERVER_DOESNT_OWN_SERVICE, nullptr, m };
+                ServiceProperty ss = {
+                    false, SERVER_DOESNT_OWN_SERVICE, nullptr,
+                    new_restful_map.release()
+                };
                 _fullname_service_map[svc_name] = ss;
                 _service_map[svc_name] = ss;
                 ++_virtual_service_count;
@@ -1877,10 +1858,10 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
 
     if (tabbed) {
         if (_tab_info_list == nullptr) {
-            _tab_info_list = new TabInfoList;
+            _tab_info_list = std::make_unique<TabInfoList>();
         }
         const size_t last_size = _tab_info_list->size();
-        tabbed->GetTabInfo(_tab_info_list);
+        tabbed->GetTabInfo(_tab_info_list.get());
         const size_t cur_size = _tab_info_list->size();
         for (size_t i = last_size; i != cur_size; ++i) {
             const TabInfo& info = (*_tab_info_list)[i];
@@ -2100,17 +2081,17 @@ void Server::ForEachMethodProperty(
 #endif
 }
 
-int Server::AddBuiltinService(google::protobuf::Service* service) {
+int Server::AddBuiltinService(std::unique_ptr<google::protobuf::Service> service) {
     ServiceOptions options;
     options.ownership = SERVER_OWNS_SERVICE;
-    int rc = AddServiceInternal(service, true, options);
-    if (rc != 0) {
-        // AddServiceInternal does not take ownership of `service' on failure:
-        // for builtin services the only failure paths (name/fullname conflict)
-        // return before the service is inserted into any map. Delete it here to
-        // avoid leaking the object allocated by the caller.
-        delete service;
+    int rc = AddServiceInternal(service.get(), true, options);
+    if (rc == 0) {
+        service.release();
     }
+    // AddServiceInternal does not take ownership of `service' on failure:
+    // for builtin services the only failure paths (name/fullname conflict)
+    // return before the service is inserted into any map, so `service' is
+    // automatically destroyed here.
     return rc;
 }
 
@@ -2254,8 +2235,7 @@ void Server::ClearServices() {
     _fullname_service_map.clear();
     _service_map.clear();
     _method_map.clear();
-    delete _global_restful_map;
-    _global_restful_map = nullptr;
+    _global_restful_map.reset();
     _builtin_service_count = 0;
     _virtual_service_count = 0;
     _first_service = nullptr;
@@ -2470,7 +2450,7 @@ int StartDummyServerAt(int port, ProfilerLinker) {
     if (g_dummy_server == nullptr) {  // (1)
         BAIDU_SCOPED_LOCK(g_dummy_server_mutex);
         if (g_dummy_server == nullptr) {
-            Server* dummy_server = new Server;
+            auto dummy_server = std::make_unique<Server>();
             dummy_server->set_version(butil::string_printf(
                         "DummyServerOf(%s)", GetProgramName()));
             ServerOptions options;
@@ -2483,7 +2463,7 @@ int StartDummyServerAt(int port, ProfilerLinker) {
             // (1) may see uninitialized dummy_server due to relaxed memory
             // fencing, but we only expose a function to test existence
             // of g_dummy_server, everything should be fine.
-            g_dummy_server = dummy_server;
+            g_dummy_server = dummy_server.release();
             return 0;
         }
     }
