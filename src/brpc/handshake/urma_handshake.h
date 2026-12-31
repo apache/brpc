@@ -25,11 +25,26 @@
 #include "brpc/handshake/handshake_adapter.h"
 
 namespace brpc {
+namespace urma {
+class UrmaHello;
+bool DecodeV3Hello(const std::string& payload, UrmaHello* hello);
+}  // namespace urma
+
 namespace handshake {
 
 const HandshakeRegistration& GetUrmaHandshakeRegistration();
 const FrameSpec& UrmaHelloFrameSpec(int version);
-const std::string& UrmaDeclinedHello(const FrameSpec& spec);
+
+class UrmaFallbackAdapter : public HandshakeAdapter {
+protected:
+    FrameResult ParseDeclinedHello(butil::IOBuf* source,
+                                   const FrameSpec& spec) const override;
+    const std::string& DeclinedHello(const FrameSpec& spec) const override;
+    StepResult RunServerStep(butil::IOBuf* source, Socket* socket,
+                             HandshakeSession& session, const FrameSpec* hello) override {
+        return Decline(source, socket, hello, &session);
+    }
+};
 
 }  // namespace handshake
 }  // namespace brpc
@@ -42,8 +57,22 @@ const std::string& UrmaDeclinedHello(const FrameSpec& spec);
 namespace brpc {
 class UrmaTransport;
 namespace handshake {
-int RunUrmaClientHandshake(UrmaTransport* transport, HandshakeSession& session,
-                           HandshakeIO& io);
+
+class UrmaHandshakeTransport : public HandshakeTransport {
+public:
+    UrmaHandshakeTransport(UrmaTransport* transport, bool server)
+        : _transport(transport), _server(server) {}
+
+    StepResult PrepareResources(HandshakeProtocol&) override;
+    StepResult NegotiateResources(HandshakeProtocol& protocol) override;
+    bool CommitResources() override;
+    void ResetResources() override;
+
+private:
+    UrmaTransport* _transport;
+    bool _server;
+};
+
 }  // namespace handshake
 
 namespace urma {

@@ -60,7 +60,6 @@ struct FrameSpec {
     LengthEncoding length_encoding;
     // A declined hello may complete the exchange without a final ACK.
     bool ack_on_decline = true;
-    bool (*validate_decline)(const std::string&) = nullptr;
 };
 
 // Handles only framing. Protocol implementations receive and produce payloads

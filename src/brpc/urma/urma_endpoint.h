@@ -216,8 +216,6 @@ private:
 
     // Data-path availability.
     butil::atomic<State> _state{UNINIT};
-    butil::atomic<int64_t> _pending_received_bytes{0};
-    butil::Mutex _dispatch_mutex;
 
     // The URMA resources (jetty / jfc / jfr / jfce / imported peer objects).
     UrmaResource* _resource{nullptr};

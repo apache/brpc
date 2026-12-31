@@ -21,6 +21,13 @@
 #include "brpc/urma/urma_handshake.pb.h"
 
 namespace brpc {
+namespace urma {
+bool DecodeV3Hello(const std::string& payload, UrmaHello* hello) {
+    return hello->ParseFromString(payload) && hello->eid().size() == 16 &&
+           hello->seg_eid().size() == 16;
+}
+}  // namespace urma
+
 namespace handshake {
 
 const FrameSpec& UrmaHelloFrameSpec(int version) {
@@ -32,17 +39,24 @@ const FrameSpec& UrmaHelloFrameSpec(int version) {
     static const FrameSpec v3 = [] {
         FrameSpec spec("URM3", 4, 8, 4104, FrameSpec::U32_BODY_LENGTH);
         spec.ack_on_decline = false;
-        spec.validate_decline = [](const std::string& payload) {
-            urma::UrmaHello hello;
-            return hello.ParseFromString(payload) && hello.eid().size() == 16 &&
-                   hello.seg_eid().size() == 16;
-        };
         return spec;
     }();
     return version == 3 ? v3 : v2;
 }
 
-const std::string& UrmaDeclinedHello(const FrameSpec& spec) {
+FrameResult UrmaFallbackAdapter::ParseDeclinedHello(
+        butil::IOBuf* source, const FrameSpec& spec) const {
+    if (&spec != &UrmaHelloFrameSpec(3)) {
+        return HandshakeAdapter::ParseDeclinedHello(source, spec);
+    }
+    std::string payload;
+    const auto result = FrameCodec::ParseBufferedFrame(source, spec, &payload);
+    urma::UrmaHello hello;
+    return result == FRAME_OK && !urma::DecodeV3Hello(payload, &hello)
+        ? FRAME_PROTOCOL_ERROR : result;
+}
+
+const std::string& UrmaFallbackAdapter::DeclinedHello(const FrameSpec& spec) const {
     static const std::string v2 = [] {
         std::string frame;
         CHECK_EQ(FRAME_OK, FrameCodec::Encode(UrmaHelloFrameSpec(2),
@@ -71,17 +85,6 @@ const std::string& UrmaDeclinedHello(const FrameSpec& spec) {
 }
 
 #if !BRPC_WITH_URMA
-class UrmaFallbackAdapter : public HandshakeAdapter {
-protected:
-    const std::string& DeclinedHello(const FrameSpec& spec) const override {
-        return UrmaDeclinedHello(spec);
-    }
-    StepResult RunServerStep(butil::IOBuf* source, Socket* socket,
-                             HandshakeSession& session, const FrameSpec* hello) override {
-        return Decline(source, socket, hello, &session);
-    }
-};
-
 const HandshakeRegistration& GetUrmaHandshakeRegistration() {
     static UrmaFallbackAdapter server;
     static const HandshakeRegistration registration = {

@@ -83,15 +83,12 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
                                      const FrameSpec* hello,
                                      HandshakeSession* session) {
     if (hello) {
-        std::string payload;
-        const auto frame = FrameCodec::ParseBufferedFrame(
-            source, *hello, hello->validate_decline ? &payload : nullptr);
+        const auto frame = ParseDeclinedHello(source, *hello);
         if (frame == FRAME_NEED_MORE) {
             return STEP_NEED_MORE;
         }
         butil::IOBuf reply;
         if (frame != FRAME_OK ||
-            (hello->validate_decline && !hello->validate_decline(payload)) ||
             reply.append(DeclinedHello(*hello)) != 0 ||
             socket->Write(&reply) != 0) {
             return STEP_ERROR;

@@ -48,6 +48,10 @@ public:
 
 protected:
     HandshakeAdapter() = default;
+    virtual FrameResult ParseDeclinedHello(butil::IOBuf* source,
+                                           const FrameSpec& spec) const {
+        return FrameCodec::ParseBufferedFrame(source, spec, nullptr);
+    }
     virtual const std::string& DeclinedHello(const FrameSpec& spec) const = 0;
     virtual bool AcceptPositiveAck() const { return false; }
     virtual StepResult RunServerStep(

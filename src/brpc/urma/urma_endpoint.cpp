@@ -179,7 +179,6 @@ void UrmaEndpoint::Reset() {
     _sq_current = 0;
     _sq_sent = 0;
     _rq_received = 0;
-    _pending_received_bytes.store(0, butil::memory_order_relaxed);
     _input_processor.Reset();
     _sbuf.clear();
     _rbuf.clear();
@@ -1036,27 +1035,8 @@ ssize_t UrmaEndpoint::HandleRecvCompletion(const urma_cr_t& cr) {
 }
 
 void UrmaEndpoint::DispatchReceivedBytes(SocketUniquePtr& s, ssize_t bytes) {
-    int64_t pending = _pending_received_bytes.load(butil::memory_order_relaxed);
-    if (bytes > 0) {
-        pending = _pending_received_bytes.fetch_add(
-                      bytes, butil::memory_order_acq_rel) + bytes;
-    }
-
-    const State state = _state.load(butil::memory_order_acquire);
-    if (state != ESTABLISHED) {
-        return;
-    }
-
-    // PollCq and the handshake bthread can both reach this method when the
-    // state changes to ESTABLISHED. Serialize them so each byte added to the
-    // URMA input processor is reported to InputMessenger exactly once.
-    std::unique_lock<butil::Mutex> dispatch_lock(_dispatch_mutex);
-    if (_state.load(butil::memory_order_acquire) != ESTABLISHED) {
-        return;
-    }
-    pending = _pending_received_bytes.exchange(
-        0, butil::memory_order_acq_rel);
-    if (pending <= 0 || s->Failed()) {
+    if (bytes <= 0 || s->Failed() ||
+        _state.load(butil::memory_order_acquire) != ESTABLISHED) {
         return;
     }
 
@@ -1070,7 +1050,7 @@ void UrmaEndpoint::DispatchReceivedBytes(SocketUniquePtr& s, ssize_t bytes) {
     const int64_t base_realtime = butil::gettimeofday_us() - received_us;
     InputMessageClosure last_msg;
     const int result = _input_processor.ProcessNewMessage(
-        static_cast<ssize_t>(pending), false, received_us, base_realtime, &last_msg);
+        bytes, false, received_us, base_realtime, &last_msg);
     if (result < 0 && _stream_trace) {
         char prefix[UrmaStreamTrace::PREFIX_SIZE];
         const size_t copied = _input_processor.read_buf().copy_to(prefix, sizeof(prefix));

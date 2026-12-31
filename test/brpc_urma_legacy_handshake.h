@@ -23,7 +23,7 @@
 #include "brpc/input_messenger.h"
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
-#include "bthread/butex.h"
+#include "brpc/handshake/handshake_io.h"
 #include "bthread/bthread.h"
 #include "butil/sys_byteorder.h"
 #include "butil/time.h"
@@ -58,11 +58,7 @@ private:
 
 class LegacyUrmaEndpoint : public UrmaEndpoint {
 public:
-    explicit LegacyUrmaEndpoint(Socket* socket) : UrmaEndpoint(socket) {
-        _read_butex = bthread::butex_create_checked<butil::atomic<int>>();
-        _read_butex->store(0, butil::memory_order_relaxed);
-    }
-    ~LegacyUrmaEndpoint() override { bthread::butex_destroy(_read_butex); }
+    explicit LegacyUrmaEndpoint(Socket* socket) : UrmaEndpoint(socket), _io(socket) {}
 
     int _handshake_version{0};
     int SendHello();
@@ -81,10 +77,9 @@ public:
     static void OnNewDataFromTcp(Socket* socket);
     static void* ProcessHandshakeAtClient(void* arg);
     static void* ProcessHandshakeAtServer(void* arg);
-    int ReadFromFd(void* data, size_t len);
-    void PushBackToReadBuf(const void* data, size_t len);
-    int WriteToFd(void* data, size_t len);
-    int WriteToFd(butil::IOBuf& data);
+    void PushBackToReadBuf(const void* data, size_t len) {
+        _socket->fd_input_processor().read_buf().append(data, len);
+    }
     void FillLocalHelloV2(v2_wire::HelloMessage* out) const;
     void FillLocalHelloV3(UrmaHello* out) const;
     int WriteHelloV3(const UrmaHello& message);
@@ -92,8 +87,7 @@ public:
     void TryReadOnTcp();
     void FallbackToTcp(UrmaTransport* transport, bool process_tcp);
     void FailHandshake(UrmaTransport* transport, int error, const char* reason);
-private:
-    butil::atomic<int>* _read_butex;
+    handshake::SocketHandshakeIO _io;
 };
 
 // Drain @n bytes from the TCP fd (used when msg_len > HELLO_MSG_LEN_MIN).
@@ -104,62 +98,8 @@ int DrainBytes(LegacyUrmaEndpoint* ep, size_t n);
 // (peer not URMA-capable); 0 with *negotiated=true on success.
 int ReadBodyAndNegotiate(LegacyUrmaEndpoint* ep, ParsedHello* out, bool* negotiated);
 
-static const int WAIT_TIMEOUT_MS = 50;
 static const size_t HELLO_ACK_LEN = 4;
 static const uint32_t HELLO_ACK_URMA_OK = 0x1;
-
-int LegacyUrmaEndpoint::ReadFromFd(void* data, size_t len) {
-    char* p = static_cast<char*>(data);
-    size_t received = 0;
-    while (received < len) {
-        const int expected_val = _read_butex->load(butil::memory_order_acquire);
-        const timespec duetime = butil::milliseconds_from_now(WAIT_TIMEOUT_MS);
-        const int fd = _socket->fd();
-        const ssize_t nr = read(fd, p + received, len - received);
-        if (nr < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int rc = bthread::butex_wait(_read_butex, expected_val, &duetime);
-                if (rc < 0 && errno != EWOULDBLOCK && errno != ETIMEDOUT) {
-                    return -1;
-                }
-                continue;
-            }
-            return -1;
-        }
-        if (nr == 0) {
-            errno = EEOF;
-            return -1;
-        }
-        received += nr;
-    }
-    return 0;
-}
-
-void LegacyUrmaEndpoint::PushBackToReadBuf(const void* data, size_t len) {
-    _socket->fd_input_processor().read_buf().append(data, len);
-}
-
-int LegacyUrmaEndpoint::WriteToFd(void* data, size_t len) {
-    char* p = static_cast<char*>(data);
-    size_t written = 0;
-    while (written < len) {
-        const timespec duetime = butil::milliseconds_from_now(WAIT_TIMEOUT_MS);
-        const int fd = _socket->fd();
-        const ssize_t nw = write(fd, p + written, len - written);
-        if (nw >= 0) {
-            written += nw;
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return -1;
-        }
-        if (_socket->WaitEpollOut(fd, true, &duetime, /*check_failed=*/true) != 0 &&
-            errno != ETIMEDOUT) {
-            return -1;
-        }
-    }
-    return 0;
-}
 
 void LegacyUrmaEndpoint::FillLocalHelloV2(v2_wire::HelloMessage* out) const {
     *out = v2_wire::HelloMessage{};  // value-initialize
@@ -208,33 +148,14 @@ int LegacyUrmaEndpoint::WriteHelloV3(const UrmaHello& msg) {
     uint32_t pb_size_be = butil::HostToNet32(static_cast<uint32_t>(body.size()));
     packet.append(&pb_size_be, sizeof(pb_size_be));
     packet.append(body);
-    return WriteToFd(packet);
-}
-
-int LegacyUrmaEndpoint::WriteToFd(butil::IOBuf& data) {
-    // Write out the IOBuf in a single WriteToFd-style loop.
-    while (!data.empty()) {
-        const timespec duetime = butil::milliseconds_from_now(WAIT_TIMEOUT_MS);
-        const int fd = _socket->fd();
-        const ssize_t nw = data.cut_into_file_descriptor(fd);
-        if (nw >= 0) {
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return -1;
-        }
-        if (_socket->WaitEpollOut(fd, true, &duetime, /*check_failed=*/true) != 0 &&
-            errno != ETIMEDOUT) {
-            return -1;
-        }
-    }
-    return 0;
+    const std::string bytes = packet.to_string();
+    return _io.WriteAll(bytes.data(), bytes.size());
 }
 
 int LegacyUrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) {
     *negotiated = false;
     uint32_t pb_size_be = 0;
-    if (ReadFromFd(&pb_size_be, sizeof(pb_size_be)) < 0) {
+    if (_io.ReadExact(&pb_size_be, sizeof(pb_size_be)) < 0) {
         return -1;
     }
     const uint32_t pb_size = butil::NetToHost32(pb_size_be);
@@ -242,7 +163,7 @@ int LegacyUrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) 
         return 0;
     }
     std::string body(pb_size, '\0');
-    if (ReadFromFd(&body[0], pb_size) < 0) {
+    if (_io.ReadExact(&body[0], pb_size) < 0) {
         return -1;
     }
     UrmaHello msg;
@@ -273,7 +194,7 @@ int LegacyUrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) 
 int ReadBodyAndNegotiate(LegacyUrmaEndpoint* ep, ParsedHello* out, bool* negotiated) {
     *negotiated = false;
     uint8_t body[v2_wire::HELLO_BODY_LEN];
-    if (ep->ReadFromFd(body, v2_wire::HELLO_BODY_LEN) < 0) {
+    if (ep->_io.ReadExact(body, v2_wire::HELLO_BODY_LEN) < 0) {
         return -1;
     }
     v2_wire::HelloMessage m;
@@ -312,7 +233,7 @@ int DrainBytes(LegacyUrmaEndpoint* ep, size_t n) {
     char buf[4096];
     while (n > 0) {
         size_t want = std::min(n, sizeof(buf));
-        if (ep->ReadFromFd(buf, want) < 0) {
+        if (ep->_io.ReadExact(buf, want) < 0) {
             return -1;
         }
         n -= want;
@@ -326,7 +247,7 @@ int LegacyUrmaEndpoint::ReceiveHello(ParsedHello* out, bool* negotiated,
                                      bool read_magic) {
     if (read_magic) {
         uint8_t magic[4];
-        if (ReadFromFd(magic, sizeof(magic)) < 0) {
+        if (_io.ReadExact(magic, sizeof(magic)) < 0) {
             return -1;
         }
         if (memcmp(magic, _handshake_version == 3 ? "URM3" : "URMA", 4) != 0) {
@@ -351,7 +272,7 @@ int LegacyUrmaEndpoint::SendHello() {
     uint8_t packet[v2_wire::HELLO_PACKET_LEN];
     memcpy(packet, "URMA", 4);
     msg.Serialize(packet + 4);
-    return WriteToFd(packet, sizeof(packet));
+    return _io.WriteAll(packet, sizeof(packet));
 }
 
 static void TryReadOnTcpDuringUrmaEst(Socket* socket);
@@ -399,9 +320,7 @@ void LegacyUrmaEndpoint::OnNewDataFromTcp(Socket* m) {
             // Client side: handled by ProcessHandshakeAtClient.
             return;
         } else if (state < ESTABLISHED) {
-            // During handshake: wake the handshake bthread parked in ReadFromFd.
-            ep->_read_butex->fetch_add(1, butil::memory_order_release);
-            bthread::butex_wake(ep->_read_butex);
+            ep->_io.NotifyReadable();
             return;
         } else if (state == FALLBACK_TCP) {
             InputMessenger::OnNewMessages(m);
@@ -528,7 +447,7 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     ep->_state = C_ACK_SEND;
     uint32_t flags = HELLO_ACK_URMA_OK;
     uint32_t flags_be = butil::HostToNet32(flags);
-    if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
+    if (ep->_io.WriteAll(&flags_be, HELLO_ACK_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "send client ack");
         return nullptr;
@@ -549,7 +468,7 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
     UrmaConnect::RunGuard guard(static_cast<UrmaConnect*>(s->_app_connect.get()));
     ep->_state = S_HELLO_WAIT;
     uint8_t magic[v2_wire::MAGIC_STR_LEN];
-    if (ep->ReadFromFd(magic, v2_wire::MAGIC_STR_LEN) < 0) {
+    if (ep->_io.ReadExact(magic, v2_wire::MAGIC_STR_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "read client magic");
         return nullptr;
@@ -609,7 +528,7 @@ void* LegacyUrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
     }
     ep->_state = S_ACK_WAIT;
     uint32_t flags_be = 0;
-    if (ep->ReadFromFd(&flags_be, HELLO_ACK_LEN) < 0) {
+    if (ep->_io.ReadExact(&flags_be, HELLO_ACK_LEN) < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "read client ack");
         return nullptr;

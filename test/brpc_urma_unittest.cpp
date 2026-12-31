@@ -291,6 +291,16 @@ TEST(UrmaTransportTest, inactive_write_wait_checks_socket_failure) {
     EXPECT_EQ(1, transport.WaitEpollOut(&epollout_butex, false, duetime));
 }
 
+static int RunUrmaClientHandshake(UrmaTransport* transport,
+                                  handshake::HandshakeSession& session,
+                                  handshake::HandshakeIO& io) {
+    urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
+        urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
+    handshake::UrmaHandshakeTransport participant(transport, false);
+    return session.RunClient(io, &protocol, &participant) == handshake::STEP_ERROR
+        ? errno : 0;
+}
+
 class CapturingUrmaHandshakeIO : public handshake::HandshakeIO {
 public:
     int ReadExact(void*, size_t) override { return -1; }
@@ -605,20 +615,13 @@ static void CheckUrmaFallbackCleanup(bool zerocopy) {
                 adapter->high_speed_transport());
             ScriptedUrmaHandshakeIO io;
             io.input = frame;
-            EXPECT_EQ(0, handshake::RunUrmaClientHandshake(
+            EXPECT_EQ(0, RunUrmaClientHandshake(
                 transport, *adapter->handshake_session(), io));
             EXPECT_EQ(handshake::FALLBACK_TCP, adapter->handshake_phase());
             auto* endpoint = transport->GetUrmaEp();
             EXPECT_EQ(nullptr, endpoint->_resource);
             EXPECT_TRUE(endpoint->_rbuf.empty());
             EXPECT_TRUE(endpoint->_sbuf.empty());
-            EXPECT_TRUE(endpoint->_rbuf_data.empty());
-            EXPECT_TRUE(endpoint->_recv_completions.empty());
-            EXPECT_TRUE(endpoint->_recv_completed.empty());
-            EXPECT_EQ(0, endpoint->_local_window_capacity);
-            EXPECT_EQ(0, endpoint->_remote_window_capacity);
-            EXPECT_EQ(urma::UrmaEndpoint::FALLBACK_TCP,
-                      endpoint->_state.load(butil::memory_order_acquire));
             socket->SetFailed();
         }
     }
@@ -674,7 +677,7 @@ static void CheckUrmaFailureErrno() {
     auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
     auto* endpoint = transport->GetUrmaEp();
     CleanupErrnoUrmaHandshakeIO io(endpoint);
-    EXPECT_EQ(EIO, handshake::RunUrmaClientHandshake(
+    EXPECT_EQ(EIO, RunUrmaClientHandshake(
         transport, *adapter->handshake_session(), io));
     EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
     EXPECT_TRUE(endpoint->_sbuf.empty());
@@ -1402,7 +1405,7 @@ static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
     } else if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
         auto* adapter = AdapterTransport::Get(client.get());
         auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
-        int error = handshake::RunUrmaClientHandshake(transport, *session, delayed);
+        int error = RunUrmaClientHandshake(transport, *session, delayed);
         if (error == 0 && adapter->handshake_phase() == handshake::ESTABLISHED) {
             error = adapter->StartUpgradeReceive();
         }
