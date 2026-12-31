@@ -387,6 +387,12 @@ class PlannerTest(TemporaryTest):
             self.assertCountEqual(deleted, [1, 2])
             self.assertEqual(dry, [])
 
+    def test_superseded_ccache_respects_gc_allowlist(self):
+        entries = [self.ccache("c", cache_id=3), self.ccache("b", age=1 / 24, cache_id=2),
+                   self.ccache("a", age=7, cache_id=1)]
+        with mock.patch.object(gc, "DEFAULT_GC", gc.DEFAULT_GC - {"ccache"}):
+            self.assertEqual(gc.collect(entries, self.now, False), (entries, [], [2, 1]))
+
     def test_ccache_creation_time_ties_and_duplicate_ids(self):
         older = self.ccache("b", size=1000)
         latest = self.ccache("a", size=800)
@@ -431,6 +437,7 @@ class PlannerTest(TemporaryTest):
     def test_maintenance_after_master_push_including_partial_failure(self):
         workflow = (ROOT / ".github/workflows/ci-cache-maintenance.yml").read_text()
         triggers, jobs = workflow.split("\njobs:\n")
+        triggers, concurrency = triggers.split("\nconcurrency:\n")
         self.assertIn("  workflow_run:\n"
                       "    workflows:\n"
                       "      - Build and Test on Linux\n"
@@ -438,12 +445,16 @@ class PlannerTest(TemporaryTest):
                       "    branches: [master]\n"
                       "    types: [completed]\n", triggers)
         plan = jobs.split("  plan:\n")[1].split("    runs-on:")[0]
-        self.assertEqual(" ".join(plan.split()),
-                         "if: >- github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' && "
-                         "(github.event_name != 'workflow_run' || "
-                         "(github.event.workflow_run.event == 'push' && "
-                         "github.event.workflow_run.conclusion != 'cancelled' && "
-                         "github.event.workflow_run.conclusion != 'skipped'))")
+        gate = ("github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' && "
+                "(github.event_name != 'workflow_run' || "
+                "(github.event.workflow_run.event == 'push' && "
+                "github.event.workflow_run.conclusion != 'cancelled' && "
+                "github.event.workflow_run.conclusion != 'skipped'))")
+        self.assertEqual(" ".join(plan.split()), "if: >- " + gate)
+        self.assertEqual(" ".join(concurrency.split()),
+                         "group: >- ${{ " + gate + " && 'ci-cache-maintenance' || "
+                         "format('ci-cache-maintenance-skip-{0}', github.run_id) }} "
+                         "cancel-in-progress: false")
 
     def test_api_deletes_only_by_exact_id(self):
         entries = [self.cache("Linux-bazel-disk-x", 1000, age=8, cache_id=88),

@@ -31,8 +31,17 @@ on:
 permissions:
   contents: read
 
+# Keep skipped runs from displacing pending maintenance.
 concurrency:
-  group: ci-cache-maintenance
+  group: >-
+    ${{
+      github.repository == 'apache/brpc' && github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped')) &&
+      'ci-cache-maintenance' || format('ci-cache-maintenance-skip-{0}', github.run_id)
+    }}
   cancel-in-progress: false
 
 jobs:

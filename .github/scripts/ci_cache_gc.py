@@ -126,7 +126,11 @@ def collect(entries, now, strict, profiles=()):
         group = (entry["ref"], slot(key))
         # PRs restore only the newest ccache generation for each prefix.
         if kind == "ccache" and group in seen:
-            deleted.append(entry["id"])
+            if kind in allowed:
+                deleted.append(entry["id"])
+            else:
+                dry_run.append(entry["id"])
+                retained.append(entry)
             continue
         # Actions timestamps are UTC and can include sub-microsecond digits.
         idle = now - datetime.fromisoformat(entry["last_accessed_at"][:19]).replace(tzinfo=timezone.utc)
