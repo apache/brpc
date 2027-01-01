@@ -40,7 +40,10 @@ enum SeriesFrequency {
 };
 
 namespace detail {
-// Just for constructor reusing of Window<>
+// Shared implementation of Window and PerSecond. Series sampling can call
+// virtual get_value(). Owners must call hide_and_stop_series() before the
+// most-derived object's destruction if sampling can run concurrently.
+// The base destructor alone is too late to protect derived state.
 template <typename R, SeriesFrequency series_freq>
 class WindowBase : public Variable {
 public:
@@ -103,14 +106,20 @@ public:
     }
     
     ~WindowBase() override {
+        hide_and_stop_series();
+        // Safe even if `var` was destructed first: in that case destroy() marked
+        // the sampler as leaked, so it was not deleted by the sampling thread.
+        _sampler->remove_borrower();
+    }
+
+    // Call before a derived object's destruction when sampling may run
+    // concurrently. destroy() waits for an in-progress sample to finish.
+    void hide_and_stop_series() {
         hide();
         if (_series_sampler) {
             _series_sampler->destroy();
             _series_sampler = nullptr;
         }
-        // Safe even if `var` was destructed first: in that case destroy() marked
-        // the sampler as leaked, so it was not deleted by the sampling thread.
-        _sampler->remove_borrower();
     }
 
     bool get_span(time_t window_size, Sample<value_type>* result) const {

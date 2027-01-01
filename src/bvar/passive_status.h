@@ -103,11 +103,17 @@ public:
     }
 
     ~PassiveStatus() override {
-        hide();
+        hide_and_stop_series();
         if (_sampler) {
             _sampler->destroy();
             _sampler = nullptr;
         }
+    }
+
+    // Wait for an active series callback before its argument is torn down.
+    // The separate sampler borrowed by Window is unaffected.
+    void hide_and_stop_series() {
+        hide();
         if (_series_sampler) {
             _series_sampler->destroy();
             _series_sampler = nullptr;
