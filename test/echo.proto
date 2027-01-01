@@ -115,4 +115,9 @@ message Message2 {
 message RecursiveMessage {
   optional RecursiveMessage child = 1;
   optional string data = 2;
+  extensions 100 to max;
+}
+
+extend RecursiveMessage {
+  optional int32 ext_num = 100;
 }

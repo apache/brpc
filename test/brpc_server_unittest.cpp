@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include <google/protobuf/any.pb.h>
 #include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/fd_guard.h"
@@ -3820,6 +3821,30 @@ TEST_F(ServerTest, limit_nesting_of_proto_text) {
     }
     ASSERT_TRUE(ParseProtoText(combo_text, &combo));
     ASSERT_EQ(400, combo.requests_size());
+
+    // Lists and extension field names do not use a nesting level.
+    google::protobuf::DescriptorProto desc;
+    for (int depth : {100, 101}) {
+        SCOPED_TRACE(depth);
+        std::string list_text;
+        for (int i = 0; i < depth; ++i) {
+            list_text += "nested_type: [{ name: 'x' ";
+        }
+        for (int i = 0; i < depth; ++i) {
+            list_text += "}]";
+        }
+        desc.Clear();
+        EXPECT_EQ(depth <= 100, ParseProtoText(list_text, &desc));
+
+        std::string ext_text = "child <";
+        for (int i = 1; i < depth; ++i) {
+            ext_text += "child {";
+        }
+        ext_text += "[test.ext_num]: 1";
+        ext_text += std::string(depth - 1, '}') + ">";
+        msg.Clear();
+        EXPECT_EQ(depth <= 100, ParseProtoText(ext_text, &msg));
+    }
 }
 
 struct DefaultRpcPBMessages : public brpc::RpcPBMessages {

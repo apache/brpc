@@ -257,8 +257,10 @@ public:
     int64_t ByteCount() const override { return _input->ByteCount(); }
 
 private:
-    // Counts the open brackets outside of strings and #comments. Both end at a
-    // line break or NUL, as in google::protobuf::io::Tokenizer.
+    // Counts the open submessages outside of strings and #comments. Both end
+    // at a line break or NUL, as in google::protobuf::io::Tokenizer. Square
+    // brackets are only used for lists, extension field names and Any type
+    // URLs, none of which adds a level of recursion.
     void Scan(char c) {
         if (c == '\n' || c == '\0') {
             _end = '\0';
@@ -275,9 +277,9 @@ private:
             _end = c;
         } else if (c == '#') {
             _end = '\n';
-        } else if (c == '{' || c == '<' || c == '[') {
+        } else if (c == '{' || c == '<') {
             ++_depth;
-        } else if (c == '}' || c == '>' || c == ']') {
+        } else if (c == '}' || c == '>') {
             --_depth;
         }
     }
