@@ -54,12 +54,58 @@ static const size_t INITIAL_WEIGHT_TREE_SIZE = 128;
 static const int64_t WEIGHT_SCALE =
     std::numeric_limits<int64_t>::max() / 72000000 / (INITIAL_WEIGHT_TREE_SIZE - 1);
 
+// Keep per-node weights bounded so up to `bound` saturated nodes leave 2x
+// headroom in int64_t for _total, parent left sums, and transient concurrent
+// delta updates.
+static int64_t MaxWeightForBound(size_t bound) {
+    if (bound == 0) {
+        bound = 1;
+    }
+    const uint64_t b = static_cast<uint64_t>(bound);
+    if (b >= (static_cast<uint64_t>(1) << 62)) {
+        return 1;
+    }
+    const int64_t max_w = static_cast<int64_t>(
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / (b * 2));
+    return max_w > 0 ? max_w : 1;
+}
+
 LocalityAwareLoadBalancer::LocalityAwareLoadBalancer()
-    : _total(0) {
+    : _total(0)
+    , _weight_tree_bound(INITIAL_WEIGHT_TREE_SIZE)
+    , _max_weight(MaxWeightForBound(INITIAL_WEIGHT_TREE_SIZE)) {
 }
 
 LocalityAwareLoadBalancer::~LocalityAwareLoadBalancer() {
     _db_servers.ModifyWithForeground(RemoveAll);
+}
+
+void LocalityAwareLoadBalancer::EnsureWeightTreeBound(
+    Servers& bg, size_t needed_size) {
+    if (needed_size <= _weight_tree_bound) {
+        return;
+    }
+    size_t new_bound = _weight_tree_bound;
+    while (new_bound < needed_size) {
+        if (new_bound > std::numeric_limits<size_t>::max() / 2) {
+            new_bound = needed_size;
+            break;
+        }
+        new_bound *= 2;
+    }
+    _weight_tree_bound = new_bound;
+    const int64_t new_max_weight = MaxWeightForBound(new_bound);
+    _max_weight.store(new_max_weight, butil::memory_order_release);
+    // Clamp existing nodes after publishing _max_weight. Locking each node's
+    // _mutex ensures concurrent Update/AddInflight/MarkFailed calls either run
+    // before the clamp or observe the lowered _max_weight afterwards.
+    for (size_t i = 0; i < bg.weight_tree.size(); ++i) {
+        const int64_t diff = bg.weight_tree[i].weight->ClampWeight(new_max_weight);
+        if (diff != 0) {
+            bg.UpdateParentWeights(diff, i);
+            _total.fetch_add(diff, butil::memory_order_relaxed);
+        }
+    }
 }
 
 bool LocalityAwareLoadBalancer::Add(Servers& bg, const Servers& fg,
@@ -79,14 +125,25 @@ bool LocalityAwareLoadBalancer::Add(Servers& bg, const Servers& fg,
         // copy the pointer.
         
         const size_t index = bg.weight_tree.size();
+        lb->EnsureWeightTreeBound(bg, index + 1);
+        const int64_t max_weight =
+            lb->_max_weight.load(butil::memory_order_acquire);
         // If there exists node, set initial weight to be average of existing
         // weights, set to WEIGHT_SCALE otherwise. If we insert from empty
         // and no update during the insertions, all initial weights will be
         // WEIGHT_SCALE, which feels good.
         int64_t initial_weight = WEIGHT_SCALE;
         if (!bg.weight_tree.empty()) {
-            initial_weight = lb->_total.load(butil::memory_order_relaxed)
-                / bg.weight_tree.size();
+            const int64_t total = lb->_total.load(butil::memory_order_relaxed);
+            if (total >= 0) {
+                initial_weight = total / bg.weight_tree.size();
+            } else {
+                initial_weight = std::max<int64_t>(
+                    0, std::min(FLAGS_min_weight, max_weight));
+            }
+        }
+        if (initial_weight > max_weight) {
+            initial_weight = max_weight;
         }
         
         // Maintain the mapping from id to offset in weight_tree. This mapping
@@ -323,7 +380,7 @@ int LocalityAwareLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) 
                     return 0;
                 }
                 const Weight::AddInflightResult r =
-                    info.weight->AddInflight(in, index, dice - left);
+                    info.weight->AddInflight(in, index, dice - left, &_max_weight);
                 if (r.weight_diff) {
                     s->UpdateParentWeights(r.weight_diff, index);
                     _total.fetch_add(r.weight_diff, butil::memory_order_relaxed);
@@ -338,7 +395,7 @@ int LocalityAwareLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) 
             }
         } else if (in.changable_weights) {
             const int64_t diff =
-                info.weight->MarkFailed(index, total / n);
+                info.weight->MarkFailed(index, total / n, &_max_weight);
             if (diff) {
                 s->UpdateParentWeights(diff, index);
                 _total.fetch_add(diff, butil::memory_order_relaxed);
@@ -380,7 +437,7 @@ void LocalityAwareLoadBalancer::Feedback(const CallInfo& info) {
     }
     const size_t index = *pindex;
     Weight* w = s->weight_tree[index].weight;
-    const int64_t diff = w->Update(info, index);
+    const int64_t diff = w->Update(info, index, &_max_weight);
     if (diff != 0) {
         s->UpdateParentWeights(diff, index);
         _total.fetch_add(diff, butil::memory_order_relaxed);
@@ -388,7 +445,8 @@ void LocalityAwareLoadBalancer::Feedback(const CallInfo& info) {
 }
 
 int64_t LocalityAwareLoadBalancer::Weight::Update(
-    const CallInfo& ci, size_t index) {
+    const CallInfo& ci, size_t index,
+    const butil::atomic<int64_t>* max_weight_ptr) {
     const int64_t end_time_us = butil::gettimeofday_us();
     const int64_t latency = end_time_us - ci.begin_time_us;
     BAIDU_SCOPED_LOCK(_mutex);
@@ -453,27 +511,20 @@ int64_t LocalityAwareLoadBalancer::Weight::Update(
         
     const int64_t top_time_us = _time_q.top()->end_time_us;
     const size_t n = _time_q.size();
-    int64_t scaled_qps = DEFAULT_QPS * WEIGHT_SCALE;
+    double scaled_qps = static_cast<double>(DEFAULT_QPS * WEIGHT_SCALE);
     if (end_time_us > top_time_us) {        
         // Only calculate scaled_qps when the queue is full or the elapse
         // between bottom and top is reasonably large(so that error of the
         // calculated QPS is probably smaller).
         if (n == _time_q.capacity() ||
             end_time_us >= top_time_us + 1000000L/*1s*/) { 
-            // Use double to avoid integer wrap-around when capacity >= 18290 on LP64
-            // (capacity >= 4296 on ILP32). Bound per-node scaled_qps so up to
-            // INITIAL_WEIGHT_TREE_SIZE saturated nodes can be summed in int64_t
-            // without overflowing _total or parent left weights.
-            const int64_t max_scaled_qps =
-                std::numeric_limits<int64_t>::max() / INITIAL_WEIGHT_TREE_SIZE;
-            const double scaled_qps_d =
+            // Use double to avoid integer wrap-around when capacity >= 18290
+            // on LP64 (capacity >= 4296 on ILP32).
+            scaled_qps =
                 static_cast<double>(n - 1) * 1000000.0 * WEIGHT_SCALE /
                 (end_time_us - top_time_us);
-            scaled_qps = scaled_qps_d >= static_cast<double>(max_scaled_qps)
-                ? max_scaled_qps
-                : static_cast<int64_t>(scaled_qps_d);
-            if (scaled_qps < WEIGHT_SCALE) {
-                scaled_qps = WEIGHT_SCALE;
+            if (scaled_qps < static_cast<double>(WEIGHT_SCALE)) {
+                scaled_qps = static_cast<double>(WEIGHT_SCALE);
             }
         }
         _avg_latency = (_time_q.bottom()->latency_sum -
@@ -489,8 +540,13 @@ int64_t LocalityAwareLoadBalancer::Weight::Update(
     if (_avg_latency == 0) {
         return 0;
     }
-    _base_weight = scaled_qps / _avg_latency;
-    return ResetWeight(index, end_time_us);
+    const int64_t max_weight =
+        max_weight_ptr->load(butil::memory_order_acquire);
+    const double base_weight_d = scaled_qps / static_cast<double>(_avg_latency);
+    _base_weight = base_weight_d >= static_cast<double>(max_weight)
+        ? max_weight
+        : std::min(static_cast<int64_t>(base_weight_d), max_weight);
+    return ResetWeight(index, end_time_us, max_weight);
 }
 
 LocalityAwareLoadBalancer*
@@ -634,6 +690,22 @@ std::pair<int64_t, int64_t> LocalityAwareLoadBalancer::Weight::ClearOld() {
     _old_index = (size_t)-1;
     _old_weight = 0;
     return std::make_pair(old_weight, diff);
+}
+
+int64_t LocalityAwareLoadBalancer::Weight::ClampWeight(int64_t max_weight) {
+    BAIDU_SCOPED_LOCK(_mutex);
+    if (Disabled()) {
+        return 0;
+    }
+    if (_base_weight > max_weight) {
+        _base_weight = max_weight;
+    }
+    if (_weight <= max_weight) {
+        return 0;
+    }
+    const int64_t diff = max_weight - _weight;
+    _weight = max_weight;
+    return diff;
 }
 
 }  // namespace policy

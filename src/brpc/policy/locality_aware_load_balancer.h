@@ -68,7 +68,8 @@ private:
 
         // Called in Feedback() to recalculate _weight.
         // Returns diff of _weight.
-        int64_t Update(const CallInfo&, size_t index);
+        int64_t Update(const CallInfo&, size_t index,
+                       const butil::atomic<int64_t>* max_weight);
 
         // Weight of self. Notice that this value may change at any time.
         int64_t volatile_value() const { return _weight; }
@@ -78,8 +79,10 @@ private:
             int64_t weight_diff;
         };
         AddInflightResult AddInflight(
-            const SelectIn& in, size_t index, int64_t dice);
-        int64_t MarkFailed(size_t index, int64_t avg_weight);
+            const SelectIn& in, size_t index, int64_t dice,
+            const butil::atomic<int64_t>* max_weight);
+        int64_t MarkFailed(size_t index, int64_t avg_weight,
+                           const butil::atomic<int64_t>* max_weight);
 
         void Describe(std::ostream& os, int64_t now);
 
@@ -87,8 +90,11 @@ private:
         bool Disabled() const { return _base_weight < 0; }
         int64_t MarkOld(size_t index);
         std::pair<int64_t, int64_t> ClearOld();
+        int64_t ClampWeight(int64_t max_weight);
 
-        int64_t ResetWeight(size_t index, int64_t now_us);
+        int64_t ResetWeight(
+            size_t index, int64_t now_us,
+            int64_t max_weight = std::numeric_limits<int64_t>::max());
 
     private:
         void SetTimeQueueStorage(void* mem, size_t capacity);
@@ -139,6 +145,10 @@ private:
                               LocalityAwareLoadBalancer*);
     static bool RemoveAll(Servers& bg, const Servers& fg);
 
+    // Expand _weight_tree_bound and clamp existing nodes so aggregate weights
+    // stay bounded in int64_t as the server set grows.
+    void EnsureWeightTreeBound(Servers& bg, size_t needed_size);
+
     // Add a entry to _left_weights.
     butil::atomic<int64_t>* PushLeft() {
         _left_weights.push_back(0);
@@ -147,6 +157,8 @@ private:
     void PopLeft() { _left_weights.pop_back(); }
 
     butil::atomic<int64_t> _total;
+    size_t _weight_tree_bound;
+    butil::atomic<int64_t> _max_weight;
     butil::DoublyBufferedData<Servers> _db_servers;
     std::deque<int64_t> _left_weights;
     ServerId2SocketIdMapper _id_mapper;
@@ -165,7 +177,7 @@ inline void LocalityAwareLoadBalancer::Servers::UpdateParentWeights(
 }
 
 inline int64_t LocalityAwareLoadBalancer::Weight::ResetWeight(
-    size_t index, int64_t now_us) {
+    size_t index, int64_t now_us, int64_t max_weight) {
     int64_t new_weight = _base_weight;
     if (_begin_time_count > 0) {
         const int64_t inflight_delay =
@@ -188,8 +200,12 @@ inline int64_t LocalityAwareLoadBalancer::Weight::ResetWeight(
             }
         }
     }
-    if (new_weight < FLAGS_min_weight) {
-        new_weight = FLAGS_min_weight;
+    if (new_weight > max_weight) {
+        new_weight = max_weight;
+    }
+    const int64_t min_weight = std::min(FLAGS_min_weight, max_weight);
+    if (new_weight < min_weight) {
+        new_weight = min_weight;
     }
     const int64_t old_weight = _weight;
     _weight = new_weight;
@@ -202,13 +218,16 @@ inline int64_t LocalityAwareLoadBalancer::Weight::ResetWeight(
 
 inline LocalityAwareLoadBalancer::Weight::AddInflightResult
 LocalityAwareLoadBalancer::Weight::AddInflight(
-    const SelectIn& in, size_t index, int64_t dice) {
+    const SelectIn& in, size_t index, int64_t dice,
+    const butil::atomic<int64_t>* max_weight) {
     BAIDU_SCOPED_LOCK(_mutex);
     if (Disabled()) {
         AddInflightResult r = { false, 0 };
         return r;
     }
-    const int64_t diff = ResetWeight(index, in.begin_time_us);
+    const int64_t diff = ResetWeight(
+        index, in.begin_time_us,
+        max_weight->load(butil::memory_order_acquire));
     if (_weight < dice) {
         // inflight delay makes the weight too small to choose.
         AddInflightResult r = { false, diff };
@@ -221,13 +240,15 @@ LocalityAwareLoadBalancer::Weight::AddInflight(
 }
 
 inline int64_t LocalityAwareLoadBalancer::Weight::MarkFailed(
-    size_t index, int64_t avg_weight) {
+    size_t index, int64_t avg_weight,
+    const butil::atomic<int64_t>* max_weight) {
     BAIDU_SCOPED_LOCK(_mutex);
     if (_base_weight <= avg_weight) {
         return 0;
     }
     _base_weight = avg_weight;
-    return ResetWeight(index, 0);
+    return ResetWeight(
+        index, 0, max_weight->load(butil::memory_order_acquire));
 }
 
 }  // namespace policy
