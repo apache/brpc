@@ -19,6 +19,7 @@
 #ifndef BRPC_POLICY_LOCALITY_AWARE_LOAD_BALANCER_H
 #define BRPC_POLICY_LOCALITY_AWARE_LOAD_BALANCER_H
 
+#include <limits>                                      // std::numeric_limits
 #include <vector>                                      // std::vector
 #include <deque>                                       // std::deque
 #include <map>                                         // std::map
@@ -172,7 +173,19 @@ inline int64_t LocalityAwareLoadBalancer::Weight::ResetWeight(
         const int64_t punish_latency =
             (int64_t)(_avg_latency * FLAGS_punish_inflight_ratio);
         if (inflight_delay >= punish_latency && _avg_latency > 0) {
-            new_weight = new_weight * punish_latency / inflight_delay;
+            if (punish_latency <= 0) {
+                new_weight = 0;
+            } else if (inflight_delay > punish_latency) {
+                if (new_weight <= std::numeric_limits<int64_t>::max() / punish_latency) {
+                    new_weight = new_weight * punish_latency / inflight_delay;
+                } else {
+                    const double scaled =
+                        static_cast<double>(new_weight) * punish_latency / inflight_delay;
+                    new_weight = scaled >= static_cast<double>(new_weight)
+                        ? new_weight
+                        : static_cast<int64_t>(scaled);
+                }
+            }
         }
     }
     if (new_weight < FLAGS_min_weight) {

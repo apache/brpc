@@ -1632,7 +1632,23 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
                 expected_base_weight,
                 expected_base_weight * 0.05 + 1.0);
 
-    // With capacity 20000 and elapse_us <= 2, scaled_qps must saturate to INT64_MAX.
+    // Weight::Describe must compute QPS in double so full queues above 4294
+    // samples do not wrap 32-bit size_t * 1000000 on ILP32.
+    {
+        std::ostringstream desc;
+        const int64_t describe_now_us = w_large->_time_q.top()->end_time_us + 1000000L;
+        w_large->Describe(desc, describe_now_us);
+        const std::string desc_str = desc.str();
+        const size_t qps_pos = desc_str.find("expected_qps=");
+        ASSERT_NE(std::string::npos, qps_pos);
+        const double reported_qps =
+            strtod(desc_str.c_str() + qps_pos + strlen("expected_qps="), nullptr);
+        EXPECT_NEAR(19999.0, reported_qps, 0.5);
+    }
+
+    // With capacity 20000 and elapse_us <= 2, scaled_qps must saturate to the
+    // per-node cap (INT64_MAX / 128) so multi-node sums do not overflow.
+    const int64_t max_scaled_qps = std::numeric_limits<int64_t>::max() / 128;
     int64_t sat_elapse_us = 0;
     for (int attempt = 0; attempt < 16; ++attempt) {
         ASSERT_TRUE(w_large->_time_q.pop_bottom());
@@ -1653,9 +1669,86 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
     ASSERT_LE(sat_elapse_us, 2);
     ASSERT_EQ(20000u, w_large->_time_q.size());
     ASSERT_GT(w_large->_avg_latency, 0);
-    EXPECT_EQ(std::numeric_limits<int64_t>::max() / w_large->_avg_latency,
+    EXPECT_EQ(max_scaled_qps / w_large->_avg_latency,
               w_large->_base_weight);
     ASSERT_EQ(0, brpc::Socket::SetFailed(id_large.id));
+
+    // Two saturated nodes with avg_latency=1 must keep _total and left weights
+    // positive and allow SelectServer to succeed instead of returning EHOSTDOWN.
+    LALB lalb_sat;
+    brpc::ServerId id_sat1;
+    brpc::ServerId id_sat2;
+    create_server("192.168.1.17:8080", &id_sat1);
+    create_server("192.168.1.18:8080", &id_sat2);
+    ASSERT_TRUE(lalb_sat.AddServer(id_sat1));
+    ASSERT_TRUE(lalb_sat.AddServer(id_sat2));
+    auto saturate_node = [&](brpc::SocketId sid) {
+        LALB::Weight* w = get_weight(lalb_sat, sid);
+        ASSERT_NE(nullptr, w);
+        ASSERT_EQ(20000u, w->_time_q.capacity());
+        int64_t elapse = 0;
+        for (int i = 0; i < 19999; ++i) {
+            LALB::TimeInfo ti = { i + 1, 0 };
+            w->_time_q.push(ti);
+        }
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            if (w->_time_q.size() == 20000u) {
+                ASSERT_TRUE(w->_time_q.pop_bottom());
+                w->_time_q.bottom()->latency_sum = 19999;
+            }
+            const int64_t now_us = butil::gettimeofday_us();
+            w->_time_q.top()->end_time_us = now_us - 1;
+            const int64_t begin_us = now_us - 1;
+            w->_begin_time_count = 1;
+            w->_begin_time_sum = begin_us;
+            brpc::LoadBalancer::CallInfo ci = { begin_us, sid, 0, nullptr };
+            lalb_sat.Feedback(ci);
+            elapse = w->_time_q.bottom()->end_time_us - w->_time_q.top()->end_time_us;
+            if (elapse >= 1 && elapse <= 2 && w->_avg_latency == 1) {
+                break;
+            }
+        }
+        ASSERT_GE(elapse, 1);
+        ASSERT_LE(elapse, 2);
+        ASSERT_EQ(20000u, w->_time_q.size());
+        ASSERT_EQ(1, w->_avg_latency);
+        EXPECT_EQ(max_scaled_qps, w->_base_weight);
+    };
+    saturate_node(id_sat1.id);
+    saturate_node(id_sat2.id);
+    EXPECT_GT(lalb_sat._total.load(), 0);
+    ValidateLALB(lalb_sat, 2);
+    {
+        brpc::SocketUniquePtr ptr;
+        brpc::LoadBalancer::SelectIn in = { butil::gettimeofday_us(), true, false, 0u, nullptr };
+        brpc::LoadBalancer::SelectOut out(&ptr);
+        EXPECT_EQ(0, lalb_sat.SelectServer(in, &out));
+    }
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_sat1.id));
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_sat2.id));
+
+    // ResetWeight must not overflow signed int64_t when punishing a huge base
+    // weight with in-flight delay.
+    {
+        const int64_t huge_base = std::numeric_limits<int64_t>::max() / 2;
+        LALB::Weight w(huge_base);
+        w._avg_latency = 2;  // punish_latency = floor(2 * 1.5) = 3
+        w._begin_time_count = 1;
+        w._begin_time_sum = 1000;
+        const double saved_ratio = brpc::policy::FLAGS_punish_inflight_ratio;
+        brpc::policy::FLAGS_punish_inflight_ratio = 1.5;
+        w.ResetWeight(0, 1004);  // inflight_delay = 4
+        const double expected = static_cast<double>(huge_base) * 3.0 / 4.0;
+        EXPECT_NEAR(static_cast<double>(w._weight), expected, 1024.0);
+        w.ResetWeight(0, 1003);  // inflight_delay == punish_latency == 3
+        EXPECT_EQ(huge_base, w._weight);
+        // punish_latency <= 0 with inflight_delay == 0 must not divide by zero.
+        w._avg_latency = 1;
+        brpc::policy::FLAGS_punish_inflight_ratio = 0.5;  // punish_latency = 0
+        w.ResetWeight(0, 1000);  // inflight_delay = 0
+        EXPECT_EQ(brpc::policy::FLAGS_min_weight, w._weight);
+        brpc::policy::FLAGS_punish_inflight_ratio = saved_ratio;
+    }
 
     // Allocation failure falls back to the embedded 2-slot buffer without
     // hitting DCHECK or dereferencing a null buffer on Feedback().

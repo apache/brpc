@@ -460,10 +460,12 @@ int64_t LocalityAwareLoadBalancer::Weight::Update(
         // calculated QPS is probably smaller).
         if (n == _time_q.capacity() ||
             end_time_us >= top_time_us + 1000000L/*1s*/) { 
-            // Use double to avoid uint64 wrap-around when capacity >= 18290 on LP64
-            // (uint32 wrap-around at >= 4296 on ILP32) and cap at INT64_MAX when
-            // elapse_us is small and capacity > 9145.
-            const int64_t max_scaled_qps = std::numeric_limits<int64_t>::max();
+            // Use double to avoid integer wrap-around when capacity >= 18290 on LP64
+            // (capacity >= 4296 on ILP32). Bound per-node scaled_qps so up to
+            // INITIAL_WEIGHT_TREE_SIZE saturated nodes can be summed in int64_t
+            // without overflowing _total or parent left weights.
+            const int64_t max_scaled_qps =
+                std::numeric_limits<int64_t>::max() / INITIAL_WEIGHT_TREE_SIZE;
             const double scaled_qps_d =
                 static_cast<double>(n - 1) * 1000000.0 * WEIGHT_SCALE /
                 (end_time_us - top_time_us);
@@ -515,7 +517,7 @@ void LocalityAwareLoadBalancer::Weight::Describe(std::ostream& os, int64_t now) 
         if (n == _time_q.capacity()) {
             --n;
         }
-        qps = n * 1000000 / (double)(now - _time_q.top()->end_time_us);
+        qps = static_cast<double>(n) * 1000000.0 / (now - _time_q.top()->end_time_us);
     }
     mu.unlock();
 
