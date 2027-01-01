@@ -281,11 +281,31 @@ locality-aware，优先选择延时低的下游，直到其延时高于其他机
 
 实现原理请查看[Consistent Hashing](consistent_hashing.md)。
 
-其他lb不需要设置Controller.set_request_code()，如果调用了request_code也不会被lb使用，例如：lb=rr调用了Controller.set_request_code()，即使所有RPC的request_code都相同，也依然是rr。
+除带`c_`前缀的一致性哈希外，其他lb不需要设置Controller.set_request_code()，如果调用了request_code也不会被lb使用，例如：lb=rr调用了Controller.set_request_code()，即使所有RPC的request_code都相同，也依然是rr。
 
 ### c_murmurhash_bl
 
 即带负载上限的一致性哈希（"Consistent Hashing with Bounded Loads"，Mirrokni等，CACM 2017）。哈希环与`c_murmurhash`完全相同，但每台服务器额外有容量上限`ceil(load_factor * 平均在途请求数)`。当哈希命中的服务器已达上限时，请求沿哈希环顺时针溢出到下一台有余量的服务器，因此热点key不再压垮单台服务器，且溢出请求总是落到环上固定的后继节点，对cache仍然友好。系数默认来自-chash_bounded_load_factor（默认1.25，必须大于1），可按channel覆盖：`c_murmurhash_bl:load_factor=1.5`。`replicas`参数与`c_murmurhash`相同。
+
+### c_maglev
+
+即带权重的Maglev一致性哈希（"Maglev: A Fast and Reliable Software Network Load Balancer"，Eisenbud等，NSDI 2016）。各服务器按权重轮流填充一张固定大小的查找表，选择时用request_code查表，开销为O(1)。和`c_murmurhash`一样需要设置Controller.set_request_code()。
+
+权重取自实例tag，要求同wrr。tag为空且未设置-default_weight_of_wlb时权重为1。改变权重或增删服务器时会重建查找表，除了必须迁移的请求外，还有少量请求的目的地会变化。
+
+查找表大小默认由-maglev_table_size控制（默认65537），可按channel覆盖：`c_maglev:table_size=655373`，必须是不大于5000011的质数。它不应小于服务器数量，否则部分服务器没有流量；要使权重准确，它应是服务器数量的许多倍。一台服务器的槽数约为`table_size * 权重 / 总权重`，槽数少的服务器误差约为1/槽数，这些取整误差还会累积到权重大的服务器上。当服务器很多或权重相差悬殊时，应调大table_size，代价是重建更慢。访问同一集群的所有client应使用相同的table_size，修改它会使几乎所有请求的目的地发生变化。
+
+### c_hrw
+
+即带权重的rendezvous哈希，又称highest random weight(HRW)。对每个request_code，每台服务器计算`ln(u) / 权重`，其中u是由request_code和服务器地址哈希得到的(0,1)之间的数，选择值最大的服务器，与Ceph CRUSH的straw2算法相同。需要设置Controller.set_request_code()，权重的设置方式同`c_maglev`，没有其他参数。
+
+它没有查找表，流量严格按权重分布，改变权重或增删服务器时只迁移必须迁移的请求。代价是选择开销为O(N)，适合服务器数量不多或权重经常变化的场景。相同权重的服务器会合并计算，所以不同的权重值越少，选择越快。如果同一地址以不同的tag出现多次，只有权重最大的那个会被选中。
+
+`c_maglev`和`c_hrw`按地址区分服务器，因此有以下限制：
+
+- [SelectiveChannel](combo_channel.md#selectivechannel)的子channel没有地址，tag必须写成`权重@名字`，比如`schan.AddChannel(sub_channel, "2@sh001", nullptr)`，权重可以省略。子channel按名字区分，名字不能重复，改变权重时应先删除子channel再以新的权重添加。
+- 用于PartitionChannel时tag是分区信息而不是权重，需要设置-default_weight_of_wlb（此时不区分权重）。
+- request_code可以是64位的，而`c_murmurhash`等只接受32位。
 
 ### 从集群宕机后恢复时的客户端限流
 
