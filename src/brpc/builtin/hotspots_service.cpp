@@ -1020,11 +1020,11 @@ static void StartProfiling(ProfilingType type,
     os << "  return targetURL;\n"
         "}\n"
         "$(function() {\n"
-        "  function onDataReceived(data) {\n";
+        "  function onDataReceived(data) {\n"
+        "    var selEnd = data.indexOf('[addToProfEnd]');\n"
+        "    if (selEnd != -1) {\n";
     if (view == nullptr) {
         os <<
-        "    var selEnd = data.indexOf('[addToProfEnd]');\n"
-        "    if (selEnd != -1) {\n"
         "      var sel = document.getElementById('view_prof');\n"
         "      var option = document.createElement('option');\n"
         "      option.value = data.substring(0, selEnd);\n"
@@ -1040,24 +1040,44 @@ static void StartProfiling(ProfilingType type,
         "        console.log('merged ' + option.text);\n"
         "      }\n"
         "      sel.selectedIndex = 1;\n"
-        "      window.history.pushState('', '', generateURL());\n"
-        "      data = data.substring(selEnd + '[addToProfEnd]'.length);\n"
-        "   }\n";
+        "      window.history.pushState('', '', generateURL());\n";
     }
     os <<
+        "      data = data.substring(selEnd + '[addToProfEnd]'.length);\n"
+        "    }\n";
+#if defined(OS_LINUX)
+    if (display_type == DisplayType::kFlameGraph) {
+        // innerHTML leaves scripts inert. Run them as classic scripts so
+        // strict-mode init and legacy inline handlers are both global.
+        // Replace the SVG's onload with one call after all scripts have run.
+        os <<
+        "    var result = document.getElementById('profiling-result');\n"
+        "    result.innerHTML = '<pre>' + data + '</pre>';\n"
+        "    var svg = result.querySelector('svg');\n"
+        "    if (!svg) return;\n"
+        "    svg.removeAttribute('onload');\n"
+        "    svg.querySelectorAll('script').forEach(function(node) {\n"
+        "      var script = document.createElement('script');\n"
+        "      script.textContent = node.textContent;\n"
+        "      node.replaceWith(script);\n"
+        "    });\n"
+        "    if (typeof window.init === 'function') {\n"
+        "      window.init({target: svg});\n"
+        "    }\n";
+    } else
+#endif
+    {
+        os <<
         "    var index = data.indexOf('digraph ');\n"
         "    if (index == -1) {\n"
-        "      var selEnd = data.indexOf('[addToProfEnd]');\n"
-        "      if (selEnd != -1) {\n"
-        "        data = data.substring(selEnd + '[addToProfEnd]'.length);\n"
-        "      }\n"
         "      $(\"#profiling-result\").html('<pre>' + data + '</pre>');\n"
-        "      if (data.indexOf('FlameGraph') != -1) { init(); }"
         "    } else {\n"
         "      $(\"#profiling-result\").html('Plotting ...');\n"
         "      var svg = Viz(data.substring(index), \"svg\");\n"
         "      $(\"#profiling-result\").html(svg);\n"
-        "    }\n"
+        "    }\n";
+    }
+    os <<
         "  }\n"
         "  function onErrorReceived(xhr, ajaxOptions, thrownError) {\n"
         "    $(\"#profiling-result\").html(xhr.responseText);\n"
