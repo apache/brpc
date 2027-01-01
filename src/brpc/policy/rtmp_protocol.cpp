@@ -2519,6 +2519,16 @@ bool RtmpChunkStream::OnResult(const RtmpMessageHeader& mh,
             RtmpConnectResponse connect_res;
             if (!ReadAMFObject(&connect_res, istream)) {
                 RTMP_ERROR(socket, mh) << "Fail to read _result.Properties";
+                // The message is consumed either way, so a client still
+                // waiting for the connect result must be told it failed
+                // (same error code as _error for transaction 1 in
+                // OnError); otherwise its connect callback never runs
+                // and requests waiting on the connection hang.
+                // OnConnected clears the callback before invoking it,
+                // so this cannot fire twice.
+                if (connection_context()->unconnected()) {
+                    connection_context()->OnConnected(-1);
+                }
                 return false;
             }
             if (!_conn_ctx->_simplified_rtmp) {
