@@ -46,6 +46,39 @@ int main(int argc, char* argv[]) {
 namespace {
 static pthread_once_t download_redis_server_once = PTHREAD_ONCE_INIT;
 
+#if GOOGLE_PROTOBUF_VERSION >= 7037000
+TEST(RedisMessageTest, protobuf_message_globals) {
+    brpc::RedisRequest request;
+    brpc::RedisResponse response;
+    const google::protobuf::Message& message = request;
+    const google::protobuf::Message& other = response;
+    EXPECT_EQ(brpc::RedisRequest::descriptor(), message.GetDescriptor());
+    EXPECT_NE(other.GetDescriptor(), message.GetDescriptor());
+    EXPECT_EQ(&brpc::RedisRequest::default_instance(),
+              request.GetClassData()->default_instance());
+    EXPECT_EQ(&brpc::RedisResponse::default_instance(),
+              response.GetClassData()->default_instance());
+
+    std::unique_ptr<google::protobuf::Message> heap_message(message.New());
+    ASSERT_NE(nullptr, dynamic_cast<brpc::RedisRequest*>(heap_message.get()));
+
+    google::protobuf::Arena arena;
+    auto* arena_message = message.New(&arena);
+    ASSERT_NE(nullptr, dynamic_cast<brpc::RedisRequest*>(arena_message));
+    EXPECT_EQ(message.GetDescriptor(), arena_message->GetDescriptor());
+
+    const google::protobuf::MessageLite& lite = message;
+    EXPECT_TRUE(lite.GetTypeName().empty());
+    EXPECT_TRUE(lite.InitializationErrorString().empty());
+    EXPECT_FALSE(lite.DebugString().empty());
+    EXPECT_GE(message.SpaceUsedLong(), sizeof(request));
+
+    ASSERT_TRUE(request.AddCommand("PING"));
+    heap_message->MergeFrom(message);
+    EXPECT_EQ(1, static_cast<brpc::RedisRequest&>(*heap_message).command_size());
+}
+#endif
+
 static pid_t g_redis_pid = -1; 
 
 static void RemoveRedisServer() {

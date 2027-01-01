@@ -18,10 +18,12 @@
 #ifndef BRPC_NONREFLECTABLE_MESSAGE_H
 #define BRPC_NONREFLECTABLE_MESSAGE_H
 
+#include <cstdlib>
 #include <google/protobuf/generated_message_reflection.h>
 #include <google/protobuf/message.h>
 
 #include "brpc/pb_compat.h"
+#include "butil/logging.h"
 
 namespace brpc {
 
@@ -56,7 +58,9 @@ public:
         return *this;
     }
 
-#if GOOGLE_PROTOBUF_VERSION >= 5029000
+#if GOOGLE_PROTOBUF_VERSION >= 7037000
+    using ClassData = ::google::protobuf::internal::ClassData;
+#elif GOOGLE_PROTOBUF_VERSION >= 5029000
     using ClassData = ::google::protobuf::internal::ClassData;
     using ClassDataFull = ::google::protobuf::internal::ClassDataFull;
 #elif GOOGLE_PROTOBUF_VERSION >= 5026000
@@ -66,7 +70,9 @@ public:
 
 #if GOOGLE_PROTOBUF_VERSION >= 5026000
     const ClassData* GetClassData() const override {
-#    if GOOGLE_PROTOBUF_VERSION >= 5027000
+#    if GOOGLE_PROTOBUF_VERSION >= 7037000
+        return NonreflectableMessageGlobals::value.base.GetClassData();
+#    elif GOOGLE_PROTOBUF_VERSION >= 5027000
         return _class_data_.base();
 #    else
         return nullptr;
@@ -229,8 +235,8 @@ public:
     ::google::protobuf::Metadata GetMetadata() const PB_527_OVERRIDE {
         ::google::protobuf::Metadata metadata{};
         // can only be used to
-        metadata.descriptor = reinterpret_cast<const ::google::protobuf::Descriptor*>(&_instance);
-        metadata.reflection = reinterpret_cast<const ::google::protobuf::Reflection*>(&_instance);
+        metadata.descriptor = reinterpret_cast<const ::google::protobuf::Descriptor*>(&default_instance());
+        metadata.reflection = reinterpret_cast<const ::google::protobuf::Reflection*>(&default_instance());
         return metadata;
     }
 
@@ -240,11 +246,17 @@ public:
     }
 
     inline static const T& default_instance() noexcept {
+#if GOOGLE_PROTOBUF_VERSION >= 7037000
+        return NonreflectableMessageGlobals::value.instance;
+#else
         return _instance;
+#endif
     }
 
 private:
+#if GOOGLE_PROTOBUF_VERSION < 7037000
     static T _instance;
+#endif
 
 #if GOOGLE_PROTOBUF_VERSION >= 5029000
     static void* PlacementNew_(const void*, void* mem,
@@ -257,7 +269,9 @@ private:
     }
 #endif
 
-#if GOOGLE_PROTOBUF_VERSION >= 5027000
+#if GOOGLE_PROTOBUF_VERSION >= 7037000
+    struct NonreflectableMessageGlobals;
+#elif GOOGLE_PROTOBUF_VERSION >= 5027000
     struct NonreflectableMessageClassData : ClassDataFull {
         constexpr NonreflectableMessageClassData()
                 : ClassDataFull(
@@ -336,6 +350,61 @@ private:
 #endif
 };
 
+#if GOOGLE_PROTOBUF_VERSION >= 7037000
+template <typename T>
+struct NonreflectableMessage<T>::NonreflectableMessageGlobals {
+    using ReflectionData = ::google::protobuf::internal::ReflectionData;
+    using MessageGlobalsBase = ::google::protobuf::internal::MessageGlobalsBase;
+    static const ::google::protobuf::internal::DescriptorMethods* descriptor_methods() {
+        using namespace ::google::protobuf;
+        static const ::google::protobuf::internal::DescriptorMethods methods{
+            [](const ClassData*) -> absl::string_view { return {}; },
+            [](const MessageLite&) { return std::string{}; },
+            [](const ClassData*) -> const ::google::protobuf::internal::TcParseTableBase* {
+                LOG(FATAL) << "Cannot parse a non-reflectable bRPC message as Protobuf";
+                std::abort();
+            },
+            [](const MessageLite&) -> size_t { return sizeof(T); },
+            [](const MessageLite&) { return std::string("Non-reflectable bRPC message"); },
+            [](const ::google::protobuf::internal::LazyField&) {
+                LOG(FATAL) << "Non-reflectable bRPC messages do not support Protobuf lazy fields";
+                std::abort();
+            },
+        };
+        return &methods;
+    }
+
+    NonreflectableMessageGlobals()
+        : base(ClassData{
+              nullptr, // is_initialized
+              [](::google::protobuf::MessageLite& to, const ::google::protobuf::MessageLite& from) {
+                  static_cast<NonreflectableMessage&>(to).MergeFrom(static_cast<const T&>(from));
+              },
+              ::google::protobuf::internal::MessageCreator(
+                  &NonreflectableMessage::PlacementNew_, sizeof(T), static_cast<uint8_t>(alignof(T))),
+              0, // cached_size_offset
+              &reflection_data,
+          }) {
+        static_assert(alignof(T) <= ::google::protobuf::internal::kMaxMessageAlignment,
+                      "Message alignment must preserve Protobuf's default-instance offset");
+        // There is no generated parse table after the default instance.
+        base.class_data.is_dynamic = true;
+        const auto metadata = instance.GetMetadata();
+        reflection_data.descriptor = metadata.descriptor;
+        reflection_data.reflection = metadata.reflection;
+    }
+
+    MessageGlobalsBase base;
+    // Protobuf locates the default instance at a fixed offset from the base.
+    alignas(::google::protobuf::internal::kMaxMessageAlignment) T instance;
+    ReflectionData reflection_data{descriptor_methods(), nullptr, nullptr};
+    static NonreflectableMessageGlobals value;
+};
+
+template <typename T>
+typename NonreflectableMessage<T>::NonreflectableMessageGlobals
+    NonreflectableMessage<T>::NonreflectableMessageGlobals::value;
+#else
 #if GOOGLE_PROTOBUF_VERSION >= 5027000
 template <typename T>
 const typename NonreflectableMessage<T>::NonreflectableMessageClassData NonreflectableMessage<T>::_class_data_;
@@ -343,6 +412,7 @@ const typename NonreflectableMessage<T>::NonreflectableMessageClassData Nonrefle
 
 template <typename T>
 T NonreflectableMessage<T>::_instance;
+#endif
 
 } // namespace brpc
 
