@@ -31,7 +31,7 @@ namespace brpc {
 // Memory Access). It composes a TcpTransport for fallback (mirroring the
 // RdmaTransport / UBShmTransport design) and delegates the URMA data path to
 // the per-connection urma::UrmaEndpoint. Negotiation runs over the TCP fd and
-// resolves _urma_state to URMA_ON or URMA_OFF.
+// resolves _urma_state to URMA_ON, URMA_OFF (TCP fallback), or URMA_FAILED.
 class UrmaTransport : public Transport {
     friend class TransportFactory;
     friend class urma::UrmaEndpoint;
@@ -66,10 +66,13 @@ private:
     static bool OptionsAvailableForUrma(const ChannelOptions* opt);
     static bool OptionsAvailableOverUrma(const ServerOptions* opt);
 
-    // The on/off state of URMA. UNKNOWN until the handshake resolves.
+    // The on/off state of URMA. UNKNOWN until the handshake resolves;
+    // URMA_OFF means deliberate TCP fallback, whereas URMA_FAILED means a
+    // terminal URMA failure that must never enter the TCP data path.
     enum UrmaState {
         URMA_ON,
         URMA_OFF,
+        URMA_FAILED,
         URMA_UNKNOWN
     };
 

@@ -62,6 +62,7 @@ class RqConnection;
 }
 
 namespace urma {
+class UrmaConnection;
 class UrmaEndpoint;
 class UrmaConnect;
 class UrmaHandshakeClientV2;
@@ -351,6 +352,7 @@ friend class rdma::RqConnection;
 friend class ubring::UBShmEndpoint;
 friend class UBShmTransport;
 friend class urma::UrmaEndpoint;
+friend class urma::UrmaConnection;
 friend class urma::UrmaConnect;
 friend class urma::UrmaHandshakeClientV2;
 friend class urma::UrmaHandshakeServerV2;
