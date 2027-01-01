@@ -34,6 +34,9 @@ void ProcessRpcRequest(InputMessageBase* msg);
 // Actions to a (server) response in baidu_std format.
 void ProcessRpcResponse(InputMessageBase* msg);
 
+// Actions to a streaming RPC response carried by the first request stream.
+void ProcessStreamRpcResponse(InputMessageBase* msg);
+
 // Verify authentication information in baidu_std format
 bool VerifyRpcRequest(const InputMessageBase* msg);
 

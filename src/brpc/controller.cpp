@@ -875,10 +875,11 @@ void Controller::OnVersionedRPCReturned(const CompletionInfo& info,
 
     const bool retry_limit_reached = _current_call.nretry >= _max_retry;
     if ((!_error_code && _retry_policy == nullptr) ||
-        (_error_code != EBACKUPREQUEST && retry_limit_reached)) {
+        ((_error_code != EBACKUPREQUEST || info.responded) &&
+         retry_limit_reached)) {
         goto END_OF_RPC;
     }
-    if (_error_code == EBACKUPREQUEST) {
+    if (_error_code == EBACKUPREQUEST && !info.responded) {
         if (!retry_limit_reached && nullptr != _backup_request_policy &&
             !_backup_request_policy->DoBackup(this)) {
             // No need to do backup request.

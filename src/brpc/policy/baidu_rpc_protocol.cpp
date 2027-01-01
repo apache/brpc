@@ -141,6 +141,9 @@ ParseResult ParseRpcMessage(butil::IOBuf* source, Socket* socket,
     }
     source->pop_front(sizeof(header_buf));
     MostCommonMessage* msg = MostCommonMessage::Get();
+    if (BAIDU_UNLIKELY(msg == nullptr)) {
+        return MakeParseError(PARSE_ERROR_NO_RESOURCE);
+    }
     source->cutn(&msg->meta, meta_size);
     source->cutn(&msg->payload, body_size - meta_size);
     return MakeMessage(msg);
@@ -936,7 +939,8 @@ bool VerifyRpcRequest(const InputMessageBase* msg_base) {
     return false;
 }
 
-void ProcessRpcResponse(InputMessageBase* msg_base) {
+static void ProcessRpcResponseImpl(InputMessageBase* msg_base,
+                                   bool from_stream) {
     const int64_t start_parse_us = butil::cpuwide_time_us();
     DestroyingPtr<MostCommonMessage> msg(static_cast<MostCommonMessage*>(msg_base));
     RpcMeta meta;
@@ -954,7 +958,7 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     if (rc != 0) {
         LOG_IF(ERROR, rc != EINVAL && rc != EPERM)
             << "Fail to lock correlation_id=" << cid << ": " << berror(rc);
-        if (remote_stream_id != INVALID_STREAM_ID) {
+        if (from_stream && remote_stream_id != INVALID_STREAM_ID) {
             SendStreamRst(msg->socket(), remote_stream_id);
             const auto & extra_stream_ids = meta.stream_settings().extra_stream_ids();
             for (int i = 0; i < extra_stream_ids.size(); ++i) {
@@ -969,8 +973,11 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
         LOG(WARNING) << "correlation_id=" << cid.value
                      << " of the response from " << *msg->socket()
                      << " does not match a request sent over it, drop it";
+        const bool raw_streaming =
+            !from_stream && cntl != nullptr &&
+            !ControllerPrivateAccessor(cntl).request_streams().empty();
         CHECK_EQ(0, bthread_id_unlock(cid));
-        if (remote_stream_id != INVALID_STREAM_ID) {
+        if (!raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
             SendStreamRst(msg->socket(), remote_stream_id);
             const auto& extra_stream_ids = meta.stream_settings().extra_stream_ids();
             for (int i = 0; i < extra_stream_ids.size(); ++i) {
@@ -981,7 +988,9 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     }
 
     ControllerPrivateAccessor accessor(cntl);
-    if (remote_stream_id != INVALID_STREAM_ID) {
+    const bool raw_streaming =
+        !from_stream && !accessor.request_streams().empty();
+    if (!raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
         accessor.set_remote_stream_settings(
                 new StreamSettings(meta.stream_settings()));
     }
@@ -1008,6 +1017,13 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
                                   "%s", response_meta.error_text().c_str());
             break;
         } 
+        if (raw_streaming && remote_stream_id != INVALID_STREAM_ID) {
+            // A successful response of a streaming RPC is carried by a DATA
+            // frame of its first request stream.
+            cntl->SetFailed(EPROTO,
+                            "Streaming RPC response must be sent in stream data");
+            break;
+        }
         // Parse response message iff error code from meta is 0
         butil::IOBuf res_buf;
         const int res_size = msg->payload.length();
@@ -1064,6 +1080,14 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     // error code if it version check of `cid' fails
     msg.reset();  // optional, just release resource ASAP
     accessor.OnResponse(cid, saved_error);
+}
+
+void ProcessRpcResponse(InputMessageBase* msg) {
+    ProcessRpcResponseImpl(msg, false);
+}
+
+void ProcessStreamRpcResponse(InputMessageBase* msg) {
+    ProcessRpcResponseImpl(msg, true);
 }
 
 void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
@@ -1152,14 +1176,32 @@ void PackRpcRequest(butil::IOBuf* req_buf,
     meta.set_correlation_id(correlation_id);
     StreamIds request_stream_ids = accessor.request_streams();
     if (!request_stream_ids.empty()) {
-        StreamSettings* stream_settings = meta.mutable_stream_settings();
-        StreamId request_stream_id = request_stream_ids[0];
-        StreamUniquePtr ptr;
-        if (Stream::Address(request_stream_id, &ptr) != 0) {
-            return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
-                                   request_stream_id);
+        Socket* sending_sock = accessor.get_sending_socket();
+        std::vector<StreamUniquePtr> stream_ptrs(request_stream_ids.size());
+        for (size_t i = 0; i < request_stream_ids.size(); ++i) {
+            if (Stream::Address(request_stream_ids[i], &stream_ptrs[i]) != 0) {
+                return cntl->SetFailed(EREQUEST, "Stream=%" PRIu64 " was closed",
+                                       request_stream_ids[i]);
+            }
         }
-        Stream* s = ptr.get();
+        // The first request stream carries the RPC response on the wire. Bind
+        // its CallId before the streams become visible on the socket, so that
+        // an early frame can fail this RPC as well.
+        Stream* s = stream_ptrs[0].get();
+        s->SetRpcCallId({correlation_id});
+        // Bind the whole batch to the sending socket before advertising any
+        // stream IDs, so that frames from other connections cannot be taken
+        // as responses of this RPC.
+        for (size_t i = 0; i < request_stream_ids.size(); ++i) {
+            if (sending_sock != nullptr &&
+                stream_ptrs[i]->SetHostSocket(sending_sock) != 0) {
+                const int err = sending_sock->Failed() ? EFAILEDSOCKET : EREQUEST;
+                return cntl->SetFailed(err, "Fail to bind stream=%" PRIu64 " to %s",
+                                       request_stream_ids[i],
+                                       sending_sock->description().c_str());
+            }
+        }
+        StreamSettings* stream_settings = meta.mutable_stream_settings();
         s->FillSettings(stream_settings);
         for (size_t i = 1; i < request_stream_ids.size(); ++i) {
             stream_settings->mutable_extra_stream_ids()->Add(request_stream_ids[i]);
