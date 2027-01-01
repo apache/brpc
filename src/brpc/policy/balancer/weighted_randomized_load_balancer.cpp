@@ -21,8 +21,8 @@
 #include "butil/fast_rand.h"
 #include "bthread/prime_offset.h"
 #include "brpc/socket.h"
-#include "brpc/policy/weighted_randomized_load_balancer.h"
-#include "butil/strings/string_number_conversions.h"
+#include "brpc/policy/balancer/weighted_randomized_load_balancer.h"
+#include "brpc/policy/balancer/weight_tag.h"
 
 namespace brpc {
 namespace policy {
@@ -37,16 +37,8 @@ bool WeightedRandomizedLoadBalancer::Add(Servers& bg, const ServerId& id) {
         bg.server_list.reserve(128);
     }
     uint32_t weight = 0;
-    if (!butil::StringToUint(id.tag, &weight) || weight <= 0) {
-        if (FLAGS_default_weight_of_wlb > 0) {
-            LOG(WARNING) << "Invalid weight is set: " << id.tag
-                         << ". Now, 'weight' has been set to "
-                            "FLAGS_default_weight_of_wlb by default.";
-            weight = FLAGS_default_weight_of_wlb;
-        } else {
-            LOG(ERROR) << "Invalid weight is set: " << id.tag;
-            return false;
-        }
+    if (!ParseWeightFromTag(id.tag, &weight)) {
+        return false;
     }
     bool insert_server =
         bg.server_map.emplace(id.id, bg.server_list.size()).second;
@@ -85,7 +77,9 @@ size_t WeightedRandomizedLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
+        if (Add(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }
@@ -94,7 +88,9 @@ size_t WeightedRandomizedLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
     size_t count = 0;
     for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
+        if (Remove(bg, servers[i])) {
+            ++count;
+        }
     }
     return count;
 }

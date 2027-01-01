@@ -21,6 +21,7 @@
 
 #include <sys/types.h>
 #include <map>
+#include <type_traits>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include "bthread/bthread.h"
@@ -33,16 +34,29 @@
 #include "brpc/global.h"
 #include "brpc/details/load_balancer_with_naming.h"
 #include "butil/strings/string_number_conversions.h"
+// Historical include paths. These headers only forward to policy/balancer/.
+// This file includes them alone so a broken compatibility header fails to compile.
 #include "brpc/policy/weighted_round_robin_load_balancer.h"
 #include "brpc/policy/round_robin_load_balancer.h"
 #include "brpc/policy/weighted_randomized_load_balancer.h"
 #include "brpc/policy/randomized_load_balancer.h"
 #include "brpc/policy/locality_aware_load_balancer.h"
 #include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/p2c_ewma_load_balancer.h"
+#include "brpc/policy/dynpart_load_balancer.h"
+#include "brpc/policy/balancer/indexed_server_list.h"
+#include "brpc/policy/balancer/weight_tag.h"
 #include "brpc/policy/hasher.h"
 #include "echo.pb.h"
 #include "brpc/channel.h"
 #include "brpc/server.h"
+
+static_assert(std::is_base_of<brpc::LoadBalancer,
+                              brpc::policy::P2CEwmaLoadBalancer>::value,
+              "p2c compatibility header must declare P2CEwmaLoadBalancer");
+static_assert(std::is_base_of<brpc::LoadBalancer,
+                              brpc::policy::DynPartLoadBalancer>::value,
+              "dynpart compatibility header must declare DynPartLoadBalancer");
 
 namespace brpc {
 DECLARE_int32(health_check_interval);
@@ -1509,6 +1523,81 @@ TEST_F(LoadBalancerTest, la_selection_too_long) {
     brpc::SocketUniquePtr ptr;
     brpc::LoadBalancer::SelectOut out(&ptr);
     ASSERT_EQ(EHOSTDOWN, lb.SelectServer(in, &out));
+}
+
+// Keep these distinct: DBD assigns TLS IDs per template specialization.
+// Changing them to a shared type breaks clients compiled with older headers.
+static_assert(!std::is_same<brpc::policy::RandomizedLoadBalancer::Servers,
+                           brpc::policy::DynPartLoadBalancer::Servers>::value,
+              "random and dynpart must retain independent TLS ID spaces");
+static_assert(!std::is_same<brpc::policy::RoundRobinLoadBalancer::Servers,
+                           brpc::policy::RandomizedLoadBalancer::Servers>::value,
+              "rr must retain its original Servers type");
+
+TEST_F(LoadBalancerTest, independent_server_list_tls) {
+    brpc::policy::RandomizedLoadBalancer random;
+    brpc::policy::DynPartLoadBalancer dynpart;
+    brpc::policy::RoundRobinLoadBalancer rr;
+    brpc::SocketUniquePtr ptr;
+    brpc::LoadBalancer::SelectIn in{};
+    brpc::LoadBalancer::SelectOut out(&ptr);
+    ASSERT_EQ(ENODATA, random.SelectServer(in, &out));
+    ASSERT_EQ(ENODATA, dynpart.SelectServer(in, &out));
+    ASSERT_EQ(ENODATA, rr.SelectServer(in, &out));
+}
+
+TEST(IndexedServerListTest, add_remove_keeps_index) {
+    struct Servers {
+        std::vector<brpc::ServerId> server_list;
+        std::map<brpc::ServerId, size_t> server_map;
+    };
+    using Operations = brpc::policy::IndexedServerListOperations<Servers>;
+    Servers list;
+    const brpc::ServerId a(1, "a");
+    const brpc::ServerId b(2, "b");
+    const brpc::ServerId c(3, "c");
+    ASSERT_TRUE(Operations::Add(list, a));
+    ASSERT_TRUE(Operations::Add(list, b));
+    ASSERT_TRUE(Operations::Add(list, c));
+    ASSERT_FALSE(Operations::Add(list, a));
+    ASSERT_GE(list.server_list.capacity(), 128u);
+    ASSERT_TRUE(Operations::Remove(list, b));
+    ASSERT_FALSE(Operations::Remove(list, b));
+    ASSERT_EQ(2u, list.server_list.size());
+    ASSERT_EQ(a, list.server_list[0]);
+    ASSERT_EQ(c, list.server_list[1]);
+    ASSERT_EQ(1u, list.server_map[c]);
+    ASSERT_TRUE(list.server_map.find(b) == list.server_map.end());
+
+    std::vector<brpc::ServerId> batch;
+    batch.push_back(brpc::ServerId(4));
+    batch.push_back(a);
+    ASSERT_EQ(1u, Operations::BatchAdd(list, batch));
+    batch.pop_back();
+    ASSERT_EQ(1u, Operations::BatchRemove(list, batch));
+    ASSERT_EQ(2u, list.server_list.size());
+
+    butil::DoublyBufferedData<Servers> db;
+    ASSERT_TRUE(db.Modify(Operations::Add, a));
+    ASSERT_FALSE(db.Modify(Operations::Add, a));
+    ASSERT_EQ(1u, db.Modify(Operations::BatchAdd, batch));
+}
+
+TEST(WeightTagTest, parse_positive_tag_and_default_flag) {
+    uint32_t weight = 0;
+    ASSERT_TRUE(brpc::policy::ParseWeightFromTag("10", &weight));
+    ASSERT_EQ(10u, weight);
+
+    const int32_t saved = brpc::FLAGS_default_weight_of_wlb;
+    brpc::FLAGS_default_weight_of_wlb = 0;
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("0", &weight));
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("abc", &weight));
+    ASSERT_FALSE(brpc::policy::ParseWeightFromTag("", &weight));
+
+    brpc::FLAGS_default_weight_of_wlb = 7;
+    ASSERT_TRUE(brpc::policy::ParseWeightFromTag("bad", &weight));
+    ASSERT_EQ(7u, weight);
+    brpc::FLAGS_default_weight_of_wlb = saved;
 }
 
 } //namespace

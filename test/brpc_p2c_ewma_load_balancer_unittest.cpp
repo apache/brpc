@@ -29,6 +29,7 @@
 #include "brpc/controller.h"
 #include "brpc/excluded_servers.h"
 #include "brpc/policy/p2c_ewma_load_balancer.h"
+#include "brpc/policy/balancer/p2c_ewma_load_balancer.h"
 
 namespace brpc {
 namespace policy {

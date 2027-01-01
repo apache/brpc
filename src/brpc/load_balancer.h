@@ -68,7 +68,7 @@ public:
 
     // ====================================================================
     //  All methods must be thread-safe!
-    //  Take a look at policy/round_robin_load_balancer.cpp to see how to
+    //  Take a look at policy/balancer/round_robin_load_balancer.cpp to see how to
     //  make SelectServer() low contended by using DoublyBufferedData<>
     // =====================================================================
     

@@ -42,15 +42,15 @@
 #include "brpc/policy/nacos_naming_service.h"
 
 // Load Balancers
-#include "brpc/policy/round_robin_load_balancer.h"
-#include "brpc/policy/weighted_round_robin_load_balancer.h"
-#include "brpc/policy/randomized_load_balancer.h"
-#include "brpc/policy/weighted_randomized_load_balancer.h"
-#include "brpc/policy/locality_aware_load_balancer.h"
-#include "brpc/policy/p2c_ewma_load_balancer.h"
-#include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/balancer/round_robin_load_balancer.h"
+#include "brpc/policy/balancer/weighted_round_robin_load_balancer.h"
+#include "brpc/policy/balancer/randomized_load_balancer.h"
+#include "brpc/policy/balancer/weighted_randomized_load_balancer.h"
+#include "brpc/policy/balancer/locality_aware_load_balancer.h"
+#include "brpc/policy/balancer/p2c_ewma_load_balancer.h"
+#include "brpc/policy/balancer/consistent_hashing_load_balancer.h"
 #include "brpc/policy/hasher.h"
-#include "brpc/policy/dynpart_load_balancer.h"
+#include "brpc/policy/balancer/dynpart_load_balancer.h"
 
 
 // Span

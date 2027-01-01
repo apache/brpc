@@ -20,54 +20,29 @@
 #include "butil/fast_rand.h"
 #include "bthread/prime_offset.h"
 #include "brpc/socket.h"
-#include "brpc/policy/round_robin_load_balancer.h"
+#include "brpc/policy/balancer/round_robin_load_balancer.h"
+#include "brpc/policy/balancer/indexed_server_list.h"
 
 
 namespace brpc {
 namespace policy {
 
 bool RoundRobinLoadBalancer::Add(Servers& bg, const ServerId& id) {
-    if (bg.server_list.capacity() < 128) {
-        bg.server_list.reserve(128);
-    }
-    std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
-    if (it != bg.server_map.end()) {
-        return false;
-    }
-    bg.server_map[id] = bg.server_list.size();
-    bg.server_list.push_back(id);
-    return true;
+    return IndexedServerListOperations<Servers>::Add(bg, id);
 }
 
 bool RoundRobinLoadBalancer::Remove(Servers& bg, const ServerId& id) {
-    std::map<ServerId, size_t>::iterator it = bg.server_map.find(id);
-    if (it != bg.server_map.end()) {
-        const size_t index = it->second;
-        bg.server_list[index] = bg.server_list.back();
-        bg.server_map[bg.server_list[index]] = index;
-        bg.server_list.pop_back();
-        bg.server_map.erase(it);
-        return true;
-    }
-    return false;
+    return IndexedServerListOperations<Servers>::Remove(bg, id);
 }
 
 size_t RoundRobinLoadBalancer::BatchAdd(
     Servers& bg, const std::vector<ServerId>& servers) {
-    size_t count = 0;
-    for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Add(bg, servers[i]);
-    }
-    return count;
+    return IndexedServerListOperations<Servers>::BatchAdd(bg, servers);
 }
 
 size_t RoundRobinLoadBalancer::BatchRemove(
     Servers& bg, const std::vector<ServerId>& servers) {
-    size_t count = 0;
-    for (size_t i = 0; i < servers.size(); ++i) {
-        count += !!Remove(bg, servers[i]);
-    }
-    return count;
+    return IndexedServerListOperations<Servers>::BatchRemove(bg, servers);
 }
 
 bool RoundRobinLoadBalancer::AddServer(const ServerId& id) {
