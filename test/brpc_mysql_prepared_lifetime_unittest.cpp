@@ -32,6 +32,22 @@
 #include "brpc/controller.h"
 #include "brpc/policy/mysql/mysql.h"
 
+#if !BRPC_WITH_GLOG
+#include <gflags/gflags.h>
+
+namespace logging {
+DECLARE_bool(crash_on_fatal_log);
+}
+#endif
+
+int main(int argc, char* argv[]) {
+    testing::InitGoogleTest(&argc, argv);
+#if !BRPC_WITH_GLOG
+    logging::FLAGS_crash_on_fatal_log = true;
+#endif
+    return RUN_ALL_TESTS();
+}
+
 namespace {
 
 class PreparedStatementServer {
@@ -44,7 +60,7 @@ public:
         }
     }
 
-    bool start() {
+    bool start(char stmt_id, int execute_count) {
         butil::EndPoint endpoint;
         if (butil::str2endpoint("127.0.0.1:0", &endpoint) != 0) {
             return false;
@@ -53,7 +69,7 @@ public:
         if (_listener < 0 || butil::get_local_side(_listener, &_endpoint) != 0) {
             return false;
         }
-        _thread = std::thread(&PreparedStatementServer::serve, this);
+        _thread = std::thread(&PreparedStatementServer::serve, this, stmt_id, execute_count);
         return true;
     }
 
@@ -84,7 +100,7 @@ private:
         return recv(fd, &(*payload)[0], len, MSG_WAITALL) == static_cast<ssize_t>(len);
     }
 
-    void serve() {
+    void serve(char stmt_id, int execute_count) {
         pollfd pfd = {_listener, POLLIN, 0};
         if (poll(&pfd, 1, 5000) <= 0) {
             return;
@@ -102,18 +118,27 @@ private:
         std::string packet;
         if (read_packet(client, &packet) && static_cast<unsigned char>(packet[0]) == 0x16) {
             _request_destroyed.wait();
-            const char prepare_ok[] = {12, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            const char prepare_ok[] = {12, 0, 0, 1, 0, stmt_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            const std::string execute_prefix = {0x17, stmt_id, 0, 0, 0};
             const char execute_ok[] = {7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
 #ifdef MSG_NOSIGNAL
             const int send_flags = MSG_NOSIGNAL;
 #else
             const int send_flags = 0;
 #endif
-            if (send(client, prepare_ok, sizeof(prepare_ok), send_flags) == sizeof(prepare_ok) &&
-                read_packet(client, &packet) && static_cast<unsigned char>(packet[0]) == 0x17 &&
-                send(client, execute_ok, sizeof(execute_ok), send_flags) == sizeof(execute_ok)) {
-                _ok = true;
+            if (send(client, prepare_ok, sizeof(prepare_ok), send_flags) != sizeof(prepare_ok)) {
+                return;
             }
+            // Every execute must use the same connection and id, with no second prepare.
+            for (int i = 0; i < execute_count; ++i) {
+                if (!read_packet(client, &packet) ||
+                    packet.compare(0, execute_prefix.size(), execute_prefix) != 0 ||
+                    send(client, execute_ok, sizeof(execute_ok), send_flags) !=
+                        sizeof(execute_ok)) {
+                    return;
+                }
+            }
+            _ok = true;
         }
     }
 
@@ -125,9 +150,9 @@ private:
     std::thread _thread;
 };
 
-TEST(MysqlRequestTest, async_prepared_request_outlives_request) {
+void RunPreparedRequests(char stmt_id, int execute_count) {
     PreparedStatementServer server;
-    ASSERT_TRUE(server.start());
+    ASSERT_TRUE(server.start(stmt_id, execute_count));
     brpc::Channel channel;
     brpc::ChannelOptions options;
     options.protocol = brpc::PROTOCOL_MYSQL;
@@ -136,18 +161,29 @@ TEST(MysqlRequestTest, async_prepared_request_outlives_request) {
     options.max_retry = 0;
     ASSERT_EQ(0, channel.Init("127.0.0.1", server.port(), &options));
     brpc::MysqlStatementUniquePtr statement = brpc::NewMysqlStatement(channel, "SELECT 1");
-    brpc::Controller controller;
-    brpc::MysqlResponse response;
-    {
-        brpc::MysqlRequest request(statement.get());
-        channel.CallMethod(nullptr, &controller, &request, &response, brpc::DoNothing());
+    for (int i = 0; i < execute_count; ++i) {
+        SCOPED_TRACE(i);
+        brpc::Controller controller;
+        brpc::MysqlResponse response;
+        {
+            brpc::MysqlRequest request(statement.get());
+            channel.CallMethod(nullptr, &controller, &request, &response, brpc::DoNothing());
+        }
+        server.release();
+        brpc::Join(controller.call_id());
+        ASSERT_FALSE(controller.Failed()) << controller.ErrorText();
+        ASSERT_EQ(1, response.reply_size());
+        EXPECT_TRUE(response.reply(0).is_ok());
     }
-    server.release();
-    brpc::Join(controller.call_id());
-    EXPECT_FALSE(controller.Failed()) << controller.ErrorText();
-    ASSERT_EQ(1, response.reply_size());
-    EXPECT_TRUE(response.reply(0).is_ok());
     EXPECT_TRUE(server.join());
+}
+
+TEST(MysqlRequestTest, async_prepared_request_outlives_request) {
+    RunPreparedRequests(/*stmt_id=*/1, /*execute_count=*/1);
+}
+
+TEST(MysqlRequestTest, pooled_connection_reuses_zero_statement_id) {
+    RunPreparedRequests(/*stmt_id=*/0, /*execute_count=*/2);
 }
 
 }  // namespace

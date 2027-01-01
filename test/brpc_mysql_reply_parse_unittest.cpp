@@ -31,6 +31,15 @@
 #include "brpc/policy/mysql/mysql_common.h"
 #include "brpc/policy/mysql/mysql_protocol.h"
 
+#if !BRPC_WITH_GLOG
+#include <gflags/gflags.h>
+#include "butil/auto_reset.h"
+
+namespace logging {
+DECLARE_bool(crash_on_fatal_log);
+}
+#endif
+
 namespace {
 
 TEST(MysqlRequestTest, prepared_data_outlives_request) {
@@ -527,12 +536,14 @@ TEST(MysqlReplyParseTest, AcceptPrepareOk) {
     ASSERT_TRUE(reply.is_prepare_ok());
 }
 
-// A prepare-ok reply with stmt_id == 0 violates the MySQL protocol and
-// would trip CHECK(_header._stmt_id > 0) in PrepareOk::stmt_id().
-TEST(MysqlReplyParseTest, RejectPrepareOkZeroStmtId) {
+// Some servers (e.g. ClickHouse) allocate statement IDs starting at zero.
+TEST(MysqlReplyParseTest, AcceptPrepareOkZeroStmtId) {
+#if !BRPC_WITH_GLOG
+    butil::AutoReset<bool> crash_on_fatal(&logging::FLAGS_crash_on_fatal_log, true);
+#endif
     std::string payload;
     payload.push_back('\x00');                 // OK-like marker
-    payload.append("\x00\x00\x00\x00", 4);  // invalid statement id 0
+    payload.append("\x00\x00\x00\x00", 4);  // statement id 0
     payload.append("\x00\x00", 2);           // column count
     payload.append("\x00\x00", 2);           // param count
     payload.push_back('\x00');                 // filler
@@ -543,8 +554,10 @@ TEST(MysqlReplyParseTest, RejectPrepareOkZeroStmtId) {
 
     brpc::MysqlReply reply;
     butil::Arena arena;
-    ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG,
+    ASSERT_EQ(brpc::PARSE_OK,
               ParseWire(wire, &reply, &arena, brpc::MYSQL_NEED_PREPARE));
+    ASSERT_TRUE(reply.is_prepare_ok());
+    EXPECT_EQ(0u, reply.prepare_ok().stmt_id());
 }
 
 // A truncated prepare-ok header must be rejected instead of reading

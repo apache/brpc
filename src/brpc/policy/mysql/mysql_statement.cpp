@@ -34,30 +34,34 @@ MysqlStatementUniquePtr NewMysqlStatement(const Channel& channel, const butil::S
 }
 
 uint32_t MysqlStatement::StatementId(SocketId socket_id) const {
+    uint32_t stmt_id;
+    return StatementId(socket_id, &stmt_id) ? stmt_id : 0;
+}
+
+bool MysqlStatement::StatementId(SocketId socket_id, uint32_t* stmt_id) const {
     if (_connection_type == CONNECTION_TYPE_SHORT) {
-        return 0;
+        return false;
     }
     {
         MysqlStatementDBD::ScopedPtr ptr;
         if (_id_map.Read(&ptr) != 0) {
             LOG(WARNING) << "MysqlStatement::StatementId: failed to read the "
                           "statement-id map (DoublyBufferedData::Read failed) "
-                          "for socket_id=" << socket_id << ", returning stmt_id=0";
-            return 0;
+                          "for socket_id=" << socket_id;
+            return false;
         }
         const MysqlStatementId* p = ptr->seek(socket_id);
         if (p == nullptr) {
             LOG(WARNING) << "MysqlStatement::StatementId: no prepared statement id "
-                          "cached for socket_id=" << socket_id
-                       << " (statement not found / not prepared on this "
-                          "connection), returning stmt_id=0";
-            return 0;
+                          "cached for socket_id=" << socket_id;
+            return false;
         }
         SocketUniquePtr socket;
         if (Socket::Address(socket_id, &socket) == 0) {
             uint64_t fd_version = socket->fd_version();
             if (fd_version == p->version) {
-                return p->stmt_id;
+                *stmt_id = p->stmt_id;
+                return true;
             }
         }
     }
@@ -73,8 +77,8 @@ uint32_t MysqlStatement::StatementId(SocketId socket_id) const {
     LOG(WARNING) << "MysqlStatement::StatementId: cached statement id for "
                   "socket_id=" << socket_id << " is stale (socket closed/recycled "
                   "-- fd_version mismatch or Socket::Address failed); erased the "
-                  "entry and returning stmt_id=0 to force a re-prepare";
-    return 0;
+                  "entry to force a re-prepare";
+    return false;
 }
 
 void MysqlStatement::SetStatementId(SocketId socket_id, uint32_t stmt_id) {

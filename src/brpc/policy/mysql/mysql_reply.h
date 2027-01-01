@@ -599,7 +599,7 @@ inline uint8_t MysqlReply::AuthMoreData::seq() const {
 // mysql prepared statement ok
 inline MysqlReply::PrepareOk::PrepareOk() : _params(nullptr), _columns(nullptr) {}
 inline uint32_t MysqlReply::PrepareOk::stmt_id() const {
-    CHECK(_header._stmt_id > 0) << "stmt id is wrong";
+    CHECK(is_parsed()) << "PrepareOk has not been parsed";
     return _header._stmt_id;
 }
 inline uint16_t MysqlReply::PrepareOk::column_count() const {

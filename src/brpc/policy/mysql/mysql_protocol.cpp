@@ -120,9 +120,8 @@ bool PackRequest(butil::IOBuf* buf,
             return false;
         }
         uint32_t stmt_id;
-        // if can't found stmt_id in this socket, create prepared statement on it, store user
-        // request.
-        if ((stmt_id = stub->stmt()->StatementId(sock->id())) == 0) {
+        // Prepare only if this connection has no valid cached statement ID.
+        if (!stub->stmt()->StatementId(sock->id(), &stmt_id)) {
             butil::IOBuf b;
             butil::Status st = MysqlMakeCommand(&b, MYSQL_COM_STMT_PREPARE, stub->stmt()->str());
             if (!st.ok()) {
@@ -133,7 +132,6 @@ bool PackRequest(butil::IOBuf* buf,
             buf->append(b);
             return true;
         }
-        // else pack execute header with stmt_id
         butil::Status st = stub->PackExecuteCommand(buf, stmt_id);
         if (!st.ok()) {
             LOG(ERROR) << "write execute data error " << st;

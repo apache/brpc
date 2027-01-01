@@ -33,7 +33,10 @@ class MysqlStatement {
 public:
     const butil::StringPiece str() const;
     uint16_t param_count() const;
+    // Legacy overload kept for ABI compatibility. A miss and a cached ID of 0 both return 0.
     uint32_t StatementId(SocketId sock_id) const;
+    // On a cache hit, write the statement ID (which may be 0) and return true.
+    bool StatementId(SocketId sock_id, uint32_t* stmt_id) const;
     void SetStatementId(SocketId sock_id, uint32_t stmt_id);
 
 private:
