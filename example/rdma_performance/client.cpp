@@ -26,6 +26,7 @@
 #include "brpc/server.h"
 #include "brpc/channel.h"
 #include "bthread/bthread.h"
+#include "bthread/countdown_event.h"
 #include "bvar/latency_recorder.h"
 #include "bvar/variable.h"
 #include "test.pb.h"
@@ -82,6 +83,7 @@ public:
         , _start_time(0)
         , _iterations(0)
         , _stop(false)
+        , _pending(FLAGS_queue_depth)
     {
         if (attachment_size > 0) {
             _addr = malloc(attachment_size);
@@ -99,6 +101,9 @@ public:
     }
 
     inline bool IsStop() { return _stop; }
+
+    // Wait until no callback can access this object.
+    void WaitPending() { _pending.wait(); }
 
     int Init() {
         brpc::ChannelOptions options;
@@ -135,6 +140,10 @@ public:
     void SendRequest() {
         if (FLAGS_expected_qps > 0) {
             while (g_token.load(butil::memory_order_relaxed) <= 0) {
+                if (_stop) {
+                    Finish();
+                    return;
+                }
                 bthread_usleep(10);
             }
             g_token.fetch_sub(1, butil::memory_order_relaxed);
@@ -156,7 +165,7 @@ public:
         std::unique_ptr<test::PerfTestResponse> response_guard(closure->resp);
         if (closure->cntl->Failed()) {
             LOG(ERROR) << "RPC call failed: " << closure->cntl->ErrorText();
-            closure->test->_stop = true;
+            closure->test->Finish();
             return;
         }
 
@@ -171,7 +180,7 @@ public:
         response_guard.reset(nullptr);
 
         if (closure->test->_iterations == 0 && FLAGS_test_iterations > 0) {
-            closure->test->_stop = true;
+            closure->test->Finish();
             return;
         }
         --closure->test->_iterations;
@@ -183,8 +192,9 @@ public:
                     atof(bvar::Variable::describe_exposed("process_cpu_usage").c_str()) * 100;
             }
         }
-        if (now - closure->test->_start_time > FLAGS_test_seconds * 1000000u) {
-            closure->test->_stop = true;
+        if (closure->test->_stop ||
+            now - closure->test->_start_time > FLAGS_test_seconds * 1000000u) {
+            closure->test->Finish();
             return;
         }
         closure->test->SendRequest();
@@ -203,11 +213,19 @@ public:
     }
 
 private:
+    // Each of the queue_depth request chains calls this exactly once, when it
+    // ends. Don't touch this object afterwards, it may have been deleted.
+    void Finish() {
+        _stop = true;
+        _pending.signal();
+    }
+
     void* _addr;
     brpc::Channel* _channel;
     uint64_t _start_time;
     uint32_t _iterations;
     volatile bool _stop;
+    bthread::CountdownEvent _pending;
     butil::IOBuf _attachment;
     bool _echo_attachment;
 };
@@ -264,6 +282,10 @@ void Test(int thread_num, int attachment_size) {
             << std::endl;
     } else {
         std::cout << " Throughput: " << throughput << "MB/s" << std::endl;
+    }
+    // Responses may still be in flight after the first chain of a test stops.
+    for (int k = 0; k < thread_num; ++k) {
+        tests[k]->WaitPending();
     }
     g_stop = true;
     for (int k = 0; k < thread_num; ++k) {
