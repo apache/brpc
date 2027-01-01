@@ -42,9 +42,11 @@
 #include "brpc/ts.h"
 #include "brpc/amf.h"
 
+#if !BRPC_WITH_GLOG
 namespace logging {
 DECLARE_bool(crash_on_fatal_log);
 }
+#endif
 
 namespace brpc {
 DECLARE_int32(amf_max_depth);
@@ -2173,8 +2175,10 @@ TEST(RtmpTest, destroy_retrying_client_streams_during_creation) {
 }
 
 TEST(RtmpTest, server_rejects_simplified_rtmp_result_and_error) {
+#if !BRPC_WITH_GLOG
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
     logging::FLAGS_crash_on_fatal_log = true;
+#endif
 
     PlayingDummyService rtmp_service;
     brpc::Server server;
@@ -2214,8 +2218,10 @@ TEST(RtmpTest, server_rejects_simplified_rtmp_result_and_error) {
 }
 
 TEST(RtmpTest, serialize_message_rejects_oversized_length) {
+#if !BRPC_WITH_GLOG
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
     logging::FLAGS_crash_on_fatal_log = true;
+#endif
 
     brpc::policy::RtmpContext ctx(nullptr, nullptr);
     brpc::policy::RtmpChunkStream* cstream = ctx.GetChunkStream(3);
