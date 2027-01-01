@@ -1503,10 +1503,13 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
     ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption("lalb_recv_queue_size", &value));
     EXPECT_EQ("128", value);
 
-    // Capacities below 2 cannot form a sliding window interval.
+    // Capacities below 2 cannot form a sliding window interval, and values
+    // above 65536 are rejected to bound per-node sample queue memory.
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "-1").empty());
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "0").empty());
     EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "1").empty());
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "65537").empty());
+    EXPECT_TRUE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "2147483647").empty());
     ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption("lalb_recv_queue_size", &value));
     EXPECT_EQ("128", value);
 
@@ -1549,7 +1552,7 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
     ASSERT_EQ(0, brpc::Socket::SetFailed(id1.id));
     ASSERT_EQ(0, brpc::Socket::SetFailed(id2.id));
 
-    // Direct C++ assignment bypassing the validator is clamped to 2.
+    // Direct C++ assignments bypassing the validator are clamped to [2, 65536].
     brpc::policy::FLAGS_lalb_recv_queue_size = -1;
     brpc::ServerId id_clamped;
     create_server("192.168.1.14:8080", &id_clamped);
@@ -1558,6 +1561,15 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
     ASSERT_NE(nullptr, w_clamped);
     EXPECT_EQ(2u, w_clamped->_time_q.capacity());
     ASSERT_EQ(0, brpc::Socket::SetFailed(id_clamped.id));
+
+    brpc::policy::FLAGS_lalb_recv_queue_size = std::numeric_limits<int32_t>::max();
+    brpc::ServerId id_clamped_max;
+    create_server("192.168.1.15:8080", &id_clamped_max);
+    ASSERT_TRUE(lalb.AddServer(id_clamped_max));
+    LALB::Weight* w_clamped_max = get_weight(lalb, id_clamped_max.id);
+    ASSERT_NE(nullptr, w_clamped_max);
+    EXPECT_EQ(65536u, w_clamped_max->_time_q.capacity());
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_clamped_max.id));
 
     // Minimum valid capacity (2) keeps only the latest two samples.
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("lalb_recv_queue_size", "2").empty());
@@ -1644,6 +1656,28 @@ TEST_F(LoadBalancerTest, la_recv_queue_size_flag) {
     EXPECT_EQ(std::numeric_limits<int64_t>::max() / w_large->_avg_latency,
               w_large->_base_weight);
     ASSERT_EQ(0, brpc::Socket::SetFailed(id_large.id));
+
+    // Allocation failure falls back to the embedded 2-slot buffer without
+    // hitting DCHECK or dereferencing a null buffer on Feedback().
+    LALB lalb_oom;
+    brpc::ServerId id_oom;
+    create_server("192.168.1.16:8080", &id_oom);
+    ASSERT_TRUE(lalb_oom.AddServer(id_oom));
+    LALB::Weight* w_oom = get_weight(lalb_oom, id_oom.id);
+    ASSERT_NE(nullptr, w_oom);
+    w_oom->SetTimeQueueStorage(nullptr, 128);
+    EXPECT_TRUE(w_oom->_time_q.initialized());
+    EXPECT_EQ(2u, w_oom->_time_q.capacity());
+    send_sample(lalb_oom, id_oom.id, 100000);
+    bthread_usleep(2000);
+    send_sample(lalb_oom, id_oom.id, 100000);
+    EXPECT_EQ(2u, w_oom->_time_q.size());
+    EXPECT_GT(w_oom->_avg_latency, 0);
+    bthread_usleep(2000);
+    send_sample(lalb_oom, id_oom.id, 1000);
+    EXPECT_EQ(2u, w_oom->_time_q.size());
+    EXPECT_LT(w_oom->_avg_latency, 50000);
+    ASSERT_EQ(0, brpc::Socket::SetFailed(id_oom.id));
 }
 
 TEST_F(LoadBalancerTest, la_selection_too_long) {

@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <stdlib.h>                                          // malloc
 #include <limits>                                            // numeric_limits
 #include <gflags/gflags.h>
 #include "butil/time.h"                                       // gettimeofday_us
@@ -34,12 +35,16 @@ DEFINE_double(punish_inflight_ratio, 1.5, "Decrease weight proportionally if "
               "latency of the node times this ratio");
 DEFINE_double(punish_error_ratio, 1.2,
               "Multiply latencies caused by errors with this ratio");
-DEFINE_int32(lalb_recv_queue_size, 128,
+static const int32_t DEFAULT_RECV_QUEUE_SIZE = 128;
+static const int32_t MIN_RECV_QUEUE_SIZE = 2;
+static const int32_t MAX_RECV_QUEUE_SIZE = 65536;
+
+DEFINE_int32(lalb_recv_queue_size, DEFAULT_RECV_QUEUE_SIZE,
              "Capacity of the sample queue per node in LALB "
-             "(must be >= 2; takes effect for newly added nodes)");
+             "(range [2, 65536]; takes effect for newly added nodes)");
 
 static bool ValidateRecvQueueSize(const char*, int32_t size) {
-    return size >= 2;
+    return size >= MIN_RECV_QUEUE_SIZE && size <= MAX_RECV_QUEUE_SIZE;
 }
 BRPC_VALIDATE_GFLAG(lalb_recv_queue_size, ValidateRecvQueueSize);
 
@@ -562,6 +567,25 @@ void LocalityAwareLoadBalancer::Describe(
     os << '}';
 }
 
+void LocalityAwareLoadBalancer::Weight::SetTimeQueueStorage(
+    void* mem, size_t capacity) {
+    if (mem != nullptr) {
+        butil::BoundedQueue<TimeInfo> tmp(
+            mem, capacity * sizeof(TimeInfo), butil::OWNS_STORAGE);
+        _time_q.swap(tmp);
+    } else {
+        const size_t fallback_cap =
+            sizeof(_fallback_time_q_items) / sizeof(_fallback_time_q_items[0]);
+        LOG(WARNING) << "Fail to allocate " << (capacity * sizeof(TimeInfo))
+                     << " bytes for LALB sample queue (capacity=" << capacity
+                     << "), falling back to capacity " << fallback_cap;
+        butil::BoundedQueue<TimeInfo> tmp(
+            _fallback_time_q_items, sizeof(_fallback_time_q_items),
+            butil::NOT_OWN_STORAGE);
+        _time_q.swap(tmp);
+    }
+}
+
 LocalityAwareLoadBalancer::Weight::Weight(int64_t initial_weight)
     : _weight(initial_weight)
     , _base_weight(initial_weight)
@@ -570,8 +594,14 @@ LocalityAwareLoadBalancer::Weight::Weight(int64_t initial_weight)
     , _old_diff_sum(0)
     , _old_index((size_t)-1L)
     , _old_weight(0)
-    , _avg_latency(0)
-    , _time_q(static_cast<size_t>(std::max<int32_t>(FLAGS_lalb_recv_queue_size, 2))) {
+    , _avg_latency(0) {
+    const int32_t clamped = std::min(
+        std::max(FLAGS_lalb_recv_queue_size, MIN_RECV_QUEUE_SIZE),
+        MAX_RECV_QUEUE_SIZE);
+    const size_t capacity = static_cast<size_t>(clamped);
+    // Allocate before constructing BoundedQueue so OOM never hits DCHECK(_items)
+    // in debug builds or leaves _cap non-zero with a null buffer in release builds.
+    SetTimeQueueStorage(malloc(capacity * sizeof(TimeInfo)), capacity);
 }
 
 LocalityAwareLoadBalancer::Weight::~Weight() {

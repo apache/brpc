@@ -90,6 +90,8 @@ private:
         int64_t ResetWeight(size_t index, int64_t now_us);
 
     private:
+        void SetTimeQueueStorage(void* mem, size_t capacity);
+
         int64_t _weight;
         int64_t _base_weight;
         butil::Mutex _mutex;
@@ -99,6 +101,7 @@ private:
         size_t _old_index;
         int64_t _old_weight;
         int64_t _avg_latency;
+        TimeInfo _fallback_time_q_items[2];
         butil::BoundedQueue<TimeInfo> _time_q;
     };
 
