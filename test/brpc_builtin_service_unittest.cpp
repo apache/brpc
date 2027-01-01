@@ -75,6 +75,12 @@ const bool ALLOW_UNUSED dummy_validate_reloadable_string_flag_for_ut =
     GFLAGS_NAMESPACE::RegisterFlagValidator(
         &FLAGS_reloadable_string_flag_for_ut, PassValidateStringFlag);
 
+#if !BRPC_WITH_GLOG
+namespace logging {
+DECLARE_bool(crash_on_fatal_log);
+}
+#endif
+
 namespace brpc {
 DECLARE_bool(enable_rpcz);
 DECLARE_bool(show_hostname_instead_of_ip);
@@ -876,6 +882,131 @@ TEST_F(BuiltinServiceTest, hotspots_profile_filename_escaping) {
         << "unescaped profile filename in html: " << body;
     EXPECT_NE(std::string::npos, body.find(brpc::WebEscape(filename)));
 
+}
+
+TEST_F(BuiltinServiceTest, hotspots_rejects_dot_and_dir_paths) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+#if !BRPC_WITH_GLOG
+    logging::FLAGS_crash_on_fatal_log = true;
+#endif
+    butil::ScopedTempDir temp_dir;
+    ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+    brpc::FLAGS_rpc_profiling_dir = temp_dir.path().value();
+    const butil::FilePath profile_dir = temp_dir.path().Append(
+        brpc::GetProgramChecksum());
+    ASSERT_TRUE(butil::CreateDirectory(profile_dir));
+    const butil::FilePath view_path = profile_dir.Append("selected.cpu");
+    ASSERT_EQ(0, butil::WriteFile(view_path, "", 0));
+
+    // Padded directory ending in "/." longer than 255 bytes must be rejected
+    // without truncating MakeCacheName or tripping CHECK(DeleteFile).
+    std::string padded_dir = temp_dir.path().value();
+    while (padded_dir.size() < 257) {
+        padded_dir += "/.";
+    }
+    const std::string dot_file = temp_dir.path().value() + "/./" +
+        brpc::GetProgramChecksum() + "/selected.cpu";
+    // A symlink inside the profiling directory must not escape it.
+    butil::ScopedTempDir outside_dir;
+    ASSERT_TRUE(outside_dir.CreateUniqueTempDir());
+    const butil::FilePath outside_file = outside_dir.path().Append("outside.cpu");
+    ASSERT_EQ(0, butil::WriteFile(outside_file, "", 0));
+    const butil::FilePath escape_link = profile_dir.Append("escape");
+    ASSERT_TRUE(butil::CreateSymbolicLink(outside_dir.path(), escape_link));
+    const std::string symlink_path = escape_link.Append("outside.cpu").value();
+    const butil::FilePath same_dir_link = profile_dir.Append("link.cpu");
+    ASSERT_TRUE(butil::CreateSymbolicLink(view_path, same_dir_link));
+
+    const std::string bad_paths[] = {
+        temp_dir.path().value(),
+        profile_dir.value(),
+        padded_dir,
+        dot_file,
+        symlink_path,
+        same_dir_link.value(),
+    };
+    brpc::HotspotsService service;
+    for (const auto& bad : bad_paths) {
+        {
+            ClosureChecker done;
+            brpc::Controller cntl;
+            brpc::HotspotsRequest req;
+            brpc::HotspotsResponse res;
+            SetUpController(&cntl, true);
+            cntl.http_request().uri().SetQuery("view", bad);
+            service.contention_non_responsive(&cntl, &req, &res, &done);
+            EXPECT_TRUE(cntl.Failed()) << "expected reject for view=" << bad;
+            EXPECT_EQ(EINVAL, cntl.ErrorCode());
+        }
+        if (bad == padded_dir || bad == dot_file) {
+            ClosureChecker done;
+            brpc::Controller cntl;
+            brpc::HotspotsRequest req;
+            brpc::HotspotsResponse res;
+            SetUpController(&cntl, true);
+            cntl.http_request().uri().SetQuery("view", view_path.value());
+            cntl.http_request().uri().SetQuery("base", bad);
+            service.cpu(&cntl, &req, &res, &done);
+            EXPECT_TRUE(cntl.Failed()) << "expected reject for base=" << bad;
+            EXPECT_EQ(EINVAL, cntl.ErrorCode());
+        }
+    }
+    // Symlinks are excluded from the profile list so selecting an entry from
+    // the page always matches the read rules.
+    {
+        ClosureChecker done;
+        brpc::Controller cntl;
+        brpc::HotspotsRequest req;
+        brpc::HotspotsResponse res;
+        SetUpController(&cntl, true);
+        cntl.http_request().uri().SetQuery("view", view_path.value());
+        service.cpu(&cntl, &req, &res, &done);
+        const std::string body = cntl.response_attachment().to_string();
+        EXPECT_NE(std::string::npos, body.find("selected.cpu"));
+        EXPECT_EQ(std::string::npos, body.find("link.cpu"));
+    }
+    // End-to-end HTTP check so DisplayResult runs with a live peer socket
+    // (direct service calls have peer_id=INVALID_SOCKET_ID -> IsCanceled()).
+    brpc::Server server;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    brpc::Channel channel;
+    brpc::ChannelOptions opt;
+    opt.protocol = brpc::PROTOCOL_HTTP;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &opt));
+    for (const auto& bad : bad_paths) {
+        brpc::Controller cntl;
+        cntl.http_request().uri().set_path("/hotspots/contention_non_responsive");
+        cntl.http_request().uri().SetQuery("view", view_path.value());
+        cntl.http_request().uri().SetQuery("base", bad);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(cntl.Failed()) << "HTTP expected reject for base=" << bad;
+        EXPECT_EQ(brpc::HTTP_STATUS_BAD_REQUEST,
+                  cntl.http_response().status_code());
+    }
+    for (const auto& bad : bad_paths) {
+        brpc::Controller cntl;
+        cntl.http_request().uri().set_path("/hotspots/contention_non_responsive");
+        cntl.http_request().uri().SetQuery("view", bad);
+        channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(cntl.Failed()) << "HTTP expected reject for view=" << bad;
+        EXPECT_EQ(brpc::HTTP_STATUS_BAD_REQUEST,
+                  cntl.http_response().status_code());
+    }
+    EXPECT_TRUE(server.IsRunning());
+
+    // An empty profiling directory must not accept arbitrary absolute paths.
+    brpc::FLAGS_rpc_profiling_dir = "";
+    {
+        ClosureChecker done;
+        brpc::Controller cntl;
+        brpc::HotspotsRequest req;
+        brpc::HotspotsResponse res;
+        SetUpController(&cntl, true);
+        cntl.http_request().uri().SetQuery("view", outside_file.value());
+        service.contention_non_responsive(&cntl, &req, &res, &done);
+        EXPECT_TRUE(cntl.Failed());
+        EXPECT_EQ(EINVAL, cntl.ErrorCode());
+    }
 }
 
 TEST_F(BuiltinServiceTest, hotspots_non_responsive_raw_profile_paths) {
