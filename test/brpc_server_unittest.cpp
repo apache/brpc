@@ -26,7 +26,9 @@
 #include <limits>
 #include <memory>
 #include <gtest/gtest.h>
+#include <google/protobuf/any.pb.h>
 #include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/fd_guard.h"
@@ -3765,6 +3767,84 @@ TEST_F(ServerTest, generic_call) {
 
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+// Parse `text' as the body of an http message, in one block, and as the body of
+// a baidu_std message, with each byte in its own block.
+bool ParseProtoText(std::string text, google::protobuf::Message* msg) {
+    const auto no_op_deleter = [](void*) {};
+    butil::IOBuf http_body;
+    http_body.append_user_data(&text[0], text.size(), no_op_deleter);
+    const bool ok = brpc::ParsePbTextFromIOBuf(msg, http_body);
+
+    butil::IOBuf baidu_std_body;
+    for (char& c : text) {
+        baidu_std_body.append_user_data(&c, 1, no_op_deleter);
+    }
+    brpc::Controller cntl;
+    EXPECT_EQ(ok, brpc::policy::DeserializeRpcMessage(
+        baidu_std_body, cntl, brpc::CONTENT_TYPE_PROTO_TEXT,
+        brpc::COMPRESS_TYPE_NONE, brpc::CHECKSUM_TYPE_NONE, msg));
+    return ok;
+}
+
+TEST_F(ServerTest, limit_nesting_of_proto_text) {
+    test::RecursiveMessage msg;
+    google::protobuf::Any any;
+    for (int depth : {100, 101}) {
+        SCOPED_TRACE(depth);
+        std::string msg_text = "child <";
+        std::string any_text = "[type.googleapis.com/google.protobuf.Any] <";
+        for (int i = 1; i < depth; ++i) {
+            msg_text += "child {";
+            any_text += "[type.googleapis.com/google.protobuf.Any] {";
+        }
+        const std::string end = std::string(depth - 1, '}') + ">";
+        EXPECT_EQ(depth <= 100, ParseProtoText(msg_text + end, &msg));
+        EXPECT_EQ(depth <= 100, ParseProtoText(any_text + end, &any));
+        // Neither the comment nor the quoted quote hides the brackets.
+        EXPECT_EQ(depth <= 100, ParseProtoText(
+            "# \\\ndata: '\"' " + msg_text + end, &msg));
+    }
+
+    // Brackets in strings and comments are not counted.
+    const std::string brackets(200, '{');
+    ASSERT_TRUE(ParseProtoText(
+        "data: \"\\\"" + brackets + "\" # " + brackets, &msg));
+    ASSERT_EQ("\"" + brackets, msg.data());
+
+    // Closed messages are not counted.
+    test::ComboRequest combo;
+    std::string combo_text;
+    for (int i = 0; i < 200; ++i) {
+        combo_text += "requests { message: 'foo' } requests < message: 'bar' >";
+    }
+    ASSERT_TRUE(ParseProtoText(combo_text, &combo));
+    ASSERT_EQ(400, combo.requests_size());
+
+    // Lists and extension field names do not use a nesting level.
+    google::protobuf::DescriptorProto desc;
+    for (int depth : {100, 101}) {
+        SCOPED_TRACE(depth);
+        std::string list_text;
+        for (int i = 0; i < depth; ++i) {
+            list_text += "nested_type: [{ name: 'x' ";
+        }
+        for (int i = 0; i < depth; ++i) {
+            list_text += "}]";
+        }
+        desc.Clear();
+        EXPECT_EQ(depth <= 100, ParseProtoText(list_text, &desc));
+
+        std::string ext_text = "child <";
+        for (int i = 1; i < depth; ++i) {
+            ext_text += "child {";
+        }
+        ext_text += "[test.ext_num]: 1";
+        ext_text += std::string(depth - 1, '}') + ">";
+        msg.Clear();
+        EXPECT_EQ(depth <= 100, ParseProtoText(ext_text, &msg));
+    }
 }
 
 struct DefaultRpcPBMessages : public brpc::RpcPBMessages {
