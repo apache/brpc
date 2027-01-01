@@ -19,19 +19,27 @@
 
 // Date: Sun Jul 13 15:04:18 CST 2014
 
+#include <atomic>
 #include <cstdlib>
+#include <iostream>
+#include <mutex>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #include "gperftools_helper.h"
 #include "butil/time.h"
 #include "butil/macros.h"
+#include "butil/processor.h"
 #include "butil/fd_utility.h"
 #include "butil/memory/scope_guard.h"
 #include "bthread/bthread.h"
 #include "bthread/task_control.h"
+#include "bthread/task_group.h"
+#include "bthread/unstable.h"
 #include "brpc/channel.h"
 #include "brpc/controller.h"
 #include "brpc/event_dispatcher.h"
@@ -44,13 +52,23 @@
 DECLARE_int32(task_group_ntags);
 DECLARE_int32(event_dispatcher_num);
 
+#if defined(UNIT_TEST)
+namespace brpc {
+DECLARE_bool(usercode_in_pthread);
+extern decltype(&bthread_start_background) g_start_event_dispatcher_for_test;
+}
+#endif
+
 namespace bthread {
+DECLARE_int32(bthread_concurrency);
+DECLARE_int32(bthread_min_concurrency);
 extern TaskControl* g_task_control;
 }
 
 // Far more dispatchers than the workers the reserve tests at the end of this
 // file configure, which is exactly the situation that used to deadlock.
 static const int NUM_EVENT_DISPATCHERS = 16;
+static const unsigned ISOLATED_TEST_TIMEOUT_SECONDS = 20;
 
 int main(int argc, char* argv[]) {
     FLAGS_event_dispatcher_num = NUM_EVENT_DISPATCHERS;
@@ -78,19 +96,54 @@ void set_threadsafe_death_test_style() {
 #endif
 }
 
-TEST(EventDispatcherDeathTest, reservation_failure_uses_fatal_logging) {
+// Isolate startup-only flags and global dispatchers, and bound blocking joins.
+template <typename Check>
+void run_isolated(Check check) {
+    set_threadsafe_death_test_style();
+    ASSERT_EXIT({
+        alarm(ISOLATED_TEST_TIMEOUT_SECONDS);
+        check();
+        // Forward assertions from any thread in the child to captured stderr.
+        const auto* result =
+            ::testing::UnitTest::GetInstance()->current_test_info()->result();
+        for (int i = 0; i < result->total_part_count(); ++i) {
+            const auto& part = result->GetTestPartResult(i);
+            if (part.failed()) {
+                std::cerr << part;
+            }
+        }
+        _exit(result->Failed() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+template <typename Predicate>
+bool wait_until(Predicate done, int64_t timeout_ms = 5000) {
+    const int64_t deadline = butil::monotonic_time_ms() + timeout_ms;
+    while (!done()) {
+        if (butil::monotonic_time_ms() >= deadline) {
+            return false;
+        }
+        // Don't yield a bthread while observing the startup handoff.
+        usleep(1000);
+    }
+    return true;
+}
+
+TEST(EventDispatcherDeathTest, reservation_failure_aborts_initialization) {
     set_threadsafe_death_test_style();
 #if !BRPC_WITH_GLOG
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
     ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
-                     "crash_on_fatal_log", "true").empty());
+                     "crash_on_fatal_log", "false").empty());
 #endif
-    ASSERT_DEATH({
-        // Exceed the independent reserved budget. Fatal logging must stop
-        // initialization when the logging backend is configured to crash.
+    ASSERT_EXIT({
+        alarm(ISOLATED_TEST_TIMEOUT_SECONDS);
+        // Exceed the independent reserved budget. Initialization must stop
+        // even when fatal logging alone would not terminate the process.
         FLAGS_event_dispatcher_num = BTHREAD_MAX_RESERVED_CONCURRENCY + 1;
         brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT);
-    }, "Fail to reserve .* workers for event dispatchers");
+    }, ::testing::KilledBySignal(SIGABRT),
+       "Fail to reserve .* workers for event dispatchers");
 }
 
 void check_max_concurrency_with_dispatcher(bool dispatcher_first) {
@@ -116,13 +169,551 @@ void check_max_concurrency_with_dispatcher(bool dispatcher_first) {
 }
 
 TEST(EventDispatcherDeathTest, max_concurrency_supports_both_initialization_orders) {
-    set_threadsafe_death_test_style();
     for (bool dispatcher_first : {false, true}) {
         SCOPED_TRACE(dispatcher_first);
-        ASSERT_EXIT({
-            check_max_concurrency_with_dispatcher(dispatcher_first);
-            _exit(::testing::Test::HasFailure() ? 1 : 0);
-        }, ::testing::ExitedWithCode(0), "");
+        run_isolated([=] { check_max_concurrency_with_dispatcher(dispatcher_first); });
+    }
+}
+
+void configure_polling_test() {
+    FLAGS_task_group_ntags = 2;
+    FLAGS_event_dispatcher_num = 2;
+    brpc::FLAGS_event_dispatcher_use_polling = true;
+}
+
+void start_polling_test() {
+    configure_polling_test();
+    brpc::StartGlobalEventDispatchers();
+}
+
+bool wait_for_poll_count(const std::atomic<int>& count, int expected) {
+    return wait_until([&] {
+        return count.load(std::memory_order_acquire) >= expected;
+    });
+}
+
+#if defined(UNIT_TEST)
+namespace {
+
+// Observe the runner reaching the startup handoff without depending on the
+// scheduler's waiter bookkeeping (a pthread mutex blocks the worker itself).
+struct LazyDispatcherStartup {
+    // The initializer and the dispatcher each occupy one worker.
+    bthread_t waiters[BTHREAD_MIN_CONCURRENCY - 1];
+    size_t started_waiters = 0;
+    std::atomic<int> waiters_entered{0};
+    std::atomic<int> runner_entered{0};
+    void* (*run)(void*) = nullptr;
+    void* run_arg = nullptr;
+};
+LazyDispatcherStartup* lazy_dispatcher_startup = nullptr;
+
+void* init_lazy_dispatcher(void*) {
+    const auto* meta = bthread::TaskGroup::address_meta(bthread_self());
+    const int64_t switches = meta->stat.nswitch;
+    EXPECT_TRUE(brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT).Running());
+    // The old unlock could yield even when another worker rescued startup.
+    EXPECT_EQ(switches, meta->stat.nswitch);
+    return nullptr;
+}
+
+void* wait_for_lazy_dispatcher(void* arg) {
+    auto* startup = static_cast<LazyDispatcherStartup*>(arg);
+    startup->waiters_entered.fetch_add(1, std::memory_order_release);
+    EXPECT_TRUE(brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT).Running());
+    return nullptr;
+}
+
+int start_dispatcher_with_lazy_init_waiters(bthread_t* tid,
+                                           const bthread_attr_t* attr,
+                                           void* (*fn)(void*), void* arg) {
+    auto* startup = lazy_dispatcher_startup;
+    startup->run = fn;
+    startup->run_arg = arg;
+    const int rc = bthread_start_background(tid, attr, [](void* arg) -> void* {
+        auto* startup = static_cast<LazyDispatcherStartup*>(arg);
+        startup->runner_entered.store(1, std::memory_order_release);
+        return startup->run(startup->run_arg);
+    }, startup);
+    if (rc != 0) {
+        return rc;
+    }
+    // Hold Start until the runner reaches the handoff and other workers
+    // contend on pthread_once.
+    EXPECT_TRUE(wait_for_poll_count(startup->runner_entered, 1));
+    EXPECT_EQ(BTHREAD_MIN_CONCURRENCY + 1,
+              bthread::g_task_control->concurrency(BTHREAD_TAG_DEFAULT));
+    for (size_t i = 0; i < arraysize(startup->waiters); ++i) {
+        const auto* waiter_attr = i % 2 == 0 ? &BTHREAD_ATTR_NORMAL
+                                            : &BTHREAD_ATTR_PTHREAD;
+        const int waiter_rc = bthread_start_background(
+            &startup->waiters[i], waiter_attr, wait_for_lazy_dispatcher, startup);
+        EXPECT_EQ(0, waiter_rc);
+        if (waiter_rc != 0) {
+            break;
+        }
+        ++startup->started_waiters;
+    }
+    EXPECT_TRUE(wait_for_poll_count(startup->waiters_entered,
+                                   startup->started_waiters));
+    return 0;
+}
+
+void check_concurrent_lazy_dispatcher_startup(bool pthread_dispatcher,
+                                              bool polling) {
+    FLAGS_task_group_ntags = 1;
+    FLAGS_event_dispatcher_num = 1;
+    brpc::FLAGS_usercode_in_pthread = pthread_dispatcher;
+    brpc::FLAGS_event_dispatcher_use_polling = polling;
+    bthread::FLAGS_bthread_min_concurrency = 0;
+    bthread::FLAGS_bthread_concurrency = BTHREAD_MIN_CONCURRENCY;
+    LazyDispatcherStartup startup;
+    lazy_dispatcher_startup = &startup;
+    brpc::g_start_event_dispatcher_for_test = start_dispatcher_with_lazy_init_waiters;
+    bthread_t initializer;
+    ASSERT_EQ(0, bthread_start_background(&initializer, &BTHREAD_ATTR_NORMAL,
+                                         init_lazy_dispatcher, nullptr));
+    ASSERT_EQ(0, bthread_join(initializer, nullptr));
+    for (size_t i = 0; i < startup.started_waiters; ++i) {
+        ASSERT_EQ(0, bthread_join(startup.waiters[i], nullptr));
+    }
+    brpc::g_start_event_dispatcher_for_test = bthread_start_background;
+    lazy_dispatcher_startup = nullptr;
+    auto& dispatcher = brpc::GetGlobalEventDispatcher(0, BTHREAD_TAG_DEFAULT);
+    dispatcher.Stop();
+    dispatcher.Join();
+}
+
+}  // namespace
+
+TEST(EventDispatcherDeathTest, concurrent_lazy_startup_with_limited_workers) {
+    for (bool pthread_dispatcher : {false, true}) {
+        for (bool polling : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "pthread_dispatcher="
+                         << pthread_dispatcher << ", polling=" << polling);
+            run_isolated([=] {
+                check_concurrent_lazy_dispatcher_startup(pthread_dispatcher, polling);
+            });
+        }
+    }
+}
+#endif  // UNIT_TEST
+
+void disable_polling_from_worker_start_hook(bthread_tag_t) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        EXPECT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+                         "event_dispatcher_use_polling", "false").empty());
+    });
+}
+
+TEST(EventDispatcherDeathTest, global_dispatchers_keep_startup_polling_mode) {
+    for (bool polling : {false, true}) {
+        SCOPED_TRACE(polling);
+        run_isolated([=] {
+            configure_polling_test();
+            brpc::FLAGS_event_dispatcher_use_polling = polling;
+            if (polling) {
+                // Change the flag after the snapshot but before the first shard starts.
+                ASSERT_EQ(0, bthread_set_tagged_worker_startfn(
+                    disable_polling_from_worker_start_hook));
+            }
+            brpc::StartGlobalEventDispatchers();
+            if (polling) {
+                EXPECT_FALSE(brpc::FLAGS_event_dispatcher_use_polling);
+            }
+            brpc::FLAGS_event_dispatcher_use_polling = !polling;
+
+            brpc::PollingCallbacks callbacks;
+            callbacks.poll_fn = [](brpc::PollingContext&) {};
+            brpc::PollingRegistration registration;
+            for (bthread_tag_t tag = 0; tag < FLAGS_task_group_ntags; ++tag) {
+                const int rc = brpc::RegisterPollingCallbacksWithTag(
+                    tag, callbacks, &registration);
+                const int error = errno;
+                if (polling) {
+                    ASSERT_EQ(0, rc);
+                    EXPECT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
+                } else {
+                    EXPECT_EQ(-1, rc);
+                    EXPECT_EQ(EPERM, error);
+                }
+            }
+        });
+    }
+}
+
+std::atomic<int> startup_hook_calls{0};
+std::atomic<int> late_startup_hook_calls{0};
+std::atomic<bool> check_late_startup_hook{false};
+brpc::PollingRegistration startup_hook_registration;
+
+void register_from_worker_start_hook(bthread_tag_t tag) {
+    const bool late = check_late_startup_hook.exchange(
+        false, std::memory_order_acq_rel);
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = [](brpc::PollingContext&) {};
+    brpc::PollingRegistration registration;
+    // For the late hook, use a tag without an active registration so an
+    // existing registration cannot mask a missing caller check.
+    const int rc = brpc::RegisterPollingCallbacksWithTag(
+        late ? 1 : tag, callbacks, &registration);
+    const int error = errno;
+    EXPECT_EQ(-1, rc);
+    EXPECT_EQ(EDEADLK, error);
+
+    if (late) {
+        // Accessing an already initialized dispatcher does not wait for it.
+        EXPECT_TRUE(brpc::GetGlobalEventDispatcher(0, tag).use_polling());
+        const int unregister_rc = brpc::UnregisterPollingCallbacks(
+            startup_hook_registration);
+        const int unregister_error = errno;
+        EXPECT_EQ(-1, unregister_rc);
+        EXPECT_EQ(EDEADLK, unregister_error);
+        late_startup_hook_calls.fetch_add(1, std::memory_order_release);
+    }
+    startup_hook_calls.fetch_add(1, std::memory_order_release);
+}
+
+void register_from_untagged_worker_start_hook() {
+    register_from_worker_start_hook(BTHREAD_TAG_DEFAULT);
+}
+
+void check_registration_from_worker_start_hook(bool tagged) {
+    configure_polling_test();
+    if (tagged) {
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn(register_from_worker_start_hook));
+    } else {
+        ASSERT_EQ(0, bthread_set_worker_startfn(register_from_untagged_worker_start_hook));
+    }
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = [](brpc::PollingContext&) {};
+    // Initial workers must run their hooks before initialization can complete.
+    brpc::StartGlobalEventDispatchers();
+    ASSERT_GT(startup_hook_calls.load(std::memory_order_acquire), 0);
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+        BTHREAD_TAG_DEFAULT, callbacks, &startup_hook_registration));
+
+    // Cause a hook to run after initialization and give it a valid token to
+    // try unregistering. It must fail without removing the registration.
+    check_late_startup_hook.store(true, std::memory_order_release);
+    ASSERT_EQ(0, bthread_add_reserved_concurrency_by_tag(1, BTHREAD_TAG_DEFAULT));
+    ASSERT_TRUE(wait_for_poll_count(late_startup_hook_calls, 1));
+    EXPECT_EQ(0, brpc::UnregisterPollingCallbacks(startup_hook_registration));
+}
+
+TEST(EventDispatcherDeathTest, polling_registration_from_worker_start_hook) {
+    for (bool tagged : {true, false}) {
+        SCOPED_TRACE(tagged);
+        run_isolated([=] { check_registration_from_worker_start_hook(tagged); });
+    }
+}
+
+TEST(EventDispatcherDeathTest, worker_start_hook_dispatcher_lifecycle) {
+    run_isolated([] {
+        static std::atomic<int> destroyed{0};
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn([](bthread_tag_t) {
+            {
+                brpc::EventDispatcher dispatcher;
+                EXPECT_FALSE(dispatcher.Running());
+            }
+            destroyed.fetch_add(1, std::memory_order_release);
+        }));
+        brpc::EventDispatcher dispatcher;
+        ASSERT_EQ(0, dispatcher.Start(nullptr));
+        EXPECT_GT(destroyed.load(std::memory_order_acquire), 0);
+    });
+    set_threadsafe_death_test_style();
+    ASSERT_EXIT({
+        alarm(ISOLATED_TEST_TIMEOUT_SECONDS);
+        configure_polling_test();
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn([](bthread_tag_t tag) {
+            brpc::GetGlobalEventDispatcher(0, tag);
+        }));
+        brpc::StartGlobalEventDispatchers();
+    }, ::testing::KilledBySignal(SIGABRT),
+       "Cannot initialize global event dispatchers from a worker startup hook");
+    ASSERT_EXIT({
+        alarm(ISOLATED_TEST_TIMEOUT_SECONDS);
+        FLAGS_task_group_ntags = BTHREAD_MIN_CONCURRENCY;
+        bthread::FLAGS_bthread_min_concurrency = 0;
+        bthread::FLAGS_bthread_concurrency = BTHREAD_MIN_CONCURRENCY;
+        brpc::EventDispatcher dispatcher;
+        static auto* dispatcher_to_join = &dispatcher;
+        ASSERT_EQ(0, bthread_set_tagged_worker_startfn([](bthread_tag_t tag) {
+            if (tag == BTHREAD_TAG_DEFAULT) {
+                dispatcher_to_join->Stop();
+                dispatcher_to_join->Join();
+            }
+        }));
+        dispatcher.Start(nullptr);
+    }, ::testing::KilledBySignal(SIGABRT),
+       "Cannot join an event dispatcher from a worker startup hook");
+}
+
+void check_polling_callback_lifecycle() {
+    configure_polling_test();
+    brpc::PollingCallbacks callbacks;
+    brpc::PollingRegistration invalid;
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &invalid));
+    EXPECT_EQ(EINVAL, errno);
+    callbacks.poll_fn = [](brpc::PollingContext&) {};
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(-1, callbacks, &invalid));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(0, callbacks, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(invalid));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &invalid));
+    EXPECT_EQ(EAGAIN, errno);
+    brpc::StartGlobalEventDispatchers();
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(2, callbacks, &invalid));
+    EXPECT_EQ(EINVAL, errno);
+    std::atomic<int> counts[2][2];
+    for (auto& tag_counts : counts) {
+        for (auto& count : tag_counts) {
+            std::atomic_init(&count, 0);
+        }
+    }
+    int released[2][2] = {};
+    brpc::PollingRegistration registrations[2];
+    callbacks.init_fn = [&](brpc::PollingContext& ctx) {
+        if (ctx.tag < 0 || ctx.tag >= 2 ||
+            ctx.dispatcher_index < 0 || ctx.dispatcher_index >= 2) {
+            ADD_FAILURE() << "Invalid polling context";
+            return EINVAL;
+        }
+        EXPECT_EQ(nullptr, ctx.user_data);
+        ctx.user_data = &counts[ctx.tag][ctx.dispatcher_index];
+        return 0;
+    };
+    callbacks.poll_fn = [&](brpc::PollingContext& ctx) {
+        static_cast<std::atomic<int>*>(ctx.user_data)->fetch_add(1);
+    };
+    callbacks.release_fn = [&](brpc::PollingContext& ctx) {
+        if (ctx.user_data) {
+            ++released[ctx.tag][ctx.dispatcher_index];
+        }
+    };
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (const auto& registration : registrations) {
+            brpc::UnregisterPollingCallbacks(registration);
+        }
+    });
+    // Registration itself initializes idle dispatchers: no sockets are needed.
+    for (int tag = 0; tag < 2; ++tag) {
+        ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+            tag, callbacks, &registrations[tag]));
+        for (const auto& count : counts[tag]) {
+            ASSERT_TRUE(wait_for_poll_count(count, 1));
+        }
+        if (tag == 0) {
+            EXPECT_EQ(0, counts[1][0].load());
+            EXPECT_EQ(0, counts[1][1].load());
+        }
+    }
+    brpc::PollingRegistration duplicate;
+    EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &duplicate));
+    EXPECT_EQ(EEXIST, errno);
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registrations[0]));
+    const int stopped_counts[2] = {counts[0][0].load(), counts[0][1].load()};
+    const int other_count = counts[1][0].load();
+    ASSERT_TRUE(wait_for_poll_count(counts[1][0], other_count + 1));
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(stopped_counts[i], counts[0][i].load());
+        EXPECT_EQ(1, released[0][i]);
+    }
+    // Old tokens must not unregister a newly registered callback set.
+    const auto stale = registrations[0];
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &registrations[0]));
+    EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(stale));
+    EXPECT_EQ(ENOENT, errno);
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registrations[0]));
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registrations[1]));
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(2, released[0][i]);
+        EXPECT_EQ(1, released[1][i]);
+    }
+}
+
+TEST(EventDispatcherDeathTest, polling_callbacks_on_idle_dispatchers) {
+    run_isolated(check_polling_callback_lifecycle);
+}
+
+void check_polling_initialization_rollback() {
+    int initialized[2] = {};
+    int released[2] = {};
+    bool fail_second_shard = true;
+    brpc::PollingCallbacks callbacks;
+    callbacks.init_fn = [&](brpc::PollingContext& ctx) {
+        ctx.user_data = new int(1);
+        ++initialized[ctx.dispatcher_index];
+        return fail_second_shard && ctx.dispatcher_index == 1 ? ENOMEM : 0;
+    };
+    callbacks.poll_fn = [](brpc::PollingContext&) {};
+    callbacks.release_fn = [&](brpc::PollingContext& ctx) {
+        delete static_cast<int*>(ctx.user_data);
+        ++released[ctx.dispatcher_index];
+    };
+    brpc::PollingRegistration registration;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        brpc::UnregisterPollingCallbacks(registration);
+    });
+    const int rc = brpc::RegisterPollingCallbacksWithTag(
+        BTHREAD_TAG_DEFAULT, callbacks, &registration);
+    const int error = errno;
+    ASSERT_EQ(-1, rc);
+    EXPECT_EQ(ENOMEM, error);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(1, initialized[i]);
+        EXPECT_EQ(1, released[i]);
+    }
+
+    // Retry with the same callbacks to verify the tag and both shards can be
+    // initialized and released again after rollback.
+    fail_second_shard = false;
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+        BTHREAD_TAG_DEFAULT, callbacks, &registration));
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(2, initialized[i]);
+        EXPECT_EQ(2, released[i]);
+    }
+}
+
+TEST(EventDispatcherDeathTest, polling_initialization_failure_rolls_back) {
+    run_isolated([] {
+        start_polling_test();
+        check_polling_initialization_rollback();
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        attr.tag = BTHREAD_TAG_DEFAULT;
+        bthread_t tid;
+        ASSERT_EQ(0, bthread_start_background(&tid, &attr, [](void*) -> void* {
+            EXPECT_EQ(BTHREAD_TAG_DEFAULT, bthread_self_tag());
+            check_polling_initialization_rollback();
+            return nullptr;
+        }, nullptr));
+        ASSERT_EQ(0, bthread_join(tid, nullptr));
+    });
+}
+
+void check_polling_reentrant_registration() {
+    start_polling_test();
+    std::atomic<bool> ready{false};
+    std::atomic<int> checked{0};
+    brpc::PollingRegistration registration;
+    brpc::PollingCallbacks nested;
+    nested.poll_fn = [](brpc::PollingContext&) {};
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = [&](brpc::PollingContext&) {
+        if (!ready.load(std::memory_order_acquire)) {
+            return;
+        }
+        brpc::PollingRegistration token;
+        EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(1, nested, &token));
+        EXPECT_EQ(EDEADLK, errno);
+        EXPECT_EQ(-1, brpc::UnregisterPollingCallbacks(registration));
+        EXPECT_EQ(EDEADLK, errno);
+        checked.fetch_add(1, std::memory_order_release);
+    };
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &registration));
+    auto cleanup = butil::MakeScopeGuard([&] {
+        brpc::UnregisterPollingCallbacks(registration);
+    });
+    ready.store(true, std::memory_order_release);
+    ASSERT_TRUE(wait_for_poll_count(checked, 2));
+    ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
+}
+
+TEST(EventDispatcherDeathTest, polling_reentrant_registration_is_rejected) {
+    run_isolated(check_polling_reentrant_registration);
+}
+
+struct PollingUnregisterArgs {
+    brpc::PollingRegistration registration;
+    std::atomic<int> started{0};
+    std::atomic<int> done{0};
+    int rc = -1;
+};
+
+void* unregister_polling_callbacks(void* arg) {
+    auto* args = static_cast<PollingUnregisterArgs*>(arg);
+    args->started.store(1, std::memory_order_release);
+    args->rc = brpc::UnregisterPollingCallbacks(args->registration);
+    args->done.store(1, std::memory_order_release);
+    return nullptr;
+}
+
+void check_polling_unregister_waits(bool stop) {
+    start_polling_test();
+    std::atomic<int> entered{0};
+    std::atomic<bool> leave{false};
+    int released[2] = {};
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = [&](brpc::PollingContext& ctx) {
+        if (ctx.dispatcher_index == 0) {
+            entered.store(1, std::memory_order_release);
+            // Artificially stall one iteration to verify the acknowledgement
+            // waits for in-flight callbacks, including the shutdown path.
+            while (!leave.load(std::memory_order_acquire)) {
+                cpu_relax();
+            }
+        }
+    };
+    callbacks.release_fn = [&](brpc::PollingContext& ctx) {
+        ++released[ctx.dispatcher_index];
+    };
+    PollingUnregisterArgs args;
+    bthread_t tid = INVALID_BTHREAD;
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(
+        0, callbacks, &args.registration));
+    auto cleanup = butil::MakeScopeGuard([&] {
+        leave.store(true, std::memory_order_release);
+        if (tid) {
+            bthread_join(tid, nullptr);
+        }
+        brpc::UnregisterPollingCallbacks(args.registration);
+        if (stop) {
+            auto& dispatcher = brpc::GetGlobalEventDispatcher(0, 0);
+            dispatcher.Stop();
+            dispatcher.Join();
+        }
+    });
+    ASSERT_TRUE(wait_for_poll_count(entered, 1));
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    attr.tag = 0;
+    ASSERT_EQ(0, bthread_start_background(
+        &tid, &attr, unregister_polling_callbacks, &args));
+    ASSERT_TRUE(wait_for_poll_count(args.started, 1));
+    auto& dispatcher = brpc::GetGlobalEventDispatcher(0, 0);
+    // A correct unregister cannot finish while the callback is in flight.
+    EXPECT_FALSE(wait_until([&] { return args.done.load(std::memory_order_acquire); },
+                            50));
+    if (stop) {
+        dispatcher.Stop();
+    }
+    EXPECT_EQ(0, args.done.load(std::memory_order_acquire));
+    leave.store(true, std::memory_order_release);
+    ASSERT_TRUE(wait_for_poll_count(args.done, 1));
+    ASSERT_EQ(0, bthread_join(tid, nullptr));
+    tid = INVALID_BTHREAD;
+    EXPECT_EQ(0, args.rc);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(1, released[i]);
+    }
+    if (stop) {
+        dispatcher.Join();
+        EXPECT_FALSE(dispatcher.Running());
+        EXPECT_EQ(-1, brpc::RegisterPollingCallbacksWithTag(
+                          0, callbacks, &args.registration));
+        EXPECT_EQ(ESHUTDOWN, errno);
+    }
+}
+
+TEST(EventDispatcherDeathTest, polling_unregister_waits_for_inflight_callback) {
+    for (bool stop : {false, true}) {
+        SCOPED_TRACE(stop);
+        run_isolated([=] { check_polling_unregister_waits(stop); });
     }
 }
 
@@ -132,6 +723,7 @@ TEST_F(EventDispatcherTest, has_epollrdhup) {
 
 TEST_F(EventDispatcherTest, start_stop_updates_running_state) {
     brpc::EventDispatcher dispatcher;
+    ASSERT_FALSE(dispatcher.Running());
     ASSERT_EQ(0, dispatcher.Start(nullptr));
     ASSERT_TRUE(dispatcher.Running());
     dispatcher.Stop();
@@ -697,6 +1289,56 @@ void* stop_and_join(void* arg) {
     return nullptr;
 }
 
+void check_tcp_with_polling(bool background) {
+    start_polling_test();
+    brpc::FLAGS_event_dispatcher_edisp_unsched = background;
+    std::atomic<int> polls{0};
+    brpc::PollingCallbacks callbacks;
+    callbacks.poll_fn = [&](brpc::PollingContext&) {
+        polls.fetch_add(1, std::memory_order_release);
+    };
+    brpc::PollingRegistration registration;
+    ASSERT_EQ(0, brpc::RegisterPollingCallbacksWithTag(0, callbacks, &registration));
+    auto cleanup = butil::MakeScopeGuard([&] {
+        brpc::UnregisterPollingCallbacks(registration);
+    });
+    ASSERT_TRUE(wait_for_poll_count(polls, 10));
+    ReserveEchoServiceImpl service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &options));
+    brpc::Channel channel;
+    brpc::ChannelOptions copt;
+    copt.timeout_ms = 3000;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &copt));
+    test::EchoService_Stub stub(&channel);
+    // Unregister between requests: it must leave the TCP path intact.
+    for (int i = 0; i < 20; ++i) {
+        if (i == 10) {
+            ASSERT_EQ(0, brpc::UnregisterPollingCallbacks(registration));
+        }
+        brpc::Controller cntl;
+        test::EchoRequest req;
+        test::EchoResponse res;
+        req.set_message("polling echo");
+        stub.Echo(&cntl, &req, &res, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ(req.message(), res.message());
+    }
+    server.Stop(0);
+    server.Join();
+    EXPECT_GE(bthread::g_task_control->reserved_concurrency(0), 2);
+}
+
+TEST(EventDispatcherDeathTest, polling_tcp_supports_urgent_and_background) {
+    for (bool background : {false, true}) {
+        SCOPED_TRACE(background);
+        run_isolated([=] { check_tcp_with_polling(background); });
+    }
+}
+
 // Dispatchers need extra workers beyond the configured normal concurrency.
 TEST_F(EventDispatcherTest, dispatchers_do_not_consume_configured_concurrency) {
     ASSERT_EQ(NUM_EVENT_DISPATCHERS, FLAGS_event_dispatcher_num);
@@ -750,12 +1392,9 @@ TEST_F(EventDispatcherTest, server_with_fewer_threads_than_dispatchers_can_quit)
     StopArgs args(&server);
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, nullptr, stop_and_join, &args));
-    int64_t deadline_us = butil::gettimeofday_us() + 10 * 1000000L;
-    while (!args.done.load(butil::memory_order_relaxed) &&
-           butil::gettimeofday_us() < deadline_us) {
-        usleep(10000);
-    }
-    bool done = args.done.load(butil::memory_order_relaxed);
+    const bool done = wait_until([&] {
+        return args.done.load(butil::memory_order_relaxed);
+    }, 10000);
     if (!done) {
         EXPECT_TRUE(done) << "Server::Stop()/Join() did not finish in 10s, "
                              "no worker available?";

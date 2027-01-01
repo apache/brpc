@@ -19,9 +19,11 @@
 #ifndef BRPC_EVENT_DISPATCHER_H
 #define BRPC_EVENT_DISPATCHER_H
 
+#include <atomic>
+#include <functional>
 #include <gflags/gflags_declare.h>          // DECLARE_bool
-#include "butil/atomicops.h"                 // butil::atomic
 #include "butil/macros.h"                     // DISALLOW_COPY_AND_ASSIGN
+#include "butil/synchronization/lock.h"       // butil::Mutex
 #include "bthread/types.h"                   // bthread_t, bthread_attr_t
 #include "brpc/versioned_ref_with_id.h"
 
@@ -29,6 +31,101 @@
 namespace brpc {
 
 DECLARE_bool(event_dispatcher_edisp_unsched);
+DECLARE_bool(event_dispatcher_use_polling);
+
+// Each dispatcher owns a separate context. A bthread may migrate between
+// worker pthreads: this context is dispatcher-local, not pthread-local.
+struct PollingContext {
+    bthread_tag_t tag = BTHREAD_TAG_INVALID;
+    int dispatcher_index = -1;
+    void* user_data = nullptr;
+};
+
+struct PollingCallbacks {
+    // Return 0 on success or a positive errno value on failure.
+    std::function<int(PollingContext&)> init_fn;
+    // Called inline after each event batch, including batches with no events.
+    // Can run before registration returns; see RegisterPollingCallbacksWithTag.
+    std::function<void(PollingContext&)> poll_fn;
+    // Also called after failed initialization to clean up partial resources.
+    std::function<void(PollingContext&)> release_fn;
+};
+
+// An opaque token. Copies refer to the same registration; a stale token cannot
+// unregister a newer registration on the same tag.
+class PollingRegistration {
+public:
+    PollingRegistration() : _tag(BTHREAD_TAG_INVALID), _id(0) {}
+
+private:
+    friend int RegisterPollingCallbacksWithTag(
+        bthread_tag_t, const PollingCallbacks&, PollingRegistration*);
+    friend int UnregisterPollingCallbacks(PollingRegistration);
+    bthread_tag_t _tag;
+    uint64_t _id;
+};
+
+// Start all global dispatchers, unless they have already been started lazily
+// by normal I/O. Call from a regular pthread during application startup.
+// Calling from a worker startup hook before initialization completes is fatal.
+// All global dispatchers share one startup snapshot
+// of event_dispatcher_use_polling. Set it before either explicit startup or the
+// first normal I/O that initializes the dispatchers; later changes do not
+// affect the global dispatchers.
+void StartGlobalEventDispatchers();
+
+// Register one callback set on all dispatchers of the tag. Call from a normal
+// pthread or a running bthread after StartGlobalEventDispatchers() has returned
+// (or after normal I/O has already initialized the dispatchers). Does not start
+// dispatchers or wait for startup: returns -1 with EAGAIN until initialization
+// is complete. Returns -1 with EPERM if the dispatchers started with polling
+// disabled. Registration does not change the wait mode. Calls from worker
+// startup hooks fail with EDEADLK, even before initialization. Schedule
+// registration and unregistration outside transport callbacks running inline
+// or via urgent dispatch, so the dispatcher can acknowledge the command.
+// Success requires callback initialization on every dispatcher of the tag.
+// A dispatcher can call poll_fn at the end of the same event-loop iteration
+// in which its own init_fn succeeds (or its callbacks are installed if init_fn
+// is absent). It does not wait for the other dispatchers to initialize or for
+// this function to return.
+//
+// For example, dispatcher 0 can consume events from an external queue before
+// dispatcher 1 fails initialization and this function returns -1. Rollback
+// stops the callbacks installed by this attempt and releases their contexts
+// before returning; it does not undo consumed events or other side effects.
+// To defer consumption until registration succeeds, have poll_fn check a
+// per-attempt atomic flag before touching the queue. Initialize the flag to
+// false and set it to true only after this function returns 0. Otherwise,
+// account for any events already processed before retrying.
+//
+// A successful token means each dispatcher acknowledged installation. An
+// acknowledged dispatcher may stop and release its callbacks before another
+// acknowledges. Callers that require all dispatchers to be available at the
+// same time must coordinate with Stop() separately.
+//
+// Callbacks are serial per dispatcher, but concurrent across dispatchers. When
+// invoked, they must not block, throw, or synchronously register/unregister
+// callbacks (EDEADLK). poll_fn must be non-null.
+// Returns 0 on success, or -1 with errno for reported registration errors:
+// for example, EEXIST on duplicate registration and ESHUTDOWN if shutdown
+// prevents a dispatcher from acknowledging installation. The token changes
+// only on success.
+// Copying or destroying callback targets must not reenter registration or
+// unregistration. These operations may run under the per-tag lock.
+int RegisterPollingCallbacksWithTag(bthread_tag_t tag,
+                                   const PollingCallbacks& callbacks,
+                                   PollingRegistration* registration);
+
+// On success, all callbacks have stopped and release_fn has completed. This
+// does not stop dispatchers or TCP traffic, or switch dispatchers out of
+// polling mode. Like registration, it does not start dispatchers or wait for
+// startup. Calls from worker startup hooks or global dispatchers fail with
+// EDEADLK.
+// Returns 0 or -1 with errno.
+int UnregisterPollingCallbacks(PollingRegistration registration);
+
+struct EventDispatcherPollingState;
+struct EventDispatcherPollingCommand;
 
 // Unique identifier of a IOEventData.
 // Users shall store EventDataId instead of EventData and call EventData::Address()
@@ -98,6 +195,10 @@ class EventDispatcher {
 friend class Socket;
 friend class rdma::RdmaEndpoint;
 template <typename T> friend class IOEvent;
+friend void StartGlobalEventDispatchers();
+friend int RegisterPollingCallbacksWithTag(
+    bthread_tag_t, const PollingCallbacks&, PollingRegistration*);
+friend int UnregisterPollingCallbacks(PollingRegistration);
 public:
     EventDispatcher();
     
@@ -106,18 +207,27 @@ public:
     // Start this dispatcher in a bthread.
     // Use |*thread_attr| (if it's not nullptr) as the attribute to
     // create bthreads running user callbacks.
-    // Returns 0 on success, -1 otherwise.
-    virtual int Start(const bthread_attr_t* thread_attr);
+    // Returns 0 on success, -1 for reported startup errors. Do not call from
+    // a bthread worker startup hook.
+    virtual int Start(const bthread_attr_t* thread_attr) noexcept;
 
     // True iff this dispatcher is running in a bthread
     bool Running() const;
+
+    // Waiting policy is set during global dispatcher initialization. Standalone
+    // dispatchers use blocking waits. This is independent of EventDispatcherUnsched.
+    bool use_polling() const { return _use_polling; }
+
+    bool IsDispatcherThread() const;
 
     // Stop bthread of this dispatcher.
     void Stop();
 
     void set_priority_index(int idx) { _priority_index = idx; }
 
-    // Suspend calling thread until bthread of this dispatcher stops.
+    // Suspend the caller until the dispatcher stops. A worker startup hook
+    // may call this only when no dispatcher task exists and no Start() is in
+    // progress. Do not call from the dispatcher itself.
     void Join();
 
     // When edge-triggered events happen on `fd', call
@@ -143,11 +253,23 @@ public:
 private:
     DISALLOW_COPY_AND_ASSIGN(EventDispatcher);
 
+    static void InitializeGlobalDispatchers() noexcept;
+
     // Calls Run()
     static void* RunThis(void* arg);
 
     // Thread entry.
     void Run();
+
+    // Registration is serialized outside the hot path. Only the dispatcher
+    // modifies its callbacks/context; commands synchronously acknowledge this.
+    // A null state removes the callbacks, including on a finished dispatcher.
+    int SetPollingCallbacks(EventDispatcherPollingState* state) noexcept;
+    // Slow path: called only when Run() observes a pending command.
+    void ProcessPollingCommand();
+    void RunPollingCallback();
+    void ReleasePollingCallbacks();
+    void FinishPolling();
 
     // Remove the file descriptor `fd' from epoll.
     int RemoveConsumer(int fd);
@@ -180,26 +302,38 @@ private:
     // The epoll/kqueue fd to watch events.
     int _event_dispatcher_fd;
 
-    // Set by Stop() to request shutdown.
-    butil::atomic<bool> _stop;
+    // Set by Stop() to request shutdown. Polling does not rely on syscall fences.
+    std::atomic<bool> _stop{false};
 
-    // identifier of hosting bthread
-    bthread_t _tid;
+    // Publishes the runner's tid to RunThis and Join. Do not suspend a
+    // bthread while holding this pthread mutex. A bthread mutex could switch
+    // directly to the runner on unlock and strand the pthread_once initializer.
+    butil::Mutex _startup_mutex;
+    std::atomic<bthread_t> _tid{INVALID_BTHREAD};
 
     // The attribute of bthreads calling user callbacks.
     bthread_attr_t _thread_attr;
 
     // Pipe fds to wakeup EventDispatcher from `epoll_wait' in order to quit
-    int _wakeup_fds[2];
+    int _wakeup_fds[2]{-1, -1};
 
     int _priority_index{-1};
+
+    bool _use_polling{false};
+    butil::Mutex _polling_command_mutex;
+    bool _polling_finished{false};
+    std::atomic<EventDispatcherPollingCommand*> _polling_command{nullptr};
+    EventDispatcherPollingState* _polling_state{nullptr};
+    PollingContext _polling_context;
 };
 
+// May initialize the global dispatchers; the startup hook restriction above
+// also applies to this accessor.
 EventDispatcher& GetGlobalEventDispatcher(int fd, bthread_tag_t tag);
 
 // Unified unsched switch for transport layer.
 // false -> urgent start (foreground scheduling before caller continues),
-// true  -> background start (allowing schedule away).
+// true  -> background start (enqueue input processing without switching away).
 bool EventDispatcherUnsched();
 
 // IOEvent class manages the IO events of a file descriptor conveniently.
