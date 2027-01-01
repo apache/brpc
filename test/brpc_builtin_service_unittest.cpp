@@ -19,6 +19,7 @@
 
 // Date: Sun Jul 13 15:04:18 CST 2014
 
+#include <stdlib.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <fstream>
@@ -855,6 +856,48 @@ TEST_F(BuiltinServiceTest, hotspots_query_escaping) {
             << "unescaped payload in html: " << body;
     }
 }
+
+#if defined(OS_LINUX)
+TEST_F(BuiltinServiceTest, hotspots_flamegraph_initialization) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    butil::ScopedTempDir temp_dir;
+    ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+    brpc::FLAGS_rpc_profiling_dir = temp_dir.path().value();
+
+    ClosureChecker done;
+    brpc::Controller cntl;
+    brpc::HotspotsRequest req;
+    brpc::HotspotsResponse res;
+    brpc::HotspotsService service;
+    SetUpController(&cntl, true);
+    cntl.http_request().uri().SetQuery("display_type", "flame");
+
+    // Rendering the page only checks that the tool path is set.
+    const bool has_path = getenv("FLAMEGRAPH_PL_PATH") != nullptr;
+    ASSERT_EQ(0, setenv("FLAMEGRAPH_PL_PATH", "flamegraph.pl", 0));
+    service.contention(&cntl, &req, &res, &done);
+    if (!has_path) {
+        EXPECT_EQ(0, unsetenv("FLAMEGRAPH_PL_PATH"));
+    }
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+
+    const std::string body = cntl.response_attachment().to_string();
+    EXPECT_NE(std::string::npos, body.find("&display_type=flame"));
+    EXPECT_NE(std::string::npos, body.find("result.innerHTML"));
+    EXPECT_NE(std::string::npos, body.find("removeAttribute('onload')"));
+    EXPECT_NE(std::string::npos, body.find("querySelectorAll('script')"));
+    const size_t create = body.find("document.createElement('script')");
+    ASSERT_NE(std::string::npos, create);
+    const size_t copy = body.find(
+        "script.textContent = node.textContent", create);
+    ASSERT_NE(std::string::npos, copy);
+    const size_t replace = body.find("replaceWith(script)", copy);
+    ASSERT_NE(std::string::npos, replace);
+    const size_t guard = body.find("typeof window.init === 'function'", replace);
+    ASSERT_NE(std::string::npos, guard);
+    EXPECT_NE(std::string::npos, body.find("window.init({target: svg})", guard));
+}
+#endif
 
 TEST_F(BuiltinServiceTest, hotspots_profile_filename_escaping) {
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
