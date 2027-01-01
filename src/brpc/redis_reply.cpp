@@ -16,6 +16,7 @@
 // under the License.
 
 
+#include <cerrno>
 #include <limits>
 #include "butil/logging.h"
 #include "butil/string_printf.h"
@@ -229,12 +230,24 @@ ParseError RedisReply::ConsumePartialIOBuf(butil::IOBuf& buf, int depth,
         intbuf[ncopied] = '\0';
         const size_t crlf_pos = butil::StringPiece(intbuf, ncopied).find("\r\n");
         if (crlf_pos == butil::StringPiece::npos) {  // not enough data
+            if (ncopied == sizeof(intbuf) - 1) {
+                LOG(ERROR) << "Redis header line is too long for a 64-bit decimal";
+                return PARSE_ERROR_ABSOLUTELY_WRONG;
+            }
             return PARSE_ERROR_NOT_ENOUGH_DATA;
         }
+        if (crlf_pos == 1 ||
+            (intbuf[1] != '-' && (intbuf[1] < '0' || intbuf[1] > '9'))) {
+            LOG(ERROR) << '`' << butil::StringPiece(intbuf + 1, crlf_pos - 1)
+                       << "' is not a valid 64-bit decimal";
+            return PARSE_ERROR_ABSOLUTELY_WRONG;
+        }
         char* endptr = nullptr;
+        errno = 0;
         int64_t value = strtoll(intbuf + 1/*skip fc*/, &endptr, 10);
-        if (endptr != intbuf + crlf_pos) {
-            LOG(ERROR) << '`' << intbuf + 1 << "' is not a valid 64-bit decimal";
+        if (errno == ERANGE || endptr != intbuf + crlf_pos) {
+            LOG(ERROR) << '`' << butil::StringPiece(intbuf + 1, crlf_pos - 1)
+                       << "' is not a valid 64-bit decimal";
             return PARSE_ERROR_ABSOLUTELY_WRONG;
         }
         if (fc == ':') {
@@ -309,8 +322,10 @@ ParseError RedisReply::ConsumePartialIOBuf(butil::IOBuf& buf, int depth,
                 _data.array.replies = nullptr;
                 return PARSE_OK;
             }
-            int64_t max_count = FLAGS_redis_max_allocation_size / sizeof(RedisReply);
-            if (count > max_count) {
+            int64_t max_count = FLAGS_redis_max_allocation_size < 0
+                ? 0
+                : FLAGS_redis_max_allocation_size / (int64_t)sizeof(RedisReply);
+            if (FLAGS_redis_max_allocation_size < 0 || count > max_count) {
                 LOG(ERROR) << "array allocation exceeds max allocation size! max=" 
                            << max_count << ", actually=" << count;
                 return PARSE_ERROR_ABSOLUTELY_WRONG;
