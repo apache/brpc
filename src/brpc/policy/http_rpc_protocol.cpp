@@ -910,7 +910,9 @@ HttpResponseSender::~HttpResponseSender() {
                             req_header->minor_version());
 
     const std::string* content_type_str = &res_header->content_type();
-    if (content_type_str->empty()) {
+    // True when the framework, not the user, chose the response's Content-Type.
+    const bool content_type_from_request = content_type_str->empty();
+    if (content_type_from_request) {
         // Use request's content_type if response's is not set.
         content_type_str = &req_header->content_type();
         res_header->set_content_type(*content_type_str);
@@ -949,6 +951,15 @@ HttpResponseSender::~HttpResponseSender() {
             ProtoMessageToProtoJson(*res, &wrapper, cntl, ERESPONSE);
         } else {
             ProtoMessageToJson(*res, &wrapper, cntl, ERESPONSE);
+            if (content_type_from_request && !is_grpc &&
+                content_type == HTTP_CONTENT_OTHERS) {
+                // The body written above is json whatever the request declared.
+                // Keeping a Content-Type that ParseContentType() did not
+                // recognize would let the peer choose the media type of a body
+                // that brpc generated, so label the response with what was
+                // actually serialized into it.
+                res_header->set_content_type(common->CONTENT_TYPE_JSON);
+            }
         }
     }
 
