@@ -96,6 +96,101 @@ TEST(MemcacheParserTest, PopStoreRejectsNegativeValueSize) {
     ASSERT_EQ(next_response, response.raw_buffer().to_string());
 }
 
+// A MemcacheResponse holds every response of a pipelined batch back to back, and
+// each Pop* must consume exactly the one message its header declares. These four
+// cases are the ones where PopCounter/PopVersion did not: a response whose
+// extras_length + key_length exceeds total_body_length made them pop past the end
+// of their own message, and the paths that reject the body left it behind. Either
+// way the next Pop* in the batch starts mid-message and reads server-chosen body
+// bytes as a response header.
+TEST(MemcacheParserTest, PopCounterDoesNotEatTheNextResponse) {
+    brpc::policy::MemcacheResponseHeader header = {};
+    header.magic = brpc::policy::MC_MAGIC_RESPONSE;
+    header.command = brpc::policy::MC_BINARY_INCREMENT;
+    header.status = 0;                 // success
+    header.extras_length = 8;          // claims 8 bytes of extras...
+    header.key_length = 0;
+    header.total_body_length = 0;      // ...but declares an empty body
+
+    brpc::MemcacheResponse response;
+    response.raw_buffer().append(&header, sizeof(header));
+    const char next_response[] = "NEXT-RESPONSE-IN-BATCH";
+    response.raw_buffer().append(next_response, sizeof(next_response) - 1);
+
+    uint64_t new_value = 0;
+    uint64_t cas_value = 0;
+    ASSERT_FALSE(response.PopIncrement(&new_value, &cas_value));
+    ASSERT_EQ("value_size=-8 is negative", response.LastError());
+    ASSERT_EQ(sizeof(next_response) - 1, response.raw_buffer().size());
+    ASSERT_EQ(next_response, response.raw_buffer().to_string());
+}
+
+TEST(MemcacheParserTest, PopCounterDropsBodyThatIsNotACounter) {
+    brpc::policy::MemcacheResponseHeader header = {};
+    header.magic = brpc::policy::MC_MAGIC_RESPONSE;
+    header.command = brpc::policy::MC_BINARY_INCREMENT;
+    header.status = 0;                 // success
+    header.extras_length = 0;
+    header.key_length = 0;
+    header.total_body_length = 4;      // a counter value must be 8 bytes
+
+    brpc::MemcacheResponse response;
+    response.raw_buffer().append(&header, sizeof(header));
+    response.raw_buffer().append("ABCD", 4);
+    const char next_response[] = "NEXT-RESPONSE-IN-BATCH";
+    response.raw_buffer().append(next_response, sizeof(next_response) - 1);
+
+    uint64_t new_value = 0;
+    uint64_t cas_value = 0;
+    ASSERT_FALSE(response.PopIncrement(&new_value, &cas_value));
+    ASSERT_EQ("value_size=4 is not 8", response.LastError());
+    ASSERT_EQ(sizeof(next_response) - 1, response.raw_buffer().size());
+    ASSERT_EQ(next_response, response.raw_buffer().to_string());
+}
+
+TEST(MemcacheParserTest, PopVersionDoesNotEatTheNextResponse) {
+    brpc::policy::MemcacheResponseHeader header = {};
+    header.magic = brpc::policy::MC_MAGIC_RESPONSE;
+    header.command = brpc::policy::MC_BINARY_VERSION;
+    header.status = 0;                 // success
+    header.extras_length = 4;          // claims 4 bytes of extras...
+    header.key_length = 0;
+    header.total_body_length = 0;      // ...but declares an empty body
+
+    brpc::MemcacheResponse response;
+    response.raw_buffer().append(&header, sizeof(header));
+    const char next_response[] = "NEXT-RESPONSE-IN-BATCH";
+    response.raw_buffer().append(next_response, sizeof(next_response) - 1);
+
+    std::string version = "untouched";
+    ASSERT_FALSE(response.PopVersion(&version));
+    ASSERT_EQ("value_size=-4 is negative", response.LastError());
+    ASSERT_EQ("untouched", version);
+    ASSERT_EQ(sizeof(next_response) - 1, response.raw_buffer().size());
+    ASSERT_EQ(next_response, response.raw_buffer().to_string());
+}
+
+TEST(MemcacheParserTest, PopVersionConsumesValueWithoutOutput) {
+    brpc::policy::MemcacheResponseHeader header = {};
+    header.magic = brpc::policy::MC_MAGIC_RESPONSE;
+    header.command = brpc::policy::MC_BINARY_VERSION;
+    header.status = 0;                 // success
+    header.extras_length = 0;
+    header.key_length = 0;
+    header.total_body_length = 5;
+
+    brpc::MemcacheResponse response;
+    response.raw_buffer().append(&header, sizeof(header));
+    response.raw_buffer().append("1.6.9", 5);
+    const char next_response[] = "NEXT-RESPONSE-IN-BATCH";
+    response.raw_buffer().append(next_response, sizeof(next_response) - 1);
+
+    // A caller that does not want the string still gets the message consumed.
+    ASSERT_TRUE(response.PopVersion(NULL));
+    ASSERT_EQ(sizeof(next_response) - 1, response.raw_buffer().size());
+    ASSERT_EQ(next_response, response.raw_buffer().to_string());
+}
+
 TEST(MemcacheParserTest, SaslAuthDoesNotReadHeaderAfterPop) {
     // ParseMemcacheMessage fetched the 24-byte response header (a pointer into
     // source's front block), popped those bytes with source->pop_front(), and
