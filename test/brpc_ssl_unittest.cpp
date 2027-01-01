@@ -19,6 +19,8 @@
 
 // Date: Sun Jul 13 15:04:18 CST 2014
 
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -28,6 +30,11 @@
 #include <butil/macros.h>
 #include <butil/fd_guard.h>
 #include <butil/files/scoped_file.h>
+#include <butil/files/temp_file.h>
+#ifndef USE_MESALINK
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#endif
 #include <brpc/policy/baidu_rpc_meta.pb.h>
 #include <brpc/policy/baidu_rpc_protocol.h>
 #include <brpc/policy/most_common_message.h>
@@ -352,6 +359,158 @@ TEST_F(SSLTest, verify_peer_name) {
 
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
+}
+
+#ifndef USE_MESALINK
+static void CreateIPv6Certificate(butil::TempFile* cert_file) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> cert_bio(
+        BIO_new_file("cert1.crt", "r"), BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> key_bio(
+        BIO_new_file("cert1.key", "r"), BIO_free);
+    ASSERT_TRUE(cert_bio);
+    ASSERT_TRUE(key_bio);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(
+        PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr), X509_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+    ASSERT_TRUE(cert);
+    ASSERT_TRUE(key);
+    // Besides the SAN, remove the key usage: it lacks keyCertSign, which
+    // BoringSSL requires of a self-signed certificate.
+    for (int nid : {NID_subject_alt_name, NID_key_usage}) {
+        const int index = X509_get_ext_by_NID(cert.get(), nid, -1);
+        ASSERT_GE(index, 0);
+        X509_EXTENSION_free(X509_delete_ext(cert.get(), index));
+    }
+    char ip_san[] = "IP:::1";
+    std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
+        X509V3_EXT_nconf_nid(nullptr, nullptr, NID_subject_alt_name, ip_san),
+        X509_EXTENSION_free);
+    ASSERT_TRUE(san);
+    ASSERT_EQ(1, X509_add_ext(cert.get(), san.get(), -1));
+    ASSERT_GT(X509_sign(cert.get(), key.get(), EVP_sha256()), 0);
+
+    std::unique_ptr<BIO, decltype(&BIO_free)> pem(BIO_new(BIO_s_mem()), BIO_free);
+    ASSERT_TRUE(pem);
+    ASSERT_EQ(1, PEM_write_bio_X509(pem.get(), cert.get()));
+    char* data = nullptr;
+    const long size = BIO_get_mem_data(pem.get(), &data);
+    ASSERT_GT(size, 0);
+    ASSERT_EQ(0, cert_file->save_bin(data, static_cast<size_t>(size)));
+}
+
+// Returns false only if IPv6 or its loopback address is unavailable. Other
+// errors are left to the server to report.
+static bool HasIPv6Loopback() {
+    butil::fd_guard fd(socket(AF_INET6, SOCK_STREAM, 0));
+    if (fd < 0) {
+        return errno != EAFNOSUPPORT;
+    }
+    struct sockaddr_in6 addr = {};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    return bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 ||
+           errno != EADDRNOTAVAIL;
+}
+
+TEST_F(SSLTest, verify_ipv6_peer_name_with_load_balancer) {
+    if (!brpc::SupportsPeerNameVerification()) {
+        return;
+    }
+    if (!HasIPv6Loopback()) {
+        GTEST_SKIP() << "IPv6 loopback is unavailable";
+    }
+    butil::TempFile cert_file;
+    ASSERT_NO_FATAL_FAILURE(CreateIPv6Certificate(&cert_file));
+
+    EchoServiceImpl echo_svc;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.mutable_ssl_options()->default_cert.certificate = cert_file.fname();
+    server_options.mutable_ssl_options()->default_cert.private_key = "cert1.key";
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("[::1]:8613", &server_options));
+
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_HTTP;
+    options.succeed_without_server = false;
+    options.mutable_ssl_options()->verify.verify_mode = brpc::VerifyMode::VERIFY_PEER;
+    options.mutable_ssl_options()->verify.verify_depth = 1;
+    options.mutable_ssl_options()->verify.ca_file_path = cert_file.fname();
+
+    {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init("https://[::1]:8613", "rr", &options));
+        EXPECT_EQ("::1", channel.options().ssl_options().verify.expected_peer_name);
+        EXPECT_TRUE(channel.options().ssl_options().sni_name.empty());
+
+        test::EchoRequest req;
+        test::EchoResponse res;
+        req.set_message(EXP_REQUEST);
+        brpc::Controller cntl;
+        test::EchoService_Stub stub(&channel);
+        stub.Echo(&cntl, &req, &res, nullptr);
+        EXPECT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ(EXP_RESPONSE, res.message());
+    }
+    {
+        // An explicit TLS identity and SNI must not be overwritten.
+        options.mutable_ssl_options()->verify.expected_peer_name = "::2";
+        options.mutable_ssl_options()->sni_name = "localhost";
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init("https://[::1]:8613", "rr", &options));
+        EXPECT_EQ("::2", channel.options().ssl_options().verify.expected_peer_name);
+        EXPECT_EQ("localhost", channel.options().ssl_options().sni_name);
+
+        test::EchoRequest req;
+        test::EchoResponse res;
+        req.set_message(EXP_REQUEST);
+        brpc::Controller cntl;
+        test::EchoService_Stub stub(&channel);
+        stub.Echo(&cntl, &req, &res, nullptr);
+        EXPECT_TRUE(cntl.Failed());
+    }
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+#endif  // USE_MESALINK
+
+TEST_F(SSLTest, h2_with_https_url) {
+    const int port = 8613;
+    brpc::Server server;
+    brpc::ServerOptions server_options;
+    server_options.mutable_ssl_options()->default_cert.certificate = "cert1.crt";
+    server_options.mutable_ssl_options()->default_cert.private_key = "cert1.key";
+    EchoServiceImpl echo_svc;
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(port, &server_options));
+
+    // The URL alone enables TLS, with or without a load balancer.
+    // EchoServiceImpl asserts that the request it gets uses TLS.
+    brpc::ChannelOptions options;
+    options.protocol = brpc::PROTOCOL_H2;
+    const std::string url = "https://localhost:" + std::to_string(port);
+    for (const char* lb_name : {"rr", ""}) {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(url.c_str(), lb_name, &options));
+        SendMultipleRPC(&channel, 1);
+    }
+    EXPECT_EQ(2, echo_svc.count.load());
+
+    ASSERT_EQ(0, server.Stop(0));
+    ASSERT_EQ(0, server.Join());
+}
+
+TEST_F(SSLTest, https_url_with_invalid_host) {
+    for (brpc::ProtocolType protocol : {brpc::PROTOCOL_HTTP, brpc::PROTOCOL_H2}) {
+        brpc::Channel channel;
+        // succeed_without_server is on by default, so it's the URL that fails
+        // the initialization rather than the lack of servers.
+        brpc::ChannelOptions options;
+        options.protocol = protocol;
+        EXPECT_EQ(-1, channel.Init("https://[::1]: 8613", "rr", &options));
+    }
 }
 
 TEST_F(SSLTest, expected_peer_name_requires_peer_verification) {
