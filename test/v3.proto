@@ -36,3 +36,20 @@ message EchoResponse {
 service EchoService {
     rpc Echo(EchoRequest) returns (EchoResponse);
 };
+
+message OneofPayload {
+    int32 size = 1;
+};
+
+message OneofMessage {
+    int32 code = 1;
+    oneof data {
+        string text = 2;
+        int32 number = 3;
+        OneofPayload payload = 4;
+    }
+};
+
+message OneofMessages {
+    repeated OneofMessage items = 1;
+};

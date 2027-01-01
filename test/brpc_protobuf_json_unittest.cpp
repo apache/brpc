@@ -41,6 +41,7 @@
 #include "addressbook_encode_decode.pb.h"
 #include "addressbook_map.pb.h"
 #include "echo.pb.h"
+#include "v3.pb.h"
 
 namespace {  // just for coding-style check
 
@@ -1455,6 +1456,70 @@ TEST_F(ProtobufJsonTest, pb_to_json_edge_case) {
     bool ret2 = json2pb::ProtoMessageToJson(data1, &info3, &error2);
     ASSERT_TRUE(ret2);
     ASSERT_TRUE(error2.empty());
+}
+
+TEST_F(ProtobufJsonTest, pb_to_json_always_print_oneof) {
+    json2pb::Pb2JsonOptions options;
+    options.always_print_primitive_fields = true;
+    std::string error;
+
+    // No member is set.
+    {
+        v3::OneofMessage msg;
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msg, &json, options, &error)) << error;
+        ASSERT_EQ("{\"code\":0}", json);
+    }
+
+    // Only the member being set is printed, including those with default values.
+    {
+        v3::OneofMessage msg;
+        msg.set_text("foo");
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msg, &json, options, &error)) << error;
+        ASSERT_EQ("{\"code\":0,\"text\":\"foo\"}", json);
+
+        v3::OneofMessage parsed;
+        ASSERT_TRUE(json2pb::JsonToProtoMessage(json, &parsed, &error)) << error;
+        ASSERT_EQ(v3::OneofMessage::kText, parsed.data_case());
+        ASSERT_EQ("foo", parsed.text());
+    }
+    {
+        v3::OneofMessage msg;
+        msg.set_number(0);
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msg, &json, options, &error)) << error;
+        ASSERT_EQ("{\"code\":0,\"number\":0}", json);
+    }
+
+    // Fields inside a message member are still printed.
+    {
+        v3::OneofMessage msg;
+        msg.mutable_payload();
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msg, &json, options, &error)) << error;
+        ASSERT_EQ("{\"code\":0,\"payload\":{\"size\":0}}", json);
+    }
+
+    // Repeated messages.
+    {
+        v3::OneofMessages msgs;
+        msgs.add_items()->set_text("foo");
+        msgs.add_items()->set_number(1);
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msgs, &json, options, &error)) << error;
+        ASSERT_EQ("{\"items\":[{\"code\":0,\"text\":\"foo\"},"
+                  "{\"code\":0,\"number\":1}]}", json);
+    }
+
+    // The option is off.
+    {
+        v3::OneofMessage msg;
+        msg.set_number(0);
+        std::string json;
+        ASSERT_TRUE(json2pb::ProtoMessageToJson(msg, &json, &error)) << error;
+        ASSERT_EQ("{\"number\":0}", json);
+    }
 }
 
 TEST_F(ProtobufJsonTest, pb_to_json_expected_failed_case) {

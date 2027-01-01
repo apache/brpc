@@ -101,6 +101,16 @@ Pb2JsonOptions::Pb2JsonOptions()
     , single_repeated_to_array(false) {
 }
 
+// Returns true if `field' is a member of a oneof declared in the .proto file.
+// proto3 `optional' fields are not: their oneof is synthesized by protoc.
+static bool IsOneofMember(const google::protobuf::FieldDescriptor* field) {
+#if GOOGLE_PROTOBUF_VERSION >= 3012000
+    return field->real_containing_oneof() != nullptr;
+#else
+    return field->containing_oneof() != nullptr;
+#endif
+}
+
 class PbToJsonConverter {
 public:
     explicit PbToJsonConverter(const Pb2JsonOptions& opt) : _option(opt) {}
@@ -177,8 +187,10 @@ bool PbToJsonConverter::Convert(const google::protobuf::Message& message, Handle
                 _error = "Missing required field: " + butil::EnsureString(field->full_name());
                 return false;
             }
-            // Whether dumps default fields
-            if (!_option.always_print_primitive_fields) {
+            // Whether dumps default fields. Members of a oneof are never dumped
+            // when unset, otherwise the json has several members of the oneof
+            // and parsing it back selects the wrong one.
+            if (!_option.always_print_primitive_fields || IsOneofMember(field)) {
                 continue;
             }
         } else if (field->is_repeated()
