@@ -33,15 +33,18 @@ namespace flatbuffers {
 namespace {
 
 void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
 #if BRPC_WITH_RDMA
     if (!rdma::IsRdmaAvailable()) {
-        return storage->allocate(size);
+        return storage->allocate_with_aligned_tail(size, kBufferAlignment);
     }
     // SingleIOBuf normally uses the registered IOBuf pool. Its largest block
     // class (type 2) is 2 MiB, including the IOBuf block header. Larger buffers
     // and failed pool allocations fall back to separately registered storage.
     if (static_cast<size_t>(size) + sizeof(butil::IOBuf::Block) <= rdma::GetBlockSize(2)) {
-        void* data = storage->allocate(size);
+        void* data = storage->allocate_with_aligned_tail(size, kBufferAlignment);
         if (data != nullptr) {
             return data;
         }
@@ -80,7 +83,7 @@ void* AllocateStorage(butil::SingleIOBuf* storage, uint32_t size) {
     }
     return data;
 #else
-    return storage->allocate(size);
+    return storage->allocate_with_aligned_tail(size, kBufferAlignment);
 #endif  // BRPC_WITH_RDMA
 }
 
@@ -158,18 +161,23 @@ const uint8_t* Message::data() const {
 
 bool Message::parse_msg_from_iobuf(const butil::IOBuf& buf, size_t msg_size,
                                    size_t meta_size) {
+    return parse_msg_from_iobuf(buf, msg_size, meta_size, kBufferAlignment);
+}
+
+bool Message::parse_msg_from_iobuf(const butil::IOBuf& buf, size_t msg_size,
+                                   size_t meta_size, size_t alignment) {
     const size_t total = buf.size();
     // Subtraction avoids overflow, and the limits cover SingleIOBuf's uint32_t
     // sizes, including allocation overhead, before any narrowing conversion.
-    if (msg_size == 0 || total >= FLATBUFFERS_MAX_BUFFER_SIZE ||
+    if (!IsValidBufferAlignment(alignment) ||
+        msg_size == 0 || total >= FLATBUFFERS_MAX_BUFFER_SIZE ||
         meta_size > total || msg_size != total - meta_size) {
         return false;
     }
     butil::SingleIOBuf storage;
     const butil::StringPiece first = buf.backing_block(0);
     if (first.size() == total &&
-        reinterpret_cast<uintptr_t>(first.data() + meta_size) %
-            kBufferAlignment == 0) {
+        reinterpret_cast<uintptr_t>(first.data() + meta_size) % alignment == 0) {
         if (!storage.assign(buf, static_cast<uint32_t>(total))) {
             return false;
         }
@@ -261,7 +269,12 @@ Message SlabAllocator::ReleasePayload(const uint8_t* msg_data, uint32_t msg_size
 
 bool ParseFbFromIOBUF(Message* msg, size_t msg_size, const butil::IOBuf& buf,
                       size_t meta_size) {
-    return msg && msg->parse_msg_from_iobuf(buf, msg_size, meta_size);
+    return ParseFbFromIOBUF(msg, msg_size, buf, meta_size, kBufferAlignment);
+}
+
+bool ParseFbFromIOBUF(Message* msg, size_t msg_size, const butil::IOBuf& buf,
+                      size_t meta_size, size_t alignment) {
+    return msg && msg->parse_msg_from_iobuf(buf, msg_size, meta_size, alignment);
 }
 
 bool SerializeFbToIOBUF(const Message* msg, butil::IOBuf& buf) {

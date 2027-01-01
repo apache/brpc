@@ -1171,6 +1171,39 @@ TEST_F(IOBufTest, extended_backup) {
     }
 }
 
+TEST_F(IOBufTest, extended_backup_after_aligned_tail_release) {
+    butil::iobuf::remove_tls_block_chain();
+    butil::IOBuf buf;
+    butil::IOBufAsZeroCopyOutputStream stream(&buf);
+    void* data = nullptr;
+    int size = 0;
+    ASSERT_TRUE(stream.Next(&data, &size));
+    ASSERT_GT(size, 144);
+    const int kept = size - 144;
+    memset(data, 'a', kept);
+    stream.BackUp(144);
+    const auto* first = butil::IOBufPrivateAccessor::block_ref(buf, 0)->block;
+
+    // The allocation uses 143 bytes and alignment consumes the last byte.
+    // Profiling disables reuse of the block released by BackUp.
+    const bool profiling = butil::IsIOBufProfilerEnabled();
+    butil::SingleIOBuf tail;
+    ASSERT_NE(nullptr, tail.allocate_with_aligned_tail(143, 64));
+    if (!profiling) {
+        ASSERT_EQ(first, tail.get_cur_ref().block);
+        ASSERT_TRUE(first->full());
+    }
+    tail.reset();
+    ASSERT_EQ(1, first->ref_count());
+
+    ASSERT_TRUE(stream.Next(&data, &size));
+    ASSERT_EQ(2u, buf.backing_block_num());
+    stream.BackUp(size + 1);
+    EXPECT_EQ(!profiling, first->full());
+    EXPECT_EQ(kept - 1, stream.ByteCount());
+    EXPECT_EQ(std::string(kept - 1, 'a'), buf.to_string());
+}
+
 TEST_F(IOBufTest, backup_iobuf_never_called_next) {
     {
         // Consume the left TLS block so that later cases are easier

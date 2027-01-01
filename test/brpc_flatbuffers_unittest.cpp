@@ -19,6 +19,8 @@
 #if BRPC_WITH_FLATBUFFERS
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
+#include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -42,12 +44,15 @@ using brpc::flatbuffers::MessageBuilder;
 using brpc::flatbuffers::SlabAllocator;
 using brpc::flatbuffers::ServiceDescriptor;
 using brpc::flatbuffers::BrpcDescriptorTable;
+using brpc::flatbuffers::kBufferAlignment;
 using brpc_fbtest::Payload;
 
 static_assert(!std::is_copy_constructible<MessageBuilder>::value);
 static_assert(!std::is_copy_assignable<MessageBuilder>::value);
 static_assert(!std::is_move_constructible<MessageBuilder>::value);
 static_assert(!std::is_move_assignable<MessageBuilder>::value);
+
+constexpr uint8_t kInvalidAlignments[] = {0, 3, 24, 128};
 
 void FinishPayload(::flatbuffers::FlatBufferBuilder& builder,
                    const std::string& text, int64_t value = 42) {
@@ -245,6 +250,81 @@ TEST(FlatbuffersTest, ParseAlignedStorageIsSharedAndRetained) {
     EXPECT_EQ(1, frees);
 }
 
+TEST(FlatbuffersTest, ParseUsesPayloadAlignmentAfterMetadata) {
+    for (size_t alignment : {4u, 8u, 16u, 32u, 64u}) {
+        SCOPED_TRACE(alignment);
+        // Omit the int64 field for the four-byte case.
+        const int64_t value = alignment == 4 ? 0 : 42;
+        Message source = MakeMessage(16, value);
+        for (size_t meta : {alignment, alignment / 2}) {
+            SCOPED_TRACE(meta);
+            void* raw = nullptr;
+            const size_t total = meta + source.size();
+            ASSERT_EQ(0, posix_memalign(&raw, kBufferAlignment, total));
+            auto* payload = static_cast<uint8_t*>(raw) + meta;
+            memset(raw, 'h', meta);
+            memcpy(payload, source.data(), source.size());
+            butil::IOBuf wire;
+            ASSERT_EQ(0, wire.append_user_data(raw, total, free));
+            Message parsed;
+            ASSERT_TRUE(parsed.parse_msg_from_iobuf(
+                wire, source.size(), meta, alignment));
+            if (meta == alignment) {
+                ASSERT_EQ(payload, parsed.data());
+            } else {
+                ASSERT_NE(payload, parsed.data());
+                ASSERT_EQ(0u, reinterpret_cast<uintptr_t>(parsed.data()) %
+                                  kBufferAlignment);
+            }
+            ASSERT_EQ(meta, parsed.get_meta_size());
+            ASSERT_EQ(source.size(), parsed.size());
+            EXPECT_EQ(0, memcmp(raw, parsed.mutable_buf_begin(), total));
+            wire.clear();
+            ExpectPayload(parsed, 16, value);
+        }
+    }
+}
+
+TEST(FlatbuffersTest, ParseByteAndWordAlignedStorage) {
+    alignas(kBufferAlignment) uint8_t bytes[16] = {};
+    for (size_t alignment : {1u, 2u}) {
+        butil::IOBuf wire;
+        ASSERT_EQ(0, wire.append_user_data(bytes + alignment, 8, [](void*) {}));
+        Message parsed;
+        ASSERT_TRUE(parsed.parse_msg_from_iobuf(wire, 8, 0, alignment));
+        EXPECT_EQ(bytes + alignment, parsed.data());
+    }
+}
+
+TEST(FlatbuffersTest, ParseLegacyOverloadsRequireFullAlignment) {
+    alignas(kBufferAlignment) uint8_t bytes[64] = {};
+    auto* payload = bytes + 32;
+    butil::IOBuf wire;
+    ASSERT_EQ(0, wire.append_user_data(payload, 32, [](void*) {}));
+    Message parsed;
+    ASSERT_TRUE(parsed.parse_msg_from_iobuf(wire, 32, 0));
+    EXPECT_NE(payload, parsed.data());
+    ASSERT_TRUE(brpc::flatbuffers::ParseFbFromIOBUF(&parsed, 32, wire));
+    EXPECT_NE(payload, parsed.data());
+    ASSERT_TRUE(brpc::flatbuffers::ParseFbFromIOBUF(&parsed, 32, wire, 0, 32));
+    EXPECT_EQ(payload, parsed.data());
+}
+
+TEST(FlatbuffersTest, ParseRejectsInvalidAlignmentWithoutChangingMessage) {
+    Message msg = MakeMessage();
+    const uint8_t* data = msg.data();
+    Message source = MakeMessage(32);
+    butil::IOBuf wire;
+    ASSERT_TRUE(source.append_msg_to_iobuf(wire));
+    for (size_t alignment : kInvalidAlignments) {
+        SCOPED_TRACE(alignment);
+        EXPECT_FALSE(msg.parse_msg_from_iobuf(
+            wire, source.size(), source.get_meta_size(), alignment));
+        EXPECT_EQ(data, msg.data());
+        ExpectPayload(msg, 16);
+    }
+}
+
 TEST(FlatbuffersTest, ParseFragmentedUnalignedAndReplace) {
     for (size_t length : {16u, 8192u, 32768u}) {
         Message source = MakeMessage(length);
@@ -259,7 +339,9 @@ TEST(FlatbuffersTest, ParseFragmentedUnalignedAndReplace) {
         ASSERT_EQ(2u, wire.backing_block_num());
         Message parsed = MakeMessage(1);
         ASSERT_TRUE(parsed.parse_msg_from_iobuf(wire, source.size(), 0));
-        ASSERT_TRUE(parsed.parse_msg_from_iobuf(wire, source.size(), 0));
+        // Even an 8-byte aligned first block cannot hold the entire payload.
+        ASSERT_TRUE(parsed.parse_msg_from_iobuf(wire, source.size(), 0, 8));
+        EXPECT_NE(first, parsed.data());
         wire.clear();
         ExpectPayload(parsed, length);
         EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(parsed.data()) %
@@ -454,6 +536,53 @@ TEST(FlatbuffersDescriptorTest, LegacyGlobalAndWhitespace) {
     EXPECT_EQ(0, desc.method(0)->index());
     EXPECT_EQ(2, desc.method(2)->index());
     EXPECT_EQ("Global.First", desc.method(0)->full_name());
+    for (int i = 0; i < desc.method_count(); ++i) {
+        EXPECT_EQ(kBufferAlignment, desc.method(i)->request_alignment());
+        EXPECT_EQ(kBufferAlignment, desc.method(i)->response_alignment());
+    }
+    brpc::flatbuffers::MethodDescriptor legacy("First", &desc, 0);
+    EXPECT_EQ(kBufferAlignment, legacy.request_alignment());
+    EXPECT_EQ(kBufferAlignment, legacy.response_alignment());
+}
+
+TEST(FlatbuffersDescriptorTest, AlignmentsDefaultIndependently) {
+    ServiceDescriptor requests;
+    ASSERT_EQ(0, requests.init({"test", "Svc", "A B", {41, 7}, {8, 4}}));
+    EXPECT_EQ(8u, requests.FindMethodByIndex(41)->request_alignment());
+    EXPECT_EQ(4u, requests.FindMethodByIndex(7)->request_alignment());
+    EXPECT_EQ(kBufferAlignment, requests.method(0)->response_alignment());
+
+    ServiceDescriptor* output = nullptr;
+    ASSERT_EQ(0, brpc::flatbuffers::parse_service_descriptors(
+        {"test", "Svc", "A B", {41, 7}, {}, {32, 16}}, &output));
+    std::unique_ptr<ServiceDescriptor> responses(output);
+    EXPECT_EQ(kBufferAlignment, responses->method(1)->request_alignment());
+    EXPECT_EQ(32u, responses->method(0)->response_alignment());
+    EXPECT_EQ(16u, responses->method(1)->response_alignment());
+}
+
+TEST(FlatbuffersDescriptorTest, InvalidAlignments) {
+    ServiceDescriptor desc;
+    const auto reject = [&](const std::vector<uint8_t>& requests,
+                            const std::vector<uint8_t>& responses) {
+        const BrpcDescriptorTable table = {"test", "Svc", "A B", {}, requests, responses};
+        errno = 0;
+        EXPECT_EQ(-1, desc.init(table));
+        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(0, desc.method_count());
+        ServiceDescriptor* output = &desc;
+        errno = 0;
+        EXPECT_EQ(-1, brpc::flatbuffers::parse_service_descriptors(
+            table, &output));
+        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(&desc, output);
+    };
+    reject({8}, {});
+    reject({}, {8, 4, 16});
+    for (uint8_t alignment : kInvalidAlignments) {
+        reject({4, alignment}, {});
+        reject({}, {8, alignment});
+    }
 }
 
 TEST(FlatbuffersDescriptorTest, InvalidTablesAndFailureOwnership) {
@@ -468,7 +597,9 @@ TEST(FlatbuffersDescriptorTest, InvalidTablesAndFailureOwnership) {
     };
     ServiceDescriptor desc;
     for (const auto& table : invalid) {
-        EXPECT_NE(0, desc.init(table));
+        errno = 0;
+        EXPECT_EQ(-1, desc.init(table));
+        EXPECT_EQ(EINVAL, errno);
         EXPECT_EQ(0, desc.method_count());
         ServiceDescriptor* output = &desc;
         EXPECT_NE(0, brpc::flatbuffers::parse_service_descriptors(table, &output));
@@ -482,6 +613,8 @@ TEST(FlatbuffersDescriptorTest, InvalidTablesAndFailureOwnership) {
         {"test", "Service", "A", {0}}, &output));
     std::unique_ptr<ServiceDescriptor> owner(output);
     EXPECT_EQ("test.Service", owner->full_name());
+    EXPECT_EQ(kBufferAlignment, owner->method(0)->request_alignment());
+    EXPECT_EQ(kBufferAlignment, owner->method(0)->response_alignment());
 }
 
 }  // namespace

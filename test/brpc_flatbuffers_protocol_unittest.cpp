@@ -102,6 +102,11 @@ std::string Frame(const std::string& meta, const std::string& payload) {
     return Header(meta.size() + payload.size(), meta.size()) + meta + payload;
 }
 
+void ExpectPaddedMeta(const std::string& meta, size_t table_size) {
+    ASSERT_EQ(64u, kHeaderSize + meta.size());
+    EXPECT_EQ(std::string(meta.size() - table_size, '\0'), meta.substr(table_size));
+}
+
 std::string Bytes(const Message& message) {
     return std::string(reinterpret_cast<const char*>(message.data()),
                        message.size());
@@ -521,6 +526,95 @@ TEST(FlatBuffersFramingTest, EmptyMetadataIsSafelySeparatedForProcessorValidatio
     }
 }
 
+TEST(FlatBuffersSerializationTest, BuilderAndParseCopyRealignTlsCursor) {
+    using brpc::flatbuffers::kBufferAlignment;
+    const bool profiling = butil::IsIOBufProfilerEnabled();
+    butil::iobuf::remove_tls_block_chain();
+    const auto* tls = butil::iobuf::get_g_tls_data();
+    const auto check_cursor = [=](const butil::IOBuf::Block* block) {
+        EXPECT_EQ(profiling ? nullptr : block, tls->block_head);
+        EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(block->data + block->size) %
+                          kBufferAlignment);
+    };
+
+    // Keep a reference to the odd-sized slice while the builder reuses its block.
+    butil::IOBuf prefix;
+    ASSERT_EQ(0, prefix.append("abc", 3));
+    const auto* block = tls->block_head;
+    ASSERT_NE(nullptr, block);
+    MessageBuilder builder(257);
+    builder.Finish(brpc_fbtest::CreatePayload(builder, 42));
+    const Message message = builder.ReleaseMessage();
+    ASSERT_EQ(block, message._iobuf.get_cur_ref().block);
+    check_cursor(block);
+
+    // FlatBufferBuilder rounds its initial capacity before calling allocate.
+    // Exercise a genuinely odd allocation too.
+    brpc::flatbuffers::SlabAllocator slab;
+    uint8_t* p = slab.allocate(99);
+    EXPECT_EQ(99 + brpc::flatbuffers::kDefaultMetaSize + kBufferAlignment - 1,
+              slab.active_storage().get_length());
+    slab.deallocate(p, 99);
+    if (!profiling) {
+        check_cursor(block);
+    }
+
+    // Misalign the TLS cursor again, independently of the input's odd prefix.
+    ASSERT_EQ(0, prefix.append("xyz", 3));
+    block = tls->block_head;
+    ASSERT_NE(nullptr, block);
+    alignas(kBufferAlignment) char bytes[128] = {};
+    ASSERT_LE(3 + message.size(), sizeof(bytes));
+    memcpy(bytes + 3, message.data(), message.size());
+    butil::IOBuf input;
+    ASSERT_EQ(0, input.append_user_data(bytes, 3 + message.size(), [](void*) {}));
+    Message parsed;
+    ASSERT_TRUE(parsed.parse_msg_from_iobuf(input, message.size(), 3));
+    ASSERT_TRUE(parsed.Verify<Payload>());
+    EXPECT_EQ(Bytes(message), Bytes(parsed));
+    ASSERT_EQ(block, parsed._iobuf.get_cur_ref().block);
+    check_cursor(block);
+    EXPECT_EQ("abcxyz", prefix.to_string());
+    if (profiling) {
+        return;
+    }
+    const char* cursor = block->data + block->size;
+    butil::IOBuf next;
+    ASSERT_EQ(0, next.push_back('x'));
+    EXPECT_EQ(cursor, next.backing_block(0).data());
+}
+
+TEST(FlatBuffersSerializationTest, ParseCopyPreservesBlockSizeBoundaries) {
+    constexpr size_t header = sizeof(butil::IOBuf::Block);
+    const size_t tls = butil::GetDefaultBlockSize() - header;
+    const size_t large = 64 * 1024 - header;
+    const size_t huge = 2 * 1024 * 1024 - header;
+    butil::iobuf::remove_tls_block_chain();
+    // 65,377 bytes + 64-byte prefix + 63-byte slack + 32-byte header = 64 KiB.
+    brpc::flatbuffers::SlabAllocator slab;
+    slab.allocate(65377);
+    EXPECT_EQ(large, slab.active_storage().get_cur_ref().block->cap);
+
+    for (size_t size : {tls - 1, tls, tls + 1, large - 1, large, huge - 1, huge}) {
+        SCOPED_TRACE(size);
+        // Force a copy whose allocation, including alignment slack, is 'size'.
+        const size_t n = size - (brpc::flatbuffers::kBufferAlignment - 1);
+        std::vector<uint8_t> bytes(n + 1);
+        butil::IOBuf input;
+        ASSERT_EQ(0, input.append_user_data(bytes.data() + 1, n, [](void*) {}));
+        Message parsed;
+        ASSERT_TRUE(parsed.parse_msg_from_iobuf(input, n, 0));
+        butil::IOBuf output;
+        ASSERT_TRUE(parsed.append_msg_to_iobuf(output));
+        ASSERT_EQ(1u, output.backing_block_num());
+        const auto* block = butil::IOBufPrivateAccessor::block_ref(output, 0)->block;
+        // Fill the TLS tail exactly. Dedicated blocks retain the requested size.
+        EXPECT_EQ(std::max(tls, size), block->cap);
+        EXPECT_TRUE(block->full());
+        EXPECT_EQ(nullptr, butil::iobuf::get_g_tls_data()->block_head);
+    }
+}
+
 TEST(FlatBuffersSerializationTest, RejectsNullProtobufEmptyCompressionAndChecksum) {
     google::protobuf::DescriptorProto protobuf;
     Message empty;
@@ -646,6 +740,7 @@ TEST(FlatBuffersSerializationTest, RequestFrameHasBigEndianHeaderAndMetaTable) {
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(expected), sizeof(expected)),
               wire.substr(0, sizeof(expected)));
     ASSERT_EQ(kHeaderSize + body, wire.size());
+    ExpectPaddedMeta(wire.substr(kHeaderSize, meta_size), 48);
     RequestFields meta;
     ASSERT_TRUE(DecodeRequestMeta(wire.substr(kHeaderSize, meta_size), &meta));
     EXPECT_EQ(descriptor.index(), meta.service_id);
@@ -655,6 +750,37 @@ TEST(FlatBuffersSerializationTest, RequestFrameHasBigEndianHeaderAndMetaTable) {
     EXPECT_EQ(0x0102030405060708ULL, meta.correlation_id);
     EXPECT_EQ(Bytes(request), wire.substr(kHeaderSize + meta_size, size));
     EXPECT_EQ("abc", wire.substr(kHeaderSize + meta_size + size));
+}
+
+TEST(FlatBuffersSerializationTest, BodyLimitIncludesMetadataPadding) {
+    GFLAGS_NAMESPACE::FlagSaver restore_flags;
+    ServiceDescriptor descriptor;
+    ASSERT_EQ(0, descriptor.init({"brpc_fbtest", "Pack", "Echo", {7}}));
+    butil::IOBuf payload;
+    payload.append(Bytes(MakePayload()));
+    const size_t body_size = 52 + payload.size() + 3;
+    for (size_t limit : {body_size - 1, body_size}) {
+        brpc::FLAGS_max_body_size = limit;
+        brpc::Controller cntl;
+        brpc::ControllerPrivateAccessor(&cntl).set_flatbuffers_method(
+            descriptor.method(0));
+        cntl.request_attachment().append("att");
+        butil::IOBuf wire;
+        brpc::policy::PackFlatBuffersRequest(
+            &wire, nullptr, 42, nullptr, &cntl, payload, nullptr);
+        if (limit < body_size) {
+            EXPECT_EQ(brpc::EREQUEST, cntl.ErrorCode());
+            EXPECT_TRUE(wire.empty());
+        } else {
+            ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            ASSERT_EQ(kHeaderSize + limit, wire.size());
+            brpc::ParseResult result = brpc::policy::ParseFlatBuffersMessage(
+                &wire, nullptr, false, nullptr);
+            ASSERT_EQ(brpc::PARSE_OK, result.error());
+            result.message()->Destroy();
+            EXPECT_TRUE(wire.empty());
+        }
+    }
 }
 
 class RejectingAuthenticator : public brpc::Authenticator {
@@ -1884,6 +2010,7 @@ TEST_F(FlatBuffersProtocolTest, ExtendedRequestMetadataTraversesRealSocket) {
     std::string reply_meta;
     std::string reply_payload;
     ASSERT_TRUE(ReadFrame(fd, &reply_meta, &reply_payload));
+    ExpectPaddedMeta(reply_meta, 40);
     ResponseFields reply;
     ASSERT_TRUE(DecodeResponseMeta(reply_meta, &reply));
     EXPECT_EQ(0, reply.error_code);
@@ -1899,12 +2026,47 @@ TEST_F(FlatBuffersProtocolTest, ExtendedRequestMetadataTraversesRealSocket) {
     ExpectReply(response, request, method(41));
 }
 
+TEST_F(FlatBuffersProtocolTest, LegacyRequestAndPaddedResponseBodyLimit) {
+    const Message request = MakePayload();
+    ::flatbuffers::FlatBufferBuilder fbb;
+    fbb.Finish(brpc_frpc::CreateRequestMeta(
+        fbb, method()->service()->index(), method()->index(), request.size(), 0, 42));
+    ASSERT_EQ(48u, fbb.GetSize());
+    const std::string wire = Frame(Finished(fbb), Bytes(request));
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr,
+                                         kRpcTimeoutMs));
+    ASSERT_GE(static_cast<int>(fd), 0);
+    ASSERT_TRUE(ConfigureSocket(fd));
+    ASSERT_TRUE(WriteExactly(fd, wire));
+    std::string meta;
+    std::string payload;
+    ASSERT_TRUE(ReadFrame(fd, &meta, &payload));
+    ExpectPaddedMeta(meta, 32);
+    ResponseFields reply;
+    ASSERT_TRUE(DecodeResponseMeta(meta, &reply));
+    ASSERT_EQ(0, reply.error_code);
+    EXPECT_EQ(42u, reply.correlation_id);
+    ASSERT_EQ(reply.message_size, payload.size());
+
+    // The unpadded request still fits, but the padded reply is one byte over.
+    GFLAGS_NAMESPACE::FlagSaver restore_flags;
+    brpc::FLAGS_max_body_size = meta.size() + payload.size() - 1;
+    ASSERT_TRUE(WriteExactly(fd, wire));
+    ASSERT_TRUE(ReadFrame(fd, &meta, &payload));
+    ExpectPaddedMeta(meta, 32);
+    ASSERT_TRUE(DecodeResponseMeta(meta, &reply));
+    EXPECT_EQ(brpc::ERESPONSE, reply.error_code);
+    EXPECT_EQ(42u, reply.correlation_id);
+    EXPECT_TRUE(payload.empty());
+    EXPECT_EQ(2, service.entered.load());
+}
+
 TEST_F(FlatBuffersProtocolTest, MalformedRequestLengthsFailBeforeServiceDispatch) {
     const Message request = MakePayload();
     const std::string payload = Bytes(request) + "att";
     for (int variant = 0; variant < 6; ++variant) {
         SCOPED_TRACE(variant);
-        RequestFields fields = RequestFor(method(), request.size(), 3, 991 + variant);
+        RequestFields fields = RequestFor(method(), request.size(), 3, variant);
         switch (variant) {
         // A zero message size is the default and leaves the field absent.
         case 0: fields.message_size = 0; break;
@@ -1923,10 +2085,13 @@ TEST_F(FlatBuffersProtocolTest, MalformedRequestLengthsFailBeforeServiceDispatch
         std::string reply_meta;
         std::string reply_payload;
         ASSERT_TRUE(ReadFrame(fd, &reply_meta, &reply_payload));
+        // With a zero correlation ID the error table is only 20 bytes.
+        // Even this 32-byte header and table must be padded to 64 bytes.
+        ExpectPaddedMeta(reply_meta, variant == 0 ? 20 : 32);
         ResponseFields reply;
         ASSERT_TRUE(DecodeResponseMeta(reply_meta, &reply));
         EXPECT_EQ(variant == 5 ? brpc::ENOMETHOD : brpc::EREQUEST, reply.error_code);
-        EXPECT_EQ(static_cast<uint64_t>(991 + variant), reply.correlation_id);
+        EXPECT_EQ(fields.correlation_id, reply.correlation_id);
         EXPECT_EQ(0u, reply.message_size);
         EXPECT_EQ(0u, reply.attachment_size);
         EXPECT_TRUE(reply_payload.empty());
@@ -2055,6 +2220,28 @@ private:
     std::condition_variable _condition;
     bool _release = false;
 };
+
+TEST(FlatBuffersResponseTest, AcceptsLegacyUnpaddedResponse) {
+    ScriptedPeer peer;
+    ASSERT_TRUE(peer.Start([](const RequestFields& request, const std::string& payload) {
+        ::flatbuffers::FlatBufferBuilder fbb;
+        fbb.Finish(brpc_frpc::CreateResponseMeta(
+            fbb, 0, request.message_size, 0, request.correlation_id));
+        EXPECT_EQ(32u, fbb.GetSize());
+        return Frame(Finished(fbb), payload);
+    }));
+    brpc::Channel channel;
+    ASSERT_EQ(0, InitChannel(&channel, peer.endpoint()));
+    ServiceDescriptor descriptor;
+    ASSERT_EQ(0, descriptor.init({"brpc_fbtest", "Peer", "Echo", {7}}));
+    const Message request = MakePayload();
+    Message response;
+    brpc::Controller cntl;
+    channel.FBCallMethod(descriptor.method(0), &cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_TRUE(response.Verify<Payload>());
+    EXPECT_EQ(Bytes(request), Bytes(response));
+}
 
 TEST(FlatBuffersResponseTest, ExtendedResponseMetadataUsesDeclaredPayloadOffset) {
     ScriptedPeer peer;

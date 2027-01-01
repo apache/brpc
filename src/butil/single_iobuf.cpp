@@ -17,6 +17,7 @@
 
 // SingleIOBuf - A continuous zero-copied buffer
 
+#include <algorithm>
 #include "butil/logging.h"                  // CHECK, LOG
 #include "butil/iobuf.h"
 #include "butil/iobuf_inl.h"
@@ -81,6 +82,11 @@ void SingleIOBuf::swap(SingleIOBuf& other) {
 }
 
 void* SingleIOBuf::allocate(uint32_t size) {
+    return allocate_with_aligned_tail(size, 1);
+}
+
+void* SingleIOBuf::allocate_with_aligned_tail(uint32_t size, size_t alignment) {
+    DCHECK(alignment && (alignment & (alignment - 1)) == 0);
     IOBuf::Block* b = alloc_block_by_size(size);
     if (!b) {
         return nullptr;
@@ -88,9 +94,14 @@ void* SingleIOBuf::allocate(uint32_t size) {
     _cur_ref.offset = b->size;
     _cur_ref.length = size;
     _cur_ref.block = b;
-    b->size += size;
+    // Align the actual end address, since a reused block can start at any
+    // offset. Padding consumes only unused capacity outside the slice.
+    char* data = b->data + b->size;
+    const size_t padding =
+        -reinterpret_cast<uintptr_t>(data + size) & (alignment - 1);
+    b->size += size + std::min(padding, b->left_space() - size);
     b->inc_ref();
-    return b->data + _cur_ref.offset;
+    return data;
 }
 
 void SingleIOBuf::deallocate(void* p) {

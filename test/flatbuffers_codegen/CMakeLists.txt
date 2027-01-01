@@ -133,10 +133,26 @@ if(BRPC_CODEGEN_BRPC_LIBRARY)
     find_package(ZLIB REQUIRED)
     find_library(CODEGEN_GFLAGS_LIBRARY gflags)
     find_library(CODEGEN_LEVELDB_LIBRARY leveldb)
+    # The protocol tests use the generated protobuf and FRPC metadata headers.
+    get_filename_component(brpc_library_dir "${BRPC_CODEGEN_BRPC_LIBRARY}" DIRECTORY)
+    # A cached path can belong to a different libbrpc.
+    unset(CODEGEN_BRPC_PROTO_INCLUDE_DIR CACHE)
+    find_path(CODEGEN_BRPC_PROTO_INCLUDE_DIR brpc/options.pb.h
+        HINTS "${brpc_library_dir}/src"
+              "${brpc_library_dir}/../../src/brpc"
+              "${brpc_library_dir}/../../src"
+              "${brpc_library_dir}/../include"
+        NO_DEFAULT_PATH)
+    if(NOT CODEGEN_BRPC_PROTO_INCLUDE_DIR)
+        message(FATAL_ERROR "Cannot find generated brpc/options.pb.h for ${BRPC_CODEGEN_BRPC_LIBRARY}")
+    endif()
     add_executable(brpc_codegen_runtime runtime.cpp $<TARGET_OBJECTS:brpc_codegen_compile>)
     # Keep protobuf::libprotobuf from moving the selected headers after FlatBuffers.
     set_property(TARGET brpc_codegen_runtime PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
-    target_include_directories(brpc_codegen_runtime PRIVATE ${CODEGEN_INCLUDE_DIRS})
+    # Inject frames at the protocol boundary as in the bRPC unit tests.
+    target_compile_options(brpc_codegen_runtime PRIVATE -fno-access-control)
+    target_include_directories(brpc_codegen_runtime PRIVATE
+        ${CODEGEN_INCLUDE_DIRS} "${CODEGEN_BRPC_PROTO_INCLUDE_DIR}")
     target_compile_features(brpc_codegen_runtime PRIVATE cxx_std_${CODEGEN_CXX_STANDARD})
     target_link_libraries(brpc_codegen_runtime PRIVATE
         "${BRPC_CODEGEN_BRPC_LIBRARY}" protobuf::libprotobuf

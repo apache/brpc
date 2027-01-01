@@ -250,6 +250,14 @@ function(expect_compiles name text)
     message(STATUS "Compiled ${name}")
 endfunction()
 
+function(expect_alignments name requests responses)
+    file(READ "${WORK}/${name}/echo.brpc.fb.cpp" source)
+    string(FIND "${source}" "{${requests}}, {${responses}}" position)
+    if(position LESS 0)
+        message(FATAL_ERROR "${name}: expected alignments {${requests}}, {${responses}}")
+    endif()
+endfunction()
+
 function(expect_distinct_headers name first_stem second_stem)
     set(directory "${WORK}/header_guards_${name}")
     set(includes)
@@ -473,7 +481,53 @@ expect_rejected(negative_id "(id: -1)")
 expect_rejected(overflow_id "(id: 2147483648)")
 expect_rejected(string_id "(id: \"7\")")
 expect_rejected(streaming "(id: 7, streaming: \"server\")")
+expect_schema_rejected(invalid_vector_alignment [=[
+table Invalid { value:long; data:[ubyte] (force_align: 3); }
+rpc_service Echo { Call(Invalid):Invalid (id: 1); }
+]=] "invalid force_align on ::Invalid.data: 3")
+string(REPLACE "(force_align: 64)" "(force_align: 128)" oversized "${schema_text}")
+expect_schema_rejected(oversized_alignment "${oversized}"
+    "alignment 128 exceeds the supported maximum of 64")
 expect_compiles(sparse_ids "${schema_text}")
+expect_alignments(sparse_ids "8, 4, 8, 32, 16, 16, 64" "8, 8, 16, 64, 8, 8, 4")
+
+# Probe each feature independently. Some flatc releases support 64-bit
+# offsets but still require the default union tag type.
+function(check_optional_alignment name schema requests responses unsupported)
+    file(WRITE "${WORK}/${name}.fbs" "${schema}")
+    execute_process(COMMAND "${FLATC}" --cpp -o "${WORK}" "${WORK}/${name}.fbs"
+        RESULT_VARIABLE result OUTPUT_VARIABLE diagnostic ERROR_VARIABLE diagnostic)
+    if("${result}" STREQUAL "0")
+        expect_compiles(${name} "${schema}")
+        expect_alignments(${name} "${requests}" "${responses}")
+    elseif(NOT diagnostic MATCHES "${unsupported}")
+        message(FATAL_ERROR "Cannot probe ${name}: ${diagnostic}")
+    endif()
+endfunction()
+
+foreach(width 32 64)
+    check_optional_alignment(struct${width}
+        "struct Block (force_align: ${width}) { bytes:[ubyte:${width}]; }
+         table Payload { blocks:[Block]; }
+         rpc_service Echo { Repeat(Payload):Payload (id: 1); }"
+        ${width} ${width} "unexpected force_align value")
+endforeach()
+check_optional_alignment(wide_offsets [=[
+table Small { value:int; old:long (deprecated); }
+table Wide { bytes:[ubyte] (vector64); }
+table WideOffset { name:string (offset64); }
+rpc_service Test {
+    Read(Small):Wide (id: 1);
+    Next(WideOffset):Small (id: 2);
+}
+]=] "4, 8" "8, 4" "must be declared before use: (vector64|offset64)")
+check_optional_alignment(wide_union [=[
+table Small { value:int; }
+union WideTag:ulong { Small }
+table Tagged { value:WideTag; }
+rpc_service Test { Tag(Tagged):Small (id: 3); }
+]=] 8 4 "expecting: { instead got: :")
+
 file(WRITE "${WORK}/cxx20_probe.cpp" "int main() { return 0; }\n")
 execute_process(COMMAND "${CXX}" ${compiler_flags} -std=c++20 -fsyntax-only "${WORK}/cxx20_probe.cpp"
     RESULT_VARIABLE cxx20_result ERROR_QUIET)
@@ -653,7 +707,7 @@ expect_compiles(maximum_id "${maximum_schema}")
 # Include schemas are read through the official Parser and not re-emitted.
 file(MAKE_DIRECTORY "${WORK}/included")
 file(WRITE "${WORK}/included/types.fbs"
-    "namespace shared; table Input { note:string; } table Output { note:string; }\n"
+    "namespace shared; table Inner { x:long; } table Input { items:[Inner]; } table Output { note:string; }\n"
     "rpc_service Imported { Ping(Input):Output (id: 3); }\n")
 execute_process(COMMAND "${FLATC}" --cpp -o "${WORK}/included"
     "${WORK}/included/types.fbs" RESULT_VARIABLE result)
@@ -662,6 +716,7 @@ if(NOT "${result}" STREQUAL "0")
 endif()
 expect_compiles(included
     "include \"types.fbs\"; namespace api; rpc_service Local { Call(shared.Input):shared.Output (id: 17); }")
+expect_alignments(included 8 4)
 file(READ "${WORK}/included/echo.brpc.fb.h" included_header)
 if(included_header MATCHES "class Imported")
     message(FATAL_ERROR "Included service was emitted twice")
