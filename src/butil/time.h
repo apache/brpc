@@ -130,7 +130,12 @@ inline timespec timespec_from_now(const timespec& span) {
 // and TIMESPEC_TO_TIMEVAL defined in <sys/time.h>
 // ---------------------------------------------------------------------1
 inline int64_t timespec_to_nanoseconds(const timespec& ts) {
-    return ts.tv_sec * 1000000000L + ts.tv_nsec;
+    const int64_t sec = ts.tv_sec;
+    if (sec < 0 && ts.tv_nsec > 0) {
+        // Keep the product in range when converting INT64_MIN back.
+        return (sec + 1) * 1000000000L + (ts.tv_nsec - 1000000000L);
+    }
+    return sec * 1000000000L + ts.tv_nsec;
 }
 
 inline int64_t timespec_to_microseconds(const timespec& ts) {
@@ -148,7 +153,8 @@ inline int64_t timespec_to_seconds(const timespec& ts) {
 inline timespec nanoseconds_to_timespec(int64_t ns) {
     timespec ts;
     ts.tv_sec = ns / 1000000000L;
-    ts.tv_nsec = ns - ts.tv_sec * 1000000000L;
+    ts.tv_nsec = ns % 1000000000L;
+    timespec_normalize(&ts);
     return ts;
 }
 
