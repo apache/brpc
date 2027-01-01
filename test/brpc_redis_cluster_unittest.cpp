@@ -18,11 +18,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "bthread/bthread.h"
 #include <gtest/gtest.h>
@@ -176,6 +181,9 @@ static bool ParseEndpoint(const std::string& endpoint, std::string* host, int* p
         return false;
     }
     *host = endpoint.substr(0, pos);
+    if (host->size() >= 2 && (*host)[0] == '[' && (*host)[host->size() - 1] == ']') {
+        *host = host->substr(1, host->size() - 2);
+    }
     *port = atoi(endpoint.substr(pos + 1).c_str());
     return (*port > 0);
 }
@@ -1653,6 +1661,147 @@ TEST_F(RedisClusterChannelTest, periodic_refresh_thread_stops_quickly_on_destroy
 TEST_F(RedisClusterChannelTest, init_with_empty_seed_should_fail) {
     brpc::RedisClusterChannel channel;
     ASSERT_NE(0, channel.Init(""));
+}
+
+class RedisClusterChannelIpv6Test : public testing::Test {
+protected:
+    void SetUp() override {
+        _meta.reset(new ClusterMeta);
+        _node[0].meta = _meta.get();
+        _node[0].node_id = 0;
+        _node[1].meta = _meta.get();
+        _node[1].node_id = 1;
+        StartServer(0);
+        StartServer(1);
+    }
+
+    void TearDown() override {
+        for (int i = 0; i < 2; ++i) {
+            _server[i].Stop(0);
+        }
+        for (int i = 0; i < 2; ++i) {
+            _server[i].Join();
+        }
+    }
+
+    std::string SeedList() const {
+        return _meta->endpoint[0] + "," + _meta->endpoint[1];
+    }
+
+    void InitChannel(brpc::RedisClusterChannel* channel) {
+        brpc::RedisClusterChannelOptions options;
+        options.enable_periodic_refresh = false;
+        ASSERT_EQ(0, channel->Init(SeedList(), &options));
+    }
+
+    std::string FindKeyForNode(int node_id) const {
+        for (int i = 0; i < 200000; ++i) {
+            std::ostringstream oss;
+            oss << "key_v6_" << node_id << '_' << i;
+            if (OwnerBySlot(HashSlot(oss.str())) == node_id) {
+                return oss.str();
+            }
+        }
+        return "fallback_key";
+    }
+
+private:
+    int FindFreeIpv6Port() {
+        const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return 0;
+        }
+        sockaddr_in6 addr;
+        std::memset(&addr, 0, sizeof(addr));
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        addr.sin6_port = 0;
+        int port = 0;
+        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            socklen_t len = sizeof(addr);
+            if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+                port = ntohs(addr.sin6_port);
+            }
+        }
+        close(fd);
+        return port;
+    }
+
+    void StartServer(int index) {
+        const int port = FindFreeIpv6Port();
+        ASSERT_GT(port, 0);
+        butil::EndPoint endpoint;
+        std::ostringstream epstr;
+        epstr << "[::1]:" << port;
+        ASSERT_EQ(0, butil::str2endpoint(epstr.str().c_str(), &endpoint));
+        brpc::ServerOptions options;
+        options.redis_service = new ClusterRedisService(&_node[index]);
+        ASSERT_EQ(0, _server[index].Start(endpoint, &options));
+        _meta->endpoint[index] =
+            butil::endpoint2str(_server[index].listen_address()).c_str();
+    }
+
+protected:
+    std::unique_ptr<ClusterMeta> _meta;
+    NodeData _node[2];
+    brpc::Server _server[2];
+};
+
+TEST_F(RedisClusterChannelIpv6Test, cluster_slots_ipv6_host_uses_bracketed_endpoint) {
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const std::string key = FindKeyForNode(1);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("set %s ipv6-host-value", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ("OK", resp.reply(0).data());
+}
+
+TEST_F(RedisClusterChannelIpv6Test, cluster_slots_empty_ipv6_host_uses_bracketed_seed_host) {
+    _meta->slots_empty_host = true;
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const std::string key = FindKeyForNode(1);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("set %s ipv6-fallback-value", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ("OK", resp.reply(0).data());
+}
+
+TEST_F(RedisClusterChannelIpv6Test, cluster_nodes_ipv6_host_uses_bracketed_endpoint) {
+    _meta->fail_slots = true;
+    std::string ep0 = _meta->endpoint[0];
+    ep0.erase(std::remove(ep0.begin(), ep0.end(), '['), ep0.end());
+    ep0.erase(std::remove(ep0.begin(), ep0.end(), ']'), ep0.end());
+    std::string ep1 = _meta->endpoint[1];
+    ep1.erase(std::remove(ep1.begin(), ep1.end(), '['), ep1.end());
+    ep1.erase(std::remove(ep1.begin(), ep1.end(), ']'), ep1.end());
+    std::ostringstream nodes;
+    nodes << "node0 " << ep0 << "@17000 master - 0 0 1 connected 0-"
+          << kSplitSlot << "\n";
+    nodes << "node1 " << ep1 << "@17001 master - 0 0 1 connected "
+          << (kSplitSlot + 1) << "-16383\n";
+    _meta->custom_nodes_payload = nodes.str();
+
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+
+    const std::string key = FindKeyForNode(0);
+    brpc::RedisRequest req;
+    brpc::RedisResponse resp;
+    brpc::Controller cntl;
+    ASSERT_TRUE(req.AddCommand("set %s ipv6-nodes-value", key.c_str()));
+    channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ("OK", resp.reply(0).data());
 }
 
 }  // namespace
