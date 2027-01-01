@@ -100,6 +100,9 @@ struct ClusterMeta {
     std::string endpoint[2];
     bool fail_slots;
     bool fail_nodes;
+    bool fail_slots_node[2];
+    bool fail_nodes_node[2];
+    bool slots_only_node0;
     bool slots_empty_host;
     std::atomic<int> slots_override_slot;
     std::atomic<int> slots_override_owner;
@@ -122,6 +125,7 @@ struct ClusterMeta {
     ClusterMeta()
         : fail_slots(false)
         , fail_nodes(false)
+        , slots_only_node0(false)
         , slots_empty_host(false)
         , slots_override_slot(-1)
         , slots_override_owner(-1)
@@ -133,6 +137,8 @@ struct ClusterMeta {
         , enable_ask(false)
         , ask_from(0)
         , ask_to(1) {
+        fail_slots_node[0] = fail_slots_node[1] = false;
+        fail_nodes_node[0] = fail_nodes_node[1] = false;
     }
 
     int OwnerOfKey(const std::string& key) const {
@@ -197,7 +203,8 @@ public:
 
 class ClusterCommandHandler : public brpc::RedisCommandHandler {
 public:
-    explicit ClusterCommandHandler(ClusterMeta* meta) : _meta(meta) {}
+    ClusterCommandHandler(ClusterMeta* meta, int node_id)
+        : _meta(meta), _node_id(node_id) {}
 
     brpc::RedisCommandHandlerResult Run(brpc::RedisConnContext* /*ctx*/,
                                         const std::vector<butil::StringPiece>& args,
@@ -209,7 +216,7 @@ public:
         }
         if (args[1] == "slots") {
             _meta->slots_calls.fetch_add(1, std::memory_order_relaxed);
-            if (_meta->fail_slots) {
+            if (_meta->fail_slots || _meta->fail_slots_node[_node_id]) {
                 output->SetError("ERR cluster slots disabled for test");
                 return brpc::REDIS_CMD_HANDLED;
             }
@@ -258,6 +265,13 @@ public:
                 return brpc::REDIS_CMD_HANDLED;
             }
 
+            if (_meta->slots_only_node0) {
+                output->SetArray(1);
+                FillSlotEntry((*output)[0], 0, 16383, _meta->endpoint[0],
+                              _meta->slots_empty_host);
+                return brpc::REDIS_CMD_HANDLED;
+            }
+
             output->SetArray(2);
             FillSlotEntry((*output)[0], 0, kSplitSlot, _meta->endpoint[0],
                           _meta->slots_empty_host);
@@ -267,7 +281,7 @@ public:
         }
         if (args[1] == "nodes") {
             _meta->nodes_calls.fetch_add(1, std::memory_order_relaxed);
-            if (_meta->fail_nodes) {
+            if (_meta->fail_nodes || _meta->fail_nodes_node[_node_id]) {
                 output->SetError("ERR cluster nodes disabled for test");
                 return brpc::REDIS_CMD_HANDLED;
             }
@@ -308,6 +322,7 @@ private:
 
 private:
     ClusterMeta* _meta;
+    int _node_id;
 };
 
 class KVCommandHandler : public brpc::RedisCommandHandler {
@@ -426,7 +441,7 @@ class ClusterRedisService : public brpc::RedisService {
 public:
     explicit ClusterRedisService(NodeData* data)
         : _asking_handler(new AskingHandler())
-        , _cluster_handler(new ClusterCommandHandler(data->meta))
+        , _cluster_handler(new ClusterCommandHandler(data->meta, data->node_id))
         , _kv_handler(new KVCommandHandler(data)) {
         AddCommandHandler("asking", _asking_handler.get());
         AddCommandHandler("cluster", _cluster_handler.get());
@@ -480,11 +495,13 @@ protected:
         return _meta->endpoint[0] + "," + _meta->endpoint[1];
     }
 
-    void InitChannel(brpc::RedisClusterChannel* channel, int max_redirect = 5) {
+    void InitChannel(brpc::RedisClusterChannel* channel, int max_redirect = 5,
+                     const std::string& seeds = std::string()) {
         brpc::RedisClusterChannelOptions options;
         options.max_redirect = max_redirect;
         options.enable_periodic_refresh = false;
-        ASSERT_EQ(0, channel->Init(SeedList(), &options));
+        const std::string seed_nodes = seeds.empty() ? SeedList() : seeds;
+        ASSERT_EQ(0, channel->Init(seed_nodes, &options));
     }
 
     std::string FindKeyForNode(int node_id) const {
@@ -614,6 +631,89 @@ TEST_F(RedisClusterChannelTest, moved_redirection) {
     ASSERT_EQ(1, resp.reply_size());
     ASSERT_TRUE(resp.reply(0).is_string());
     ASSERT_EQ("moved-value", resp.reply(0).data());
+}
+
+TEST_F(RedisClusterChannelTest, moved_redirection_survives_stale_topology_refresh) {
+    const std::string key = FindKeyForNode(0);
+    const int slot = HashSlot(key);
+    // node0 redirects this key to node1, while every node's CLUSTER SLOTS
+    // response still reports node0: the topology view is stale, as happens
+    // during resharding or failover.
+    _meta->owner_override[key] = 1;
+    _meta->slots_override_slot.store(slot);
+    _meta->slots_override_owner.store(0);
+    {
+        BAIDU_SCOPED_LOCK(_node[1].mutex);
+        _node[1].kv[key] = "moved-value";
+    }
+
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel);
+    for (int i = 0; i < 3; ++i) {
+        brpc::RedisRequest req;
+        brpc::RedisResponse resp;
+        brpc::Controller cntl;
+        ASSERT_TRUE(req.AddCommand("get %s", key.c_str()));
+        channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, resp.reply_size());
+        ASSERT_TRUE(resp.reply(0).is_string());
+        ASSERT_EQ("moved-value", resp.reply(0).data());
+    }
+    // The MOVED target must survive the synchronous RefreshTopology() that
+    // follows it; otherwise every request pays another MOVED round trip.
+    EXPECT_EQ(1, _meta->moved_error_calls.load(std::memory_order_relaxed))
+        << "slot=" << slot << " slots_calls=" << _meta->slots_calls.load();
+}
+
+TEST_F(RedisClusterChannelTest, moved_target_channel_is_topology_candidate) {
+    const std::string moved_key = FindKeyForNode(0);
+    const std::string node1_key = FindKeyForNode(1);
+    _meta->slots_only_node0 = true;
+    _meta->owner_override[moved_key] = 1;
+    {
+        BAIDU_SCOPED_LOCK(_node[1].mutex);
+        _node[1].kv[moved_key] = "moved-value";
+        _node[1].kv[node1_key] = "node1-value";
+    }
+
+    brpc::RedisClusterChannel channel;
+    InitChannel(&channel, 5, _meta->endpoint[0]);
+
+    // The initial topology only knows node0. Make node0 unable to serve any
+    // topology query and let the MOVED target, discovered after Init(), be the
+    // only node that can answer the synchronous refresh.
+    _meta->slots_only_node0 = false;
+    _meta->fail_slots_node[0] = true;
+    _meta->fail_nodes_node[0] = true;
+
+    {
+        brpc::RedisRequest req;
+        brpc::RedisResponse resp;
+        brpc::Controller cntl;
+        ASSERT_TRUE(req.AddCommand("get %s", moved_key.c_str()));
+        channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, resp.reply_size());
+        ASSERT_TRUE(resp.reply(0).is_string());
+        ASSERT_EQ("moved-value", resp.reply(0).data());
+    }
+
+    // If the MOVED target was created only after RefreshTopology(), the
+    // refresh would fail and the stale all-node0 slot map would survive.
+    {
+        brpc::RedisRequest req;
+        brpc::RedisResponse resp;
+        brpc::Controller cntl;
+        ASSERT_TRUE(req.AddCommand("get %s", node1_key.c_str()));
+        channel.CallMethod(nullptr, &cntl, &req, &resp, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, resp.reply_size());
+        ASSERT_TRUE(resp.reply(0).is_string());
+        ASSERT_EQ("node1-value", resp.reply(0).data());
+    }
+    EXPECT_EQ(1, _meta->moved_error_calls.load(std::memory_order_relaxed))
+        << "the redirected refresh did not learn node1's slots";
 }
 
 TEST_F(RedisClusterChannelTest, ask_redirection) {
