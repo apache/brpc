@@ -15,249 +15,60 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <errno.h>
+#include <fcntl.h>
+#include <future>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <poll.h>
+#include <unistd.h>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 
 #if BRPC_WITH_URMA
-#include <atomic>
-#include <cstdlib>
-#include "bthread/bthread.h"
 #include "butil/atomicops.h"
+#include "butil/fd_guard.h"
+#include "butil/memory/scope_guard.h"
+#include "brpc/input_messenger.h"
 #include "butil/sys_byteorder.h"
 #include "urma_api.h"
-#include "brpc/urma/urma_endpoint.h"
-#include "brpc/urma/urma_handshake.h"
+#include "brpc/handshake/urma_handshake.h"
+#include "brpc/handshake/handshake_frame.h"
+#include "brpc/handshake/handshake_io.h"
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
+#include "brpc/urma_transport.h"
 #include "urma_types.h"
+#include "echo.pb.h"
+#include "brpc/closure_guard.h"
+#include "brpc/adapter_transport.h"
+#include "brpc/acceptor.h"
+#include "brpc/policy/transport_handshake_protocol.h"
+#include "brpc/urma/urma_stream_trace.h"
+#include "brpc/global.h"
+#include "brpc_urma_legacy_handshake.h"
 
 using namespace brpc;
-
-DECLARE_int32(task_group_ntags);
 
 namespace brpc {
 namespace urma {
 
 DECLARE_int32(urma_client_handshake_version);
-DECLARE_int32(urma_buffer_size);
-DECLARE_int32(urma_buffer_count);
-DECLARE_int32(urma_sq_size);
-DECLARE_int32(urma_rq_size);
-DECLARE_int32(urma_prepared_jetty_cnt);
+DECLARE_bool(urma_trace_stream);
 extern bool g_skip_urma_init;
 extern butil::atomic<bool> g_urma_available;
 
 }  // namespace urma
 }  // namespace brpc
-
-class UrmaPollingTest : public ::testing::TestWithParam<bool> {
-protected:
-    void SetUp() override {
-        urma::FLAGS_urma_use_polling = true;
-        urma::FLAGS_urma_poller_num = 2;
-        urma::FLAGS_urma_disable_bthread = GetParam();
-        ASSERT_EQ(0, urma::UrmaEndpoint::GlobalInitialize());
-    }
-
-    void TearDown() override {
-        urma::UrmaEndpoint::PollingModeRelease(0);
-    }
-
-    GFLAGS_NAMESPACE::FlagSaver _flags;
-};
-
-TEST_P(UrmaPollingTest, release_joins_and_can_be_repeated) {
-    std::atomic<int> initialized{0};
-    std::atomic<int> released{0};
-    ASSERT_EQ(0, urma::UrmaEndpoint::PollingModeInitialize(
-        0, nullptr, [&] { ++initialized; }, [&] { ++released; }));
-    urma::UrmaEndpoint::PollingModeRelease(0);
-    EXPECT_EQ(2, initialized.load());
-    EXPECT_EQ(2, released.load());
-    auto& group = urma::UrmaEndpoint::PollerGroups()[0];
-    EXPECT_FALSE(group.running.load());
-    for (const auto& poller : group.pollers) {
-        EXPECT_EQ(INVALID_BTHREAD, poller.tid);
-    }
-    urma::UrmaEndpoint::PollingModeRelease(0);
-    EXPECT_EQ(2, released.load());
-
-    ASSERT_EQ(0, urma::UrmaEndpoint::PollingModeInitialize(
-        0, nullptr, nullptr, [&] { ++released; }));
-    urma::UrmaEndpoint::PollingModeRelease(0);
-    EXPECT_EQ(4, released.load());
-}
-
-TEST_P(UrmaPollingTest, stopped_pollers_skip_add_and_preserve_remove) {
-    ASSERT_EQ(0, urma::UrmaEndpoint::PollingModeInitialize(
-        0, nullptr, nullptr, nullptr));
-    urma::UrmaEndpoint::PollingModeRelease(0);
-    urma::UrmaEndpoint endpoint(nullptr);
-    endpoint._cq_sid = 7;
-    endpoint.PollerAddCqSid();
-    endpoint.PollerRemoveCqSid();
-    int removals = 0;
-    for (auto& poller : urma::UrmaEndpoint::PollerGroups()[0].pollers) {
-        urma::UrmaEndpoint::CqSidOp op;
-        if (poller.op_queue.Dequeue(op)) {
-            EXPECT_EQ(urma::UrmaEndpoint::CqSidOp::REMOVE, op.type);
-            EXPECT_EQ(7, op.sid);
-            ++removals;
-        }
-        EXPECT_FALSE(poller.op_queue.Dequeue(op));
-    }
-    EXPECT_EQ(1, removals);
-}
-
-INSTANTIATE_TEST_SUITE_P(BthreadAndPthread, UrmaPollingTest,
-                        ::testing::Bool());
-
-namespace {
-std::atomic<int> g_exit_pollers_released{0};
-urma::UrmaEndpoint* g_exit_endpoint = nullptr;
-
-void CheckPollingExit() {
-    if (g_exit_pollers_released.load() != 2) {
-        std::_Exit(91);
-    }
-    // This handler was registered before URMA initialization, so it runs
-    // after the polling exit handler, like a late Socket/endpoint destructor.
-    urma::FLAGS_urma_use_polling = true;
-    delete g_exit_endpoint;
-    g_exit_endpoint = nullptr;
-}
-}  // namespace
-
-TEST(UrmaPollingDeathTest, restart_consumes_pending_add_and_late_remove) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    for (bool use_pthread : {false, true}) {
-        EXPECT_EXIT({
-            urma::FLAGS_urma_use_polling = true;
-            urma::FLAGS_urma_poller_num = 1;
-            urma::FLAGS_urma_disable_bthread = use_pthread;
-            if (urma::UrmaEndpoint::GlobalInitialize() != 0 ||
-                urma::UrmaEndpoint::PollingModeInitialize(
-                    0, nullptr, nullptr, nullptr) != 0) {
-                std::_Exit(92);
-            }
-            urma::UrmaEndpoint::PollingModeRelease(0);
-            auto& poller = urma::UrmaEndpoint::PollerGroups()[0].pollers[0];
-            auto& queue = poller.op_queue;
-            // Seed the stopped queue with an ADD left unconsumed by a worker.
-            urma::UrmaEndpoint::CqSidOp add;
-            add.type = urma::UrmaEndpoint::CqSidOp::ADD;
-            add.sid = 7;
-            queue.Enqueue(add);
-            urma::UrmaEndpoint endpoint(nullptr);
-            endpoint._cq_sid = 7;
-            endpoint.PollerRemoveCqSid();
-            urma::UrmaEndpoint::CqSidOp op;
-            if (!queue.Dequeue(op) || op.type != add.type || op.sid != add.sid) {
-                std::_Exit(96);
-            }
-            if (!queue.Dequeue(op) ||
-                op.type != urma::UrmaEndpoint::CqSidOp::REMOVE ||
-                op.sid != add.sid) {
-                std::_Exit(97);
-            }
-            // Replay the verified pair through a restarted worker. Its callback
-            // runs after draining the queue, so observing it bounds the wait.
-            queue.Enqueue(add);
-            queue.Enqueue(op);
-            std::atomic<bool> polled{false};
-            if (urma::UrmaEndpoint::PollingModeInitialize(
-                    0, [&] { polled.store(true); }, nullptr, nullptr) != 0) {
-                std::_Exit(92);
-            }
-            for (int i = 0; i < 5000 && !polled.load(); ++i) {
-                bthread_usleep(1000);
-            }
-            urma::UrmaEndpoint::PollingModeRelease(0);
-            if (!polled.load() || queue.Dequeue(op)) {
-                std::_Exit(98);
-            }
-            std::_Exit(0);
-        }, ::testing::ExitedWithCode(0), "");
-    }
-}
-
-TEST(UrmaPollingDeathTest, global_shutdown_joins_all_tags) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT({
-        urma::FLAGS_urma_use_polling = true;
-        urma::FLAGS_urma_poller_num = 2;
-        FLAGS_task_group_ntags = 2;
-        if (urma::UrmaEndpoint::GlobalInitialize() != 0 ||
-            urma::UrmaEndpoint::PollingModeInitialize(
-                0, nullptr, nullptr,
-                [] { ++g_exit_pollers_released; }) != 0) {
-            std::_Exit(92);
-        }
-        if (urma::UrmaEndpoint::PollingModeInitialize(
-                1, nullptr, nullptr,
-                [] { ++g_exit_pollers_released; }) != 0) {
-            std::_Exit(92);
-        }
-        urma::FLAGS_urma_use_polling = false;
-        urma::UrmaEndpoint::GlobalPollingModeRelease();
-        urma::UrmaEndpoint::GlobalPollingModeRelease();
-        if (g_exit_pollers_released.load() != 4) {
-            std::_Exit(93);
-        }
-        std::_Exit(0);
-    }, ::testing::ExitedWithCode(0), "");
-}
-
-TEST(UrmaPollingDeathTest, exit_stops_pollers_before_late_endpoint_cleanup) {
-    // Only the link-time mock can provide device resources independently of
-    // the host. Release the probe initialization before starting the child.
-    urma_init_attr_t init_attr{};
-    const urma_status_t status = urma_init(&init_attr);
-    if (status != URMA_SUCCESS && status != URMA_EEXIST) {
-        GTEST_SKIP() << "Polling exit test requires the URMA link-time mock";
-    }
-    int num_devices = 0;
-    urma_device_t** devices = urma_get_device_list(&num_devices);
-    const bool using_mock = devices && num_devices > 0 &&
-        strcmp(devices[0]->name, "mock_urma_device") == 0;
-    if (devices) {
-        urma_free_device_list(devices);
-    }
-    if (status == URMA_SUCCESS) {
-        ASSERT_EQ(URMA_SUCCESS, urma_uninit());
-    }
-    if (!using_mock) {
-        GTEST_SKIP() << "Polling exit test requires the URMA link-time mock";
-    }
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT({
-        urma::FLAGS_urma_use_polling = true;
-        urma::FLAGS_urma_poller_num = 2;
-        urma::FLAGS_urma_buffer_size = 4096;
-        urma::FLAGS_urma_buffer_count = 512;
-        urma::FLAGS_urma_sq_size = 16;
-        urma::FLAGS_urma_rq_size = 16;
-        urma::FLAGS_urma_prepared_jetty_cnt = 0;
-        urma::g_skip_urma_init = false;
-        if (std::atexit(CheckPollingExit) != 0) {
-            std::_Exit(94);
-        }
-        urma::GlobalUrmaInitializeOrDie();
-        if (!urma::IsUrmaAvailable() ||
-            urma::UrmaEndpoint::PollingModeInitialize(
-                0, nullptr, nullptr,
-                [] { ++g_exit_pollers_released; }) != 0) {
-            std::_Exit(95);
-        }
-        g_exit_endpoint = new urma::UrmaEndpoint(nullptr);
-        g_exit_endpoint->_resource = new urma::UrmaResource;
-        g_exit_endpoint->_cq_sid = 7;
-        urma::FLAGS_urma_use_polling = false;
-        std::exit(0);
-    }, ::testing::ExitedWithCode(0), "");
-}
 
 // ---------------------------------------------------------------------------
 // v2 binary HelloMessage: serialize + deserialize round-trips.
@@ -357,95 +168,264 @@ TEST(UrmaHandshakeTest, v3_protobuf_roundtrip) {
     EXPECT_EQ(msg.seg_token_id(), msg2.seg_token_id());
 }
 
-// ---------------------------------------------------------------------------
-// CreateServerHandshakeByMagic dispatches on the magic bytes.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, server_handshake_factory_dispatches_on_magic) {
-    // We cannot fully exercise the server handshake without a real socket +
-    // endpoint, but we can verify the factory returns the right protocol
-    // version for each magic, and nullptr for an unknown magic.
-    uint8_t magic_v2[4] = {'U', 'R', 'M', 'A'};
-    uint8_t magic_v3[4] = {'U', 'R', 'M', '3'};
-    uint8_t magic_bad[4] = {'P', 'R', 'P', 'C'};
+TEST(UrmaHandshakeTest, common_adapter_parses_v2_and_v3_hello) {
+    urma::v2_wire::HelloMessage v2{};
+    v2.msg_len = urma::v2_wire::HELLO_PACKET_LEN;
+    v2.hello_ver = urma::v2_wire::HELLO_V2_VERSION;
+    v2.impl_ver = urma::v2_wire::IMPL_V2_VERSION;
+    v2.buffer_size = 8192;
+    v2.recv_buffer_cnt = 127;
+    v2.jetty_id = 7;
+    v2.tp_type = URMA_CTP;
+    v2.seg_va = 0x1000;
+    v2.seg_len = 8192;
+    uint8_t v2_body[urma::v2_wire::HELLO_BODY_LEN];
+    v2.Serialize(v2_body);
+    const std::string v2_payload(
+        reinterpret_cast<const char*>(v2_body + sizeof(uint16_t)),
+        sizeof(v2_body) - sizeof(uint16_t));
 
-    // v2 magic -> protocol version 2
-    urma::UrmaHandshake* hs2 =
-        urma::CreateServerHandshakeByMagic(nullptr, magic_v2);
-    // Note: the factory dereferences the endpoint only inside SendLocalHello /
-    // ReceiveAndParseRemoteHello; passing nullptr is safe for the version query.
-    // (We delete immediately to avoid touching the endpoint.)
-    if (hs2) {
-        EXPECT_EQ(2, hs2->ProtocolVersion());
-        delete hs2;
+    urma::UrmaHandshakeAdapter v2_adapter(nullptr, 2);
+    ASSERT_EQ(handshake::STEP_OK, v2_adapter.ParseHello(v2_payload));
+    EXPECT_EQ(7u, v2_adapter.remote().jetty_id);
+    EXPECT_EQ(urma::v2_wire::HELLO_PACKET_LEN,
+              v2_adapter.HelloFrameSpec().min_frame_len);
+
+    urma::UrmaHello v3;
+    v3.set_buffer_size(8192);
+    v3.set_recv_buffer_cnt(127);
+    v3.set_jetty_id(9);
+    v3.set_eid(std::string(16, '\1'));
+    v3.set_uasid(1);
+    v3.set_tp_type(URMA_CTP);
+    v3.set_seg_eid(std::string(16, '\2'));
+    v3.set_seg_uasid(2);
+    v3.set_seg_va(0x2000);
+    v3.set_seg_len(8192);
+    v3.set_seg_token_id(3);
+    std::string v3_payload;
+    ASSERT_TRUE(v3.SerializeToString(&v3_payload));
+
+    urma::UrmaHandshakeAdapter v3_adapter(nullptr, 3);
+    ASSERT_EQ(handshake::STEP_OK, v3_adapter.ParseHello(v3_payload));
+    EXPECT_EQ(9u, v3_adapter.remote().jetty_id);
+    EXPECT_EQ(handshake::FrameSpec::U32_BODY_LENGTH,
+              v3_adapter.HelloFrameSpec().length_encoding);
+}
+
+TEST(UrmaHandshakeTest, common_adapter_rejects_oversized_v3_tp_type) {
+    urma::UrmaHello message;
+    message.set_buffer_size(8192);
+    message.set_recv_buffer_cnt(127);
+    message.set_jetty_id(9);
+    message.set_eid(std::string(16, '\1'));
+    message.set_uasid(1);
+    message.set_tp_type(256);
+    message.set_seg_eid(std::string(16, '\2'));
+    message.set_seg_uasid(2);
+    message.set_seg_va(0x2000);
+    message.set_seg_len(8192);
+    message.set_seg_token_id(3);
+    std::string payload;
+    ASSERT_TRUE(message.SerializeToString(&payload));
+
+    urma::UrmaHandshakeAdapter adapter(nullptr, 3);
+    EXPECT_EQ(handshake::STEP_FALLBACK, adapter.ParseHello(payload));
+}
+
+TEST(UrmaHandshakeTest, common_frames_preserve_fragmented_and_coalesced_data) {
+    for (int version = 2; version <= 3; ++version) {
+        urma::UrmaHandshakeAdapter adapter(nullptr, version);
+        std::string hello;
+        ASSERT_EQ(handshake::STEP_OK, adapter.BuildHello(false, &hello));
+        std::string frame;
+        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
+            adapter.HelloFrameSpec(), hello, &frame));
+
+        butil::IOBuf source;
+        source.append(frame.data(), 3);
+        std::string parsed;
+        EXPECT_EQ(handshake::FRAME_NEED_MORE,
+                  handshake::FrameCodec::ParseBufferedFrame(
+                      &source, adapter.HelloFrameSpec(), &parsed));
+        EXPECT_EQ(3u, source.size());
+
+        source.append(frame.data() + 3, frame.size() - 3);
+        source.append("RPC", 3);
+        ASSERT_EQ(handshake::FRAME_OK,
+                  handshake::FrameCodec::ParseBufferedFrame(
+                      &source, adapter.HelloFrameSpec(), &parsed));
+        EXPECT_EQ(hello, parsed);
+        EXPECT_EQ(3u, source.size());
+        EXPECT_EQ("RPC", source.to_string());
     }
-    // v3 magic -> protocol version 3
-    urma::UrmaHandshake* hs3 =
-        urma::CreateServerHandshakeByMagic(nullptr, magic_v3);
-    if (hs3) {
-        EXPECT_EQ(3, hs3->ProtocolVersion());
-        delete hs3;
+}
+
+TEST(UrmaTransportTest, inactive_data_path_fails_without_tcp_delegate) {
+    UrmaTransport transport;
+    butil::IOBuf data;
+    butil::IOBuf* list[] = {&data};
+    errno = 0;
+    EXPECT_EQ(-1, transport.CutFromIOBuf(&data));
+    EXPECT_EQ(ENOTCONN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, transport.CutFromIOBufList(list, 1));
+    EXPECT_EQ(ENOTCONN, errno);
+}
+
+TEST(UrmaTransportTest, inactive_write_wait_checks_socket_failure) {
+    SocketOptions options;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    UrmaTransport transport;
+    transport.Init(socket.get(), options);
+
+    butil::atomic<int> epollout_butex(0);
+    const timespec duetime = {};
+    EXPECT_EQ(0, transport.WaitEpollOut(&epollout_butex, false, duetime));
+    EXPECT_FALSE(socket->Failed());
+
+    ASSERT_EQ(0, socket->SetFailed(ECANCELED, "Cancel write wait"));
+    EXPECT_EQ(1, transport.WaitEpollOut(&epollout_butex, false, duetime));
+}
+
+static int RunUrmaClientHandshake(UrmaTransport* transport,
+                                  handshake::HandshakeSession& session,
+                                  handshake::HandshakeIO& io) {
+    urma::UrmaHandshakeAdapter protocol(transport->GetUrmaEp(),
+        urma::FLAGS_urma_client_handshake_version == 3 ? 3 : 2);
+    handshake::UrmaHandshakeTransport participant(transport, false);
+    return session.RunClient(io, &protocol, &participant) == handshake::STEP_ERROR
+        ? errno : 0;
+}
+
+class CapturingUrmaHandshakeIO : public handshake::HandshakeIO {
+public:
+    int ReadExact(void*, size_t) override { return -1; }
+    int WriteAll(const void* data, size_t len) override {
+        output.append(static_cast<const char*>(data), len);
+        return 0;
     }
-    // unknown magic -> nullptr (caller falls back to TCP)
-    urma::UrmaHandshake* hsb =
-        urma::CreateServerHandshakeByMagic(nullptr, magic_bad);
-    EXPECT_EQ(nullptr, hsb);
+    std::string output;
+};
+
+class ScriptedUrmaHandshakeIO : public CapturingUrmaHandshakeIO {
+public:
+    int ReadExact(void* data, size_t len) override {
+        if (input.size() < len) {
+            return -1;
+        }
+        memcpy(data, input.data(), len);
+        input.erase(0, len);
+        return 0;
+    }
+    std::string input;
+};
+
+class UrmaCommonServerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        peer_fd.reset(fds[1]);
+        SocketOptions options;
+        options.fd = fds[0];
+        SocketId id;
+        ASSERT_EQ(0, Socket::Create(options, &id));
+        ASSERT_EQ(0, Socket::Address(id, &socket));
+    }
+    void TearDown() override {
+        if (socket) {
+            socket->reset_parsing_context(nullptr);
+            socket->SetFailed();
+        }
+    }
+    SocketUniquePtr socket;
+    butil::fd_guard peer_fd;
+};
+
+TEST_F(UrmaCommonServerTest, reclaims_send_buffer_before_publishing_sq_credit) {
+    urma::UrmaEndpoint endpoint(socket.get());
+    const uint16_t capacity = 8;
+    endpoint._sq_size = capacity + urma::UrmaEndpoint::RESERVED_WR_NUM;
+    endpoint._local_window_capacity = capacity;
+    endpoint._sbuf.resize(capacity);
+    endpoint._sq_window_size.store(0, butil::memory_order_relaxed);
+    int reclaimed = 0;
+    urma_cr_t completion{};
+    completion.status = URMA_CR_SUCCESS;
+    completion.flag.bs.s_r = 0;
+    completion.user_ctx = 1;
+    for (int round = 0; round < 4 * capacity; ++round) {
+        const uint16_t slot = round % capacity;
+        ASSERT_EQ(slot, endpoint._sq_sent);
+        ASSERT_EQ(0, endpoint._sbuf[slot].append_user_data(
+            new char('x'), 1, [&](void* data) {
+                // Deterministically inspect the publication boundary from
+                // inside clear(), before the slot can be reused by a writer.
+                EXPECT_EQ(0u, endpoint._sq_window_size.load(
+                                  butil::memory_order_acquire));
+                ++reclaimed;
+                delete static_cast<char*>(data);
+            }));
+        ASSERT_EQ(0, endpoint.HandleCompletion(completion));
+        EXPECT_TRUE(endpoint._sbuf[slot].empty());
+        EXPECT_EQ((slot + 1) % capacity, endpoint._sq_sent);
+        EXPECT_EQ(1u, endpoint._sq_window_size.fetch_sub(
+                          1, butil::memory_order_acquire));
+    }
+    EXPECT_EQ(4 * capacity, reclaimed);
+}
+
+TEST_F(UrmaCommonServerTest, excess_send_completion_keeps_buffer_owned) {
+    urma::UrmaEndpoint endpoint(socket.get());
+    endpoint._local_window_capacity = 8;
+    endpoint._sq_window_size.store(8, butil::memory_order_relaxed);
+    endpoint._sbuf.resize(8);
+    endpoint._sbuf[0].append("still owned");
+    urma_cr_t completion{};
+    completion.status = URMA_CR_SUCCESS;
+    completion.flag.bs.s_r = 0;
+    completion.user_ctx = 1;
+    errno = 0;
+    EXPECT_EQ(-1, endpoint.HandleCompletion(completion));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_EQ("still owned", endpoint._sbuf[0].to_string());
+    EXPECT_EQ(0u, endpoint._sq_sent);
+    EXPECT_EQ(8u, endpoint._sq_window_size.load(butil::memory_order_acquire));
+}
+
+TEST_F(UrmaCommonServerTest, cq_events_cannot_start_inside_tcp_parser) {
+    urma::UrmaEndpoint endpoint(socket.get());
+    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_TCP_FD);
+    EXPECT_EQ(-1, endpoint.StartCqEvents());
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_EQ(INVALID_SOCKET_ID, endpoint._cq_sid);
+    socket->set_parsing_stream_type(InputMessengerProcessor::STREAM_NONE);
+}
+
+TEST_F(UrmaCommonServerTest, rejects_unidentified_receive_completion) {
+    urma::UrmaEndpoint endpoint(socket.get());
+    endpoint._rq_size = 4;
+    endpoint._recv_completions.resize(4);
+    endpoint._recv_completed.assign(4, false);
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.flag.bs.s_r = 1;
+    cr.opcode = URMA_CR_OPC_SEND;
+    cr.completion_len = 4;
+    for (uint64_t slot : {0u, 5u}) {
+        cr.user_ctx = slot;
+        EXPECT_EQ(-1, endpoint.HandleCompletion(cr));
+        EXPECT_EQ(EPROTO, errno);
+        EXPECT_EQ(0u, endpoint._rq_received);
+        EXPECT_TRUE(endpoint._input_processor.read_buf().empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
-// CreateClientHandshake picks the version from the gflag.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, client_handshake_factory_respects_flag) {
-    GFLAGS_NAMESPACE::FlagSaver flag_saver;
-
-    urma::FLAGS_urma_client_handshake_version = 2;
-    urma::UrmaHandshake* hs2 = urma::CreateClientHandshake(nullptr);
-    if (hs2) {
-        EXPECT_EQ(2, hs2->ProtocolVersion());
-        delete hs2;
-    }
-
-    urma::FLAGS_urma_client_handshake_version = 3;
-    urma::UrmaHandshake* hs3 = urma::CreateClientHandshake(nullptr);
-    if (hs3) {
-        EXPECT_EQ(3, hs3->ProtocolVersion());
-        delete hs3;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4-byte ACK: HELLO_ACK_URMA_OK bit.
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, ack_bit_is_urma_ok) {
-    // The ACK is a 4-byte big-endian flags word; bit 0 means "I want URMA".
-    // Verify the round-trip: host -> net -> host preserves the bit.
-    uint32_t flags = 0x1;  // HELLO_ACK_URMA_OK
-    uint32_t flags_be = butil::HostToNet32(flags);
-    uint32_t flags_back = butil::NetToHost32(flags_be);
-    EXPECT_EQ(flags, flags_back);
-    EXPECT_NE(0u, flags_back & 0x1);
-}
-
-// ---------------------------------------------------------------------------
-// ParsedHello field layout: covers the flattened segment (seg_* fields).
-// ---------------------------------------------------------------------------
-TEST(UrmaHandshakeTest, parsed_hello_segment_fields) {
-    urma::ParsedHello p{};
-    p.buffer_size = 8192;
-    p.recv_buffer_cnt = 127;
-    p.jetty_id = 42;
-    p.tp_type = 1;
-    p.seg_va = 0x1000;
-    p.seg_len = 0x100000;
-    p.seg_token_id = 7;
-    EXPECT_EQ(8192u, p.buffer_size);
-    EXPECT_EQ(127u, p.recv_buffer_cnt);
-    EXPECT_EQ(42u, p.jetty_id);
-    EXPECT_EQ(1u, p.tp_type);
-    EXPECT_EQ(0x1000u, p.seg_va);
-    EXPECT_EQ(0x100000u, p.seg_len);
-    EXPECT_EQ(7u, p.seg_token_id);
-}
-
 TEST(UrmaHandshakeTest, rejects_invalid_resource_and_window_values) {
     urma::ParsedHello hello;
     hello.buffer_size = 8192;
@@ -469,6 +449,80 @@ TEST(UrmaHandshakeTest, rejects_invalid_resource_and_window_values) {
     hello.seg_va = std::numeric_limits<uint64_t>::max() - 7;
     hello.seg_len = 8;
     EXPECT_FALSE(urma::ValidHello(hello));
+}
+
+TEST(UrmaTraceTest, fingerprints_ignore_sge_boundaries) {
+    const std::string payload = "hello";
+    urma_sge_t whole{reinterpret_cast<uint64_t>(payload.data()), 5, nullptr, nullptr};
+    urma_sge_t parts[] = {
+        {reinterpret_cast<uint64_t>(payload.data()), 2, nullptr, nullptr},
+        {reinterpret_cast<uint64_t>(payload.data() + 2), 3, nullptr, nullptr}};
+    const auto a = urma::UrmaStreamTrace::Summarize(&whole, 1);
+    const auto b = urma::UrmaStreamTrace::Summarize(parts, 2);
+    EXPECT_EQ(UINT64_C(0xa430d84680aabd0b), a.hash);
+    EXPECT_EQ(a.hash, b.hash);
+    EXPECT_EQ(a.length, b.length);
+    EXPECT_EQ("68656c6c6f", a.prefix);
+    EXPECT_EQ(a.prefix, b.prefix);
+}
+
+TEST(UrmaTraceTest, bounds_payload_prefix_and_dump_history) {
+    const std::string payload(64, 'a');
+    urma_sge_t sge{reinterpret_cast<uint64_t>(payload.data()), 64, nullptr, nullptr};
+    const auto summary = urma::UrmaStreamTrace::Summarize(&sge, 1);
+    EXPECT_EQ(64u, summary.length);
+    EXPECT_EQ(2 * urma::UrmaStreamTrace::PREFIX_SIZE, summary.prefix.size());
+    urma::UrmaStreamTrace trace;
+    EXPECT_TRUE(trace.DumpOnce().empty());
+    for (size_t i = 0; i < urma::UrmaStreamTrace::CAPACITY + 8; ++i) {
+        trace.Record(urma::UrmaStreamTrace::TX, i, 1, 0, &sge, 1);
+    }
+    const std::string dump = trace.DumpOnce();
+    EXPECT_NE(std::string::npos, dump.find("records=32 total=40"));
+    EXPECT_EQ(std::string::npos, dump.find(" seq=7 "));
+    EXPECT_NE(std::string::npos, dump.find(" seq=8 offset=512 len=64"));
+    EXPECT_NE(std::string::npos, dump.find(" seq=39 offset=2496 len=64"));
+    EXPECT_TRUE(trace.DumpOnce().empty());
+}
+
+TEST(UrmaTraceTest, concurrent_directions_keep_independent_offsets) {
+    const std::string payload = "xy";
+    urma_sge_t sge{reinterpret_cast<uint64_t>(payload.data()), 2, nullptr, nullptr};
+    urma::UrmaStreamTrace trace;
+    auto record = [&](urma::UrmaStreamTrace::Stage stage) {
+        for (size_t i = 0; i < 50; ++i) {
+            trace.Record(stage, i, 1, 0, &sge, 1);
+        }
+    };
+    std::thread sender(record, urma::UrmaStreamTrace::TX);
+    std::thread receiver(record, urma::UrmaStreamTrace::RX_CQ);
+    sender.join();
+    receiver.join();
+    const std::string dump = trace.DumpOnce();
+    EXPECT_NE(std::string::npos, dump.find("records=32 total=100"));
+    EXPECT_NE(std::string::npos, dump.find("seq=49 offset=98 len=2"));
+}
+
+TEST_F(UrmaCommonServerTest, stream_trace_is_opt_in) {
+    const bool saved = urma::FLAGS_urma_trace_stream;
+    urma::FLAGS_urma_trace_stream = false;
+    urma::UrmaEndpoint disabled(socket.get());
+    urma::FLAGS_urma_trace_stream = true;
+    urma::UrmaEndpoint enabled(socket.get());
+    urma::FLAGS_urma_trace_stream = saved;
+    EXPECT_EQ(nullptr, disabled._stream_trace.get());
+    EXPECT_NE(nullptr, enabled._stream_trace.get());
+}
+
+TEST(UrmaHelperTest, standalone_bonding_uses_regular_jetty_import) {
+    EXPECT_FALSE(urma::NeedsUrmaBondingJettyExtension(true, 0));
+    EXPECT_TRUE(urma::NeedsUrmaBondingJettyExtension(true, 1));
+    EXPECT_TRUE(urma::NeedsUrmaBondingJettyExtension(true, 2));
+    for (int mode = 0; mode <= 2; ++mode) {
+        EXPECT_FALSE(urma::NeedsUrmaBondingJettyExtension(false, mode));
+    }
+    EXPECT_FALSE(urma::NeedsUrmaBondingJettyExtension(true, -1));
+    EXPECT_FALSE(urma::NeedsUrmaBondingJettyExtension(true, 3));
 }
 
 TEST(UrmaHelperTest, selects_priority_matching_transport_path_type) {
@@ -533,6 +587,1326 @@ protected:
 private:
     bool _owns_urma_init{false};
 };
+
+static void CheckUrmaFallbackCleanup(bool zerocopy) {
+    alarm(20);
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+    urma::GlobalUrmaInitializeOrDie();
+    ASSERT_NE(nullptr, urma::GetUrmaContext());
+    for (int version : {2, 3}) {
+        urma::FLAGS_urma_client_handshake_version = version;
+        urma::UrmaHandshakeAdapter disabled(nullptr, version);
+        std::string payload;
+        ASSERT_EQ(handshake::STEP_OK, disabled.BuildHello(false, &payload));
+        std::string frame;
+        ASSERT_EQ(handshake::FRAME_OK, handshake::FrameCodec::Encode(
+            disabled.HelloFrameSpec(), payload, &frame));
+        for (int round = 0; round < 16; ++round) {
+            SocketOptions options;
+            options.socket_mode = SOCKET_MODE_URMA;
+            SocketId id;
+            ASSERT_EQ(0, Socket::Create(options, &id));
+            SocketUniquePtr socket;
+            ASSERT_EQ(0, Socket::Address(id, &socket));
+            auto* adapter = AdapterTransport::Get(socket.get());
+            auto* transport = static_cast<UrmaTransport*>(
+                adapter->high_speed_transport());
+            ScriptedUrmaHandshakeIO io;
+            io.input = frame;
+            EXPECT_EQ(0, RunUrmaClientHandshake(
+                transport, *adapter->handshake_session(), io));
+            EXPECT_EQ(handshake::FALLBACK_TCP, adapter->handshake_phase());
+            auto* endpoint = transport->GetUrmaEp();
+            EXPECT_EQ(nullptr, endpoint->_resource);
+            EXPECT_TRUE(endpoint->_rbuf.empty());
+            EXPECT_TRUE(endpoint->_sbuf.empty());
+            socket->SetFailed();
+        }
+    }
+}
+
+TEST_F(UrmaMockTest, repeated_copy_fallback_releases_preposted_buffers) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        CheckUrmaFallbackCleanup(false);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, repeated_zerocopy_fallback_releases_preposted_buffers) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        CheckUrmaFallbackCleanup(true);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+class CleanupErrnoUrmaHandshakeIO : public CapturingUrmaHandshakeIO {
+public:
+    explicit CleanupErrnoUrmaHandshakeIO(urma::UrmaEndpoint* ep) : endpoint(ep) {}
+    int ReadExact(void*, size_t) override {
+        errno = EIO;
+        return -1;
+    }
+    int WriteAll(const void* data, size_t len) override {
+        endpoint->_sbuf.emplace_back();
+        endpoint->_sbuf.back().append_user_data(new int(0), sizeof(int),
+            [](void* data) {
+                delete static_cast<int*>(data);
+                errno = ENOENT;
+            });
+        return CapturingUrmaHandshakeIO::WriteAll(data, len);
+    }
+    urma::UrmaEndpoint* endpoint;
+};
+
+static void CheckUrmaFailureErrno() {
+    alarm(10);
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    urma::GlobalUrmaInitializeOrDie();
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    auto* adapter = AdapterTransport::Get(socket.get());
+    auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
+    auto* endpoint = transport->GetUrmaEp();
+    CleanupErrnoUrmaHandshakeIO io(endpoint);
+    EXPECT_EQ(EIO, RunUrmaClientHandshake(
+        transport, *adapter->handshake_session(), io));
+    EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
+    EXPECT_TRUE(endpoint->_sbuf.empty());
+    EXPECT_TRUE(endpoint->_rbuf.empty());
+    socket->SetFailed();
+}
+
+TEST_F(UrmaMockTest, client_failure_preserves_errno_across_buffer_cleanup) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        CheckUrmaFailureErrno();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, send_completion_releases_source_only_after_copy) {
+    int device_count = 0;
+    urma_device_t** devices = urma_get_device_list(&device_count);
+    ASSERT_NE(nullptr, devices);
+    urma_context_t* raw_context = urma_create_context(devices[0], 0);
+    urma_free_device_list(devices);
+    std::unique_ptr<urma_context_t, decltype(&urma_delete_context)> context(
+        raw_context, urma_delete_context);
+    ASSERT_NE(nullptr, context.get());
+    urma::UrmaResource resource;
+    resource.jfce = urma_create_jfce(context.get());
+    ASSERT_NE(nullptr, resource.jfce);
+    urma_jfc_cfg_t jfc_cfg{};
+    jfc_cfg.depth = 8;
+    jfc_cfg.jfce = resource.jfce;
+    resource.jfc = urma_create_jfc(context.get(), &jfc_cfg);
+    ASSERT_NE(nullptr, resource.jfc);
+    urma_jfr_cfg_t jfr_cfg{};
+    jfr_cfg.depth = 4;
+    jfr_cfg.trans_mode = URMA_TM_RM;
+    jfr_cfg.max_sge = 1;
+    jfr_cfg.jfc = resource.jfc;
+    resource.jfr = urma_create_jfr(context.get(), &jfr_cfg);
+    ASSERT_NE(nullptr, resource.jfr);
+    urma_jetty_cfg_t jetty_cfg{};
+    jetty_cfg.flag.bs.share_jfr = 1;
+    jetty_cfg.jfs_cfg.depth = 4;
+    jetty_cfg.jfs_cfg.trans_mode = URMA_TM_RM;
+    jetty_cfg.jfs_cfg.max_sge = 1;
+    jetty_cfg.jfs_cfg.jfc = resource.jfc;
+    jetty_cfg.shared.jfr = resource.jfr;
+    jetty_cfg.shared.jfc = resource.jfc;
+    resource.jetty = urma_create_jetty(context.get(), &jetty_cfg);
+    ASSERT_NE(nullptr, resource.jetty);
+    urma_rjetty_t remote{};
+    remote.jetty_id = resource.jetty->jetty_id;
+    remote.trans_mode = URMA_TM_RM;
+    remote.type = URMA_JETTY;
+    remote.tp_type = URMA_CTP;
+    urma_token_t token{};
+    resource.remote_jetty = urma_import_jetty(context.get(), &remote, &token);
+    ASSERT_NE(nullptr, resource.remote_jetty);
+
+    const std::string expected(1024 * 1024, 'x');
+    std::string payload(expected);
+    std::string received(expected.size(), '\0');
+    for (int round = 0; round < 8; ++round) {
+        payload = expected;
+        urma_sge_t receive_sge{reinterpret_cast<uint64_t>(&received[0]),
+            static_cast<uint32_t>(received.size()), nullptr, nullptr};
+        urma_jfr_wr_t receive_wr{{&receive_sge, 1}, 0, nullptr};
+        urma_jfr_wr_t* bad_receive = nullptr;
+        ASSERT_EQ(URMA_SUCCESS, urma_post_jfr_wr(
+            resource.jfr, &receive_wr, &bad_receive));
+        urma_sge_t send_sge{reinterpret_cast<uint64_t>(&payload[0]),
+            static_cast<uint32_t>(payload.size()), nullptr, nullptr};
+        urma_jfs_wr_t send_wr{};
+        send_wr.opcode = URMA_OPC_SEND;
+        send_wr.flag.bs.complete_enable = 1;
+        send_wr.tjetty = resource.remote_jetty;
+        send_wr.send.src = {&send_sge, 1};
+        std::atomic<bool> ready(false);
+        std::atomic<bool> stop(false);
+        int completions = 0;
+        std::thread poller([&]() {
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(5);
+            ready.store(true, std::memory_order_release);
+            while (completions < 2 && !stop.load(std::memory_order_relaxed) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                urma_cr_t completion{};
+                if (urma_poll_jfc(resource.jfc, 1, &completion) == 1) {
+                    if (completion.flag.bs.s_r == 0) {
+                        // A real caller may reuse the source immediately
+                        // after observing the send completion.
+                        memset(&payload[0], 'z', payload.size());
+                    }
+                    ++completions;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+        while (!ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        urma_jfs_wr_t* bad_send = nullptr;
+        const urma_status_t status = urma_post_jetty_send_wr(
+            resource.jetty, &send_wr, &bad_send);
+        if (status != URMA_SUCCESS) {
+            stop.store(true, std::memory_order_relaxed);
+        }
+        poller.join();
+        ASSERT_EQ(URMA_SUCCESS, status);
+        ASSERT_EQ(2, completions);
+        EXPECT_EQ(0, memcmp(expected.data(), received.data(), expected.size()));
+    }
+}
+
+TEST_F(UrmaMockTest, segmented_stream_survives_send_queue_wraparound) {
+    BRPC_SCOPE_EXIT {
+        gflags::SetCommandLineOption("urma_mock_send_fail_after", "-1");
+    };
+    int device_count = 0;
+    urma_device_t** devices = urma_get_device_list(&device_count);
+    ASSERT_NE(nullptr, devices);
+    urma_context_t* raw_context = urma_create_context(devices[0], 0);
+    urma_free_device_list(devices);
+    std::unique_ptr<urma_context_t, decltype(&urma_delete_context)> context(
+        raw_context, urma_delete_context);
+    ASSERT_NE(nullptr, context.get());
+
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[1]);
+    SocketOptions options;
+    options.fd = fds[0];
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(id, &socket));
+    struct FailSocket {
+        Socket* socket;
+        ~FailSocket() { socket->SetFailed(); }
+    } fail_socket{socket.get()};
+    urma::UrmaEndpoint endpoint(socket.get());
+    endpoint._resource = new urma::UrmaResource;
+    auto* resource = endpoint._resource;
+    resource->jfce = urma_create_jfce(context.get());
+    ASSERT_NE(nullptr, resource->jfce);
+    urma_jfc_cfg_t jfc_cfg{};
+    jfc_cfg.depth = 32;
+    jfc_cfg.jfce = resource->jfce;
+    resource->jfc = urma_create_jfc(context.get(), &jfc_cfg);
+    ASSERT_NE(nullptr, resource->jfc);
+    urma_jfr_cfg_t jfr_cfg{};
+    jfr_cfg.depth = 8;
+    jfr_cfg.trans_mode = URMA_TM_RM;
+    jfr_cfg.max_sge = 1;
+    jfr_cfg.jfc = resource->jfc;
+    resource->jfr = urma_create_jfr(context.get(), &jfr_cfg);
+    ASSERT_NE(nullptr, resource->jfr);
+    urma_jetty_cfg_t jetty_cfg{};
+    jetty_cfg.flag.bs.share_jfr = 1;
+    jetty_cfg.jfs_cfg.depth = 8;
+    jetty_cfg.jfs_cfg.trans_mode = URMA_TM_RM;
+    jetty_cfg.jfs_cfg.max_sge = 13;
+    jetty_cfg.jfs_cfg.jfc = resource->jfc;
+    jetty_cfg.shared.jfr = resource->jfr;
+    jetty_cfg.shared.jfc = resource->jfc;
+    resource->jetty = urma_create_jetty(context.get(), &jetty_cfg);
+    ASSERT_NE(nullptr, resource->jetty);
+    urma_rjetty_t remote{};
+    remote.jetty_id = resource->jetty->jetty_id;
+    remote.trans_mode = URMA_TM_RM;
+    remote.type = URMA_JETTY;
+    urma_token_t token{};
+    resource->remote_jetty = urma_import_jetty(context.get(), &remote, &token);
+    ASSERT_NE(nullptr, resource->remote_jetty);
+
+    const uint16_t capacity = 5;
+    const size_t block_size = 128;
+    endpoint._sq_size = capacity + urma::UrmaEndpoint::RESERVED_WR_NUM;
+    endpoint._local_window_capacity = capacity;
+    endpoint._sbuf.resize(capacity);
+    endpoint._remote_recv_block_size = block_size;
+    std::vector<std::vector<char>> receive_buffers(
+        capacity, std::vector<char>(block_size));
+    auto post_receive = [&](size_t slot) {
+        urma_sge_t sge{reinterpret_cast<uint64_t>(receive_buffers[slot].data()),
+            static_cast<uint32_t>(block_size), nullptr, nullptr};
+        urma_jfr_wr_t wr{{&sge, 1}, slot + 1, nullptr};
+        urma_jfr_wr_t* bad = nullptr;
+        return urma_post_jfr_wr(resource->jfr, &wr, &bad);
+    };
+    for (size_t slot = 0; slot < capacity; ++slot) {
+        ASSERT_EQ(URMA_SUCCESS, post_receive(slot));
+    }
+
+    // The link-time mock does not DMA, so a synthetic registered segment is
+    // sufficient. Each part owns separate storage to force real SGE boundaries.
+    urma_target_seg_t segment{};
+    segment.seg.len = std::numeric_limits<uint64_t>::max();
+    for (int round = 0; round < 64; ++round) {
+        endpoint._stream_trace.reset(new urma::UrmaStreamTrace);
+        endpoint._sq_window_size.store(capacity, butil::memory_order_relaxed);
+        endpoint._remote_rq_window_size.store(capacity, butil::memory_order_relaxed);
+        std::vector<butil::IOBuf> messages(64);
+        std::vector<butil::IOBuf*> list;
+        std::string expected;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            for (const std::string& part : {
+                     std::string("PRPC:") + std::to_string(round) + ":" +
+                         std::to_string(i) + std::string(i % 37, 'x'),
+                     std::string("\x08\0", 2)}) {
+                char* data = new char[part.size()];
+                memcpy(data, part.data(), part.size());
+                ASSERT_EQ(0, messages[i].append_user_data_with_meta(
+                    data, part.size(), [](void* p) { delete[] static_cast<char*>(p); },
+                    reinterpret_cast<uint64_t>(&segment)));
+                expected.append(part);
+            }
+            list.push_back(&messages[i]);
+        }
+        std::string received;
+        size_t sent = 0;
+        ASSERT_FALSE(gflags::SetCommandLineOption("urma_mock_send_fail_after",
+            round % 3 == 0 ? "0" : round % 3 == 1 ? "1" : "-1").empty());
+        const size_t budget = round % 3 == 2
+            ? 37 : static_cast<size_t>(std::numeric_limits<int>::max());
+        bool reached_budget = false;
+        while (sent < expected.size()) {
+            const std::string before = expected.substr(sent);
+            const ssize_t bytes = endpoint.CutFromIOBufList(
+                list.data(), list.size(), budget);
+            std::string remaining;
+            for (const auto& message : messages) {
+                remaining.append(message.to_string());
+            }
+            if (bytes < 0) {
+                ASSERT_EQ(EAGAIN, errno);
+                ASSERT_EQ(before, remaining);
+                EXPECT_TRUE(endpoint._sbuf[endpoint._sq_current].empty());
+                EXPECT_EQ(sent, endpoint._stream_trace->_offsets[
+                    urma::UrmaStreamTrace::TX]);
+                continue;
+            }
+            ASSERT_GT(bytes, 0);
+            EXPECT_LE(static_cast<size_t>(bytes), budget);
+            EXPECT_EQ(before.substr(bytes), remaining);
+            reached_budget |= static_cast<size_t>(bytes) == budget;
+            sent += bytes;
+            EXPECT_EQ(sent, endpoint._stream_trace->_offsets[
+                urma::UrmaStreamTrace::TX]);
+            urma_cr_t cr{};
+            while (urma_poll_jfc(resource->jfc, 1, &cr) == 1) {
+                if (cr.flag.bs.s_r == 0) {
+                    ASSERT_EQ(0, endpoint.HandleCompletion(cr));
+                } else {
+                    ASSERT_GE(cr.user_ctx, 1u);
+                    ASSERT_LE(cr.user_ctx, capacity);
+                    const size_t slot = cr.user_ctx - 1;
+                    received.append(receive_buffers[slot].data(), cr.completion_len);
+                    ASSERT_EQ(URMA_SUCCESS, post_receive(slot));
+                    endpoint._remote_rq_window_size.fetch_add(
+                        1, butil::memory_order_relaxed);
+                }
+            }
+        }
+        ASSERT_EQ(expected, received) << "round=" << round;
+        if (round % 3 == 2) {
+            EXPECT_TRUE(reached_budget);
+        }
+    }
+}
+
+class UrmaStreamEchoService : public test::EchoService {
+public:
+    void Echo(google::protobuf::RpcController* controller,
+              const test::EchoRequest* request, test::EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        ClosureGuard guard(done);
+        response->set_message(request->message());
+        auto* cntl = static_cast<Controller*>(controller);
+        cntl->response_attachment().append(cntl->request_attachment());
+        calls.fetch_add(1, std::memory_order_release);
+    }
+    std::atomic<int> calls{0};
+};
+
+// Use the retained legacy state machines/codecs, not a second common adapter
+// or a synthesized Hello. Only transport installation is reconstructed here:
+// production TransportFactory now always creates AdapterTransport.
+static void InstallLegacyUrmaTransport(Socket* socket, SocketUser* user) {
+    socket->_transport->Release();
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    options.user = user;
+    options.need_on_edge_trigger = true;
+    auto transport = std::unique_ptr<UrmaTransport>(new UrmaTransport);
+    transport->Init(socket, options);
+    delete transport->_urma_ep;
+    transport->_urma_ep = new urma::LegacyUrmaEndpoint(socket);
+    transport->_on_edge_trigger = urma::LegacyUrmaEndpoint::OnNewDataFromTcp;
+    transport->_default_connect = std::make_shared<urma::UrmaConnect>();
+    socket->_app_connect = transport->_default_connect;
+    socket->_transport = std::move(transport);
+}
+
+static int CreateUrmaInteropTcpPair(int fds[2]) {
+    butil::fd_guard listener(socket(AF_INET, SOCK_STREAM, 0));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&address), size) != 0 ||
+        listen(listener, 1) != 0 ||
+        getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+        return -1;
+    }
+    butil::fd_guard client(socket(AF_INET, SOCK_STREAM, 0));
+    if (client < 0 || connect(client, reinterpret_cast<sockaddr*>(&address), size) != 0) {
+        return -1;
+    }
+    butil::fd_guard accepted(accept(listener, nullptr, nullptr));
+    if (accepted < 0) {
+        return -1;
+    }
+    fds[0] = client.release();
+    fds[1] = accepted.release();
+    return 0;
+}
+
+class UrmaFinalAckGate {
+public:
+    void Pause(Socket* socket) {
+        std::unique_lock<std::mutex> lock(mutex);
+        tcp_parser_active = socket->parsing_stream_type() ==
+                            InputMessengerProcessor::STREAM_TCP_FD;
+        entered = true;
+        cv.notify_all();
+        if (!cv.wait_for(lock, std::chrono::seconds(3), [&] { return released; })) {
+            timed_out = true;
+        }
+    }
+    bool Wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(3), [&] { return entered; });
+    }
+    void Release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        cv.notify_all();
+    }
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool released = false;
+    bool tcp_parser_active = false;
+    std::atomic<bool> timed_out{false};
+};
+
+// Each scenario runs in an isolated subprocess; its server has one connection.
+static UrmaFinalAckGate* g_urma_final_ack_gate = nullptr;
+
+static ParseResult GateUrmaFinalAck(butil::IOBuf* source, Socket* socket,
+                                    bool eof, const void* arg) {
+    ParseResult result = policy::ParseTransportHandshake(source, socket, eof, arg);
+    if (socket->parsing_stream_type() == InputMessengerProcessor::STREAM_TCP_FD &&
+        AdapterTransport::Get(socket)->handshake_phase() == handshake::ESTABLISHED) {
+        g_urma_final_ack_gate->Pause(socket);
+    }
+    return result;
+}
+
+static ParseResult SkipLegacyUrmaHandshake(butil::IOBuf*, Socket*, bool,
+                                           const void*) {
+    // The old dedicated transport already consumed the TCP handshake. This is
+    // the baseline parser's URMA exclusion, before the common migration.
+    return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+}
+
+class UrmaDelayedAckIO : public handshake::HandshakeIO {
+public:
+    explicit UrmaDelayedAckIO(handshake::HandshakeIO* io) : delegate(io) {}
+    int ReadExact(void* data, size_t len) override {
+        return delegate->ReadExact(data, len);
+    }
+    int WriteAll(const void* data, size_t len) override {
+        if (len == sizeof(uint32_t)) {
+            const char* ack = static_cast<const char*>(data);
+            held.assign(ack + len - 1, 1);
+            // Model cross-channel delay: TCP's final ACK byte arrives after
+            // the URMA SEND, although the client's write has completed.
+            return delegate->WriteAll(data, len - 1);
+        }
+        return delegate->WriteAll(data, len);
+    }
+    int FlushAck() { return delegate->WriteAll(held.data(), held.size()); }
+    handshake::HandshakeIO* delegate;
+    std::string held;
+};
+
+enum class UrmaInteropPeer { COMMON, LEGACY_CLIENT, LEGACY_SERVER };
+enum class UrmaFirstPacket { AFTER_ACK, BEFORE_LAST_ACK_BYTE, IN_ACK_PARSER };
+
+static ParseResult PauseUrmaCq(butil::IOBuf* source, Socket* socket, bool,
+                                const void* arg) {
+    auto* gate = static_cast<UrmaFinalAckGate*>(const_cast<void*>(arg));
+    gate->Pause(socket);
+    source->clear();
+    return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+}
+
+// A real endpoint/carrier and mock SEND-to-self give the CQ callback a receive
+// to dispatch. The parser barrier keeps that callback in flight during close.
+class UrmaCqCloseTest {
+public:
+    int Init(bool polling, bool zerocopy, UrmaFinalAckGate* gate,
+             bool start_poller = true) {
+        urma::g_skip_urma_init = false;
+        gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+        gflags::SetCommandLineOption("urma_buffer_count", "2048");
+        gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+        gflags::SetCommandLineOption("urma_zerocopy_min_size", "0");
+        gflags::SetCommandLineOption("urma_use_polling", polling ? "true" : "false");
+        urma::GlobalUrmaInitializeOrDie();
+        if (!urma::GetUrmaContext() ||
+            (polling && start_poller &&
+             !urma::InitPollingModeWithTag(bthread_self_tag()))) {
+            return 10;
+        }
+        InputMessageHandler handler{};
+        handler.parse = PauseUrmaCq;
+        handler.process = [](InputMessageBase* msg) { msg->Destroy(); };
+        handler.arg = gate;
+        handler.name = "urma_cq_close";
+        if (messenger.AddNonProtocolHandler(handler) != 0) {
+            return 11;
+        }
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_URMA;
+        options.user = &messenger;
+        if (Socket::Create(options, &id) != 0 ||
+            Socket::Address(id, &socket) != 0) {
+            return 12;
+        }
+        endpoint = static_cast<UrmaTransport*>(
+            AdapterTransport::Get(socket.get())->high_speed_transport())->GetUrmaEp();
+        return Prepare(zerocopy);
+    }
+
+    int Prepare(bool zerocopy) {
+        if (endpoint->AllocateResources() != 0 ||
+            endpoint->PostRecv(endpoint->_rq_size, zerocopy) != 0) {
+            return 13;
+        }
+        urma::ParsedHello hello;
+        endpoint->GetLocalConnectionInfo(&hello);
+        endpoint->ApplyRemoteInfo(hello);
+        if (endpoint->ImportPeer(hello) != 0) {
+            return 14;
+        }
+        endpoint->_state = urma::UrmaEndpoint::ESTABLISHED;
+        if (endpoint->StartCqEvents() != 0 ||
+            Socket::Address(endpoint->_cq_sid, &carrier) != 0) {
+            return 15;
+        }
+        return 0;
+    }
+
+    bool Send() {
+        butil::IOBuf data;
+        data.append("cq-lifetime");
+        butil::IOBuf* list[] = {&data};
+        return endpoint->CutFromIOBufList(list, 1) == 11;
+    }
+
+    ~UrmaCqCloseTest() {
+        if (socket) {
+            socket->SetFailed();
+            socket.reset();
+        }
+    }
+
+    InputMessenger messenger;
+    SocketId id{INVALID_SOCKET_ID};
+    SocketUniquePtr socket;
+    SocketUniquePtr carrier;
+    urma::UrmaEndpoint* endpoint{nullptr};
+};
+
+static int RunUrmaCqConcurrentClose(bool polling, bool zerocopy,
+                                     bool release_last_reference) {
+    alarm(10);
+    UrmaFinalAckGate gate;
+    UrmaCqCloseTest test;
+    const int init = test.Init(polling, zerocopy, &gate);
+    if (init != 0) {
+        return init;
+    }
+    auto lifetime = test.endpoint->_cq_lifetime;
+    if (!test.Send()) {
+        return 16;
+    }
+    if (!gate.Wait()) {
+        return 17;
+    }
+    std::future<void> close;
+    std::promise<void> started;
+    if (release_last_reference) {
+        test.socket->SetFailed();
+        test.socket.reset();
+        // PollCq's reference must still keep the endpoint/resources alive.
+        if (lifetime->mutex.try_lock()) {
+            lifetime->mutex.unlock();
+            return 18;
+        }
+    } else {
+        auto ready = started.get_future();
+        close = std::async(std::launch::async, [&] {
+            started.set_value();
+            test.endpoint->DeallocateResources();
+        });
+        ready.wait();
+        if (close.wait_for(std::chrono::milliseconds(20)) !=
+            std::future_status::timeout) {
+            return 19;
+        }
+    }
+    gate.Release();
+    if (close.valid()) {
+        close.get();
+    }
+    // The event dispatcher / poller owns the callback. Wait for its final main
+    // reference to trigger endpoint teardown.
+    if (release_last_reference) {
+        for (;;) {
+            {
+                std::unique_lock<bthread::Mutex> lock(lifetime->mutex);
+                if (lifetime->closed) {
+                    break;
+                }
+            }
+            std::this_thread::yield();
+        }
+    }
+    {
+        std::unique_lock<bthread::Mutex> lock(lifetime->mutex);
+        if (!lifetime->closed || gate.timed_out.load()) {
+            return 20;
+        }
+    }
+    // Keep a queued carrier callback alive beyond close / endpoint deletion.
+    // It must not touch the old endpoint, even if the main Socket is gone.
+    urma::UrmaEndpoint::PollCq(test.carrier.get());
+    if (!release_last_reference &&
+        (test.endpoint->_resource != nullptr ||
+         test.endpoint->_cq_sid != INVALID_SOCKET_ID)) {
+        return 21;
+    }
+    std::weak_ptr<urma::UrmaEndpoint::CqLifetime> weak = lifetime;
+    lifetime.reset();
+    test.carrier.reset();
+    if (release_last_reference) {
+        while (!weak.expired()) {
+            std::this_thread::yield();
+        }
+    }
+    return 0;
+}
+
+static int RunUrmaCqCallbackAfterReset(bool polling, bool zerocopy) {
+    alarm(10);
+    UrmaFinalAckGate gate;
+    UrmaCqCloseTest test;
+    // Keep pollers stopped so the new CQ remains untouched by dispatchers.
+    const int init = test.Init(polling, zerocopy, &gate, false);
+    if (init != 0) {
+        return init;
+    }
+    SocketUniquePtr old_carrier = std::move(test.carrier);
+    const int old_fd = test.endpoint->_resource->jfce->fd;
+    test.endpoint->Reset();
+    if (test.Prepare(zerocopy) != 0) {
+        return 23;
+    }
+    // No dispatcher may drain the new generation before this assertion.
+    if (!polling) {
+        test.carrier->_io_event.RemoveConsumer(test.carrier->fd());
+    }
+    if (!test.Send()) {
+        return 24;
+    }
+    urma::UrmaEndpoint::PollCq(old_carrier.get());
+    urma_cr_t completions[2];
+    if (urma_poll_jfc(test.endpoint->_resource->jfc, 2, completions) != 2) {
+        return 25;
+    }
+    // Old carrier destruction must not close a JFCE fd reused by the reset.
+    old_carrier.reset();
+    if (old_fd == test.endpoint->_resource->jfce->fd &&
+        fcntl(old_fd, F_GETFD) < 0) {
+        return 26;
+    }
+    return 0;
+}
+
+TEST_F(UrmaMockTest, cq_close_waits_for_running_callback) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (bool polling : {false, true}) {
+        for (bool zerocopy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << polling << ":" << zerocopy);
+            ASSERT_EXIT(_exit(RunUrmaCqConcurrentClose(polling, zerocopy, false)),
+                        ::testing::ExitedWithCode(0), "");
+        }
+    }
+}
+
+TEST_F(UrmaMockTest, cq_callback_releases_last_socket_reference_before_teardown) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (bool polling : {false, true}) {
+        for (bool zerocopy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << polling << ":" << zerocopy);
+            ASSERT_EXIT(_exit(RunUrmaCqConcurrentClose(polling, zerocopy, true)),
+                        ::testing::ExitedWithCode(0), "");
+        }
+    }
+}
+
+TEST_F(UrmaMockTest, cq_callback_rejects_reset_generation) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (bool polling : {false, true}) {
+        for (bool zerocopy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << polling << ":" << zerocopy);
+            ASSERT_EXIT(_exit(RunUrmaCqCallbackAfterReset(polling, zerocopy)),
+                        ::testing::ExitedWithCode(0), "");
+        }
+    }
+}
+
+static int RunUrmaHandshakeInterop(int version, bool polling, bool zerocopy,
+                                   UrmaInteropPeer peer, UrmaFirstPacket order) {
+    alarm(15);
+    urma::g_skip_urma_init = false;
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    gflags::SetCommandLineOption("urma_use_polling", polling ? "true" : "false");
+    gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+    urma::FLAGS_urma_client_handshake_version = version;
+    urma::GlobalUrmaInitializeOrDie();
+    if (!urma::GetUrmaContext()) {
+        return 30;
+    }
+    UrmaFinalAckGate gate;
+    UrmaStreamEchoService service;
+    Server server;
+    ServerOptions server_options;
+    server_options.socket_mode = SOCKET_MODE_URMA;
+    if (server.AddService(&service, SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server.Start(0, &server_options) != 0) {
+        return 31;
+    }
+    for (int i = 0; i <= server._am->_max_index.load(butil::memory_order_acquire); ++i) {
+        auto& handler = server._am->_handlers[i];
+        if (handler.parse == policy::ParseTransportHandshake) {
+            if (peer == UrmaInteropPeer::LEGACY_SERVER) {
+                handler.parse = SkipLegacyUrmaHandshake;
+            } else if (order == UrmaFirstPacket::IN_ACK_PARSER) {
+                g_urma_final_ack_gate = &gate;
+                handler.parse = GateUrmaFinalAck;
+            }
+        }
+    }
+    Channel channel;
+    ChannelOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    options.protocol = "baidu_std";
+    options.connection_type = "single";
+    options.timeout_ms = 3000;
+    options.max_retry = 0;
+    if (channel.Init(server.listen_address(), &options) != 0) {
+        return 32;
+    }
+    SocketUniquePtr client;
+    if (Socket::Address(channel._server_id, &client) != 0) {
+        return 33;
+    }
+    SocketOptions accepted_options;
+    int fds[2];
+    if (CreateUrmaInteropTcpPair(fds) != 0) {
+        return 36;
+    }
+    accepted_options.fd = fds[1];
+    accepted_options.socket_mode = SOCKET_MODE_URMA;
+    accepted_options.user = server._am;
+    accepted_options.need_on_edge_trigger = true;
+    SocketId accepted_id;
+    if (Socket::Create(accepted_options, &accepted_id) != 0) {
+        return 34;
+    }
+    SocketUniquePtr accepted;
+    if (Socket::Address(accepted_id, &accepted) != 0) {
+        return 35;
+    }
+    // Pin both main sockets throughout the handoff/RPC checks. CQ teardown
+    // lifetime races are a separate test and fix, not part of this scenario.
+    if (peer == UrmaInteropPeer::LEGACY_CLIENT) {
+        InstallLegacyUrmaTransport(client.get(), client->user());
+    } else if (peer == UrmaInteropPeer::LEGACY_SERVER) {
+        InstallLegacyUrmaTransport(accepted.get(), server._am);
+    }
+    if (client->ResetFileDescriptor(fds[0]) != 0) {
+        return 36;
+    }
+    urma::UrmaEndpoint* accepted_ep = peer == UrmaInteropPeer::LEGACY_SERVER
+        ? static_cast<UrmaTransport*>(accepted->_transport.get())->GetUrmaEp()
+        : static_cast<UrmaTransport*>(AdapterTransport::Get(accepted.get())
+                                         ->high_speed_transport())->GetUrmaEp();
+    handshake::HandshakeSession* session = peer == UrmaInteropPeer::LEGACY_CLIENT
+        ? nullptr : AdapterTransport::Get(client.get())->handshake_session();
+    UrmaDelayedAckIO delayed(session ? &session->socket_io() : nullptr);
+    std::promise<int> connected;
+    auto ready = connected.get_future();
+    auto done = [](int error, void* data) {
+        static_cast<std::promise<int>*>(data)->set_value(error);
+    };
+    if (peer == UrmaInteropPeer::LEGACY_CLIENT) {
+        client->_app_connect->StartConnect(client.get(), done, &connected);
+    } else if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
+        auto* adapter = AdapterTransport::Get(client.get());
+        auto* transport = static_cast<UrmaTransport*>(adapter->high_speed_transport());
+        int error = RunUrmaClientHandshake(transport, *session, delayed);
+        if (error == 0 && adapter->handshake_phase() == handshake::ESTABLISHED) {
+            error = adapter->StartUpgradeReceive();
+        }
+        done(error, &connected);
+    } else if (AdapterTransport::StartClientUpgrade(client.get(), done, &connected) != 0) {
+        return 37;
+    }
+    if (ready.wait_for(std::chrono::seconds(3)) != std::future_status::ready ||
+        ready.get() != 0) {
+        return 38;
+    }
+    if (peer == UrmaInteropPeer::LEGACY_CLIENT) {
+        auto* transport = static_cast<UrmaTransport*>(client->_transport.get());
+        if (transport->_urma_state != UrmaTransport::URMA_ON ||
+            static_cast<urma::LegacyUrmaEndpoint*>(transport->GetUrmaEp())
+                ->_handshake_version != version) {
+            return 39;
+        }
+    } else if (AdapterTransport::Get(client.get())->handshake_phase() !=
+                   handshake::ESTABLISHED ||
+               AdapterTransport::Get(client.get())
+                   ->handshake_session()->protocol_version() != version) {
+        return 40;
+    }
+    if (order == UrmaFirstPacket::IN_ACK_PARSER && !gate.Wait()) {
+        return 41;
+    }
+    if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (AdapterTransport::Get(accepted.get())->handshake_phase() !=
+                   handshake::ACK_WAIT) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return 42;
+            }
+            std::this_thread::yield();
+        }
+    }
+    if (order == UrmaFirstPacket::AFTER_ACK) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (accepted_ep->_state.load(butil::memory_order_acquire) !=
+                   urma::UrmaEndpoint::ESTABLISHED) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return 42;
+            }
+            std::this_thread::yield();
+        }
+    }
+    test::EchoService::Stub stub(&channel);
+    test::EchoRequest request;
+    test::EchoResponse response;
+    Controller cntl;
+    request.set_message("first URMA RPC after final TCP ACK");
+    cntl.request_attachment().append(std::string(512, 'a'));
+    stub.Echo(&cntl, &request, &response, DoNothing());
+    if (order != UrmaFirstPacket::AFTER_ACK) {
+        pollfd cq_event{accepted_ep->_resource->jfce->fd, POLLIN, 0};
+        if (poll(&cq_event, 1, 3000) != 1 || !(cq_event.revents & POLLIN) ||
+            service.calls.load(std::memory_order_acquire) != 0) {
+            return 43;
+        }
+        // A real receive completion is queued, but no CQ consumer may run
+        // while ACK is incomplete or its TCP parser is still on the stack.
+        if (accepted_ep->_cq_sid != INVALID_SOCKET_ID) {
+            return 44;
+        }
+        if (order == UrmaFirstPacket::BEFORE_LAST_ACK_BYTE) {
+            if (AdapterTransport::Get(accepted.get())->handshake_phase() !=
+                    handshake::ACK_WAIT || delayed.held.size() != 1 ||
+                delayed.FlushAck() != 0) {
+                return 45;
+            }
+        } else {
+            if (!gate.tcp_parser_active) {
+                return 46;
+            }
+            gate.Release();
+        }
+    }
+    Join(cntl.call_id());
+    if (cntl.Failed() || response.message() != request.message() ||
+        cntl.response_attachment().to_string() != std::string(512, 'a')) {
+        return 47;
+    }
+    for (int i = 0; i < 16; ++i) {
+        Controller next;
+        test::EchoResponse reply;
+        request.set_message(std::to_string(i));
+        const std::string attachment(256 + i * 257, static_cast<char>('b' + i));
+        next.request_attachment().append(attachment);
+        stub.Echo(&next, &request, &reply, nullptr);
+        if (next.Failed() || reply.message() != request.message() ||
+            next.response_attachment().to_string() != attachment) {
+            return 48;
+        }
+    }
+    if (service.calls.load(std::memory_order_acquire) != 17 ||
+        gate.timed_out.load(std::memory_order_acquire)) {
+        return 49;
+    }
+    if (peer == UrmaInteropPeer::LEGACY_SERVER &&
+        static_cast<urma::LegacyUrmaEndpoint*>(accepted_ep)
+            ->_handshake_version != version) {
+        return 50;
+    }
+    if (peer != UrmaInteropPeer::LEGACY_SERVER &&
+        (AdapterTransport::Get(accepted.get())->handshake_phase() !=
+             handshake::ESTABLISHED ||
+         AdapterTransport::Get(accepted.get())
+                   ->handshake_session()->protocol_version() != version)) {
+        return 51;
+    }
+    client->SetFailed();
+    accepted->SetFailed();
+    server.Stop(0);
+    server.Join();
+    return 0;
+}
+
+TEST_F(UrmaMockTest, legacy_handshake_interoperability) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (auto peer : {UrmaInteropPeer::LEGACY_CLIENT, UrmaInteropPeer::LEGACY_SERVER}) {
+        for (int version : {2, 3}) {
+            for (bool polling : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << static_cast<int>(peer)
+                             << ":" << version << ":" << polling);
+                ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(
+                    version, polling, false, peer, UrmaFirstPacket::AFTER_ACK)),
+                    ::testing::ExitedWithCode(0), "");
+            }
+        }
+    }
+}
+
+TEST_F(UrmaMockTest, first_packet_across_final_ack) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (auto order : {UrmaFirstPacket::BEFORE_LAST_ACK_BYTE,
+                       UrmaFirstPacket::IN_ACK_PARSER, UrmaFirstPacket::AFTER_ACK}) {
+        for (int version : {2, 3}) {
+            for (bool polling : {false, true}) {
+                for (bool zerocopy : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << static_cast<int>(order)
+                                 << ":" << version << ":" << polling << ":" << zerocopy);
+                    ASSERT_EXIT(_exit(RunUrmaHandshakeInterop(
+                        version, polling, zerocopy, UrmaInteropPeer::COMMON, order)),
+                        ::testing::ExitedWithCode(0), "");
+                }
+            }
+        }
+    }
+}
+
+static int RunUrmaMockConcurrentRpc(bool zerocopy, bool tcp_server = false) {
+    urma::g_skip_urma_init = false;
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+    urma::GlobalUrmaInitializeOrDie();
+    if (!urma::GetUrmaContext()) {
+        return 10;
+    }
+    UrmaStreamEchoService service;
+    Server server;
+    ServerOptions server_options;
+    server_options.socket_mode = tcp_server ? SOCKET_MODE_TCP : SOCKET_MODE_URMA;
+    if (server.AddService(&service, SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server.Start(0, &server_options) != 0) {
+        return 11;
+    }
+    Channel channel;
+    ChannelOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    options.protocol = "baidu_std";
+    options.timeout_ms = 3000;
+    options.max_retry = 0;
+    options.connection_type = "single";
+    if (channel.Init(server.listen_address(), &options) != 0) {
+        return 12;
+    }
+    std::atomic<int> errors(0);
+    std::vector<std::thread> workers;
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([&, worker]() {
+            test::EchoService::Stub stub(&channel);
+            for (int round = 0; round < 8; ++round) {
+                const size_t depth = 16;
+                std::vector<Controller> cntls(depth);
+                std::vector<test::EchoRequest> requests(depth);
+                std::vector<test::EchoResponse> responses(depth);
+                for (size_t i = 0; i < depth; ++i) {
+                    requests[i].set_message(std::to_string(worker) + ":" +
+                        std::to_string(round) + ":" + std::to_string(i));
+                    cntls[i].request_attachment().append(std::string(i * 13, 'x'));
+                    stub.Echo(&cntls[i], &requests[i], &responses[i], DoNothing());
+                }
+                for (size_t i = 0; i < depth; ++i) {
+                    Join(cntls[i].call_id());
+                    if (cntls[i].Failed() ||
+                        responses[i].message() != requests[i].message() ||
+                        cntls[i].response_attachment().to_string() !=
+                            cntls[i].request_attachment().to_string()) {
+                        ++errors;
+                    }
+                }
+                if (errors.load() != 0) {
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    SocketUniquePtr main_socket;
+    if (Socket::Address(channel._server_id, &main_socket) != 0 ||
+        AdapterTransport::Get(main_socket.get())->handshake_phase() !=
+            (tcp_server ? handshake::FALLBACK_TCP : handshake::ESTABLISHED)) {
+        ++errors;
+    }
+    server.Stop(0);
+    server.Join();
+    return errors.load() == 0 ? 0 : 13;
+}
+
+TEST_F(UrmaMockTest, concurrent_rpc_preserves_stream_boundaries) {
+    // Isolate the process-global pool/IOBuf hooks from tests which intentionally
+    // bypass URMA initialization. Threadsafe death tests exec a fresh process.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockConcurrentRpc(true)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, concurrent_copy_rpc_preserves_stream_boundaries) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockConcurrentRpc(false)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, v2_client_falls_back_to_plain_tcp_server) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        alarm(15);
+        urma::FLAGS_urma_client_handshake_version = 2;
+        _exit(RunUrmaMockConcurrentRpc(false, true));
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, v3_client_falls_back_to_plain_tcp_server) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        alarm(15);
+        urma::FLAGS_urma_client_handshake_version = 3;
+        _exit(RunUrmaMockConcurrentRpc(false, true));
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+static int RunUrmaMockTracedRpc() {
+    gflags::SetCommandLineOption("urma_trace_stream", "true");
+    return RunUrmaMockConcurrentRpc(false);
+}
+
+static int RunUrmaMockOrderedRpc(bool zerocopy) {
+    if (gflags::SetCommandLineOption(
+            "urma_mock_require_send_order", "true").empty()) {
+        return 20;
+    }
+    // Exercise the real posting paths, including credit-only SEND_IMM WRs,
+    // rather than just checking a separately constructed flag value.
+    // A rejected ACK can exhaust credits. Bound this isolated subprocess so
+    // a regression fails the test instead of hanging the test runner.
+    alarm(10);
+    const int result = RunUrmaMockConcurrentRpc(zerocopy);
+    alarm(0);
+    return result;
+}
+
+TEST_F(UrmaMockTest, copy_rpc_requests_ordered_data_and_credit_sends) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockOrderedRpc(false)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, zerocopy_rpc_requests_ordered_data_and_credit_sends) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockOrderedRpc(true)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, traced_rpc_dumps_bounded_history_on_teardown) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockTracedRpc()),
+                ::testing::ExitedWithCode(0), "URMA_TRACE");
+}
+
+static int RunUrmaMockCtpLargeRpc(bool zerocopy, bool polling) {
+    // Isolated by ASSERT_EXIT: bound failures that stop credit progress.
+    alarm(15);
+    urma::g_skip_urma_init = false;
+    if (gflags::SetCommandLineOption("urma_mock_max_send_size", "4096").empty()) {
+        return 20;
+    }
+    gflags::SetCommandLineOption("urma_buffer_size", "8192");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+    gflags::SetCommandLineOption("urma_use_polling", polling ? "true" : "false");
+    urma::GlobalUrmaInitializeOrDie();
+    // The fix must split sends, not silently shrink receive/IOBuf blocks.
+    if (!urma::GetUrmaContext() || urma::GetUrmaRecvBlockSize() <= 4096) {
+        return 21;
+    }
+    UrmaStreamEchoService service;
+    Server server;
+    ServerOptions server_options;
+    server_options.socket_mode = SOCKET_MODE_URMA;
+    if (server.AddService(&service, SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server.Start(0, &server_options) != 0) {
+        return 22;
+    }
+    Channel channel;
+    ChannelOptions options;
+    options.socket_mode = SOCKET_MODE_URMA;
+    options.protocol = "baidu_std";
+    options.connection_type = "single";
+    options.timeout_ms = 3000;
+    options.max_retry = 0;
+    if (channel.Init(server.listen_address(), &options) != 0) {
+        return 23;
+    }
+    test::EchoService::Stub stub(&channel);
+    bool ok = true;
+    for (size_t size : {size_t(0), size_t(4095), size_t(4096), size_t(4097),
+                        size_t(8192), size_t(1048576), size_t(1048577)}) {
+        // A varying pattern catches omissions/reordering hidden by all-'a'
+        // attachments. 1 MiB crosses the 125-WR send-credit window repeatedly.
+        std::string expected(size, '\0');
+        for (size_t i = 0; i < size; ++i) {
+            expected[i] = static_cast<char>((i * 37 + i / 4096) % 251);
+        }
+        Controller cntl;
+        test::EchoRequest request;
+        test::EchoResponse response;
+        request.set_message("ctp-large-" + std::to_string(size));
+        cntl.request_attachment().append(expected);
+        stub.Echo(&cntl, &request, &response, nullptr);
+        if (cntl.Failed() || response.message() != request.message() ||
+            cntl.response_attachment().to_string() != expected) {
+            ok = false;
+            break;
+        }
+    }
+    SocketUniquePtr socket;
+    if (Socket::Address(channel._server_id, &socket) != 0 ||
+        AdapterTransport::Get(socket.get())->handshake_phase() !=
+            handshake::ESTABLISHED) {
+        ok = false;
+    }
+    server.Stop(0);
+    server.Join();
+    alarm(0);
+    return ok ? 0 : 24;
+}
+
+TEST_F(UrmaMockTest, ctp_large_rpc_with_default_buffers) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (bool polling : {false, true}) {
+        for (bool zerocopy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << polling << ":" << zerocopy);
+            ASSERT_EXIT(_exit(RunUrmaMockCtpLargeRpc(zerocopy, polling)),
+                        ::testing::ExitedWithCode(0), "");
+        }
+    }
+}
+
+static int RunUrmaMalformedResponseTrace() {
+    GlobalInitializeOrDie();
+    gflags::SetCommandLineOption("urma_trace_stream", "true");
+    SocketOptions options;
+    options.user = get_or_new_client_side_messenger();
+    SocketId id;
+    if (Socket::Create(options, &id) != 0) {
+        return 10;
+    }
+    SocketUniquePtr socket;
+    if (Socket::Address(id, &socket) != 0) {
+        return 11;
+    }
+    struct FailSocket {
+        Socket* socket;
+        ~FailSocket() { socket->SetFailed(); }
+    } fail_socket{socket.get()};
+    socket->set_preferred_index(PROTOCOL_BAIDU_STD);
+    urma::UrmaEndpoint endpoint(socket.get());
+    endpoint._state.store(urma::UrmaEndpoint::ESTABLISHED,
+                          butil::memory_order_release);
+    const std::string bad = "BAD!";
+    urma_sge_t sge{reinterpret_cast<uint64_t>(bad.data()), 4, nullptr, nullptr};
+    endpoint._stream_trace->Record(urma::UrmaStreamTrace::RX_USE, 0, 1, 0, &sge, 1);
+    endpoint._input_processor.read_buf().append(bad);
+    endpoint.DispatchReceivedBytes(socket, bad.size());
+    return socket->Failed() ? 0 : 12;
+}
+
+TEST_F(UrmaMockTest, malformed_response_dumps_exact_bounded_prefix) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMalformedResponseTrace()),
+                ::testing::ExitedWithCode(0),
+                "reason=RPC parse failed buffered=4 parse_prefix=42414421");
+}
+
+static int RunUrmaMockReorderedReceives(bool zerocopy) {
+    urma::g_skip_urma_init = false;
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "2048");
+    gflags::SetCommandLineOption("urma_recv_zerocopy", zerocopy ? "true" : "false");
+    gflags::SetCommandLineOption("urma_zerocopy_min_size", "0");
+    urma::GlobalUrmaInitializeOrDie();
+    if (!urma::GetUrmaContext()) {
+        return 10;
+    }
+    SocketId id;
+    SocketOptions options;
+    if (Socket::Create(options, &id) != 0) {
+        return 11;
+    }
+    SocketUniquePtr socket;
+    if (Socket::Address(id, &socket) != 0) {
+        return 12;
+    }
+    struct FailSocket {
+        Socket* socket;
+        ~FailSocket() { socket->SetFailed(); }
+    } fail_socket{socket.get()};
+    urma::UrmaEndpoint endpoint(socket.get());
+    endpoint._rq_size = 4;
+    endpoint._remote_window_capacity = 16;
+    endpoint._local_window_capacity = 16;
+    if (endpoint.AllocateResources() != 0 ||
+        endpoint.PostRecv(endpoint._rq_size, zerocopy) != 0) {
+        return 13;
+    }
+    const std::string payloads[] = {"PRPC", std::string("\x08\0", 2)};
+    for (int round = 0; round < 32; ++round) {
+        const size_t first = endpoint._rq_received;
+        const size_t ack_slot = (first + 1) % endpoint._rq_size;
+        const size_t second = (first + 2) % endpoint._rq_size;
+        memcpy(endpoint._rbuf_data[first], payloads[0].data(), payloads[0].size());
+        memcpy(endpoint._rbuf_data[second], payloads[1].data(), payloads[1].size());
+        urma_cr_t later{};
+        later.status = URMA_CR_SUCCESS;
+        later.flag.bs.s_r = 1;
+        later.opcode = URMA_CR_OPC_SEND;
+        later.user_ctx = second + 1;
+        later.completion_len = payloads[1].size();
+        // Let the pure credit ACK and the later payload complete before the
+        // first payload. Neither may consume the first payload's buffer.
+        urma_cr_t ack = later;
+        ack.opcode = URMA_CR_OPC_SEND_WITH_IMM;
+        ack.user_ctx = ack_slot + 1;
+        ack.completion_len = 0;
+        ack.imm_data = 1;
+        endpoint._remote_rq_window_size.store(15, butil::memory_order_relaxed);
+        if (endpoint.HandleCompletion(ack) != 0 ||
+            endpoint._remote_rq_window_size.load(butil::memory_order_relaxed) != 15) {
+            return 17;
+        }
+        if (endpoint.HandleCompletion(later) != 0 ||
+            !endpoint._input_processor.read_buf().empty() ||
+            endpoint._rq_received != first) {
+            return 14;
+        }
+        // A duplicate must be rejected without consuming the queued payload.
+        if (endpoint.HandleCompletion(later) != -1 || errno != EPROTO) {
+            return 15;
+        }
+        urma_cr_t earlier = later;
+        earlier.user_ctx = first + 1;
+        earlier.completion_len = payloads[0].size();
+        if (endpoint.HandleCompletion(earlier) != 6 ||
+            endpoint._input_processor.read_buf().to_string() !=
+                payloads[0] + payloads[1] ||
+            endpoint._remote_rq_window_size.load(butil::memory_order_relaxed) != 16) {
+            return 16;
+        }
+        endpoint._input_processor.read_buf().clear();
+        // This test does not connect a peer; suppress credit-ACK posting.
+        endpoint._new_rq_wrs.store(0, butil::memory_order_relaxed);
+    }
+    return 0;
+}
+
+TEST_F(UrmaMockTest, reordered_receives_preserve_copy_stream) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockReorderedReceives(false)),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(UrmaMockTest, reordered_receives_preserve_zerocopy_stream) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(_exit(RunUrmaMockReorderedReceives(true)),
+                ::testing::ExitedWithCode(0), "");
+}
 
 TEST_F(UrmaMockTest, init_and_enumerate_device) {
     urma_init_attr_t init_attr{};

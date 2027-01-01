@@ -22,6 +22,7 @@
 
 #include "brpc/handshake/rdma_handshake.h"
 #include "brpc/handshake/ubshm_handshake.h"
+#include "brpc/handshake/urma_handshake.h"
 #include "brpc/socket.h"
 
 namespace brpc {
@@ -34,6 +35,7 @@ const auto& Registrations() {
     static const HandshakeRegistration* const registrations[] = {
         &GetUBShmHandshakeRegistration(),
         &GetRdmaHandshakeRegistration(),
+        &GetUrmaHandshakeRegistration(),
     };
     return registrations;
 }
@@ -81,16 +83,22 @@ StepResult HandshakeAdapter::Decline(butil::IOBuf* source, Socket* socket,
                                      const FrameSpec* hello,
                                      HandshakeSession* session) {
     if (hello) {
-        const auto frame =
-            FrameCodec::ParseBufferedFrame(source, *hello, nullptr);
+        const auto frame = ParseDeclinedHello(source, *hello);
         if (frame == FRAME_NEED_MORE) {
             return STEP_NEED_MORE;
         }
         butil::IOBuf reply;
-        if (frame != FRAME_OK || reply.append(DeclinedHello(*hello)) != 0 ||
+        if (frame != FRAME_OK ||
+            reply.append(DeclinedHello(*hello)) != 0 ||
             socket->Write(&reply) != 0) {
             return STEP_ERROR;
         }
+    }
+    if (hello && !hello->ack_on_decline) {
+        if (session) {
+            session->PublishFallback();
+        }
+        return STEP_FALLBACK;
     }
     const StepResult ack = ConsumeAck(source);
     if (ack == STEP_NEED_MORE) {

@@ -21,6 +21,7 @@
 #include "brpc/handshake/ubshm_handshake.h"
 #include "brpc/rdma_transport.h"
 #include "brpc/ubshm_transport.h"
+#include "brpc/handshake/urma_handshake.h"
 #include "brpc/urma_transport.h"
 
 namespace brpc {
@@ -53,11 +54,6 @@ std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
     if (mode == SOCKET_MODE_TCP) {
         return std::make_unique<TcpTransport>();
     }
-#if BRPC_WITH_URMA
-    if (mode == SOCKET_MODE_URMA) {
-        return std::make_unique<UrmaTransport>();
-    }
-#endif
 #if BRPC_WITH_RDMA
     if (mode == SOCKET_MODE_RDMA) {
         return std::make_unique<AdapterTransport>(
@@ -72,6 +68,13 @@ std::unique_ptr<Transport> TransportFactory::CreateTransport(SocketMode mode) {
             AdapterTransport::FactoryKey{},
             handshake::GetUBShmHandshakeRegistration(),
             std::make_unique<UBShmTransport>());
+    }
+#endif
+#if BRPC_WITH_URMA
+    if (mode == SOCKET_MODE_URMA) {
+        return std::make_unique<AdapterTransport>(
+            AdapterTransport::FactoryKey{}, handshake::GetUrmaHandshakeRegistration(),
+            std::make_unique<UrmaTransport>());
     }
 #endif
     LOG(ERROR) << "Unknown transport type " << mode;

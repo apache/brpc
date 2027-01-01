@@ -58,6 +58,8 @@ struct FrameSpec {
     size_t min_frame_len;
     size_t max_frame_len;
     LengthEncoding length_encoding;
+    // A declined hello may complete the exchange without a final ACK.
+    bool ack_on_decline = true;
 };
 
 // Handles only framing. Protocol implementations receive and produce payloads
