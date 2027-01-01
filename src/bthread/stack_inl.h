@@ -122,7 +122,7 @@ struct LargeStackClass {
 };
 
 template <typename StackClass> struct StackFactory {
-    struct Wrapper : public ContextualStack {
+    struct Wrapper : public ContextualStack, public butil::ObjectPoolReclaimable<Wrapper> {
         explicit Wrapper(void (*entry)(intptr_t)) {
             if (allocate_stack_storage(&storage, *StackClass::stack_size_flag,
                                        FLAGS_guard_page_size) != 0) {
@@ -136,14 +136,35 @@ template <typename StackClass> struct StackFactory {
             BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
         }
         ~Wrapper() {
-            // A trimmed stack has no context but still owns its mapping.
+            // A trimmed/unmapped stack has no context but may still own its mapping.
             if (storage.bottom) {
                 context = nullptr;
                 // Unpoison to avoid affecting other allocator.
                 BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
-                deallocate_stack_storage(&storage);
+                // Failure is logged; nothing else can own the mapping now.
+                (void)deallocate_stack_storage(&storage);
                 storage.zeroize();
             }
+        }
+        // Release the backing mapping (munmap/free) while keeping this Wrapper
+        // reusable in ObjectPool. get_stack() remaps it on next use. Returns
+        // false if nothing was released; the Wrapper stays valid either way.
+        bool unmap_storage() noexcept {
+            // Never resume the old continuation, even if release fails.
+            context = nullptr;
+            if (storage.bottom == nullptr) {
+                return false;
+            }
+            BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
+            if (deallocate_stack_storage(&storage) != 0) {
+                BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
+                return false;
+            }
+            storage.zeroize();
+            return true;
+        }
+        static bool is_unmapped(Wrapper* w) noexcept {
+            return w->storage.bottom == nullptr;
         }
     };
     
@@ -151,6 +172,26 @@ template <typename StackClass> struct StackFactory {
         Wrapper* cs = butil::get_object<Wrapper>(entry);
         if (cs == nullptr) {
             return nullptr;
+        }
+        if (cs->storage.bottom == nullptr) {
+            // Reclaimed wrapper: remap storage lazily.
+            if (allocate_stack_storage(&cs->storage,
+                                       *StackClass::stack_size_flag,
+                                       FLAGS_guard_page_size) != 0) {
+                cs->storage.zeroize();
+                cs->context = nullptr;
+                // Returning it to the thread cache would hand it out again on
+                // the next request and hide mapped stacks returned to the
+                // global pool by other threads. Retire it and other unmapped
+                // stacks cached by this thread instead.
+                auto unmapped = [](Wrapper* w) noexcept {
+                    return Wrapper::is_unmapped(w);
+                };
+                butil::retire_local_objects(cs, unmapped);
+                return nullptr;
+            }
+            cs->stacktype = (StackType)StackClass::stacktype;
+            cs->context = nullptr;
         }
         // Marks stack as addressable.
         BTHREAD_ASAN_UNPOISON_MEMORY_REGION(cs->storage);

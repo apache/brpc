@@ -58,7 +58,9 @@ struct StackStorage {
 int allocate_stack_storage(StackStorage* s, int stacksize, int guardsize);
 // Deallocate a piece of stack. Parameters MUST be returned or set by the
 // corresponding allocate_stack_storage() otherwise behavior is undefined.
-void deallocate_stack_storage(StackStorage* s);
+// Returns 0 on success. On failure, returns -1 with errno set, and the
+// storage is still owned by |s| and counted in bthread_stack_count.
+int deallocate_stack_storage(StackStorage* s);
 
 #if defined(BTHREAD_STACK_TRIM_SUPPORTED)
 namespace internal {
