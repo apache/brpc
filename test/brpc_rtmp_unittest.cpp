@@ -42,6 +42,12 @@
 #include "brpc/ts.h"
 #include "brpc/amf.h"
 
+#if !BRPC_WITH_GLOG
+namespace logging {
+DECLARE_bool(crash_on_fatal_log);
+}
+#endif
+
 namespace brpc {
 DECLARE_int32(amf_max_depth);
 DECLARE_int32(amf_max_string_size);
@@ -2166,6 +2172,72 @@ TEST(RtmpTest, destroy_retrying_client_streams_during_creation) {
         ASSERT_EQ(1, cstreams[i]->_called_on_stop);
     }
     LOG(INFO) << "Quiting program...";
+}
+
+TEST(RtmpTest, server_rejects_simplified_rtmp_result_and_error) {
+#if !BRPC_WITH_GLOG
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    logging::FLAGS_crash_on_fatal_log = true;
+#endif
+
+    PlayingDummyService rtmp_service;
+    brpc::Server server;
+    brpc::ServerOptions server_opt;
+    server_opt.rtmp_service = &rtmp_service;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_opt));
+
+    for (const char* cmd : {"_result", "_error"}) {
+        butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+        ASSERT_GE(fd, 0);
+        butil::IOBuf amf_body;
+        {
+            butil::IOBufAsZeroCopyOutputStream zc(&amf_body);
+            brpc::AMFOutputStream os(&zc);
+            brpc::WriteAMFString(cmd, &os);
+            brpc::WriteAMFUint32(1, &os);
+            brpc::WriteAMFNull(&os);
+        }
+        std::string pkt;
+        pkt.append("\x03" "BDMS", 5);
+        pkt.push_back(0x03); // fmt=0, csid=3
+        pkt.append("\x00\x00\x00", 3); // timestamp
+        const uint32_t len = amf_body.size();
+        pkt.push_back((char)((len >> 16) & 0xFF));
+        pkt.push_back((char)((len >> 8) & 0xFF));
+        pkt.push_back((char)(len & 0xFF));
+        pkt.push_back(20); // RTMP_MESSAGE_COMMAND_AMF0
+        pkt.append("\x00\x00\x00\x00", 4); // stream_id=0
+        pkt.append(amf_body.to_string());
+        ASSERT_EQ((ssize_t)pkt.size(),
+                  HANDLE_EINTR(write(fd, pkt.data(), pkt.size())));
+        char tmp[16];
+        ASSERT_EQ(0, HANDLE_EINTR(read(fd, tmp, sizeof(tmp))))
+            << "server should close connection on unexpected " << cmd;
+    }
+    EXPECT_TRUE(server.IsRunning());
+}
+
+TEST(RtmpTest, serialize_message_rejects_oversized_length) {
+#if !BRPC_WITH_GLOG
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    logging::FLAGS_crash_on_fatal_log = true;
+#endif
+
+    brpc::policy::RtmpContext ctx(nullptr, nullptr);
+    brpc::policy::RtmpChunkStream* cstream = ctx.GetChunkStream(3);
+    ASSERT_NE(nullptr, cstream);
+
+    butil::IOBuf body;
+    body.resize(0x1000000u);
+    brpc::policy::RtmpMessageHeader mh;
+    mh.timestamp = 0;
+    mh.message_length = 0x1000000u;
+    mh.message_type = brpc::policy::RTMP_MESSAGE_COMMAND_AMF0;
+    mh.stream_id = 1;
+
+    butil::IOBuf out;
+    EXPECT_EQ(-1, cstream->SerializeMessage(&out, mh, &body));
+    EXPECT_TRUE(out.empty());
 }
 
 TEST(RtmpTest, retrying_stream) {

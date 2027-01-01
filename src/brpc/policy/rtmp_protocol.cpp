@@ -1688,6 +1688,11 @@ int RtmpChunkStream::SerializeMessage(butil::IOBuf* buf,
         return -1;
     }
     // NOTE: body->size() may be longer than mh.message_length;
+    if (mh.message_length > 0xFFFFFFu) {
+        LOG(ERROR) << "RTMP message_length=" << mh.message_length
+                   << " exceeds 24-bit maximum";
+        return -1;
+    }
     uint32_t left_size = mh.message_length;
     CHECK_LE((size_t)left_size, body->size());
     bool has_extended_ts = false;
@@ -2509,6 +2514,12 @@ void RtmpContext::OnConnected(int error_code) {
 
 bool RtmpChunkStream::OnResult(const RtmpMessageHeader& mh,
                                AMFInputStream* istream, Socket* socket) {
+    if (!connection_context()->is_client_side()) {
+        RTMP_ERROR(socket, mh) << "Server-side should not receive `_result'";
+        socket->SetFailed(EFAILEDSOCKET,
+                          "Server-side should not receive `_result'");
+        return false;
+    }
     uint32_t transaction_id = 0;
     if (!ReadAMFUint32(&transaction_id, istream)) {
         RTMP_ERROR(socket, mh) << "Fail to read _result.TransactionId";
@@ -2529,8 +2540,12 @@ bool RtmpChunkStream::OnResult(const RtmpMessageHeader& mh,
                     connection_context()->_create_stream_with_play_or_publish = true;
                 }
                 connection_context()->OnConnected(0);
-            } else {
-                CHECK(connect_res.create_stream_with_play_or_publish());
+            } else if (!connect_res.create_stream_with_play_or_publish()) {
+                RTMP_ERROR(socket, mh)
+                    << "Invalid _result for simplified RTMP connection";
+                socket->SetFailed(EFAILEDSOCKET,
+                                  "Invalid _result for simplified RTMP connection");
+                return false;
             }
         } // else nothing to do with transaction_id=0
         return true;
@@ -2554,6 +2569,12 @@ bool RtmpChunkStream::OnResult(const RtmpMessageHeader& mh,
 bool RtmpChunkStream::OnError(const RtmpMessageHeader& mh,
                               AMFInputStream* istream,
                               Socket* socket) {
+    if (!connection_context()->is_client_side()) {
+        RTMP_ERROR(socket, mh) << "Server-side should not receive `_error'";
+        socket->SetFailed(EFAILEDSOCKET,
+                          "Server-side should not receive `_error'");
+        return false;
+    }
     uint32_t transaction_id = 0;
     if (!ReadAMFUint32(&transaction_id, istream)) {
         RTMP_ERROR(socket, mh) << "Fail to read _error.TransactionId";
@@ -2783,6 +2804,19 @@ void OnPlayContinuation::Run() {
     }
 }
 
+static std::string FormatStatusDescription(const char* prefix,
+                                           const std::string& name) {
+    static const size_t kMaxNameLen = 256;
+    std::string desc(prefix);
+    if (name.size() <= kMaxNameLen) {
+        desc.append(name);
+    } else {
+        desc.append(name.data(), kMaxNameLen);
+        desc.append("...");
+    }
+    return desc;
+}
+
 bool RtmpChunkStream::OnPlay(const RtmpMessageHeader& mh,
                              AMFInputStream* istream,
                              Socket* socket) {
@@ -2861,7 +2895,8 @@ bool RtmpChunkStream::OnPlay(const RtmpMessageHeader& mh,
             RtmpInfo info;
             info.set_code(RTMP_STATUS_CODE_PLAY_RESET);
             info.set_level(RTMP_INFO_LEVEL_STATUS);
-            info.set_description("Reset " + play_opt.stream_name);
+            info.set_description(
+                FormatStatusDescription("Reset ", play_opt.stream_name));
             WriteAMFObject(info, &ostream);
         }
         RtmpUnsentMessage* msg = new RtmpUnsentMessage;
@@ -2884,7 +2919,8 @@ bool RtmpChunkStream::OnPlay(const RtmpMessageHeader& mh,
         RtmpInfo info;
         info.set_code(RTMP_STATUS_CODE_PLAY_START);
         info.set_level(RTMP_INFO_LEVEL_STATUS);
-        info.set_description("Start playing " + play_opt.stream_name);
+        info.set_description(
+            FormatStatusDescription("Start playing ", play_opt.stream_name));
         WriteAMFObject(info, &ostream);
     }
     RtmpUnsentMessage* msg2 = new RtmpUnsentMessage;
@@ -3119,7 +3155,8 @@ bool OnPublishContinuation::SendPublishStart() {
         RtmpInfo info;
         info.set_code(RTMP_STATUS_CODE_PUBLISH_START);
         info.set_level(RTMP_INFO_LEVEL_STATUS);
-        info.set_description("Started publishing " + publish_name);
+        info.set_description(
+            FormatStatusDescription("Started publishing ", publish_name));
         WriteAMFObject(info, &ostream);
         CHECK(ostream.good());
     }
