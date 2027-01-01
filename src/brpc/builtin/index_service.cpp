@@ -128,7 +128,8 @@ void IndexService::default_method(::google::protobuf::RpcController* controller,
            << " : N RPC calls at most before the time" << NL << SP
            << "Other filters: " << MIN_LATENCY_STR << ", " << MIN_REQUEST_SIZE_STR
            << ", " << MIN_RESPONSE_SIZE_STR << ", " << LOG_ID_STR
-           << ", " << ERROR_CODE_STR << NL 
+           << ", " << ERROR_CODE_STR << "=N|nonzero (only sampled spans are kept,"
+           << " raise " << MAX_SCAN_STR << " up to 10000 to scan more)" << NL
            << SP << "/rpcz?" << TRACE_ID_STR
            << "=N : Recent RPC calls whose trace_id is N" << NL
            << SP << "/rpcz?" << TRACE_ID_STR << "=N&" << SPAN_ID_STR
