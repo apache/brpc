@@ -223,10 +223,83 @@ BUTIL_FORCE_INLINE bool ParsePbFromZeroCopyStreamInlined(
     return msg->ParseFromCodedStream(&decoder) && decoder.ConsumedEntireMessage();
 }
 
-BUTIL_FORCE_INLINE bool ParsePbTextFromZeroCopyStreamInlined(
+namespace {
+
+// Same as the default limit of protobuf for the binary format.
+const int MAX_PB_TEXT_DEPTH = 100;
+
+// Ends the text once it is nested too deep, because TextFormat::Parser recurses
+// for each level and is unlimited by default. SetRecursionLimit() is not enough:
+// it requires protobuf 3.8.0 and does not count messages inside
+// google.protobuf.Any before v36.0.
+class PbTextDepthLimitedStream : public google::protobuf::io::ZeroCopyInputStream {
+public:
+    explicit PbTextDepthLimitedStream(google::protobuf::io::ZeroCopyInputStream* input)
+        : _input(input), _depth(0), _end('\0'), _escaped(false) {}
+
+    bool too_deep() const { return _depth > MAX_PB_TEXT_DEPTH; }
+
+    bool Next(const void** data, int* size) override {
+        if (!_input->Next(data, size)) {
+            return false;
+        }
+        const char* text = static_cast<const char*>(*data);
+        for (int i = 0; i < *size && !too_deep(); ++i) {
+            Scan(text[i]);
+        }
+        return !too_deep();
+    }
+
+    // The parser does not read on after BackUp() and never calls Skip(), so
+    // each byte is scanned once.
+    void BackUp(int count) override { _input->BackUp(count); }
+    bool Skip(int count) override { return _input->Skip(count); }
+    int64_t ByteCount() const override { return _input->ByteCount(); }
+
+private:
+    // Counts the open brackets outside of strings and #comments. Both end at a
+    // line break or NUL, as in google::protobuf::io::Tokenizer.
+    void Scan(char c) {
+        if (c == '\n' || c == '\0') {
+            _end = '\0';
+            _escaped = false;
+        } else if (_escaped) {
+            _escaped = false;
+        } else if (_end != '\0') {
+            if (c == '\\') {
+                _escaped = true;
+            } else if (c == _end) {
+                _end = '\0';
+            }
+        } else if (c == '"' || c == '\'') {
+            _end = c;
+        } else if (c == '#') {
+            _end = '\n';
+        } else if (c == '{' || c == '<' || c == '[') {
+            ++_depth;
+        } else if (c == '}' || c == '>' || c == ']') {
+            --_depth;
+        }
+    }
+
+    google::protobuf::io::ZeroCopyInputStream* _input;
+    int _depth;
+    char _end;  // Ends the current string or comment, '\0' outside of them.
+    bool _escaped;
+};
+
+}  // namespace
+
+bool ParsePbTextFromZeroCopyStream(
     google::protobuf::Message* msg,
     google::protobuf::io::ZeroCopyInputStream* input) {
-    return google::protobuf::TextFormat::Parse(input, msg);
+    PbTextDepthLimitedStream limited(input);
+    const bool ok = google::protobuf::TextFormat::Parse(&limited, msg);
+    if (limited.too_deep()) {
+        LOG(ERROR) << "proto-text exceeds max depth! max=" << MAX_PB_TEXT_DEPTH;
+        return false;
+    }
+    return ok;
 }
 
 bool ParsePbFromZeroCopyStream(
@@ -237,7 +310,7 @@ bool ParsePbFromZeroCopyStream(
 
 bool ParsePbTextFromIOBuf(google::protobuf::Message* msg, const butil::IOBuf& buf) {
     butil::IOBufAsZeroCopyInputStream stream(buf);
-    return ParsePbTextFromZeroCopyStreamInlined(msg, &stream);
+    return ParsePbTextFromZeroCopyStream(msg, &stream);
 }
 
 bool ParsePbFromIOBuf(google::protobuf::Message* msg, const butil::IOBuf& buf) {

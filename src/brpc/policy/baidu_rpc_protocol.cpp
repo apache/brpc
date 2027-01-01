@@ -586,7 +586,7 @@ bool DeserializeRpcMessage(const butil::IOBuf& data, Controller& cntl,
     } else if (CONTENT_TYPE_PROTO_TEXT == content_type) {
         Deserializer deserializer([message](
             google::protobuf::io::ZeroCopyInputStream* input) -> bool {
-            return google::protobuf::TextFormat::Parse(input, message);
+            return ParsePbTextFromZeroCopyStream(message, input);
         });
         return deserialize(deserializer);
     }
