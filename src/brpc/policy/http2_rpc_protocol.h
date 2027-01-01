@@ -225,6 +225,7 @@ public:
     // merely malformed or unacceptable does not fail here, it sets
     // `_rejected_error` instead, see the comment on that field.
     int ConsumeHeaders(butil::IOBufBytesIterator& it);
+    H2ParseResult OnEndHeaders(bool end_stream);
     H2ParseResult OnEndStream();
 
     H2ParseResult OnData(butil::IOBufBytesIterator&, const H2FrameHead&,
@@ -306,6 +307,9 @@ friend class H2Context;
     // which ConsumeHeaders() keeps out of the request header.
     bool _header_section_received;
     bool _in_trailer_section;
+    bool _final_response_received;
+    uint32_t _interim_response_count;
+    int _block_status_code;
     // Pseudo-headers that the current header block may still contain, a mask
     // of H2_PSEUDO_*. A block starts with those defined for requests (server
     // side) or responses (client side), each may appear once, and none may
@@ -434,6 +438,8 @@ friend void InitFrameHandlers();
     // header block is open, only a CONTINUATION of the same stream may follow,
     // and a CONTINUATION outside a header block is never valid.
     H2ParseResult CheckHeaderBlockContinuity(const H2FrameHead&);
+    bool HeaderBlockWireTooLarge() const;
+    bool ConsumeControlFrameToken();
 
     H2ParseResult OnData(butil::IOBufBytesIterator&, const H2FrameHead&);
     H2ParseResult OnHeaders(butil::IOBufBytesIterator&, const H2FrameHead&);
@@ -447,12 +453,13 @@ friend void InitFrameHandlers();
     H2ParseResult OnContinuation(butil::IOBufBytesIterator&, const H2FrameHead&);
 
     H2StreamContext* RemoveStreamLocked(int stream_id);
-    H2StreamContext* RemoveStreamAndDeferWU(int stream_id);
+    H2StreamContext* RemoveStreamAndDeferWU(int stream_id, bool locally_canceled = false);
     void RemoveGoAwayStreams(int goaway_stream_id, std::vector<H2StreamContext*>* out_streams);
 
     H2StreamContext* FindStream(int stream_id);
     butil::intrusive_ptr<H2StreamContext> FindOpenStream(int stream_id);
     butil::intrusive_ptr<H2StreamContext> FindHeaderStream(int stream_id);
+    bool ConsumeLateResponseAllowance(int stream_id, bool end_stream);
     // Atomically checks stream and pending-DATA limits, inserts the client
     // stream, and appends DATA allowed by the current remote windows. On
     // success, ownership of sctx is transferred to this context. On failure,
@@ -481,6 +488,15 @@ friend void InitFrameHandlers();
     // Stream whose header block has been started but not ended by
     // END_HEADERS, 0 when no header block is open.
     int _expect_continuation_stream_id;
+    butil::intrusive_ptr<H2StreamContext> _header_block_sctx;
+    bool _header_block_discarded;
+    uint32_t _header_block_continuations;
+    uint64_t _header_block_wire_bytes;
+    // Token bucket (1e6 micro-tokens per frame) for flood-prone control/empty
+    // frames (PING, SETTINGS, empty DATA, repeated non-END_STREAM HEADERS).
+    // < 0 = uninitialized.
+    int64_t _control_frame_tokens;
+    int64_t _control_frame_last_us;
     H2Settings _remote_settings;
     bool _remote_settings_received;
     bool _client_preface_pending;
@@ -492,6 +508,12 @@ friend void InitFrameHandlers();
     typedef butil::FlatMap<int, H2StreamContext*> StreamMap;
     mutable butil::Mutex _stream_mutex;
     StreamMap _pending_streams;
+    struct CanceledStream {
+        int stream_id;
+        bool saw_nonfinal_headers;
+    };
+    // Oldest first. Allow one initial header block and one END_STREAM.
+    std::vector<CanceledStream> _locally_canceled_streams;
     // Relaxed atomic snapshot of _pending_streams.size(), updated under
     // _stream_mutex and read lock-free by VolatilePendingStreamSize().
     butil::atomic<size_t> _volatile_pending_stream_size;

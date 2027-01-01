@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -75,6 +76,11 @@ DECLARE_uint32(http_max_query_count);
 extern bvar::CollectorSpeedLimit g_rpc_dump_sl;
 namespace policy {
 DECLARE_int64(h2_max_pending_data_bytes);
+DECLARE_uint32(h2_max_continuation_frames);
+DECLARE_uint32(h2_max_settings_per_frame);
+DECLARE_uint32(h2_max_control_frames_per_sec);
+DECLARE_uint32(h2_max_control_frames_burst);
+DECLARE_uint32(h2_max_interim_responses);
 }
 }
 
@@ -3742,6 +3748,1535 @@ TEST_F(HttpTest, h2_continuation_must_continue_a_header_block) {
            sizeof(error_code));
     ASSERT_EQ((uint32_t)brpc::H2_PROTOCOL_ERROR,
               butil::NetToHost32(error_code));
+}
+
+struct ScopedPipeH2Context {
+    butil::fd_guard read_fd;
+    brpc::SocketUniquePtr sock;
+    brpc::policy::H2Context* ctx = nullptr;
+
+    ~ScopedPipeH2Context() {
+        if (sock) {
+            sock->SetFailed();
+        }
+    }
+
+    void Init(brpc::Server* server, bool client_side = false) {
+        int fds[2];
+        ASSERT_EQ(0, pipe(fds));
+        read_fd.reset(fds[0]);
+        butil::fd_guard write_guard(fds[1]);
+        brpc::SocketOptions options;
+        options.fd = write_guard.release();
+        if (client_side) {
+            options.user = brpc::get_client_side_messenger();
+        }
+        brpc::SocketId id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+        ASSERT_EQ(0, brpc::Socket::Address(id, &sock));
+        sock->ReleaseAdditionalReference();
+        ctx = new brpc::policy::H2Context(sock.get(), server);
+        ASSERT_EQ(0, ctx->Init());
+        sock->initialize_parsing_context(&ctx);
+        ctx->_conn_state = brpc::policy::H2_CONNECTION_READY;
+    }
+
+    brpc::ParseResult Receive(brpc::policy::H2FrameType type, uint8_t flags,
+                              int stream_id, const butil::IOBuf& payload) {
+        butil::IOBuf frame;
+        AppendH2Frame(&frame, type, flags, stream_id, payload);
+        return brpc::policy::ParseH2Message(&frame, sock.get(), false, nullptr);
+    }
+};
+
+struct ParsedH2Frame {
+    brpc::policy::H2FrameType type;
+    uint8_t flags;
+    uint32_t stream_id;
+    std::string payload;
+};
+
+static void ParseH2Frames(const std::string& raw,
+                          std::vector<ParsedH2Frame>* out) {
+    out->clear();
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        ASSERT_LE(pos + brpc::policy::FRAME_HEAD_SIZE, raw.size());
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(raw.data() + pos);
+        const uint32_t len = ((uint32_t)p[0] << 16) |
+                             ((uint32_t)p[1] << 8) | p[2];
+        ParsedH2Frame f;
+        f.type = static_cast<brpc::policy::H2FrameType>(p[3]);
+        f.flags = p[4];
+        uint32_t sid = 0;
+        memcpy(&sid, p + 5, sizeof(sid));
+        f.stream_id = butil::NetToHost32(sid) & 0x7FFFFFFF;
+        pos += brpc::policy::FRAME_HEAD_SIZE;
+        ASSERT_LE(pos + len, raw.size());
+        f.payload.assign(raw.data() + pos, len);
+        pos += len;
+        out->push_back(std::move(f));
+    }
+}
+
+static void ReadFramesFromPipe(int read_fd, std::vector<ParsedH2Frame>* out) {
+    out->clear();
+    int bytes_in_pipe = 0;
+    ASSERT_EQ(0, ioctl(read_fd, FIONREAD, &bytes_in_pipe));
+    if (bytes_in_pipe == 0) {
+        return;
+    }
+    butil::IOPortal buf;
+    ASSERT_EQ((ssize_t)bytes_in_pipe,
+              buf.append_from_file_descriptor(read_fd, bytes_in_pipe));
+    ParseH2Frames(buf.to_string(), out);
+}
+
+static void ExpectGoAwayFrame(const ParsedH2Frame& f,
+                              brpc::H2Error expected_err) {
+    ASSERT_EQ(brpc::policy::H2_FRAME_GOAWAY, f.type);
+    ASSERT_EQ(0u, f.stream_id);
+    ASSERT_GE(f.payload.size(), 8u);
+    uint32_t error_code = 0;
+    memcpy(&error_code, f.payload.data() + 4, sizeof(error_code));
+    ASSERT_EQ((uint32_t)expected_err, butil::NetToHost32(error_code));
+}
+
+static void ExpectRstStreamFrame(const ParsedH2Frame& f,
+                                 uint32_t expected_stream,
+                                 brpc::H2Error expected_err) {
+    ASSERT_EQ(brpc::policy::H2_FRAME_RST_STREAM, f.type);
+    ASSERT_EQ(expected_stream, f.stream_id);
+    ASSERT_EQ(4u, f.payload.size());
+    uint32_t error_code = 0;
+    memcpy(&error_code, f.payload.data(), sizeof(error_code));
+    ASSERT_EQ((uint32_t)expected_err, butil::NetToHost32(error_code));
+}
+
+static void ExpectPingAckFrame(const ParsedH2Frame& f,
+                               const std::string& expected_opaque) {
+    ASSERT_EQ(brpc::policy::H2_FRAME_PING, f.type);
+    ASSERT_EQ(0x1u, f.flags);
+    ASSERT_EQ(0u, f.stream_id);
+    ASSERT_EQ(expected_opaque, f.payload);
+}
+
+static void ExpectSettingsAckFrame(const ParsedH2Frame& f) {
+    ASSERT_EQ(brpc::policy::H2_FRAME_SETTINGS, f.type);
+    ASSERT_EQ(0x1u, f.flags);
+    ASSERT_EQ(0u, f.stream_id);
+    ASSERT_TRUE(f.payload.empty());
+}
+
+static void ExpectOnlyGoAway(int read_fd, brpc::H2Error expected_err) {
+    std::vector<ParsedH2Frame> sent;
+    ReadFramesFromPipe(read_fd, &sent);
+    ASSERT_EQ(1u, sent.size());
+    ExpectGoAwayFrame(sent[0], expected_err);
+}
+
+TEST_F(HttpTest, h2_continuation_frame_count_flood_rejected) {
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+
+    butil::IOBuf headers;
+    AppendLiteralHeader(&headers, ":method", "GET");
+    AppendLiteralHeader(&headers, ":scheme", "http");
+    AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+    AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+    butil::IOBuf empty;
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_STREAM, 1,
+                      headers);
+        for (int i = 0; i < 127; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                          empty);
+        }
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS,
+                      1, empty);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1, headers);
+        for (int i = 0; i < 129; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                          empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        butil::IOBuf resp_hdr;
+        AppendLiteralHeader(&resp_hdr, ":status", "200");
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 999,
+                      resp_hdr);
+        for (int i = 0; i < 129; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 999,
+                          empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+}
+
+TEST_F(HttpTest, h2_continuation_dynamic_table_update_flood_rejected) {
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+        h2.ctx->_unack_local_settings.max_header_list_size = 64;
+
+        butil::IOBuf chunk;
+        chunk.append(std::string(60, '\x20'));
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1, chunk);
+        for (int i = 0; i < 6; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                          chunk);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    for (bool client_side : { false, true }) {
+        ScopedPipeH2Context h2;
+        h2.Init(client_side ? nullptr : &_server, client_side);
+        h2.ctx->_unack_local_settings.max_header_list_size = 64;
+
+        butil::IOBuf payload;
+        payload.append(std::string(330, '\x20'));
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0x4,
+                      client_side ? 999 : 1, payload);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, client_side ? nullptr : &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+        h2.ctx->_unack_local_settings.max_header_list_size =
+            std::numeric_limits<uint32_t>::max();
+
+        butil::IOBuf payload;
+        payload.append(std::string(400, '\x20'));
+        AppendLiteralHeader(&payload, ":method", "GET");
+        AppendLiteralHeader(&payload, ":scheme", "http");
+        AppendLiteralHeader(&payload, ":path", "/EchoService/Echo");
+        AppendLiteralHeader(&payload, ":authority", "127.0.0.1");
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0x5, 1, payload);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+}
+
+TEST_F(HttpTest, h2_repeated_headers_flood_rejected) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf headers;
+        AppendLiteralHeader(&headers, ":method", "POST");
+        AppendLiteralHeader(&headers, ":scheme", "http");
+        AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+        AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      headers);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      butil::IOBuf());
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        ASSERT_EQ(nullptr, h2.ctx->FindStream(1));
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectRstStreamFrame(sent[0], 1, brpc::H2_PROTOCOL_ERROR);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        butil::IOBuf resp_hdr;
+        AppendLiteralHeader(&resp_hdr, ":status", "200");
+        butil::IOBuf frames;
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                          999, resp_hdr);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                      999, resp_hdr);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    // Repeated non-END_STREAM HEADERS after a final 200 response on one open
+    // client stream still consume the shared control-frame budget.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        brpc::policy::H2StreamContext* sctx =
+            new brpc::policy::H2StreamContext(false);
+        sctx->Init(h2.ctx, 1);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(1, sctx));
+
+        butil::IOBuf ok_hdr;
+        AppendLiteralHeader(&ok_hdr, ":status", "200");
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      ok_hdr);
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                          1, butil::IOBuf());
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      butil::IOBuf());
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+    (void)END_STREAM;
+}
+
+TEST_F(HttpTest, h2_client_interim_and_final_responses) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+
+    butil::IOBuf hdr_100;
+    AppendLiteralHeader(&hdr_100, ":status", "100");
+    butil::IOBuf hdr_200;
+    AppendLiteralHeader(&hdr_200, ":status", "200");
+    butil::IOBuf body;
+    body.append("ok");
+
+    // 205 streams on one connection each receiving 100 Continue + 200 OK +
+    // DATA(END_STREAM) must all succeed without charging the control budget.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        for (int i = 0; i < 205; ++i) {
+            const int sid = 2 * i + 1;
+            brpc::policy::H2StreamContext* sctx =
+                new brpc::policy::H2StreamContext(false);
+            sctx->Init(h2.ctx, sid);
+            ASSERT_EQ(0, h2.ctx->TryToInsertStream(sid, sctx));
+
+            butil::IOBuf frames;
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                          sid, hdr_100);
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                          sid, hdr_200);
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, END_STREAM,
+                          sid, body);
+            brpc::ParseResult pr = brpc::policy::ParseH2Message(
+                &frames, h2.sock.get(), false, nullptr);
+            ASSERT_TRUE(pr.is_ok()) << "failed at stream " << i;
+            ASSERT_NE(nullptr, pr.message());
+            auto* resp =
+                static_cast<brpc::policy::H2StreamContext*>(pr.message());
+            EXPECT_EQ(200, resp->header().status_code());
+            EXPECT_EQ("ok", resp->body().to_string());
+            resp->Destroy();
+        }
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+
+    // Excessive 1xx interim responses on a single stream are refused.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        brpc::policy::H2StreamContext* sctx =
+            new brpc::policy::H2StreamContext(false);
+        sctx->Init(h2.ctx, 1);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(1, sctx));
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 16; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS,
+                          1, hdr_100);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      hdr_100);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+}
+
+struct PipeH2Request {
+    brpc::Controller cntl;
+    brpc::policy::H2UnsentRequest* request = nullptr;
+    int stream_id = 0;
+
+    ~PipeH2Request() {
+        if (request) {
+            request->RemoveRefManually();
+        }
+    }
+
+    void Start(ScopedPipeH2Context& h2) {
+        request = brpc::policy::H2UnsentRequest::New(&cntl);
+        request->AddRefManually();  // consumed by AppendAndDestroySelf
+        butil::IOBuf out;
+        ASSERT_TRUE(request->AppendAndDestroySelf(&out, h2.sock.get()).ok());
+        stream_id = request->_stream_id;
+    }
+
+    void Timeout(ScopedPipeH2Context& h2) {
+        request->DestroyStreamUserData(h2.sock, &cntl, brpc::ERPCTIMEDOUT, true);
+        request = nullptr;
+    }
+};
+
+TEST_F(HttpTest, h2_late_responses_preserve_active_request) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    std::vector<PipeH2Request> requests(202);
+    for (auto& request : requests) {
+        ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    }
+    butil::IOBuf ok;
+    AppendLiteralHeader(&ok, ":status", "200");
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    for (size_t i = 0; i + 1 < requests.size(); ++i) {
+        requests[i].Timeout(h2);
+    }
+    for (size_t i = 0; i + 1 < requests.size(); ++i) {
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5,
+                             requests[i].stream_id, ok).error());
+        ASSERT_EQ(budget, h2.ctx->_control_frame_tokens);
+    }
+    auto result = h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5,
+                             requests.back().stream_id, ok);
+    ASSERT_TRUE(result.is_ok());
+    auto* response = static_cast<brpc::policy::H2StreamContext*>(result.message());
+    ASSERT_NE(nullptr, response);
+    EXPECT_EQ(requests.back().stream_id, response->stream_id());
+    EXPECT_EQ(200, response->header().status_code());
+    response->Destroy();
+}
+
+TEST_F(HttpTest, h2_late_grpc_responses_preserve_active_request) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    std::vector<PipeH2Request> requests(202);
+    for (auto& request : requests) {
+        ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    }
+    for (size_t i = 0; i + 1 < requests.size(); ++i) {
+        requests[i].Timeout(h2);
+    }
+
+    butil::IOBuf headers, data, trailers;
+    AppendLiteralHeader(&headers, ":status", "200");
+    AppendLiteralHeader(&headers, "content-type", "application/grpc");
+    data.resize(5, 0);  // One uncompressed, zero-length gRPC message.
+    AppendLiteralHeader(&trailers, "grpc-status", "0");
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    for (const auto& request : requests) {
+        const int id = request.stream_id;
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x4, id, headers).error());
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_DATA, 0, id, data).error());
+        auto result = h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5, id, trailers);
+        ASSERT_EQ(budget, h2.ctx->_control_frame_tokens) << id;
+        if (id != requests.back().stream_id) {
+            ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, result.error());
+            continue;
+        }
+        ASSERT_TRUE(result.is_ok());
+        auto* response = static_cast<brpc::policy::H2StreamContext*>(result.message());
+        ASSERT_NE(nullptr, response);
+        EXPECT_EQ(id, response->stream_id());
+        EXPECT_EQ(200, response->header().status_code());
+        EXPECT_EQ(data.to_string(), response->body().to_string());
+        const std::string* status = response->header().GetHeader("grpc-status");
+        ASSERT_NE(nullptr, status);
+        EXPECT_EQ("0", *status);
+        response->Destroy();
+    }
+}
+
+TEST_F(HttpTest, h2_cancel_during_initial_headers_allows_trailers) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    PipeH2Request request;
+    ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    const int id = request.stream_id;
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    butil::IOBuf first, rest, trailers;
+    AppendLiteralHeader(&first, ":status", "200");
+    AppendLiteralHeader(&rest, "content-type", "application/grpc");
+    AppendLiteralHeader(&trailers, "grpc-status", "0");
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0, id, first).error());
+    request.Timeout(h2);
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_CONTINUATION, 0x4, id, rest).error());
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5, id, trailers).error());
+    EXPECT_EQ(budget, h2.ctx->_control_frame_tokens);
+}
+
+TEST_F(HttpTest, h2_late_data_end_consumes_allowance_once) {
+    for (bool empty : {true, false}) {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, true);
+        PipeH2Request request;
+        ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+        request.Timeout(h2);
+        const int id = request.stream_id;
+        const int64_t budget = h2.ctx->_control_frame_tokens;
+        butil::IOBuf headers, data;
+        AppendLiteralHeader(&headers, ":status", "200");
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x4, id, headers).error());
+        if (!empty) {
+            data.append("ok");
+        }
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_DATA, 0x1, id, data).error());
+        EXPECT_EQ(budget, h2.ctx->_control_frame_tokens);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_DATA, 0x1, id, butil::IOBuf()).error());
+        EXPECT_EQ((brpc::policy::FLAGS_h2_max_control_frames_burst - 1) * 1000000LL,
+                  h2.ctx->_control_frame_tokens);
+    }
+}
+
+TEST_F(HttpTest, h2_repeated_late_nonfinal_headers_use_budget) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    PipeH2Request request;
+    ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    request.Timeout(h2);
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    butil::IOBuf headers;
+    AppendLiteralHeader(&headers, ":status", "200");
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x4,
+                             request.stream_id, headers).error());
+        EXPECT_EQ(i == 0, h2.ctx->_control_frame_tokens == budget);
+    }
+}
+
+TEST_F(HttpTest, h2_only_first_late_headers_are_free) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    PipeH2Request request;
+    ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    request.Timeout(h2);
+    butil::IOBuf ok;
+    AppendLiteralHeader(&ok, ":status", "200");
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5,
+                             request.stream_id, ok).error());
+        EXPECT_EQ(i == 0, h2.ctx->_control_frame_tokens == budget);
+    }
+}
+
+TEST_F(HttpTest, h2_oldest_cancel_loses_late_headers_allowance) {
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    int first = 0;
+    int last = 0;
+    for (size_t i = 0; i <= 256; ++i) {
+        PipeH2Request request;
+        ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+        if (i == 0) {
+            first = request.stream_id;
+        }
+        last = request.stream_id;
+        request.Timeout(h2);
+    }
+    butil::IOBuf ok;
+    AppendLiteralHeader(&ok, ":status", "200");
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    for (const int sid : {last, first}) {
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5, sid, ok).error());
+        EXPECT_EQ(sid == last, h2.ctx->_control_frame_tokens == budget);
+    }
+}
+
+TEST_F(HttpTest, h2_cancel_releases_pending_upload) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_pending_data_bytes = 4096;
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    h2.ctx->_remote_settings.stream_window_size = 0;
+    PipeH2Request first;
+    auto upload = std::make_shared<std::string>(4096, 'a');
+    std::weak_ptr<std::string> retained = upload;
+    ASSERT_EQ(0, first.cntl.request_attachment().append_user_data(
+        &(*upload)[0], upload->size(), [upload](void*) {}));
+    upload.reset();
+    ASSERT_NO_FATAL_FAILURE(first.Start(h2));
+    first.cntl.request_attachment().clear();
+    ASSERT_FALSE(retained.expired());
+
+    butil::IOBuf ok;
+    AppendLiteralHeader(&ok, ":status", "200");
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0, first.stream_id, ok).error());
+    first.Timeout(h2);
+    PipeH2Request next;
+    next.cntl.request_attachment().append(std::string(4096, 'b'));
+    ASSERT_NO_FATAL_FAILURE(next.Start(h2));
+    EXPECT_EQ(4096u, h2.ctx->_pending_data_size.load());
+    EXPECT_TRUE(retained.expired());
+}
+
+TEST_F(HttpTest, h2_cancel_during_headers_sends_one_reset) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::FLAGS_http_max_header_count = 1;
+    ScopedPipeH2Context h2;
+    h2.Init(nullptr, true);
+    PipeH2Request request;
+    ASSERT_NO_FATAL_FAILURE(request.Start(h2));
+    butil::IOBuf head;
+    AppendLiteralHeader(&head, ":status", "200");
+    AppendLiteralHeader(&head, "a", "1");
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x1,
+                         request.stream_id, head).error());
+    request.Timeout(h2);
+    butil::IOBuf tail;
+    AppendLiteralHeader(&tail, "b", "2", 0x40);
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_CONTINUATION, 0x4,
+                         request.stream_id, tail).error());
+    std::vector<ParsedH2Frame> sent;
+    ReadFramesFromPipe(h2.read_fd, &sent);
+    ASSERT_EQ(1u, sent.size());
+    ExpectRstStreamFrame(sent[0], request.stream_id, brpc::H2_CANCEL);
+
+    const int64_t budget = h2.ctx->_control_frame_tokens;
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+              h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5,
+                         request.stream_id, head).error());
+    EXPECT_NE(budget, h2.ctx->_control_frame_tokens);
+
+    PipeH2Request next;
+    ASSERT_NO_FATAL_FAILURE(next.Start(h2));
+    butil::IOBuf indexed;
+    const uint8_t fields[] = { 0x88, 0xbe };  // :status=200 and the canceled block's entry
+    indexed.append(fields, sizeof(fields));
+    auto result = h2.Receive(brpc::policy::H2_FRAME_HEADERS, 0x5, next.stream_id, indexed);
+    ASSERT_TRUE(result.is_ok());
+    auto* response = static_cast<brpc::policy::H2StreamContext*>(result.message());
+    ASSERT_NE(nullptr, response);
+    const std::string* value = response->header().GetHeader("b");
+    ASSERT_NE(nullptr, value);
+    EXPECT_EQ("2", *value);
+    response->Destroy();
+}
+
+TEST_F(HttpTest, h2_discarded_headers_continuation_reassembled) {
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+
+    // A late response on a canceled stream whose field "x: ab" spans two
+    // CONTINUATION frames is reassembled and decoded to keep HPACK in sync,
+    // and the next active stream succeeds using the indexed entry.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        brpc::policy::H2StreamContext* sctx =
+            new brpc::policy::H2StreamContext(false);
+        sctx->Init(h2.ctx, 3);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(3, sctx));
+
+        butil::IOBuf status_200;
+        const uint8_t s200[] = { 0x88 };
+        status_200.append(s200, sizeof(s200));
+
+        // Literal Header Field with Incremental Indexing: "x": "ab", split
+        // between 'a' and 'b'.
+        butil::IOBuf part1;
+        const uint8_t p1[] = { 0x40, 0x01, 'x', 0x02, 'a' };
+        part1.append(p1, sizeof(p1));
+        butil::IOBuf part2;
+        part2.append("b", 1);
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1,
+                      status_200);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                      part1);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS,
+                      1, part2);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        ASSERT_TRUE(frames.empty());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        // Stream 3 references dynamic-table index 62 (0xbe) inserted by
+        // canceled stream 1.
+        butil::IOBuf next_hdr;
+        const uint8_t s3_hdr[] = { 0x88, 0xbe };
+        next_hdr.append(s3_hdr, sizeof(s3_hdr));
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS,
+                      END_HEADERS | END_STREAM, 3, next_hdr);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        auto* resp = static_cast<brpc::policy::H2StreamContext*>(pr.message());
+        EXPECT_EQ(200, resp->header().status_code());
+        const std::string* x = resp->header().GetHeader("x");
+        ASSERT_NE(nullptr, x);
+        EXPECT_EQ("ab", *x);
+        resp->Destroy();
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+
+    // Real HPACK decoding error in discarded CONTINUATION still sends
+    // GOAWAY(PROTOCOL_ERROR).
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        butil::IOBuf status_200;
+        const uint8_t s200[] = { 0x88 };
+        status_200.append(s200, sizeof(s200));
+        butil::IOBuf bad_idx;
+        const uint8_t idx0[] = { 0x80 };
+        bad_idx.append(idx0, sizeof(idx0));
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1,
+                      status_200);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS,
+                      1, bad_idx);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_PROTOCOL_ERROR);
+    }
+
+    // Truncated field when END_HEADERS arrives on discarded stream still sends
+    // GOAWAY(PROTOCOL_ERROR).
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        butil::IOBuf status_200;
+        const uint8_t s200[] = { 0x88 };
+        status_200.append(s200, sizeof(s200));
+        butil::IOBuf trunc;
+        const uint8_t p1[] = { 0x40, 0x01, 'x', 0x02, 'a' };
+        trunc.append(p1, sizeof(p1));
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1,
+                      status_200);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS,
+                      1, trunc);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_PROTOCOL_ERROR);
+    }
+
+    // Cumulative decoded header list size across HEADERS + CONTINUATION on a
+    // discarded stream enforces max_header_list_size.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+        h2.ctx->_unack_local_settings.max_header_list_size = 64;
+
+        butil::IOBuf h1;
+        AppendLiteralHeader(&h1, ":status", "200");  // 7+3+32 = 42
+        butil::IOBuf h2_frag;
+        AppendLiteralHeader(&h2_frag, "x-a", "12345");  // 3+5+32 = 40 (total 82)
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1, h1);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS,
+                      1, h2_frag);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_PROTOCOL_ERROR);
+    }
+
+    // Incomplete fragment accumulated across HEADERS + CONTINUATION on a
+    // discarded stream enforces max_header_list_size -> ENHANCE_YOUR_CALM.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+        h2.ctx->_unack_local_settings.max_header_list_size = 64;
+
+        butil::IOBuf p1;
+        const uint8_t hdr_start[] = { 0x00, 0x01, 'x', 0x7f, 0x01 };
+        p1.append(hdr_start, sizeof(hdr_start));
+        p1.append(std::string(35, 'a'));
+        butil::IOBuf p2;
+        p2.append(std::string(35, 'b'));
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0, 1, p1);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1, p2);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    // Stream canceled mid-header-block still reassembles its split CONTINUATION
+    // and keeps HPACK in sync for the next stream.
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        brpc::policy::H2StreamContext* s1 =
+            new brpc::policy::H2StreamContext(false);
+        s1->Init(h2.ctx, 1);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(1, s1));
+        brpc::policy::H2StreamContext* s3 =
+            new brpc::policy::H2StreamContext(false);
+        s3->Init(h2.ctx, 3);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(3, s3));
+
+        butil::IOBuf h1;
+        const uint8_t p1[] = { 0x88, 0x40, 0x01, 'y', 0x02, 'c' };
+        h1.append(p1, sizeof(p1));
+        butil::IOBuf f1;
+        AppendH2Frame(&f1, brpc::policy::H2_FRAME_HEADERS, 0, 1, h1);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f1, h2.sock.get(), false, nullptr).error());
+
+        // Cancel stream 1 before its CONTINUATION arrives.
+        brpc::policy::H2StreamContext* removed =
+            h2.ctx->RemoveStreamAndDeferWU(1);
+        ASSERT_NE(nullptr, removed);
+        removed->RemoveOneRefForStage2();
+
+        butil::IOBuf p2;
+        p2.append("d", 1);
+        butil::IOBuf f2;
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_CONTINUATION, END_HEADERS, 1,
+                      p2);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f2, h2.sock.get(), false, nullptr).error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        butil::IOBuf next_hdr;
+        const uint8_t s3_hdr[] = { 0x88, 0xbe };
+        next_hdr.append(s3_hdr, sizeof(s3_hdr));
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_HEADERS,
+                      END_HEADERS | END_STREAM, 3, next_hdr);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &f2, h2.sock.get(), false, nullptr);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        auto* resp = static_cast<brpc::policy::H2StreamContext*>(pr.message());
+        EXPECT_EQ(200, resp->header().status_code());
+        const std::string* y = resp->header().GetHeader("y");
+        ASSERT_NE(nullptr, y);
+        EXPECT_EQ("cd", *y);
+        resp->Destroy();
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+}
+
+TEST_F(HttpTest, h2_settings_parameter_count_limit) {
+    auto make_settings_payload = [](int count) {
+        butil::IOBuf payload;
+        char entry[6] = { 0x00, 0x03, 0x00, 0x00, 0x04, 0x00 };
+        for (int i = 0; i < count; ++i) {
+            payload.append(entry, sizeof(entry));
+        }
+        return payload;
+    };
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf ok_frame;
+        AppendH2Frame(&ok_frame, brpc::policy::H2_FRAME_SETTINGS, 0, 0,
+                      make_settings_payload(64));
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &ok_frame, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        ASSERT_TRUE(ok_frame.empty());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectSettingsAckFrame(sent[0]);
+
+        butil::IOBuf bad_frame;
+        AppendH2Frame(&bad_frame, brpc::policy::H2_FRAME_SETTINGS, 0, 0,
+                      make_settings_payload(65));
+        pr = brpc::policy::ParseH2Message(
+            &bad_frame, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf bad_len;
+        bad_len.append(std::string(65 * 6 + 1, '\0'));
+        butil::IOBuf frame;
+        AppendH2Frame(&frame, brpc::policy::H2_FRAME_SETTINGS, 0, 0, bad_len);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frame, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_PROTOCOL_ERROR);
+    }
+}
+
+TEST_F(HttpTest, h2_ping_flood_rejected_and_ping_ack_consumed) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t ACK = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+    const std::string opaque_str("12345678", 8);
+    butil::IOBuf opaque;
+    opaque.append(opaque_str);
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf headers;
+        AppendLiteralHeader(&headers, ":method", "GET");
+        AppendLiteralHeader(&headers, ":scheme", "http");
+        AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+        AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, ACK, 0, opaque);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS,
+                      END_HEADERS | END_STREAM, 1, headers);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 201; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(201u, sent.size());
+        for (size_t i = 0; i < 200; ++i) {
+            ExpectPingAckFrame(sent[i], opaque_str);
+        }
+        ExpectGoAwayFrame(sent[200], brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, ACK, 0, opaque);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, ACK, 0, opaque);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+}
+
+TEST_F(HttpTest, h2_settings_flood_rejected) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+    const uint8_t ACK = 0x1;
+    butil::IOBuf empty;
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 201; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_SETTINGS, 0, 0,
+                          empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(201u, sent.size());
+        for (size_t i = 0; i < 200; ++i) {
+            ExpectSettingsAckFrame(sent[i]);
+        }
+        ExpectGoAwayFrame(sent[200], brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_SETTINGS, ACK, 0,
+                          empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_SETTINGS, ACK, 0, empty);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+}
+
+TEST_F(HttpTest, h2_empty_data_flood_rejected) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+    const uint8_t END_STREAM = 0x1;
+    const uint8_t END_HEADERS = 0x4;
+    const uint8_t PADDED = 0x8;
+    butil::IOBuf headers;
+    AppendLiteralHeader(&headers, ":method", "POST");
+    AppendLiteralHeader(&headers, ":scheme", "http");
+    AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+    AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+    butil::IOBuf empty;
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      headers);
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, 0, 1, empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, 0, 1, empty);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf padded_empty;
+        const uint8_t pad[] = { 0x04, 0, 0, 0, 0 };
+        padded_empty.append(pad, sizeof(pad));
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      headers);
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, PADDED, 1,
+                          padded_empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, PADDED, 1,
+                      padded_empty);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ExpectOnlyGoAway(h2.read_fd, brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        for (int i = 0; i < 201; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, END_STREAM, 999,
+                          empty);
+        }
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(201u, sent.size());
+        for (size_t i = 0; i < 200; ++i) {
+            ExpectRstStreamFrame(sent[i], 999, brpc::H2_STREAM_CLOSED_ERROR);
+        }
+        ExpectGoAwayFrame(sent[200], brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf padded_one_byte;
+        const uint8_t pdata[] = { 0x02, 'a', 0, 0 };
+        padded_one_byte.append(pdata, sizeof(pdata));
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, END_HEADERS, 1,
+                      headers);
+        for (int i = 0; i < 250; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, PADDED, 1,
+                          padded_one_byte);
+        }
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_DATA, END_STREAM, 1,
+                      empty);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        EXPECT_EQ(250u,
+                  static_cast<brpc::policy::H2StreamContext*>(pr.message())
+                      ->body()
+                      .size());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+}
+
+TEST_F(HttpTest, h2_flood_limits_configurable_and_refill) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    const std::string opaque_str("12345678", 8);
+    butil::IOBuf opaque;
+    opaque.append(opaque_str);
+    butil::IOBuf empty;
+
+    {
+        brpc::policy::FLAGS_h2_max_control_frames_burst = 2;
+        brpc::policy::FLAGS_h2_max_control_frames_per_sec = 10;
+
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+        ASSERT_TRUE(frames.empty());
+        ASSERT_LT(h2.ctx->_control_frame_tokens, 1000000LL);
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(2u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+        ExpectPingAckFrame(sent[1], opaque_str);
+
+        h2.ctx->_control_frame_last_us -= 1000000LL;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(3u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+        ExpectPingAckFrame(sent[1], opaque_str);
+        ExpectGoAwayFrame(sent[2], brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    // Max uint32 burst/rate after a long idle interval saturates cleanly to a
+    // full bucket without overflow.
+    {
+        const uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+        brpc::policy::FLAGS_h2_max_control_frames_burst = max_u32;
+        brpc::policy::FLAGS_h2_max_control_frames_per_sec = max_u32;
+
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf f1;
+        AppendH2Frame(&f1, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f1, h2.sock.get(), false, &_server).error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+
+        h2.ctx->_control_frame_last_us -= 3600LL * 1000000LL;
+        butil::IOBuf f2;
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f2, h2.sock.get(), false, &_server).error());
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+        ASSERT_EQ((static_cast<int64_t>(max_u32) - 1) * 1000000LL,
+                  h2.ctx->_control_frame_tokens);
+    }
+
+    {
+        brpc::policy::FLAGS_h2_max_control_frames_burst = 100;
+        brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf f1;
+        AppendH2Frame(&f1, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA,
+                  brpc::policy::ParseH2Message(
+                      &f1, h2.sock.get(), false, &_server).error());
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectPingAckFrame(sent[0], opaque_str);
+
+        brpc::policy::FLAGS_h2_max_control_frames_burst = 2;
+        butil::IOBuf f2;
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_SETTINGS, 0, 0, empty);
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        AppendH2Frame(&f2, brpc::policy::H2_FRAME_SETTINGS, 0x1, 0, empty);
+        ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG,
+                  brpc::policy::ParseH2Message(
+                      &f2, h2.sock.get(), false, &_server).error());
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(3u, sent.size());
+        ExpectSettingsAckFrame(sent[0]);
+        ExpectPingAckFrame(sent[1], opaque_str);
+        ExpectGoAwayFrame(sent[2], brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        brpc::policy::FLAGS_h2_max_continuation_frames = 0;
+        brpc::policy::FLAGS_h2_max_settings_per_frame = 0;
+        brpc::policy::FLAGS_h2_max_control_frames_burst = 0;
+        brpc::policy::FLAGS_h2_max_control_frames_per_sec = 0;
+        brpc::policy::FLAGS_h2_max_interim_responses = 0;
+
+        ScopedPipeH2Context h2;
+        h2.Init(&_server);
+
+        butil::IOBuf settings_payload;
+        char entry[6] = { 0x00, 0x03, 0x00, 0x00, 0x04, 0x00 };
+        for (int i = 0; i < 100; ++i) {
+            settings_payload.append(entry, sizeof(entry));
+        }
+        butil::IOBuf headers;
+        AppendLiteralHeader(&headers, ":method", "GET");
+        AppendLiteralHeader(&headers, ":scheme", "http");
+        AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+        AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+
+        butil::IOBuf frames;
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_SETTINGS, 0, 0,
+                      settings_payload);
+        for (int i = 0; i < 250; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_PING, 0x1, 0, opaque);
+        }
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0x1, 1, headers);
+        for (int i = 0; i < 149; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                          empty);
+        }
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_CONTINUATION, 0x4, 1,
+                      empty);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, &_server);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_EQ(1u, sent.size());
+        ExpectSettingsAckFrame(sent[0]);
+    }
+
+    {
+        brpc::policy::FLAGS_h2_max_interim_responses = 0;
+        ScopedPipeH2Context h2;
+        h2.Init(nullptr, /*client_side=*/true);
+
+        brpc::policy::H2StreamContext* sctx =
+            new brpc::policy::H2StreamContext(false);
+        sctx->Init(h2.ctx, 1);
+        ASSERT_EQ(0, h2.ctx->TryToInsertStream(1, sctx));
+
+        butil::IOBuf hdr_100;
+        AppendLiteralHeader(&hdr_100, ":status", "100");
+        butil::IOBuf hdr_200;
+        AppendLiteralHeader(&hdr_200, ":status", "200");
+        butil::IOBuf frames;
+        for (int i = 0; i < 20; ++i) {
+            AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0x4, 1,
+                          hdr_100);
+        }
+        AppendH2Frame(&frames, brpc::policy::H2_FRAME_HEADERS, 0x5, 1, hdr_200);
+        brpc::ParseResult pr = brpc::policy::ParseH2Message(
+            &frames, h2.sock.get(), false, nullptr);
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_NE(nullptr, pr.message());
+        EXPECT_EQ(200,
+                  static_cast<brpc::policy::H2StreamContext*>(pr.message())
+                      ->header()
+                      .status_code());
+        pr.message()->Destroy();
+        std::vector<ParsedH2Frame> sent;
+        ReadFramesFromPipe(h2.read_fd, &sent);
+        ASSERT_TRUE(sent.empty());
+    }
+}
+
+TEST_F(HttpTest, h2_server_closes_flooding_peer_over_tcp) {
+    GFLAGS_NAMESPACE::FlagSaver flag_saver;
+    brpc::policy::FLAGS_h2_max_control_frames_per_sec = 1;
+
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    const int port = server.listen_address().port;
+    butil::ip_t loopback_ip;
+    ASSERT_EQ(0, butil::str2ip("127.0.0.1", &loopback_ip));
+    const butil::EndPoint ep(loopback_ip, port);
+
+    auto send_and_read_frames = [&](const butil::IOBuf& wire,
+                                    std::vector<ParsedH2Frame>* frames_out) {
+        butil::fd_guard fd(butil::tcp_connect(ep, nullptr));
+        ASSERT_GE((int)fd, 0);
+        const std::string data = wire.to_string();
+        ASSERT_TRUE(WriteAll(fd, data));
+
+        std::string recv_buf;
+        char tmp[4096];
+        bool closed = false;
+        while (WaitReadable(fd, 2000)) {
+            ssize_t n;
+            do {
+                n = ::read(fd, tmp, sizeof(tmp));
+            } while (n < 0 && errno == EINTR);
+            if (n == 0) {
+                closed = true;
+                break;
+            }
+            if (n < 0 && errno == ECONNRESET) {
+                closed = true;
+                break;
+            }
+            ASSERT_GT(n, 0);
+            recv_buf.append(tmp, n);
+        }
+        ASSERT_TRUE(closed);
+        ParseH2Frames(recv_buf, frames_out);
+    };
+
+    const std::string preface("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+    butil::IOBuf empty;
+    const std::string opaque_str("12345678", 8);
+    butil::IOBuf opaque;
+    opaque.append(opaque_str);
+
+    // 1 initial SETTINGS + 199 PINGs succeed (1 SETTINGS ACK + 199 PING ACKs),
+    // and the 200th PING (201st control frame) closes with GOAWAY.
+    {
+        butil::IOBuf wire;
+        wire.append(preface);
+        AppendH2Frame(&wire, brpc::policy::H2_FRAME_SETTINGS, 0, 0, empty);
+        for (int i = 0; i < 200; ++i) {
+            AppendH2Frame(&wire, brpc::policy::H2_FRAME_PING, 0, 0, opaque);
+        }
+        std::vector<ParsedH2Frame> recvd;
+        send_and_read_frames(wire, &recvd);
+        int settings_acks = 0;
+        int ping_acks = 0;
+        for (const auto& f : recvd) {
+            if (f.type == brpc::policy::H2_FRAME_SETTINGS && (f.flags & 0x1)) {
+                ++settings_acks;
+            } else if (f.type == brpc::policy::H2_FRAME_PING &&
+                       (f.flags & 0x1) && f.payload == opaque_str) {
+                ++ping_acks;
+            }
+        }
+        ASSERT_EQ(1, settings_acks);
+        ASSERT_EQ(199, ping_acks);
+        ASSERT_FALSE(recvd.empty());
+        ExpectGoAwayFrame(recvd.back(), brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    {
+        butil::IOBuf headers;
+        AppendLiteralHeader(&headers, ":method", "GET");
+        AppendLiteralHeader(&headers, ":scheme", "http");
+        AppendLiteralHeader(&headers, ":path", "/EchoService/Echo");
+        AppendLiteralHeader(&headers, ":authority", "127.0.0.1");
+
+        butil::IOBuf wire;
+        wire.append(preface);
+        AppendH2Frame(&wire, brpc::policy::H2_FRAME_SETTINGS, 0, 0, empty);
+        AppendH2Frame(&wire, brpc::policy::H2_FRAME_HEADERS, 0, 1, headers);
+        for (int i = 0; i < 129; ++i) {
+            AppendH2Frame(&wire, brpc::policy::H2_FRAME_CONTINUATION, 0, 1,
+                          empty);
+        }
+        std::vector<ParsedH2Frame> recvd;
+        send_and_read_frames(wire, &recvd);
+        int settings_acks = 0;
+        for (const auto& f : recvd) {
+            if (f.type == brpc::policy::H2_FRAME_SETTINGS && (f.flags & 0x1)) {
+                ++settings_acks;
+            }
+        }
+        ASSERT_EQ(1, settings_acks);
+        ASSERT_FALSE(recvd.empty());
+        ExpectGoAwayFrame(recvd.back(), brpc::H2_ENHANCE_YOUR_CALM);
+    }
+
+    // 3. Normal h2 RPC still succeeds on the same server.
+    brpc::Channel channel;
+    brpc::ChannelOptions opts;
+    opts.protocol = "h2";
+    ASSERT_EQ(0, channel.Init(ep, &opts));
+    brpc::Controller cntl;
+    test::EchoRequest req;
+    test::EchoResponse res;
+    req.set_message(EXP_REQUEST);
+    cntl.http_request().set_method(brpc::HTTP_METHOD_POST);
+    cntl.http_request().uri() = "/EchoService/Echo";
+    channel.CallMethod(nullptr, &cntl, &req, &res, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_EQ(EXP_RESPONSE, res.message());
+
+    server.Stop(0);
+    server.Join();
 }
 
 TEST_F(HttpTest, http2_server_enforces_max_concurrent_streams) {

@@ -632,7 +632,7 @@ inline ssize_t DecodeString(butil::IOBufBytesIterator& iter, std::string* out) {
     uint32_t length = 0;
     ssize_t in_bytes = DecodeInteger(iter, 7, &length);
     if (in_bytes <= 0) {
-        return -1;
+        return in_bytes;
     }
     if (length > iter.bytes_left()) {
         return 0;
@@ -778,12 +778,15 @@ inline const HPacker::Header* HPacker::HeaderAt(int index) const {
 
 inline ssize_t HPacker::DecodeWithKnownPrefix(
     butil::IOBufBytesIterator& iter, Header* h, uint8_t prefix_size) const {
+    butil::IOBufBytesIterator tmp = iter;
     int index = 0;
-    ssize_t index_bytes = DecodeInteger(iter, prefix_size, (uint32_t*)&index);
+    ssize_t index_bytes = DecodeInteger(tmp, prefix_size, (uint32_t*)&index);
     ssize_t name_bytes = 0;
     if (index_bytes <= 0) {
-        LOG(ERROR) << "Fail to decode index";
-        return -1;
+        if (index_bytes < 0) {
+            LOG(ERROR) << "Fail to decode index";
+        }
+        return index_bytes;
     }
     if (index != 0) {
         const Header* indexed_header = HeaderAt(index);
@@ -793,10 +796,12 @@ inline ssize_t HPacker::DecodeWithKnownPrefix(
         }
         h->name = indexed_header->name;
     } else {
-        name_bytes = DecodeString(iter, &h->name);
+        name_bytes = DecodeString(tmp, &h->name);
         if (name_bytes <= 0) {
-            LOG(ERROR) << "Fail to decode name";
-            return -1;
+            if (name_bytes < 0) {
+                LOG(ERROR) << "Fail to decode name";
+            }
+            return name_bytes;
         }
         // RFC 7541 requires a literal header name to be non-empty. A
         // zero-length name consumes one byte on the wire (the 0x00 length
@@ -809,12 +814,16 @@ inline ssize_t HPacker::DecodeWithKnownPrefix(
         }
         tolower(&h->name);
     }
-    ssize_t value_bytes = DecodeString(iter, &h->value);
+    ssize_t value_bytes = DecodeString(tmp, &h->value);
     if (value_bytes <= 0) {
-        LOG(ERROR) << "Fail to decode value";
-        return -1;
+        if (value_bytes < 0) {
+            LOG(ERROR) << "Fail to decode value";
+        }
+        return value_bytes;
     }
-    return index_bytes + name_bytes + value_bytes;
+    const ssize_t total_bytes = index_bytes + name_bytes + value_bytes;
+    iter.forward(total_bytes);
+    return total_bytes;
 }
 
 ssize_t HPacker::Decode(butil::IOBufBytesIterator& iter, Header* h) {
@@ -837,8 +846,9 @@ decode_next:
         // (1xxx) Indexed Header Field Representation
         // https://tools.ietf.org/html/rfc7541#section-6.1
         {
+            butil::IOBufBytesIterator tmp = iter;
             int index = 0;
-            ssize_t index_bytes = DecodeInteger(iter, 7, (uint32_t*)&index);
+            ssize_t index_bytes = DecodeInteger(tmp, 7, (uint32_t*)&index);
             if (index_bytes <= 0) {
                 return index_bytes;
             }
@@ -847,6 +857,7 @@ decode_next:
                 LOG(ERROR) << "No header at index=" << index;
                 return -1;
             }
+            iter.forward(index_bytes);
             *h = *indexed_header;
             return skipped_bytes + index_bytes;
         }
@@ -860,7 +871,7 @@ decode_next:
         {
             const ssize_t bytes_consumed = DecodeWithKnownPrefix(iter, h, 6);
             if (bytes_consumed <= 0) {
-                return -1;
+                return bytes_consumed;
             }
             _decode_table->AddHeader(*h);
             return skipped_bytes + bytes_consumed;
@@ -871,8 +882,9 @@ decode_next:
         // (001x) Dynamic Table Size Update
         // https://tools.ietf.org/html/rfc7541#section-6.3
         {
+            butil::IOBufBytesIterator tmp = iter;
             uint32_t max_size = 0;
-            ssize_t read_bytes = DecodeInteger(iter, 5, &max_size);
+            ssize_t read_bytes = DecodeInteger(tmp, 5, &max_size);
             if (read_bytes <= 0) {
                 return read_bytes;
             }
@@ -886,6 +898,7 @@ decode_next:
                 LOG(ERROR) << "Invalid max_size=" << max_size;
                 return -1;
             }
+            iter.forward(read_bytes);
             _decode_table->ResetMaxSize(max_size);
             skipped_bytes += read_bytes;
             goto decode_next;
