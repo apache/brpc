@@ -176,6 +176,10 @@ if (channel.Init("127.0.0.1:7000,127.0.0.1:7001", &options) != 0) {
 
 `RedisClusterChannel` 支持同步/异步 `CallMethod`、自动重定向重试和周期性拓扑刷新。多 key 支持 `MGET/MSET/DEL/EXISTS/UNLINK/EVAL/EVALSHA`，暂不支持 `MULTI/EXEC`。
 
+在 `Init` 前设置 `options.enable_get_pipeline = true`，可对完全由 `GET key` 组成的多命令请求启用 pipeline。该选项默认关闭。一个请求内，同一 slot 的命令合成一条 Redis pipeline，最多同时发送 16 个 slot 的请求。包括 Redis 错误和 nil 在内的回复均按原请求顺序返回。单命令及含其他命令的 pipeline 仍串行执行。
+
+客户端逐条处理 `MOVED` 和 `ASK`。发生传输错误时，客户端等待已发送的 slot 请求结束，然后将整个调用标记为失败。批量请求及其重定向尝试均关闭传输重试和 backup request。controller 的 `timeout_ms` 为正值时，该超时分别适用于每个 slot 子请求和每次重定向尝试。需要分多批发送或发生重定向时，整个调用可能超过该超时。
+
 ## RedisClusterChannel 示例
 
 `example/redis_c++/redis_cluster_client.cpp` 覆盖了以下常见场景：

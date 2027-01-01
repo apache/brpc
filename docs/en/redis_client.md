@@ -177,6 +177,10 @@ if (channel.Init("127.0.0.1:7000,127.0.0.1:7001", &options) != 0) {
 
 `RedisClusterChannel` supports synchronous/asynchronous `CallMethod`, automatic redirection retries and periodic topology refresh. Multi-key support includes `MGET/MSET/DEL/EXISTS/UNLINK/EVAL/EVALSHA`. `MULTI/EXEC` is currently not supported.
 
+Set `options.enable_get_pipeline = true` before `Init` to pipeline requests consisting entirely of two-argument `GET key` commands. The option defaults to `false`. Within one request, the channel sends one Redis pipeline per hash slot, with up to 16 slots in flight at a time. Replies, including Redis errors and nil values, retain the original request order. Single commands and pipelines containing other commands run serially.
+
+The channel follows `MOVED` and `ASK` for individual commands. A transport failure fails the entire call after all dispatched slot requests finish. The channel disables transport retries and backup requests for the batched calls and their redirect attempts. A positive controller `timeout_ms` applies to each slot subrequest and each redirect attempt. The total call time can exceed that timeout when the call needs multiple waves or redirects.
+
 ## RedisClusterChannel example
 
 `example/redis_c++/redis_cluster_client.cpp` demonstrates:
