@@ -861,6 +861,8 @@ server-thread-local与一次service回调绑定，从进service回调开始，�
 
 若ServerOptions.reserved_thread_local_data大于0，Server会在启动前就创建这么多个数据。
 
+调用方需保证 `thread_local_data_factory` 在 `Join()` 返回、`Start()` 失败返回或 Server 析构完成前一直有效。Server 先销毁缓存中的数据，再关闭析构回调入口，并等待已获准的回调执行完毕。此后才归还的 KeyTable 中，Server 的数据可能跳过 `DestroyData()`。为避免死锁，`DestroyData()` 不应等待同一个 Server 完成清理。
+
 **与session-local的区别**
 
 session-local data得从server端的Controller获得， server-thread-local可以在任意函数中获得，只要这个函数直接或间接地运行在server线程中。
@@ -903,7 +905,7 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this field is nullptr, brpc::thread_local_data() is always nullptr.
-    // NOT owned by Server and must be valid when Server is running.
+    // Caller-owned. Keep it alive through shutdown or failed startup.
     // Default: nullptr
     const DataFactory* thread_local_data_factory;
  

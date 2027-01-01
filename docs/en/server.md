@@ -855,6 +855,8 @@ After setting ServerOptions.thread_local_data_factory, call brpc::thread_local_d
 
 If ServerOptions.reserved_thread_local_data is greater than 0, Server creates so many data before serving.
 
+Keep `thread_local_data_factory` alive until `Join()` or a failed `Start()` returns, or through Server destruction if you rely on the destructor for cleanup. The Server destroys cached values, stops accepting new destructor calls and waits for those already admitted. A bthread returning its KeyTable later may skip `DestroyData()` for that value. To avoid a deadlock, `DestroyData()` must not wait for the same Server to finish cleanup.
+
 **Differences with session-local**
 
 session-local data is got from server-side Controller,  server-thread-local can be got globally from any function running directly or indirectly inside a thread created by the server.
@@ -897,7 +899,7 @@ struct ServerOptions {
     // The factory to create/destroy data attached to each searching thread
     // in server.
     // If this field is nullptr, brpc::thread_local_data() is always nullptr.
-    // NOT owned by Server and must be valid when Server is running.
+    // Caller-owned. Keep it alive through shutdown or failed startup.
     // Default: nullptr
     const DataFactory* thread_local_data_factory;
 
