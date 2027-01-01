@@ -384,12 +384,85 @@ if(BUILD_FUZZ_TESTS)
         list(APPEND FUZZ_TARGETS fuzz_thrift)
     endif()
 
+    set(FUZZ_GPERFTOOLS_LIBRARIES ${GPERFTOOLS_LIBRARIES})
+    # Direct libFuzzer builds can enable ASan without setting WITH_ASAN.
+    set(_asan_flag "(^|[ ;])-fsanitize=([^, ;]+,)*address([, ;]|$)")
+    set(_fuzz_flags "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} ${LIB_FUZZING_ENGINE}")
+    if(_fuzz_flags MATCHES "${_asan_flag}")
+        set(FUZZ_GPERFTOOLS_LIBRARIES "")
+    endif()
+    # Static gperftools can use libunwind, which in turn can use compressed ELF data.
+    # A bare linker name can also select an archive in a static-only prefix.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND FUZZ_GPERFTOOLS_LIBRARIES AND
+       (GPERFTOOLS_LIBRARIES MATCHES "\\.a$" OR
+        GPERFTOOLS_LIBRARIES MATCHES "^(-l)?(tcmalloc|profiler)(_[A-Za-z0-9_]+)?$"))
+        # Recompute derived paths if the selected archive changes on reconfigure.
+        # find_library(NO_CACHE) requires CMake 3.21.
+        function(find_fuzz_dependency result name directory)
+            find_library(_fuzz_dep NAMES ${name} HINTS "${directory}")
+            set(${result} "${_fuzz_dep}" PARENT_SCOPE)
+            unset(_fuzz_dep CACHE)
+        endfunction()
+        if(NOT GPERFTOOLS_UNWIND_LIBRARY)
+            get_filename_component(_gperftools_dir "${GPERFTOOLS_LIBRARIES}" DIRECTORY)
+            if(NOT _gperftools_dir AND Gperftools_ROOT_DIR)
+                set(_gperftools_dir "${Gperftools_ROOT_DIR}/lib")
+            endif()
+            find_fuzz_dependency(GPERFTOOLS_UNWIND_LIBRARY unwind "${_gperftools_dir}")
+        endif()
+        if(GPERFTOOLS_UNWIND_LIBRARY)
+            list(APPEND FUZZ_GPERFTOOLS_LIBRARIES "${GPERFTOOLS_UNWIND_LIBRARY}")
+        endif()
+        if(GPERFTOOLS_UNWIND_LIBRARY MATCHES "\\.a$")
+            find_package(PkgConfig QUIET)
+            if(PKG_CONFIG_FOUND)
+                unset(FUZZ_UNWIND_FOUND CACHE)
+                pkg_check_modules(FUZZ_UNWIND QUIET libunwind)
+            endif()
+            # A system libunwind.pc may describe a different archive.
+            get_filename_component(_archive "${GPERFTOOLS_UNWIND_LIBRARY}" REALPATH)
+            get_filename_component(_pc_archive "${FUZZ_UNWIND_LIBDIR}/libunwind.a" REALPATH)
+            if(PKG_CONFIG_FOUND AND FUZZ_UNWIND_FOUND AND _archive STREQUAL _pc_archive)
+                list(REMOVE_ITEM FUZZ_UNWIND_STATIC_LDFLAGS "-lunwind")
+                list(APPEND FUZZ_GPERFTOOLS_LIBRARIES ${FUZZ_UNWIND_STATIC_LDFLAGS})
+            else()
+                get_filename_component(_unwind_dir "${GPERFTOOLS_UNWIND_LIBRARY}" DIRECTORY)
+                foreach(_lib IN ITEMS lzma z)
+                    find_fuzz_dependency(_compression ${_lib} "${_unwind_dir}")
+                    if(_compression)
+                        list(APPEND FUZZ_GPERFTOOLS_LIBRARIES "${_compression}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endif()
+
+    # Keep non-ASan configurations of a multi-config build unchanged.
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+        string(TOUPPER "${config}" _config)
+        if("${CMAKE_CXX_FLAGS_${_config}} ${CMAKE_EXE_LINKER_FLAGS_${_config}}" MATCHES "${_asan_flag}")
+            set(FUZZ_GPERFTOOLS_LIBRARIES
+                "$<$<NOT:$<CONFIG:${config}>>:${FUZZ_GPERFTOOLS_LIBRARIES}>")
+        endif()
+    endforeach()
 
     foreach(target ${FUZZ_TARGETS})
         add_executable(${target} fuzzing/${target}.cpp $<TARGET_OBJECTS:TEST_PROTO_LIB>)
-        target_link_libraries(${target} PRIVATE brpc-static-debug ${LIB_FUZZING_ENGINE})
+        target_link_libraries(${target} PRIVATE brpc-static-debug
+            "${FUZZ_GPERFTOOLS_LIBRARIES}" ${LIB_FUZZING_ENGINE})
         set_target_properties(${target} PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "$ORIGIN/lib")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_SKIP_BUILD_RPATH)
+            # Keep custom link directories and support direct copies beside lib/.
+            set_target_properties(${target} PROPERTIES
+                BUILD_WITH_INSTALL_RPATH FALSE INSTALL_RPATH_USE_LINK_PATH FALSE)
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN/lib")
+        endif()
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_custom_target(brpc_fuzzers DEPENDS ${FUZZ_TARGETS})
+        install(TARGETS ${FUZZ_TARGETS} RUNTIME DESTINATION .
+                COMPONENT brpc_fuzzers EXCLUDE_FROM_ALL)
+    endif()
 endif()
