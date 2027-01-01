@@ -243,7 +243,7 @@ size_t find_first_not_of(const StringPiece& self,
     return StringPiece::npos;
 
   if (s.size() == 0)
-    return 0;
+    return pos < self.size() ? pos : StringPiece::npos;
 
   // Avoid the cost of BuildLookupTable() for a single-character search.
   if (s.size() == 1)
