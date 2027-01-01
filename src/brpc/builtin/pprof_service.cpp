@@ -78,6 +78,15 @@ int MakeProfName(ProfilingType type, char* buf, size_t buf_len) {
     if (nr < 0) {
         return -1;
     }
+    // snprintf() reports the length the output would have had, not the length
+    // it wrote. A -rpc_profiling_dir long enough to truncate the prefix makes
+    // nr >= buf_len, so `buf += nr' moves past the end of the caller's buffer
+    // and `buf_len -= nr' underflows, after which strftime() below writes
+    // outside it.
+    if ((size_t)nr >= buf_len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     buf += nr;
     buf_len -= nr;
     
@@ -85,6 +94,11 @@ int MakeProfName(ProfilingType type, char* buf, size_t buf_len) {
     time(&rawtime);
     struct tm* timeinfo = localtime(&rawtime);
     const size_t nw = strftime(buf, buf_len, "%Y%m%d.%H%M%S", timeinfo);
+    if (nw == 0) {
+        // The timestamp did not fit; strftime() leaves the buffer indeterminate.
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     buf += nw;
     buf_len -= nw;
 
