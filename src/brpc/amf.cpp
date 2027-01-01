@@ -599,7 +599,8 @@ static bool ReadAMFObjectBody(google::protobuf::Message* message,
             return false;
         }
     }
-    LOG(ERROR) << "stream is not long enough";
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
     return false;
 }
 
@@ -626,7 +627,8 @@ static bool SkipAMFObjectBody(AMFInputStream* stream, int depth) {
             return false;
         }
     }
-    LOG(ERROR) << "stream is not long enough";
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
     return false;
 }
 
@@ -812,7 +814,8 @@ static bool ReadAMFObjectBody(AMFObject* obj, AMFInputStream* stream, int depth)
             return false;
         }
     }
-    LOG(ERROR) << "stream is not long enough";
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
     return false;
 }
 
