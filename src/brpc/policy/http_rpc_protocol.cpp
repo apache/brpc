@@ -983,9 +983,12 @@ HttpResponseSender::~HttpResponseSender() {
             }
         } // else user explicitly set Connection:close, clients of
         // HTTP 1.1/1.0/0.9 should all close the connection.
-    } else if (is_grpc) {
-        // status code is always 200 according to grpc protocol
-        res_header->set_status_code(HTTP_STATUS_OK);
+    } else {
+        RemoveConnectionSpecificHeaders(res_header);
+        if (is_grpc) {
+            // status code is always 200 according to grpc protocol
+            res_header->set_status_code(HTTP_STATUS_OK);
+        }
     }
     
     bool grpc_compressed = false;

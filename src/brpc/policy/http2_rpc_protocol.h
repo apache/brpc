@@ -320,7 +320,7 @@ friend class H2Context;
     // against the local max_header_list_size in ConsumeHeaders().
     uint64_t _decoded_header_list_size;
     // Set when this message must be refused although the connection itself is
-    // still healthy: it is malformed (invalid character or pseudo-header, RFC
+    // still healthy: it is malformed (invalid field or pseudo-header, RFC
     // 9113 section 8.1.1 mandates a stream error of type PROTOCOL_ERROR) or it
     // violates a local limit (too many headers, too many query parameters in
     // :path). Only the stream is reset so that the other streams keep working,
@@ -517,6 +517,14 @@ inline int H2Context::AllocateClientStreamId() {
 inline bool H2Context::RunOutStreams() const {
     return (_last_sent_stream_id > 0x7FFFFFFF);
 }
+
+// Removes the headers of the user that an HTTP/2 response must not have: the
+// connection-specific ones, those named by Connection (RFC 9110 section 7.6.1)
+// and TE, which is only defined for requests. Unlike in a request, a copied
+// Connection comes from the upstream server here, not from an outside client.
+// Must be called before the framework adds its own headers, such as
+// content-encoding: a copied Connection may name them as well.
+void RemoveConnectionSpecificHeaders(HttpHeader* h);
 
 inline std::ostream& operator<<(std::ostream& os, const H2UnsentRequest& req) {
     req.Print(os);
