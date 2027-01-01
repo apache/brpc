@@ -15,6 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
+if(BRPC_PROTOBUF_CONFIG_CHECK)
+    include(CompileProto)
+    compile_proto(proto_headers proto_sources "${CMAKE_CURRENT_BINARY_DIR}"
+        "${PROJECT_SOURCE_DIR}/src" "brpc/options.proto")
+    add_library(cmake_protobuf_config_probe OBJECT ${proto_headers} ${proto_sources})
+    target_include_directories(cmake_protobuf_config_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(cmake_protobuf_config_probe PRIVATE brpc_build_config)
+    return()
+endif()
+
 add_executable(cmake_bundle_link_check consumer.cpp)
 # Do not add DYNAMIC_LIB here: that would hide missing bundle dependencies.
 target_link_libraries(cmake_bundle_link_check PRIVATE brpc-static)
@@ -54,3 +64,22 @@ add_custom_target(cmake_link_checks
     COMMAND $<TARGET_FILE:cmake_leveldb_link_check>
     DEPENDS cmake_bundle_link_check cmake_logging_link_check cmake_leveldb_link_check
     VERBATIM)
+
+if(TARGET protobuf::protoc AND NOT CMAKE_CROSSCOMPILING)
+    add_custom_target(cmake_protobuf_config_check
+        COMMAND "${CMAKE_CTEST_COMMAND}" --build-and-test
+            "${CMAKE_CURRENT_SOURCE_DIR}/protobuf_config"
+            "${CMAKE_CURRENT_BINARY_DIR}/protobuf_config"
+            --build-generator "${CMAKE_GENERATOR}"
+            --build-target cmake_protobuf_config_probe
+            --build-options
+                "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+                "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+                "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+                "-DBRPC_TEST_PROTOC=$<TARGET_FILE:protobuf::protoc>"
+                "-DBRPC_TEST_PROTOBUF_INCLUDES=$<TARGET_PROPERTY:protobuf::libprotobuf,INTERFACE_INCLUDE_DIRECTORIES>"
+                "-DBRPC_TEST_PROTOBUF_VERSION=${Protobuf_VERSION}"
+        VERBATIM)
+    add_dependencies(cmake_link_checks cmake_protobuf_config_check)
+endif()

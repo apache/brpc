@@ -93,6 +93,9 @@ mkdir build && cd build && cmake .. && cmake --build . -j6
 ```shell
 cmake -B build && cmake --build build -j6
 ```
+
+用 Conan 2 和 `add_subdirectory` 引入 brpc 时，在父工程中使用 `CMakeToolchain` 生成的工具链文件和 `CMakeDeps` 生成的包配置。确保构建机上的 `protoc` 与 Protobuf 头文件版本一致。可以在 `tool_requires` 和 `requires` 中指定相同版本的 Protobuf。
+
 要帮助VSCode或Emacs(LSP)去正确地理解代码，添加`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`选项去生成`compile_commands.json`。
 
 要修改编译器为clang，请修改环境变量`CC`和`CXX`为`clang`和`clang++`。

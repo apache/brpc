@@ -14,6 +14,16 @@
 # limitations under the License.
 
 function(compile_proto OUT_HDRS OUT_SRCS DESTDIR PROTO_DIR PROTO_FILES)
+  if(TARGET protobuf::protoc)
+    set(protoc "$<TARGET_FILE:protobuf::protoc>")
+  elseif(Protobuf_PROTOC_EXECUTABLE)
+    set(protoc "${Protobuf_PROTOC_EXECUTABLE}")
+  elseif(PROTOBUF_PROTOC_EXECUTABLE)
+    set(protoc "${PROTOBUF_PROTOC_EXECUTABLE}")
+  else()
+    message(FATAL_ERROR "Protobuf did not provide protobuf::protoc or a protoc executable")
+  endif()
+
   foreach(P ${PROTO_FILES})
     string(REPLACE .proto .pb.h HDR ${P})
     set(HDR ${DESTDIR}/${HDR})
@@ -23,8 +33,10 @@ function(compile_proto OUT_HDRS OUT_SRCS DESTDIR PROTO_DIR PROTO_FILES)
     list(APPEND SRCS ${SRC})
     add_custom_command(
       OUTPUT ${HDR} ${SRC}
-      COMMAND ${PROTOBUF_PROTOC_EXECUTABLE} ${PROTOC_FLAGS} -I${PROTO_DIR} --cpp_out=${DESTDIR} ${PROTO_DIR}/${P}
-      DEPENDS ${PROTO_DIR}/${P}
+      COMMAND "${protoc}" "${PROTOC_FLAGS}" "-I${PROTO_DIR}" "--cpp_out=${DESTDIR}" "${PROTO_DIR}/${P}"
+      DEPENDS "${PROTO_DIR}/${P}"
+      COMMAND_EXPAND_LISTS
+      VERBATIM
     )
   endforeach()
   set(${OUT_HDRS} ${HDRS} PARENT_SCOPE)

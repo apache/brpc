@@ -82,6 +82,9 @@ With CMake 3.13+, we can also use the following commands to build the project:
 ```shell
 cmake -B build && cmake --build build -j6
 ```
+
+If you use Conan 2 with `add_subdirectory`, configure the parent project with the toolchain from `CMakeToolchain` and the packages from `CMakeDeps`. Make sure the build machine can run a `protoc` that matches the Protobuf headers. You can add the same Protobuf version to `tool_requires` and `requires`.
+
 To help VSCode or Emacs(LSP) to understand code correctly, add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` to generate `compile_commands.json`
 
 To change compiler to clang, overwrite environment variable `CC` and `CXX` to `clang` and `clang++` respectively.

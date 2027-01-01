@@ -50,7 +50,7 @@ set(TEST_PROTO_FILES addressbook.proto
                      v1.proto
                      v2.proto
                      v3.proto)
-set(PROTOC_FLAGS ${PROTOC_FLAGS} -I${CMAKE_SOURCE_DIR}/src)
+list(APPEND PROTOC_FLAGS "-I${PROJECT_SOURCE_DIR}/src")
 compile_proto(PROTO_HDRS PROTO_SRCS ${CMAKE_CURRENT_BINARY_DIR}
                                     ${CMAKE_CURRENT_SOURCE_DIR}
                                     "${TEST_PROTO_FILES}")

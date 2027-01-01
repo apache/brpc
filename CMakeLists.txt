@@ -93,6 +93,15 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bRPCHeaders.cmake)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 find_package(GFLAGS REQUIRED)
+if(NOT GFLAGS_LIBRARY)
+    if(TARGET "${GFLAGS_TARGET}")
+        set(GFLAGS_LIBRARY "${GFLAGS_TARGET}")
+    elseif(TARGET gflags::gflags)
+        set(GFLAGS_LIBRARY gflags::gflags)
+    elseif(TARGET gflags)
+        set(GFLAGS_LIBRARY gflags)
+    endif()
+endif()
 
 execute_process(
     COMMAND bash -c "${CMAKE_CURRENT_SOURCE_DIR}/tools/get_brpc_revision.sh ${CMAKE_CURRENT_SOURCE_DIR} | tr -d '\n'"
@@ -157,9 +166,14 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 find_package(Protobuf REQUIRED)
-foreach(protobuf_include_dir IN LISTS Protobuf_INCLUDE_DIRS)
-    list(APPEND PROTOC_FLAGS -I${protobuf_include_dir})
-endforeach()
+if(NOT Protobuf_INCLUDE_DIRS)
+    get_target_property(protobuf_target_includes protobuf::libprotobuf INTERFACE_INCLUDE_DIRECTORIES)
+    if(protobuf_target_includes)
+        set(Protobuf_INCLUDE_DIRS "${protobuf_target_includes}")
+    endif()
+endif()
+set(protobuf_proto_includes "$<FILTER:${Protobuf_INCLUDE_DIRS},EXCLUDE,^$>")
+list(APPEND PROTOC_FLAGS "$<$<BOOL:${protobuf_proto_includes}>:-I$<JOIN:${protobuf_proto_includes},;-I>>")
 if(Protobuf_VERSION VERSION_GREATER 4.21)
     # required by absl
     set(BRPC_CXX_STANDARD 17)
