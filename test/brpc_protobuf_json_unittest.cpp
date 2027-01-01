@@ -17,6 +17,7 @@
 
 #include <sys/time.h>
 #include <gtest/gtest.h>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <limits>
@@ -28,6 +29,8 @@
 #include "butil/third_party/rapidjson/rapidjson.h"
 #include "butil/third_party/rapidjson/document.h"
 #include "butil/third_party/rapidjson/internal/pow10.h"
+#include "butil/third_party/rapidjson/internal/stack.h"
+#include "butil/third_party/rapidjson/stringbuffer.h"
 #include "butil/time.h"
 #include "butil/memory/scope_guard.h"
 #include "gperftools_helper.h"
@@ -2089,6 +2092,62 @@ TEST_F(ProtobufJsonTest, pb_to_proto_json) {
     ASSERT_NE(json2.find(R"("addr":"baidu.com")"), std::string::npos);
     ASSERT_NE(json2.find(R"("email":"frank@apache.org")"), std::string::npos);
     ASSERT_NE(json2.find(R"("office":"Shanghai")"), std::string::npos);
+}
+
+TEST_F(ProtobufJsonTest, rapidjson_stack_lazy_init_and_empty_ops) {
+    // GetAllocator() on a lazily initialized Stack must allocate ownAllocator_
+    // instead of dereferencing a null pointer, and subsequent Push() must
+    // reuse that allocator.
+    {
+        BUTIL_RAPIDJSON_NAMESPACE::internal::Stack<
+            BUTIL_RAPIDJSON_NAMESPACE::CrtAllocator>
+            stack(nullptr, 16);
+        BUTIL_RAPIDJSON_NAMESPACE::CrtAllocator* alloc_before =
+            &stack.GetAllocator();
+        ASSERT_NE(nullptr, alloc_before);
+        ASSERT_TRUE(stack.Empty());
+        EXPECT_EQ(nullptr, stack.Pop<char>(0));
+
+        char* p = stack.Push<char>(4);
+        ASSERT_NE(nullptr, p);
+        std::memcpy(p, "abcd", 4);
+        EXPECT_EQ(alloc_before, &stack.GetAllocator());
+        EXPECT_EQ(4u, stack.GetSize());
+    }
+
+    // Push(0) on an unallocated Stack must not perform null-pointer arithmetic.
+    {
+        BUTIL_RAPIDJSON_NAMESPACE::internal::Stack<
+            BUTIL_RAPIDJSON_NAMESPACE::CrtAllocator>
+            stack(nullptr, 4);
+        char* p0 = stack.Push<char>(0);
+        ASSERT_NE(nullptr, p0);
+        EXPECT_EQ(0u, stack.GetSize());
+
+        // Exact-capacity push followed by one more byte triggers growth cleanly.
+        char* p4 = stack.Push<char>(4);
+        std::memcpy(p4, "wxyz", 4);
+        EXPECT_EQ(4u, stack.GetSize());
+        char* p5 = stack.Push<char>(1);
+        *p5 = '!';
+        EXPECT_EQ(5u, stack.GetSize());
+        EXPECT_EQ(0, std::memcmp(stack.Bottom<char>(), "wxyz!", 5));
+    }
+
+    // Document::Parse() invokes &stack_.GetAllocator() before first Push(),
+    // and empty StringBuffer::Puts/GetString exercise Push(0)/Push(1).
+    {
+        BUTIL_RAPIDJSON_NAMESPACE::Document doc;
+        doc.Parse("{\"k\":\"v\"}");
+        ASSERT_FALSE(doc.HasParseError());
+        ASSERT_TRUE(doc.IsObject());
+        EXPECT_STREQ("v", doc["k"].GetString());
+
+        BUTIL_RAPIDJSON_NAMESPACE::StringBuffer sb;
+        sb.Puts("", 0);
+        EXPECT_EQ(0u, sb.GetSize());
+        EXPECT_STREQ("", sb.GetString());
+    }
 }
 
 } // namespace
