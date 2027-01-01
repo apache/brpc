@@ -981,6 +981,156 @@ TEST(RtmpTest, amf_skips_object_value_of_non_message_field) {
     EXPECT_EQ("outer", info.description());
 }
 
+TEST(RtmpTest, amf_rejects_truncated_object) {
+    // An object body ends with an empty name followed by the object-end
+    // marker. Running out of input before that terminator is a truncated
+    // object, not a complete one with the remaining fields missing.
+    std::string field_without_end;
+    AppendAMFObjectHeader(&field_without_end);
+    AppendAMFShortStringBody(&field_without_end, "a");
+    field_without_end.push_back((char)brpc::AMF_MARKER_NULL);
+
+    std::string nested_without_outer_end;
+    AppendAMFObjectHeader(&nested_without_outer_end);
+    AppendAMFShortStringBody(&nested_without_outer_end, "a");
+    AppendAMFObjectHeader(&nested_without_outer_end);
+    AppendAMFShortStringBody(&nested_without_outer_end, "b");
+    nested_without_outer_end.push_back((char)brpc::AMF_MARKER_NULL);
+    AppendAMFObjectEnd(&nested_without_outer_end);
+
+    std::string partial_name_length(1, (char)brpc::AMF_MARKER_OBJECT);
+    partial_name_length.push_back((char)0);
+
+    const std::string truncated[] = {
+        std::string(1, (char)brpc::AMF_MARKER_OBJECT),
+        field_without_end,
+        nested_without_outer_end,
+        partial_name_length,
+    };
+    for (size_t i = 0; i < arraysize(truncated); ++i) {
+        {
+            google::protobuf::io::ArrayInputStream zc_stream(
+                truncated[i].data(), truncated[i].size());
+            brpc::AMFInputStream istream(&zc_stream);
+            brpc::AMFObject obj;
+            EXPECT_FALSE(brpc::ReadAMFObject(&obj, &istream)) << "i=" << i;
+        }
+        {
+            google::protobuf::io::ArrayInputStream zc_stream(
+                truncated[i].data(), truncated[i].size());
+            brpc::AMFInputStream istream(&zc_stream);
+            brpc::RtmpInfo info;
+            EXPECT_FALSE(brpc::ReadAMFObject(&info, &istream)) << "i=" << i;
+        }
+    }
+
+    // The same applies to an object skipped as the value of a field that
+    // is not a message: code is a string, so the inner object is skipped.
+    // The outer container is an ECMA array of count 1, so it ends by
+    // count rather than by an end marker; only the skipped inner object
+    // is truncated, which isolates the skip path.
+    {
+        std::string req_buf;
+        AppendAMFEcmaArrayHeader(&req_buf, 1);
+        AppendAMFShortStringBody(&req_buf, "code");
+        AppendAMFObjectHeader(&req_buf);
+        AppendAMFShortStringBody(&req_buf, "level");
+        req_buf.push_back((char)brpc::AMF_MARKER_STRING);
+        AppendAMFShortStringBody(&req_buf, "inner");
+
+        google::protobuf::io::ArrayInputStream zc_stream(req_buf.data(), req_buf.size());
+        brpc::AMFInputStream istream(&zc_stream);
+        brpc::RtmpInfo info;
+        EXPECT_FALSE(brpc::ReadAMFObject(&info, &istream));
+    }
+
+    // A terminated object still reads as before.
+    {
+        std::string req_buf = field_without_end;
+        AppendAMFObjectEnd(&req_buf);
+
+        google::protobuf::io::ArrayInputStream zc_stream(req_buf.data(), req_buf.size());
+        brpc::AMFInputStream istream(&zc_stream);
+        brpc::AMFObject obj;
+        ASSERT_TRUE(brpc::ReadAMFObject(&obj, &istream));
+        ASSERT_NE(nullptr, obj.Find("a"));
+        EXPECT_EQ(brpc::AMF_MARKER_NULL, obj.Find("a")->type());
+    }
+}
+
+// A _result for the connect transaction (id 1) whose properties object
+// is truncated must fail the pending connect callback instead of
+// leaving it pending: the message is consumed and Feed still returns
+// PARSE_OK, so nothing else would ever complete the connection attempt.
+TEST(RtmpTest, truncated_connect_result_fails_connect_callback) {
+    int pipe_fds[2];
+    ASSERT_EQ(0, pipe(pipe_fds));
+    butil::fd_guard guard0(pipe_fds[0]);   // read end, closed by this guard
+    butil::fd_guard guard1(pipe_fds[1]);   // write end, handed over to Socket
+
+    brpc::SocketId id;
+    brpc::SocketOptions options;
+    options.fd = guard1.release();         // Socket takes ownership of the fd
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr sock;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &sock));
+
+    brpc::policy::RtmpContext ctx(nullptr, nullptr);
+    ctx.SetState(sock->remote_side(),
+                 brpc::policy::RtmpContext::STATE_RECEIVED_C2);
+
+    struct ConnectResult {
+        int calls;
+        int error_code;
+    } result = { 0, 0 };
+    ctx.SetConnectCallback(
+        [](int error_code, void* arg) {
+            ConnectResult* r = static_cast<ConnectResult*>(arg);
+            ++r->calls;
+            r->error_code = error_code;
+        },
+        &result);
+    ASSERT_TRUE(ctx.unconnected());
+
+    // AMF0 command body: "_result", transaction id 1, then a properties
+    // object consisting of only the object marker (0x03).
+    std::string body;
+    {
+        google::protobuf::io::StringOutputStream zc_stream(&body);
+        brpc::AMFOutputStream ostream(&zc_stream);
+        brpc::WriteAMFString("_result", &ostream);
+        brpc::WriteAMFUint32(1, &ostream);
+        ASSERT_TRUE(ostream.good());
+    }
+    body.push_back((char)brpc::AMF_MARKER_OBJECT);
+
+    // One fmt-0 chunk on chunk stream 3 carrying the body as an AMF0
+    // command message (type 20) on message stream 0. The body is well
+    // under the initial inbound chunk size, so a single chunk suffices.
+    std::string chunk;
+    chunk.push_back((char)0x03);   // basic header: fmt=0, cs_id=3
+    chunk.append(3, '\0');         // timestamp = 0
+    chunk.push_back((char)((body.size() >> 16) & 0xFF));
+    chunk.push_back((char)((body.size() >> 8) & 0xFF));
+    chunk.push_back((char)(body.size() & 0xFF));
+    chunk.push_back((char)20);     // message_type = CommandMessage_AMF0
+    chunk.append(4, '\0');         // stream_id = 0 (little endian)
+    chunk.append(body);
+
+    butil::IOBuf buf;
+    buf.append(chunk);
+    ASSERT_EQ(brpc::PARSE_OK, ctx.Feed(&buf, sock.get()).error());
+    EXPECT_EQ(1, result.calls);
+    EXPECT_NE(0, result.error_code);
+    EXPECT_FALSE(ctx.unconnected());
+
+    // A duplicate _result must not invoke the callback again.
+    butil::IOBuf buf2;
+    buf2.append(chunk);
+    ASSERT_EQ(brpc::PARSE_OK, ctx.Feed(&buf2, sock.get()).error());
+    EXPECT_EQ(1, result.calls);
+}
+
 TEST(RtmpTest, amf_rejects_deep_nested_arrays) {
     ScopedAMFMaxDepth scoped_depth(4);
 

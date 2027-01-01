@@ -590,7 +590,7 @@ static bool ReadAMFObjectBody(google::protobuf::Message* message,
                            << " after empty name is not object end";
                 return false;
             }
-            break;
+            return true;
         }
         const google::protobuf::FieldDescriptor* field = desc->FindFieldByName(name);
         RPC_VLOG_IF(field == nullptr) << "Unknown field=" << desc->full_name()
@@ -599,7 +599,9 @@ static bool ReadAMFObjectBody(google::protobuf::Message* message,
             return false;
         }
     }
-    return true;
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
+    return false;
 }
 
 static bool SkipAMFObjectBody(AMFInputStream* stream, int depth) {
@@ -619,13 +621,15 @@ static bool SkipAMFObjectBody(AMFInputStream* stream, int depth) {
                            << " after empty name is not object end";
                 return false;
             }
-            break;
+            return true;
         }
         if (!ReadAMFObjectField(stream, nullptr, nullptr, depth)) {
             return false;
         }
     }
-    return true;
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
+    return false;
 }
 
 static bool ReadAMFEcmaArrayBody(google::protobuf::Message* message,
@@ -804,13 +808,15 @@ static bool ReadAMFObjectBody(AMFObject* obj, AMFInputStream* stream, int depth)
                            << " after empty name is not object end";
                 return false;
             }
-            break;
+            return true;
         }
         if (!ReadAMFObjectField(stream, obj, name, depth)) {
             return false;
         }
     }
-    return true;
+    // ReadAMFShortStringBody already logged the specific failure
+    // (truncated stream or name exceeding FLAGS_amf_max_string_size).
+    return false;
 }
 
 static bool ReadAMFEcmaArrayBody(AMFObject* obj, AMFInputStream* stream, int depth) {
