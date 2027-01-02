@@ -835,16 +835,17 @@ int IOBuf::_cut_by_char(IOBuf* out, char d) {
 int IOBuf::_cut_by_delim(IOBuf* out, char const* dbegin, size_t ndelim) {
     typedef unsigned long SigType;
     const size_t NMAX = sizeof(SigType);
-    
-    if (ndelim > NMAX || ndelim > length()) {
+
+    if (ndelim == 0 || ndelim > NMAX || ndelim > length()) {
         return -1;
     }
-    
+
     SigType dsig = 0;
     for (size_t i = 0; i < ndelim; ++i) {
-        dsig = (dsig << CHAR_BIT) | static_cast<SigType>(dbegin[i]);
+        dsig = (dsig << CHAR_BIT) |
+               static_cast<SigType>(static_cast<unsigned char>(dbegin[i]));
     }
-    
+
     const SigType SIGMASK =
         (ndelim == NMAX ? (SigType)-1 : (((SigType)1 << (ndelim * CHAR_BIT)) - 1));
 
@@ -855,10 +856,12 @@ int IOBuf::_cut_by_delim(IOBuf* out, char const* dbegin, size_t ndelim) {
     for (size_t i = 0; i < nref; ++i) {
         IOBuf::BlockRef const& r = _ref_at(i);
         char const* const s = r.block->data + r.offset;
-        
+
         for (uint32_t j = 0; j < r.length; ++j, ++n) {
-            sig = ((sig << CHAR_BIT) | static_cast<SigType>(s[j])) & SIGMASK;
-            if (sig == dsig) {
+            sig = ((sig << CHAR_BIT) |
+                   static_cast<SigType>(static_cast<unsigned char>(s[j]))) &
+                  SIGMASK;
+            if (n + 1 >= ndelim && sig == dsig) {
                 // There's no way cutn/pop_front fails
                 cutn(out, n + 1 - ndelim);
                 pop_front(ndelim);
