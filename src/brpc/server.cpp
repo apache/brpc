@@ -250,7 +250,8 @@ Server::MethodProperty::OpaqueParams::OpaqueParams()
     , allow_default_url(false)
     , allow_http_body_to_pb(true)
     , pb_bytes_to_base64(false)
-    , pb_single_repeated_to_array(false) {
+    , pb_single_repeated_to_array(false)
+    , enable_progressive_read(false) {
 }
 
 Server::MethodProperty::MethodProperty()
@@ -1813,6 +1814,7 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
                 params.allow_http_body_to_pb = svc_opt.allow_http_body_to_pb;
                 params.pb_bytes_to_base64 = svc_opt.pb_bytes_to_base64;
                 params.pb_single_repeated_to_array = svc_opt.pb_single_repeated_to_array;
+                params.enable_progressive_read = svc_opt.enable_progressive_read;
                 if (!_global_restful_map->AddMethod(
                         mappings[i].path, service, params,
                         mappings[i].method_name, mp->status)) {
@@ -1852,6 +1854,7 @@ int Server::AddServiceInternal(google::protobuf::Service* service,
             params.allow_http_body_to_pb = svc_opt.allow_http_body_to_pb;
             params.pb_bytes_to_base64 = svc_opt.pb_bytes_to_base64;
             params.pb_single_repeated_to_array = svc_opt.pb_single_repeated_to_array;
+            params.enable_progressive_read = svc_opt.enable_progressive_read;
             if (!m->AddMethod(mappings[i].path, service, params,
                               mappings[i].method_name, mp->status)) {
                 LOG(ERROR) << "Fail to map `" << mappings[i].path << "' to `"

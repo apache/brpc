@@ -730,6 +730,16 @@ public:
     bool is_read_progressive() const
     { return _connection_type_for_progressive_read != CONNECTION_TYPE_UNKNOWN; }
 
+    // Server-side only: clear the progressive-read state once the current
+    // request body is fully read, so a reused connection parses the next
+    // request afresh instead of inheriting progressive read. Client-side
+    // sockets rely on the controller handshake in OnProgressiveReadCompleted()
+    // and must not call this.
+    void clear_read_progressive() {
+        _connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
+        _controller_released_socket.store(false, butil::memory_order_relaxed);
+    }
+
     // Handle the socket according to its connection_type when the progressive
     // reading is finally done.
     void OnProgressiveReadCompleted();

@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <butil/build_config.h> // OS_MACOSX
 #if defined(OS_MACOSX)
 #include <sys/event.h>
@@ -54,6 +55,8 @@
 #include "brpc/channel.h"
 #include "brpc/policy/most_common_message.h"
 #include "echo.pb.h"
+#include "health_check.pb.h"
+#include "brpc/interceptor.h"
 #include "brpc/policy/http_rpc_protocol.h"
 #include "brpc/policy/http2_rpc_protocol.h"
 #include "json2pb/pb_to_json.h"
@@ -2213,6 +2216,421 @@ TEST_F(HttpTest, server_end_read_failed) {
     }
     channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
     ASSERT_TRUE(cntl.Failed());
+}
+
+// Helpers for server-side progressive state cleanup and connection-reuse
+// regression tests.
+class SimpleUploadReader : public brpc::ProgressiveReader {
+public:
+    SimpleUploadReader(brpc::Controller* cntl, google::protobuf::Closure* done)
+        : _cntl(cntl), _done(done) {}
+
+    butil::Status OnReadOnePart(const void*, size_t) {
+        return butil::Status::OK();
+    }
+    void OnEndOfMessage(const butil::Status& st) {
+        brpc::ClosureGuard done_guard(_done);
+        if (st.ok()) {
+            _cntl->response_attachment().append("Success");
+        } else {
+            _cntl->SetFailed(std::string("progressive read failed: ") + st.error_str());
+        }
+        delete this;
+    }
+private:
+    brpc::Controller* _cntl;
+    google::protobuf::Closure* _done;
+};
+
+// Progressive upload service: no special header or payload required.
+class SimpleProgressiveUploadService : public ::test::UploadService {
+public:
+    void Upload(::google::protobuf::RpcController* controller,
+                const ::test::HttpRequest*,
+                ::test::HttpResponse*,
+                ::google::protobuf::Closure* done) {
+        brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+        cntl->request_will_be_read_progressively();
+        cntl->ReadProgressiveAttachmentBy(new SimpleUploadReader(cntl, done));
+    }
+};
+
+// Non-progressive service echoing the request body via attachment, used to
+// assert a normal handler on a reused connection receives the full body.
+class AttachmentEchoService : public ::test::DownloadService {
+public:
+    void Download(::google::protobuf::RpcController* controller,
+                  const ::test::HttpRequest*,
+                  ::test::HttpResponse*,
+                  ::google::protobuf::Closure* done) {
+        brpc::ClosureGuard done_guard(done);
+        brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+        cntl->response_attachment() = cntl->request_attachment();
+    }
+};
+
+// Echo service returning the parsed `message` field so tests can assert the
+// HTTP body was actually converted to protobuf.
+class MessageEchoService : public ::test::EchoService {
+public:
+    void Echo(::google::protobuf::RpcController* controller,
+              const ::test::EchoRequest* req,
+              ::test::EchoResponse* res,
+              ::google::protobuf::Closure* done) {
+        brpc::ClosureGuard done_guard(done);
+        res->set_message(req->message());
+    }
+};
+
+// http_master_service echoing the request attachment (which is where
+// ProcessHttpRequest() puts the body for master-service requests).
+class MasterServiceEchoImpl : public ::test::HealthCheckTestService {
+public:
+    void default_method(::google::protobuf::RpcController* controller,
+                        const ::test::HealthCheckRequest*,
+                        ::test::HealthCheckResponse*,
+                        ::google::protobuf::Closure* done) override {
+        brpc::ClosureGuard done_guard(done);
+        brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+        cntl->response_attachment() = cntl->request_attachment();
+    }
+};
+
+// Interceptor rejecting upload requests with 403 (EPERM), used to exercise
+// the early-return path where ProcessHttpRequest() exits before dispatch.
+// Other paths (e.g. the follow-up request on the same connection) are allowed.
+class RejectUploadInterceptor : public brpc::Interceptor {
+public:
+    bool Accept(const brpc::Controller* cntl, int& error_code,
+                std::string& error_text) const override {
+        if (cntl != nullptr) {
+            const std::string& path = cntl->http_request().uri().path();
+            if (path == "/upload" || path == "/v1/upload") {
+                error_code = EPERM;
+                error_text = "Rejected by test interceptor";
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Send request headers with Expect: 100-continue so the server answers 100
+// before any body bytes arrive. This deterministically splits header and body
+// across reads, avoiding TCP coalescing that could hide the stage2 path.
+static bool SendExpect100Headers(int fd, const char* path, size_t content_length) {
+    return WriteAll(fd,
+        std::string("POST ") + path + " HTTP/1.1\r\n"
+        "Expect: 100-continue\r\n"
+        "Content-Length: " + std::to_string(content_length) + "\r\n"
+        "\r\n");
+}
+
+// Send request headers without Expect. Use this when the server is expected to
+// answer before any body arrives (e.g. an interceptor rejection), so the single
+// response cannot be coalesced with an interim 100 in the same read.
+static bool SendHeaders(int fd, const char* path, size_t content_length) {
+    return WriteAll(fd,
+        std::string("POST ") + path + " HTTP/1.1\r\n"
+        "Content-Length: " + std::to_string(content_length) + "\r\n"
+        "\r\n");
+}
+
+// Read exactly one HTTP/1.x response (headers + Content-Length body) from fd.
+// Also works for 100-continue interim responses, which carry no body.
+static bool ReadOneHttpResponse(int fd, int timeout_ms, std::string* out) {
+    out->clear();
+    const int64_t deadline_us = butil::cpuwide_time_us() + (int64_t)timeout_ms * 1000;
+    size_t header_end = std::string::npos;
+    size_t content_length = 0;
+    while (true) {
+        int64_t remain_us = deadline_us - butil::cpuwide_time_us();
+        if (remain_us <= 0 || !WaitReadable(fd, (int)(remain_us / 1000))) {
+            return false;
+        }
+        char buf[1024];
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            return false;
+        }
+        out->append(buf, n);
+        if (header_end == std::string::npos) {
+            header_end = out->find("\r\n\r\n");
+            if (header_end != std::string::npos) {
+                const std::string headers = out->substr(0, header_end);
+                std::string::size_type pos = headers.find("Content-Length:");
+                if (pos == std::string::npos) {
+                    pos = headers.find("content-length:");
+                }
+                if (pos != std::string::npos) {
+                    std::string::size_type eol = headers.find("\r\n", pos);
+                    if (eol == std::string::npos) {
+                        eol = headers.size();
+                    }
+                    for (std::string::size_type i = pos + 15; i < eol; ++i) {
+                        if (headers[i] >= '0' && headers[i] <= '9') {
+                            content_length = content_length * 10 + (headers[i] - '0');
+                        } else if (content_length == 0 && headers[i] == ' ') {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (header_end != std::string::npos &&
+            out->size() >= header_end + 4 + content_length) {
+            return true;
+        }
+    }
+}
+
+TEST_F(HttpTest, server_end_progressive_read_allows_connection_reuse) {
+    SimpleProgressiveUploadService upsvc;
+    brpc::ServiceOptions upopt;
+    upopt.enable_progressive_read = true;
+    upopt.restful_mappings = "/* => Upload, /v1/upload => Upload";
+    upopt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+    AttachmentEchoService echo_svc;
+
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&upsvc, upopt));
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+
+    // Cover both global ("/* => Upload") and named ("/v1/upload => Upload")
+    // REST routes reported by the reviewer, on the same keep-alive connection.
+    const char* upload_paths[] = {"/upload", "/v1/upload"};
+    for (size_t i = 0; i < 2; ++i) {
+        // 1. Progressive upload: Expect: 100-continue forces header/body split
+        //    so the stage2 completion path (and its state reset) must run.
+        ASSERT_TRUE(SendExpect100Headers(fd, upload_paths[i], 5));
+        std::string interim;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &interim)) << interim;
+        EXPECT_NE(std::string::npos, interim.find("100 Continue")) << interim;
+
+        ASSERT_TRUE(WriteAll(fd, "he"));
+        ASSERT_TRUE(WriteAll(fd, "llo"));
+        std::string resp1;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp1)) << resp1;
+        EXPECT_NE(std::string::npos, resp1.find("200 OK")) << resp1;
+        EXPECT_NE(std::string::npos, resp1.find("Success")) << resp1;
+
+        // 2. A normal POST on the SAME connection, also split via 100-continue
+        //    so a complete body cannot mask leftover progressive state. The
+        //    non-progressive handler must echo the full "xyz" attachment.
+        ASSERT_TRUE(SendExpect100Headers(fd, "/DownloadService/Download", 3));
+        std::string interim2;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &interim2)) << interim2;
+        EXPECT_NE(std::string::npos, interim2.find("100 Continue")) << interim2;
+
+        ASSERT_TRUE(WriteAll(fd, "xyz"));
+        std::string resp2;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp2)) << resp2;
+        EXPECT_NE(std::string::npos, resp2.find("200 OK")) << resp2;
+        EXPECT_NE(std::string::npos, resp2.find("xyz")) << resp2;
+    }
+
+    server.Stop(0);
+    server.Join();
+}
+
+TEST_F(HttpTest, server_end_progressive_read_respects_body_to_pb) {
+    // With enable_progressive_read=true and default allow_http_body_to_pb=true,
+    // a method whose request has required fields needs the complete body before
+    // converting it to protobuf. Splitting header and body via 100-continue
+    // must still succeed and yield the parsed message == "abc".
+    MessageEchoService echo_svc;
+    brpc::ServiceOptions opt;
+    opt.enable_progressive_read = true;
+    opt.restful_mappings = "/* => Echo, /v1/echo => Echo";
+    opt.allow_default_url = true;  // Also allow the /EchoService/Echo route below.
+    opt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&echo_svc, opt));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+
+    // Cover default RPC URL, global REST ("/* => Echo") and named REST
+    // ("/v1/echo => Echo") routes on the same keep-alive connection.
+    const char* paths[] = {"/EchoService/Echo", "/echo", "/v1/echo"};
+    const std::string body = "{\"message\":\"abc\"}";
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(SendExpect100Headers(fd, paths[i], body.size()));
+        std::string interim;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &interim)) << interim;
+        EXPECT_NE(std::string::npos, interim.find("100 Continue")) << interim;
+
+        ASSERT_TRUE(WriteAll(fd, body.substr(0, 10)));
+        ASSERT_TRUE(WriteAll(fd, body.substr(10)));
+        std::string resp;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp)) << resp;
+        EXPECT_NE(std::string::npos, resp.find("200 OK")) << resp;
+        EXPECT_NE(std::string::npos, resp.find("\"message\":\"abc\"")) << resp;
+    }
+
+    server.Stop(0);
+    server.Join();
+}
+TEST_F(HttpTest, server_end_progressive_read_single_read_clears_state) {
+    // Feed a complete progressive upload request in one ParseHttpMessage call
+    // (no Expect: 100-continue). This deterministically exercises the
+    // "full message already read" exit of ParseHttpMessage, as opposed to the
+    // stage2 exit covered by the connection-reuse test. CheckProgressiveRead()
+    // marks the socket progressive and the server-side cleanup must reset it
+    // so the next request on a reused connection is parsed afresh.
+    SimpleProgressiveUploadService upsvc;
+    brpc::ServiceOptions upopt;
+    upopt.enable_progressive_read = true;
+    upopt.restful_mappings = "/* => Upload";
+    upopt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&upsvc, upopt));
+    // Start() calls PrepareForFinding() to build _sorted_paths; without it
+    // FindMethodProperty() returns nullptr and no progressive state is set.
+    ASSERT_EQ(0, server.Start(0, nullptr));
+
+    butil::IOBuf buf;
+    buf.append("POST /upload HTTP/1.1\r\n"
+               "Host: localhost\r\n"
+               "Content-Length: 5\r\n"
+               "\r\n"
+               "hello");
+    ASSERT_FALSE(_socket->is_read_progressive());
+    brpc::ParseResult pr =
+        brpc::policy::ParseHttpMessage(&buf, _socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_OK, pr.error());
+    ASSERT_TRUE(pr.message() != nullptr);
+    brpc::DestroyingPtr<brpc::policy::HttpContext> imsg_guard(
+        static_cast<brpc::policy::HttpContext*>(pr.message()));
+    // Confirm this request actually enabled progressive read, so that the
+    // socket-state expectation below is not vacuously true.
+    EXPECT_TRUE(imsg_guard->read_body_progressively());
+    EXPECT_FALSE(_socket->is_read_progressive());
+
+    server.Stop(0);
+    server.Join();
+}
+
+// When http_master_service is configured, ProcessHttpRequest() dispatches
+// non-internal-port requests directly from request_attachment() without a
+// progressive reader. CheckProgressiveRead() must not mark such requests
+// progressive, otherwise the master service is dispatched on headers and sees
+// an empty body.
+TEST_F(HttpTest, server_end_progressive_read_respects_master_service) {
+    SimpleProgressiveUploadService upsvc;
+    brpc::ServiceOptions upopt;
+    upopt.enable_progressive_read = true;
+    upopt.restful_mappings = "/* => Upload, /v1/upload => Upload";
+    upopt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&upsvc, upopt));
+    brpc::ServerOptions sopt;
+    sopt.http_master_service = new MasterServiceEchoImpl;
+    ASSERT_EQ(0, server.Start(0, &sopt));
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+
+    // Cover both global ("/* => Upload") and named ("/v1/upload => Upload")
+    // REST routes on the same keep-alive connection.
+    const char* paths[] = {"/upload", "/v1/upload"};
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(SendExpect100Headers(fd, paths[i], 5));
+        std::string interim;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &interim)) << interim;
+        EXPECT_NE(std::string::npos, interim.find("100 Continue")) << interim;
+
+        ASSERT_TRUE(WriteAll(fd, "hello"));
+        std::string resp;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp)) << resp;
+        EXPECT_NE(std::string::npos, resp.find("200 OK")) << resp;
+        // The master service echoes request_attachment(); if progressive read
+        // had been enabled, it would have been dispatched on headers with an
+        // empty body and this assertion would fail.
+        EXPECT_NE(std::string::npos, resp.find("hello")) << resp;
+    }
+
+    server.Stop(0);
+    server.Join();
+}
+
+// If an interceptor rejects a progressive request before dispatch, the
+// Controller destructor must install a discard reader to consume the remaining
+// body. Otherwise OnBody() buffers until -socket_max_unwritten_bytes and then
+// spins forever waiting for a reader, wedging the connection.
+TEST_F(HttpTest, server_end_progressive_read_interceptor_reject_consumes_body) {
+    struct RestoreFlagGuard {
+        int64_t* flag;
+        int64_t saved;
+        explicit RestoreFlagGuard(int64_t* f) : flag(f), saved(*f) {}
+        ~RestoreFlagGuard() { *flag = saved; }
+    } flag_guard(&brpc::FLAGS_socket_max_unwritten_bytes);
+    brpc::FLAGS_socket_max_unwritten_bytes = 64;
+
+    SimpleProgressiveUploadService upsvc;
+    brpc::ServiceOptions upopt;
+    upopt.enable_progressive_read = true;
+    upopt.restful_mappings = "/* => Upload, /v1/upload => Upload";
+    upopt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+    AttachmentEchoService echo_svc;
+    RejectUploadInterceptor interceptor;
+
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&upsvc, upopt));
+    ASSERT_EQ(0, server.AddService(&echo_svc, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions sopt;
+    sopt.interceptor = &interceptor;
+    ASSERT_EQ(0, server.Start(0, &sopt));
+
+    butil::fd_guard fd(butil::tcp_connect(server.listen_address(), nullptr));
+    ASSERT_GE(fd, 0);
+    // Bound blocking writes so a wedged server (missing discard reader) fails
+    // the test instead of hanging forever.
+    struct timeval snd_timeout = {5, 0};
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                            &snd_timeout, sizeof(snd_timeout)));
+
+    // Larger than the server's max single read (MAX_ONCE_READ = 512 KiB), so
+    // the body is guaranteed to take multiple OnBody() calls: the first fills
+    // _body past -socket_max_unwritten_bytes, and a later one would spin in
+    // OnBody() waiting for a reader if none were installed.
+    const std::string body(1024 * 1024, 'a');
+    const char* upload_paths[] = {"/upload", "/v1/upload"};
+    for (size_t i = 0; i < 2; ++i) {
+        // Send only the headers. Progressive read dispatches as soon as they
+        // are complete, so the interceptor rejects before any body bytes are
+        // sent. No Expect: 100-continue here: the 100 and the 403 would be
+        // written back-to-back and could be coalesced into one read, which
+        // ReadOneHttpResponse() does not split.
+        ASSERT_TRUE(SendHeaders(fd, upload_paths[i], body.size()));
+        std::string resp;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp)) << resp;
+        EXPECT_NE(std::string::npos, resp.find("403")) << resp;
+
+        ASSERT_TRUE(WriteAll(fd, body));
+
+        // The same connection must still parse a follow-up request, proving the
+        // rejected upload's body was fully consumed.
+        ASSERT_TRUE(SendExpect100Headers(fd, "/DownloadService/Download", 3));
+        std::string interim2;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &interim2)) << interim2;
+        EXPECT_NE(std::string::npos, interim2.find("100 Continue")) << interim2;
+        ASSERT_TRUE(WriteAll(fd, "xyz"));
+        std::string resp2;
+        ASSERT_TRUE(ReadOneHttpResponse(fd, 3000, &resp2)) << resp2;
+        EXPECT_NE(std::string::npos, resp2.find("200 OK")) << resp2;
+        EXPECT_NE(std::string::npos, resp2.find("xyz")) << resp2;
+    }
+
+    server.Stop(0);
+    server.Join();
 }
 #endif // BUTIL_USE_ASAN
 

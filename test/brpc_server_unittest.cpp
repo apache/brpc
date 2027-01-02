@@ -4001,5 +4001,40 @@ TEST_F(ServerTest, bind_client_host_and_network_device) {
     ASSERT_EQ(0, server.Stop(0));
     ASSERT_EQ(0, server.Join());
 }
+TEST_F(ServerTest, enable_progressive_read_propagation) {
+    // Default-constructed OpaqueParams must initialize the field to false.
+    brpc::Server::MethodProperty::OpaqueParams default_params;
+    ASSERT_FALSE(default_params.enable_progressive_read);
+
+    for (int enable = 0; enable <= 1; ++enable) {
+        EchoServiceV1 svc;
+        brpc::ServiceOptions opt;
+        opt.enable_progressive_read = (enable != 0);
+        opt.restful_mappings = "/* => Echo, /v1/echo => Echo";
+        brpc::Server server;
+        ASSERT_EQ(0, server.AddService(&svc, opt));
+        const bool expected = (enable != 0);
+        ASSERT_EQ(expected, server.has_progressive_read_method());
+
+        // Normal method map.
+        const brpc::Server::MethodProperty* mp =
+            server._method_map.seek("v1.EchoService.Echo");
+        ASSERT_TRUE(mp != NULL);
+        ASSERT_EQ(expected, mp->params.enable_progressive_read);
+
+        // Global restful map ("/* => Echo", empty service_name).
+        ASSERT_TRUE(server._global_restful_map != NULL);
+        ASSERT_EQ(1UL, server._global_restful_map->size());
+        ASSERT_EQ(expected, server._global_restful_map->_dedup_map.begin()
+                  ->second.params.enable_progressive_read);
+
+        // Named restful map ("/v1/echo => Echo", service_name="v1").
+        brpc::Server::ServiceProperty* sp = server._service_map.seek("v1");
+        ASSERT_TRUE(sp != NULL && sp->restful_map != NULL);
+        ASSERT_EQ(1UL, sp->restful_map->size());
+        ASSERT_EQ(expected, sp->restful_map->_dedup_map.begin()
+                  ->second.params.enable_progressive_read);
+    }
+}
 
 } //namespace
