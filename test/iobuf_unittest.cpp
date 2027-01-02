@@ -710,6 +710,120 @@ TEST_F(IOBufTest, cut_by_multiple_text_delim) {
     ASSERT_EQ("", to_str(b));
 }
 
+TEST_F(IOBufTest, cut_by_binary_delim) {
+    // 1. Delimiter containing bytes >= 0x80 (signed char sign-extension bug).
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "abc\x80\xfe" "xyz";
+        const std::string delim("\x80\xfe", 2);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(0, src.cut_until(&out, delim));
+        ASSERT_EQ("abc", out.to_string());
+        ASSERT_EQ("xyz", src.to_string());
+    }
+
+    // 2. Leading 0x00 bytes in delimiter must require a full window of ndelim bytes.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "AB-\x00\x00" "ABtail";
+        const std::string delim("\x00\x00" "AB", 4);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(0, src.cut_until(&out, delim));
+        ASSERT_EQ("AB-", out.to_string());
+        ASSERT_EQ("tail", src.to_string());
+    }
+
+    // 3. Leading 0x00 delimiter at offset 0.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "\x00\x00\x01" "tail";
+        const std::string delim("\x00\x00\x01", 3);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(0, src.cut_until(&out, delim));
+        ASSERT_TRUE(out.empty());
+        ASSERT_EQ("tail", src.to_string());
+    }
+
+    // 4. Full-width (sizeof(unsigned long)) binary delimiter with decoy prefix.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const std::string delim("\x01\x23\x45\x67\x89\xab\xcd\xef", 8);
+        std::string decoy = delim;
+        decoy[0] = '\x02';
+        const std::string input = decoy + delim + "tail";
+        ASSERT_EQ(0, src.append(input.data(), input.size()));
+        const int rc = src.cut_until(&out, delim);
+        if (sizeof(unsigned long) < delim.size()) {
+            ASSERT_EQ(-1, rc);
+            ASSERT_TRUE(out.empty());
+            ASSERT_EQ(input, src.to_string());
+        } else {
+            ASSERT_EQ(0, rc);
+            ASSERT_EQ(decoy, out.to_string());
+            ASSERT_EQ("tail", src.to_string());
+        }
+    }
+
+    // 5. Binary delimiter spanning across two backing blocks.
+    {
+        char first[] = "prefix\x00\x80";
+        char second[] = "\xfe\x01" "suffix";
+        const std::string delim("\x00\x80\xfe\x01", 4);
+        butil::IOBuf src;
+        butil::IOBuf out;
+        src.append_user_data(first, sizeof(first) - 1, [](void*) {});
+        src.append_user_data(second, sizeof(second) - 1, [](void*) {});
+        ASSERT_EQ(2u, src.backing_block_num());
+        ASSERT_EQ(0, src.cut_until(&out, delim));
+        ASSERT_EQ("prefix", out.to_string());
+        ASSERT_EQ("suffix", src.to_string());
+    }
+
+    // 6. Appends to pre-populated output buffer.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "payload\x81\xff" "tail";
+        const std::string delim("\x81\xff", 2);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(0, out.append("existing:", 9));
+        ASSERT_EQ(0, src.cut_until(&out, delim));
+        ASSERT_EQ("existing:payload", out.to_string());
+        ASSERT_EQ("tail", src.to_string());
+    }
+
+    // 7. No match (including leading-zero decoy) leaves both buffers unchanged.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "AB-rest\x00\x00" "AC";
+        const std::string delim("\x00\x00" "AB", 4);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(0, out.append("existing", 8));
+        const std::string orig_src = src.to_string();
+        const std::string orig_out = out.to_string();
+        ASSERT_EQ(-1, src.cut_until(&out, delim));
+        ASSERT_EQ(orig_src, src.to_string());
+        ASSERT_EQ(orig_out, out.to_string());
+    }
+
+    // 8. Delimiter longer than input leaves both buffers unchanged.
+    {
+        butil::IOBuf src;
+        butil::IOBuf out;
+        const char input[] = "\x80\x00";
+        const std::string delim("\x80\x00\xff", 3);
+        ASSERT_EQ(0, src.append(input, sizeof(input) - 1));
+        ASSERT_EQ(-1, src.cut_until(&out, delim));
+        ASSERT_EQ(std::string(input, sizeof(input) - 1), src.to_string());
+        ASSERT_TRUE(out.empty());
+    }
+}
+
 TEST_F(IOBufTest, append_a_lot_and_cut_them_all) {
     install_debug_allocator();
     
