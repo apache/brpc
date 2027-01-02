@@ -690,6 +690,8 @@ TEST_F(StreamingRpcTest, reject_malformed_feedback_frames) {
             old_unconsumed, butil::memory_order_relaxed);
     };
 
+    // Account for one produced byte so feedback(1) is within the sent range.
+    stream->_produced = 1;
     brpc::StreamFrameMeta feedback;
     feedback.set_stream_id(request_stream);
     feedback.set_frame_type(brpc::FRAME_TYPE_FEEDBACK);
@@ -2154,6 +2156,161 @@ TEST_F(StreamingRpcTest, late_feedback_after_failure_does_not_resurrect_unconsum
     EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
 
     peer.CloseAndJoin();
+}
+
+TEST_F(StreamingRpcTest, reject_feedback_exceeding_produced) {
+    std::string old_socket_limit;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", &old_socket_limit));
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", "1048576").empty());
+    BRPC_SCOPE_EXIT {
+        GFLAGS_NAMESPACE::SetCommandLineOption(
+            "socket_max_streams_unconsumed_bytes",
+            old_socket_limit.c_str());
+    };
+
+    for (bool during_flush : {true, false}) {
+        SCOPED_TRACE(during_flush);
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        if (during_flush) {
+            peer.on_message = [&] {
+                peer.Write("first");
+            };
+            peer.on_reply = [&] {
+                // Report 6 consumed bytes when only 5 were produced.
+                peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 6);
+                return 0;
+            };
+            peer.SendResponse([&] {
+                peer.Receive(brpc::FRAME_TYPE_DATA, "request");
+                ASSERT_TRUE(peer.ConsumerIdle());
+            });
+        } else {
+            peer.SendResponse([] {});
+            peer.Write("first");
+            ASSERT_EQ(5u, peer.extra->_socket_unconsumed_size);
+            ASSERT_EQ(5, peer.host->_total_streams_unconsumed_size.load());
+            peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 6);
+        }
+        peer.CloseAndJoin();
+        EXPECT_EQ(EPROTO, peer.extra_error);
+        EXPECT_EQ(0u, peer.extra->_remote_consumed);
+        EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+        EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
+    }
+}
+
+TEST_F(StreamingRpcTest, socket_unconsumed_accounting_mode_stable_across_flag_toggle) {
+    std::string old_socket_limit;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", &old_socket_limit));
+    BRPC_SCOPE_EXIT {
+        GFLAGS_NAMESPACE::SetCommandLineOption(
+            "socket_max_streams_unconsumed_bytes",
+            old_socket_limit.c_str());
+    };
+
+    // Case 1: Stream created with socket unconsumed tracking disabled stays
+    // untracked even if the flag is later enabled.
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", "0").empty());
+    {
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        peer.SendResponse([] {});
+        peer.Write("0123456789");
+        peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 10);
+        ASSERT_EQ(10u, peer.extra->_remote_consumed);
+        ASSERT_EQ(0u, peer.extra->_socket_unconsumed_size);
+
+        ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+            "socket_max_streams_unconsumed_bytes", "1048576").empty());
+        peer.Write("12345678");
+        EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+        EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
+        peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 18);
+        EXPECT_EQ(18u, peer.extra->_remote_consumed);
+        EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+        EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
+        peer.CloseAndJoin();
+        EXPECT_EQ(0, peer.extra_error);
+    }
+
+    // Case 2: Stream created with socket unconsumed tracking enabled keeps
+    // reconciling and drains host socket accounting even if the flag is later disabled.
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", "1048576").empty());
+    {
+        EarlyStreamPeer peer;
+        ASSERT_NO_FATAL_FAILURE(peer.Init());
+        peer.SendResponse([] {});
+        peer.Write("0123456789");
+        ASSERT_EQ(10u, peer.extra->_socket_unconsumed_size);
+        ASSERT_EQ(10, peer.host->_total_streams_unconsumed_size.load());
+
+        ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+            "socket_max_streams_unconsumed_bytes", "0").empty());
+        // With the limit disabled, reconciliation still drains unconsumed bytes
+        // while adaptive buffer growth remains disabled.
+        {
+            BAIDU_SCOPED_LOCK(peer.extra->_congestion_control_mutex);
+            peer.extra->_cur_buf_size = 4;
+            peer.extra->_options.min_buf_size = 4;
+            peer.extra->_options.max_buf_size = 16;
+        }
+        peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 4);
+        EXPECT_EQ(4u, peer.extra->_cur_buf_size);
+        EXPECT_EQ(6u, peer.extra->_socket_unconsumed_size);
+        EXPECT_EQ(6, peer.host->_total_streams_unconsumed_size.load());
+
+        peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 10);
+        EXPECT_EQ(4u, peer.extra->_cur_buf_size);
+        EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+        EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
+        peer.CloseAndJoin();
+        EXPECT_EQ(0, peer.extra_error);
+    }
+}
+
+TEST_F(StreamingRpcTest, rollback_after_early_feedback_closes_stream_and_preserves_errno) {
+    std::string old_socket_limit;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", &old_socket_limit));
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "socket_max_streams_unconsumed_bytes", "1048576").empty());
+    BRPC_SCOPE_EXIT {
+        GFLAGS_NAMESPACE::SetCommandLineOption(
+            "socket_max_streams_unconsumed_bytes",
+            old_socket_limit.c_str());
+    };
+
+    EarlyStreamPeer peer;
+    ASSERT_NO_FATAL_FAILURE(peer.Init());
+    peer.SendResponse([] {});
+    ASSERT_TRUE(peer.extra->_connected.load(butil::memory_order_acquire));
+
+    // Simulate a provisional write reservation of 8 bytes whose WritePacked()
+    // later fails with a non-terminal error (e.g. ENOMEM) after the peer
+    // sent early feedback for those 8 bytes.
+    {
+        BAIDU_SCOPED_LOCK(peer.extra->_congestion_control_mutex);
+        peer.extra->_produced = 8;
+    }
+    peer.Receive(brpc::FRAME_TYPE_FEEDBACK, "", nullptr, 8);
+    ASSERT_FALSE(peer.extra->Failed());
+    ASSERT_EQ(8u, peer.extra->_remote_consumed);
+
+    errno = ENOMEM;
+    peer.extra->RollbackProduced(8);
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_TRUE(peer.extra->Failed());
+
+    peer.CloseAndJoin();
+    EXPECT_EQ(EPROTO, peer.extra_error);
+    EXPECT_EQ(0u, peer.extra->_socket_unconsumed_size);
+    EXPECT_EQ(0, peer.host->_total_streams_unconsumed_size.load());
 }
 
 TEST_F(StreamingRpcTest, reject_negative_feedback_consumed_size) {

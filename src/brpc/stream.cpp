@@ -76,6 +76,7 @@ Stream::Stream(Forbidden f)
     , _rpc_call_id(0)
     , _server_accepted_stream(false)
     , _need_feedback(false)
+    , _track_socket_unconsumed(false)
     , _pending_buf(nullptr)
     , _start_idle_timer_us(0)
     , _idle_timer(0) {
@@ -135,7 +136,8 @@ int Stream::OnCreated(const StreamOptions& options,
         _options.min_buf_size = 0;
         LOG(WARNING) << "options.min_buf_size is larger than options.max_buf_size, it will be set to 0.";
     }
-    if (FLAGS_socket_max_streams_unconsumed_bytes > 0 && _options.min_buf_size > 0) {
+    _track_socket_unconsumed = FLAGS_socket_max_streams_unconsumed_bytes > 0;
+    if (_track_socket_unconsumed && _options.min_buf_size > 0) {
         _cur_buf_size = _options.min_buf_size;
     }
     _need_feedback = _cur_buf_size > 0;
@@ -286,11 +288,24 @@ void Stream::WriteToHostSocket(butil::IOBuf* b) {
     BRPC_HANDLE_EOVERCROWDED(_host_socket->Write(b));
 }
 
-inline void Stream::RollbackProduced(size_t data_length) {
-    if (_need_feedback) {
+void Stream::RollbackProduced(size_t data_length) {
+    if (!_need_feedback) {
+        return;
+    }
+    const int saved_errno = errno;
+    bool invalid_feedback = false;
+    {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
         _produced -= data_length;
+        invalid_feedback = !Failed() && _remote_consumed > _produced;
     }
+    if (invalid_feedback) {
+        LOG(WARNING) << "Close stream=" << id()
+                     << " whose remote_consumed exceeds produced bytes"
+                        " after write rollback";
+        Close(EPROTO, "Feedback frame has invalid consumed_size");
+    }
+    errno = saved_errno;
 }
 
 void Stream::ReconcileSocketUnconsumedLocked(size_t remote_consumed) {
@@ -314,7 +329,7 @@ void Stream::ReconcileSocketUnconsumedLocked(size_t remote_consumed) {
 }
 
 void Stream::RecordSocketWrite(size_t data_length) {
-    if (FLAGS_socket_max_streams_unconsumed_bytes <= 0) {
+    if (!_track_socket_unconsumed) {
         return;
     }
     BAIDU_SCOPED_LOCK(_congestion_control_mutex);
@@ -397,6 +412,15 @@ int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
             if (!_need_feedback) {
                 return -1;
             }
+            {
+                BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+                if (Failed()) {
+                    return 0;
+                }
+                if (new_remote_consumed > _produced) {
+                    return -1;
+                }
+            }
             // The peer can acknowledge a pending write before WritePacked
             // returns. Apply the cumulative feedback after accounting for it.
             _pending_remote_consumed =
@@ -415,39 +439,42 @@ int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
         if (!_need_feedback) {
             return -1;
         }
+        if (new_remote_consumed > _produced) {
+            return -1;
+        }
         if (_remote_consumed >= new_remote_consumed) {
             return 0;
         }
         const bool was_full = _produced >= _remote_consumed + _cur_buf_size;
 
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0 &&
-            _host_socket != nullptr) {
+        if (_track_socket_unconsumed && _host_socket != nullptr) {
             ReconcileSocketUnconsumedLocked(new_remote_consumed);
-            const int64_t total_unconsumed =
-                _host_socket->_total_streams_unconsumed_size.load(
-                    butil::memory_order_relaxed);
-            if (total_unconsumed >
-                FLAGS_socket_max_streams_unconsumed_bytes) {
-                if (_options.min_buf_size > 0) {
-                    _cur_buf_size = _options.min_buf_size;
-                } else if (_cur_buf_size > 1) {
-                    _cur_buf_size /= 2;
-                }
-                LOG(INFO) << "stream consumers on socket "
-                          << _host_socket->id()
-                          << " is crowded, cut stream " << id()
-                          << " buffer to " << _cur_buf_size;
-            } else if (_produced >=
-                           new_remote_consumed + _cur_buf_size &&
-                       (_options.max_buf_size <= 0 ||
-                        _cur_buf_size <
-                            (size_t)_options.max_buf_size)) {
-                if (_options.max_buf_size > 0 &&
-                    _cur_buf_size * 2 >
-                        (size_t)_options.max_buf_size) {
-                    _cur_buf_size = _options.max_buf_size;
-                } else {
-                    _cur_buf_size *= 2;
+            const int64_t limit = FLAGS_socket_max_streams_unconsumed_bytes;
+            if (limit > 0) {
+                const int64_t total_unconsumed =
+                    _host_socket->_total_streams_unconsumed_size.load(
+                        butil::memory_order_relaxed);
+                if (total_unconsumed > limit) {
+                    if (_options.min_buf_size > 0) {
+                        _cur_buf_size = _options.min_buf_size;
+                    } else if (_cur_buf_size > 1) {
+                        _cur_buf_size /= 2;
+                    }
+                    LOG(INFO) << "stream consumers on socket "
+                              << _host_socket->id()
+                              << " is crowded, cut stream " << id()
+                              << " buffer to " << _cur_buf_size;
+                } else if (_produced - new_remote_consumed >= _cur_buf_size &&
+                           (_options.max_buf_size <= 0 ||
+                            _cur_buf_size <
+                                (size_t)_options.max_buf_size)) {
+                    if (_options.max_buf_size > 0 &&
+                        _cur_buf_size * 2 >
+                            (size_t)_options.max_buf_size) {
+                        _cur_buf_size = _options.max_buf_size;
+                    } else {
+                        _cur_buf_size *= 2;
+                    }
                 }
             }
         }
@@ -641,8 +668,10 @@ void Stream::SetConnected(const StreamSettings* remote_settings) {
     _pending_remote_consumed = 0;
     lock.unlock();
 
-    if (pending_remote_consumed != 0) {
-        SetRemoteConsumed(pending_remote_consumed);
+    if (pending_remote_consumed != 0 &&
+        SetRemoteConsumed(pending_remote_consumed) != 0) {
+        Close(EPROTO, "Feedback frame has invalid consumed_size");
+        return;
     }
     if (_server_accepted_stream && _options.idle_timeout_ms >= 0) {
         // Serialize timer management with early DATA and queue shutdown.
@@ -700,8 +729,11 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
         }
         if (SetRemoteConsumed(static_cast<size_t>(consumed_size)) != 0) {
             LOG(WARNING) << "Close stream=" << id()
-                         << " that received unexpected feedback";
-            Close(EPROTO, "Feedback is disabled for this stream");
+                         << " that received invalid feedback consumed_size="
+                         << consumed_size;
+            Close(EPROTO, _need_feedback
+                              ? "Feedback frame has invalid consumed_size"
+                              : "Feedback is disabled for this stream");
             return -1;
         }
         break;

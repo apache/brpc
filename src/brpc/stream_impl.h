@@ -194,6 +194,9 @@ friend class VersionedRefWithId<Stream>;
     bool _server_accepted_stream;
     // Immutable for a stream's lifetime, unlike the adaptive _cur_buf_size.
     bool _need_feedback;
+    // Immutable for a stream's lifetime so cumulative socket unconsumed
+    // accounting stays consistent if socket_max_streams_unconsumed_bytes changes.
+    bool _track_socket_unconsumed;
     bthread::ExecutionQueueId<butil::IOBuf*> _consumer_queue;
     butil::IOBuf* _pending_buf;
     // Only the consumer queue starts or stops the idle timer.
