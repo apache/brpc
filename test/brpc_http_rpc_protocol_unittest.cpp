@@ -2060,7 +2060,6 @@ TEST_F(HttpTest, broken_socket_stops_progressive_reading) {
     ASSERT_EQ(ECONNRESET, reader->destroying_status().error_code());
 }
 
-#ifndef BUTIL_USE_ASAN
 static const std::string TEST_PROGRESSIVE_HEADER = "Progressive";
 static const std::string TEST_PROGRESSIVE_HEADER_VAL = "Progressive-val";
 
@@ -2072,7 +2071,7 @@ public:
 
     // @ProgressiveReader
     void OnEndOfMessage(const butil::Status& st) {
-        butil::intrusive_ptr<ReadBody>(this);
+        butil::intrusive_ptr<ReadBody> self(this, false);
         brpc::ClosureGuard done_guard(_done);
         ASSERT_LT(_buf.size(), PA_DATA_LEN);
         ASSERT_EQ(0, memcmp(_buf.data(), PA_DATA, _buf.size()));
@@ -2176,8 +2175,6 @@ TEST_F(HttpTest, server_end_read_short_body_progressively) {
     ASSERT_FALSE(cntl.Failed());
 }
 
-// Fixme!!! Server progressive reader has a heap-use-after-free bug detected by ASan.
-// For details, see https://github.com/apache/brpc/issues/2145#issuecomment-2329413363
 TEST_F(HttpTest, server_end_read_failed) {
     brpc::ServiceOptions opt;
     opt.enable_progressive_read = true;
@@ -2214,7 +2211,144 @@ TEST_F(HttpTest, server_end_read_failed) {
     channel.CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
     ASSERT_TRUE(cntl.Failed());
 }
-#endif // BUTIL_USE_ASAN
+
+class TrackedHttpContext : public brpc::policy::HttpContext {
+public:
+    explicit TrackedHttpContext(bool* destroyed)
+        : HttpContext(true), _destroyed(destroyed) {}
+    ~TrackedHttpContext() override { *_destroyed = true; }
+
+private:
+    bool* _destroyed;
+};
+
+// Each test dispatches one request synchronously on its own socket.
+class TestUploadService : public ::test::UploadService,
+                          public brpc::ProgressiveReader {
+public:
+    void Upload(google::protobuf::RpcController* controller,
+                const ::test::HttpRequest*, ::test::HttpResponse*,
+                google::protobuf::Closure* done) override {
+        _done = done;
+        auto* cntl = static_cast<brpc::Controller*>(controller);
+        cntl->request_will_be_read_progressively();
+        cntl->ReadProgressiveAttachmentBy(this);
+    }
+
+    butil::Status OnReadOnePart(const void* data, size_t length) override {
+        body.append(static_cast<const char*>(data), length);
+        if (on_read_part) {
+            on_read_part();
+        }
+        return fail_read ? butil::Status(EIO, "upload failed") : butil::Status();
+    }
+
+    void OnEndOfMessage(const butil::Status& st) override {
+        ASSERT_EQ(1, ++end_count);
+        end_error = st.error_code();
+        if (on_end) {
+            on_end();
+        }
+        _done->Run();
+        EXPECT_FALSE(context_destroyed);
+    }
+
+    std::function<void()> on_read_part;
+    std::function<void()> on_end;
+    bool fail_read = false;
+    bool context_destroyed = false;
+    std::string body;
+    int end_count = 0;
+    int end_error = 0;
+
+private:
+    google::protobuf::Closure* _done = nullptr;
+};
+
+class HttpUploadTest : public HttpTest {
+protected:
+    void StartUpload(const std::string& first_body, size_t content_length) {
+        brpc::ServiceOptions opt;
+        opt.enable_progressive_read = true;
+        opt.ownership = brpc::SERVER_DOESNT_OWN_SERVICE;
+        _server._status = brpc::Server::READY;
+        ASSERT_EQ(0, _server.AddService(&upload, opt));
+        _server._status = brpc::Server::RUNNING;
+
+        const std::string request =
+            "POST /UploadService/Upload HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Length: " + std::to_string(content_length) + "\r\n\r\n" + first_body;
+        brpc::DestroyingPtr<TrackedHttpContext> context_guard(
+            new TrackedHttpContext(&upload.context_destroyed));
+        context = context_guard.get();
+        ASSERT_EQ((ssize_t)request.size(),
+                  context->ParseFromArray(request.data(), request.size()));
+        ASSERT_EQ(first_body.size() == content_length, context->Completed());
+        if (!context->Completed()) {
+            context->AddOneRefForStage2();
+        }
+        ProcessMessage(brpc::policy::ProcessHttpRequest, context_guard.release(), false);
+    }
+
+    TestUploadService upload;
+    TrackedHttpContext* context = nullptr;
+};
+
+TEST_F(HttpUploadTest, server_end_empty_body) {
+    ASSERT_NO_FATAL_FAILURE(StartUpload("", 0));
+    EXPECT_TRUE(upload.context_destroyed);
+    EXPECT_TRUE(upload.body.empty());
+    EXPECT_EQ(1, upload.end_count);
+    EXPECT_EQ(0, upload.end_error);
+}
+
+TEST_F(HttpUploadTest, server_end_short_body) {
+    ASSERT_NO_FATAL_FAILURE(StartUpload("abc", 3));
+    EXPECT_TRUE(upload.context_destroyed);
+    EXPECT_EQ("abc", upload.body);
+    EXPECT_EQ(1, upload.end_count);
+    EXPECT_EQ(0, upload.end_error);
+}
+
+TEST_F(HttpUploadTest, server_end_short_body_read_error) {
+    upload.fail_read = true;
+    ASSERT_NO_FATAL_FAILURE(StartUpload("abc", 3));
+    EXPECT_TRUE(upload.context_destroyed);
+    EXPECT_EQ("abc", upload.body);
+    EXPECT_EQ(1, upload.end_count);
+    EXPECT_EQ(EIO, upload.end_error);
+}
+
+TEST_F(HttpUploadTest, server_end_error_during_replay) {
+    upload.fail_read = true;
+    upload.on_read_part = [this] {
+        EXPECT_EQ(1, context->ParseFromArray("b", 1));
+        EXPECT_EQ("b", context->body().to_string());
+    };
+    upload.on_end = [this] {
+        EXPECT_TRUE(context->body().empty());
+        EXPECT_EQ(-1, context->ParseFromArray("c", 1));
+        EXPECT_EQ("a", upload.body);
+    };
+    ASSERT_NO_FATAL_FAILURE(StartUpload("a", 3));
+    context->RemoveOneRefForStage2();
+    EXPECT_TRUE(upload.context_destroyed);
+    EXPECT_EQ("a", upload.body);
+    EXPECT_EQ(1, upload.end_count);
+    EXPECT_EQ(EIO, upload.end_error);
+}
+
+TEST_F(HttpUploadTest, server_end_error_during_on_body) {
+    ASSERT_NO_FATAL_FAILURE(StartUpload("a", 3));
+    EXPECT_EQ(0, upload.end_count);
+    upload.fail_read = true;
+    EXPECT_EQ(-1, context->ParseFromArray("b", 1));
+    context->RemoveOneRefForStage2();
+    EXPECT_TRUE(upload.context_destroyed);
+    EXPECT_EQ("ab", upload.body);
+    EXPECT_EQ(1, upload.end_count);
+    EXPECT_EQ(EIO, upload.end_error);
+}
 
 TEST_F(HttpTest, http2_sanity) {
     brpc::Server server;

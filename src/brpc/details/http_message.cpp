@@ -508,14 +508,17 @@ void HttpMessage::SetBodyReader(ProgressiveReader* r) {
             butil::StringPiece blk = body_seen.backing_block(i);
             butil::Status st = r->OnReadOnePart(blk.data(), blk.size());
             if (!st.ok()) {
-                r->OnEndOfMessage(st);
-                // Make OnBody() or OnMessageComplete() fail on next call to
-                // close the socket. If the message was already complete, the
-                // socket will not be closed.
                 pthread_once(&s_fail_all_read_once, CreateFailAllRead);
-                r = s_fail_all_read;
-                ntry = MAX_TRY;
-                break;
+                mu.lock();
+                if (_stage <= HTTP_ON_BODY) {
+                    // Fail the next OnBody() to close the socket.
+                    _body_reader = s_fail_all_read;
+                }
+                // Discard any data buffered while OnReadOnePart ran.
+                _body.clear();
+                mu.unlock();
+                r->OnEndOfMessage(st);
+                return;
             }
         }
     } while (true);

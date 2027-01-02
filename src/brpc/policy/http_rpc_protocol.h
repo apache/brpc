@@ -129,7 +129,10 @@ public:
 
     // @ReadableProgressiveAttachment
     void ReadProgressiveAttachmentBy(ProgressiveReader* r) override {
-        return SetBodyReader(r);
+        // A synchronous OnEndOfMessage may run done and release the
+        // Controller's last reference to this context.
+        butil::intrusive_ptr<HttpContext> self(this);
+        SetBodyReader(r);
     }
 
     void CheckProgressiveRead(const void* arg, Socket *socket);
