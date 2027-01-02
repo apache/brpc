@@ -66,6 +66,7 @@ Stream::Stream(Forbidden f)
     , _error_code(0)
     , _produced(0)
     , _remote_consumed(0)
+    , _written_to_socket(0)
     , _socket_unconsumed_size(0)
     , _cur_buf_size(0)
     , _local_consumed(0)
@@ -75,6 +76,7 @@ Stream::Stream(Forbidden f)
     , _rpc_call_id(0)
     , _server_accepted_stream(false)
     , _need_feedback(false)
+    , _track_socket_unconsumed(false)
     , _pending_buf(nullptr)
     , _start_idle_timer_us(0)
     , _idle_timer(0) {
@@ -115,6 +117,7 @@ int Stream::OnCreated(const StreamOptions& options,
     _pending_writes.clear();
     _produced = 0;
     _remote_consumed = 0;
+    _written_to_socket = 0;
     _socket_unconsumed_size = 0;
     _local_consumed = 0;
     _atomic_local_consumed.store(0, butil::memory_order_relaxed);
@@ -133,7 +136,8 @@ int Stream::OnCreated(const StreamOptions& options,
         _options.min_buf_size = 0;
         LOG(WARNING) << "options.min_buf_size is larger than options.max_buf_size, it will be set to 0.";
     }
-    if (FLAGS_socket_max_streams_unconsumed_bytes > 0 && _options.min_buf_size > 0) {
+    _track_socket_unconsumed = FLAGS_socket_max_streams_unconsumed_bytes > 0;
+    if (_track_socket_unconsumed && _options.min_buf_size > 0) {
         _cur_buf_size = _options.min_buf_size;
     }
     _need_feedback = _cur_buf_size > 0;
@@ -190,8 +194,10 @@ void Stream::OnFailed(int error_code, const std::string& error_text) {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
         bthread_id_list_swap(&waiters, &_writable_wait_list);
         if (_socket_unconsumed_size != 0) {
-            _host_socket->_total_streams_unconsumed_size.fetch_sub(
-                _socket_unconsumed_size, butil::memory_order_relaxed);
+            if (_host_socket != nullptr) {
+                _host_socket->_total_streams_unconsumed_size.fetch_sub(
+                    _socket_unconsumed_size, butil::memory_order_relaxed);
+            }
             _socket_unconsumed_size = 0;
         }
     }
@@ -282,10 +288,54 @@ void Stream::WriteToHostSocket(butil::IOBuf* b) {
     BRPC_HANDLE_EOVERCROWDED(_host_socket->Write(b));
 }
 
-inline void Stream::RollbackProduced(size_t data_length) {
-    if (_need_feedback) {
+void Stream::RollbackProduced(size_t data_length) {
+    if (!_need_feedback) {
+        return;
+    }
+    const int saved_errno = errno;
+    bool invalid_feedback = false;
+    {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
         _produced -= data_length;
+        invalid_feedback = !Failed() && _remote_consumed > _produced;
+    }
+    if (invalid_feedback) {
+        LOG(WARNING) << "Close stream=" << id()
+                     << " whose remote_consumed exceeds produced bytes"
+                        " after write rollback";
+        Close(EPROTO, "Feedback frame has invalid consumed_size");
+    }
+    errno = saved_errno;
+}
+
+void Stream::ReconcileSocketUnconsumedLocked(size_t remote_consumed) {
+    if (Failed() || _host_socket == nullptr) {
+        return;
+    }
+    const size_t desired_unconsumed =
+        _written_to_socket > remote_consumed
+            ? _written_to_socket - remote_consumed
+            : 0;
+    if (desired_unconsumed > _socket_unconsumed_size) {
+        _host_socket->_total_streams_unconsumed_size.fetch_add(
+            desired_unconsumed - _socket_unconsumed_size,
+            butil::memory_order_relaxed);
+    } else if (desired_unconsumed < _socket_unconsumed_size) {
+        _host_socket->_total_streams_unconsumed_size.fetch_sub(
+            _socket_unconsumed_size - desired_unconsumed,
+            butil::memory_order_relaxed);
+    }
+    _socket_unconsumed_size = desired_unconsumed;
+}
+
+void Stream::RecordSocketWrite(size_t data_length) {
+    if (!_track_socket_unconsumed) {
+        return;
+    }
+    BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+    if (!Failed()) {
+        _written_to_socket += data_length;
+        ReconcileSocketUnconsumedLocked(_remote_consumed);
     }
 }
 
@@ -323,14 +373,7 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
             RollbackProduced(data_length);
             return -1;
         }
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-            if (!Failed()) {
-                _host_socket->_total_streams_unconsumed_size.fetch_add(
-                    data_length, butil::memory_order_relaxed);
-                _socket_unconsumed_size += data_length;
-            }
-        }
+        RecordSocketWrite(data_length);
         return 0;
     }
 
@@ -355,14 +398,7 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
         RollbackProduced(data_length);
         return -1;
     }
-    if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-        BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-        if (!Failed()) {
-            _host_socket->_total_streams_unconsumed_size.fetch_add(
-                data_length, butil::memory_order_relaxed);
-            _socket_unconsumed_size += data_length;
-        }
-    }
+    RecordSocketWrite(data_length);
     return 0;
 }
 
@@ -375,6 +411,15 @@ int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
             }
             if (!_need_feedback) {
                 return -1;
+            }
+            {
+                BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+                if (Failed()) {
+                    return 0;
+                }
+                if (new_remote_consumed > _produced) {
+                    return -1;
+                }
             }
             // The peer can acknowledge a pending write before WritePacked
             // returns. Apply the cumulative feedback after accounting for it.
@@ -394,47 +439,42 @@ int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
         if (!_need_feedback) {
             return -1;
         }
+        if (new_remote_consumed > _produced) {
+            return -1;
+        }
         if (_remote_consumed >= new_remote_consumed) {
             return 0;
         }
         const bool was_full = _produced >= _remote_consumed + _cur_buf_size;
 
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0 &&
-            _host_socket != nullptr) {
-            const size_t consumed_delta =
-                new_remote_consumed - _remote_consumed;
-            const size_t accounted_delta =
-                std::min(consumed_delta, _socket_unconsumed_size);
-            if (accounted_delta != 0) {
-                _host_socket->_total_streams_unconsumed_size.fetch_sub(
-                    accounted_delta, butil::memory_order_relaxed);
-                _socket_unconsumed_size -= accounted_delta;
-            }
-            const int64_t total_unconsumed =
-                _host_socket->_total_streams_unconsumed_size.load(
-                    butil::memory_order_relaxed);
-            if (total_unconsumed >
-                FLAGS_socket_max_streams_unconsumed_bytes) {
-                if (_options.min_buf_size > 0) {
-                    _cur_buf_size = _options.min_buf_size;
-                } else if (_cur_buf_size > 1) {
-                    _cur_buf_size /= 2;
-                }
-                LOG(INFO) << "stream consumers on socket "
-                          << _host_socket->id()
-                          << " is crowded, cut stream " << id()
-                          << " buffer to " << _cur_buf_size;
-            } else if (_produced >=
-                           new_remote_consumed + _cur_buf_size &&
-                       (_options.max_buf_size <= 0 ||
-                        _cur_buf_size <
-                            (size_t)_options.max_buf_size)) {
-                if (_options.max_buf_size > 0 &&
-                    _cur_buf_size * 2 >
-                        (size_t)_options.max_buf_size) {
-                    _cur_buf_size = _options.max_buf_size;
-                } else {
-                    _cur_buf_size *= 2;
+        if (_track_socket_unconsumed && _host_socket != nullptr) {
+            ReconcileSocketUnconsumedLocked(new_remote_consumed);
+            const int64_t limit = FLAGS_socket_max_streams_unconsumed_bytes;
+            if (limit > 0) {
+                const int64_t total_unconsumed =
+                    _host_socket->_total_streams_unconsumed_size.load(
+                        butil::memory_order_relaxed);
+                if (total_unconsumed > limit) {
+                    if (_options.min_buf_size > 0) {
+                        _cur_buf_size = _options.min_buf_size;
+                    } else if (_cur_buf_size > 1) {
+                        _cur_buf_size /= 2;
+                    }
+                    LOG(INFO) << "stream consumers on socket "
+                              << _host_socket->id()
+                              << " is crowded, cut stream " << id()
+                              << " buffer to " << _cur_buf_size;
+                } else if (_produced - new_remote_consumed >= _cur_buf_size &&
+                           (_options.max_buf_size <= 0 ||
+                            _cur_buf_size <
+                                (size_t)_options.max_buf_size)) {
+                    if (_options.max_buf_size > 0 &&
+                        _cur_buf_size * 2 >
+                            (size_t)_options.max_buf_size) {
+                        _cur_buf_size = _options.max_buf_size;
+                    } else {
+                        _cur_buf_size *= 2;
+                    }
                 }
             }
         }
@@ -575,15 +615,7 @@ void Stream::FlushPendingWrites(const std::vector<PendingWrite>& pending) {
                 error_code, "Failed to flush pending writes during connection");
             return;
         }
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-            if (!Failed()) {
-                const size_t len = pending[i].data.length();
-                _host_socket->_total_streams_unconsumed_size.fetch_add(
-                    len, butil::memory_order_relaxed);
-                _socket_unconsumed_size += len;
-            }
-        }
+        RecordSocketWrite(pending[i].data.length());
     }
 }
 
@@ -636,8 +668,10 @@ void Stream::SetConnected(const StreamSettings* remote_settings) {
     _pending_remote_consumed = 0;
     lock.unlock();
 
-    if (pending_remote_consumed != 0) {
-        SetRemoteConsumed(pending_remote_consumed);
+    if (pending_remote_consumed != 0 &&
+        SetRemoteConsumed(pending_remote_consumed) != 0) {
+        Close(EPROTO, "Feedback frame has invalid consumed_size");
+        return;
     }
     if (_server_accepted_stream && _options.idle_timeout_ms >= 0) {
         // Serialize timer management with early DATA and queue shutdown.
@@ -695,8 +729,11 @@ int Stream::OnReceived(const StreamFrameMeta& fm, butil::IOBuf *buf, Socket* soc
         }
         if (SetRemoteConsumed(static_cast<size_t>(consumed_size)) != 0) {
             LOG(WARNING) << "Close stream=" << id()
-                         << " that received unexpected feedback";
-            Close(EPROTO, "Feedback is disabled for this stream");
+                         << " that received invalid feedback consumed_size="
+                         << consumed_size;
+            Close(EPROTO, _need_feedback
+                              ? "Feedback frame has invalid consumed_size"
+                              : "Feedback is disabled for this stream");
             return -1;
         }
         break;
