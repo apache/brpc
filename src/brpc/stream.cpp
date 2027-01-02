@@ -66,6 +66,7 @@ Stream::Stream(Forbidden f)
     , _error_code(0)
     , _produced(0)
     , _remote_consumed(0)
+    , _written_to_socket(0)
     , _socket_unconsumed_size(0)
     , _cur_buf_size(0)
     , _local_consumed(0)
@@ -115,6 +116,7 @@ int Stream::OnCreated(const StreamOptions& options,
     _pending_writes.clear();
     _produced = 0;
     _remote_consumed = 0;
+    _written_to_socket = 0;
     _socket_unconsumed_size = 0;
     _local_consumed = 0;
     _atomic_local_consumed.store(0, butil::memory_order_relaxed);
@@ -190,8 +192,10 @@ void Stream::OnFailed(int error_code, const std::string& error_text) {
         BAIDU_SCOPED_LOCK(_congestion_control_mutex);
         bthread_id_list_swap(&waiters, &_writable_wait_list);
         if (_socket_unconsumed_size != 0) {
-            _host_socket->_total_streams_unconsumed_size.fetch_sub(
-                _socket_unconsumed_size, butil::memory_order_relaxed);
+            if (_host_socket != nullptr) {
+                _host_socket->_total_streams_unconsumed_size.fetch_sub(
+                    _socket_unconsumed_size, butil::memory_order_relaxed);
+            }
             _socket_unconsumed_size = 0;
         }
     }
@@ -289,6 +293,37 @@ inline void Stream::RollbackProduced(size_t data_length) {
     }
 }
 
+void Stream::ReconcileSocketUnconsumedLocked(size_t remote_consumed) {
+    if (Failed() || _host_socket == nullptr) {
+        return;
+    }
+    const size_t desired_unconsumed =
+        _written_to_socket > remote_consumed
+            ? _written_to_socket - remote_consumed
+            : 0;
+    if (desired_unconsumed > _socket_unconsumed_size) {
+        _host_socket->_total_streams_unconsumed_size.fetch_add(
+            desired_unconsumed - _socket_unconsumed_size,
+            butil::memory_order_relaxed);
+    } else if (desired_unconsumed < _socket_unconsumed_size) {
+        _host_socket->_total_streams_unconsumed_size.fetch_sub(
+            _socket_unconsumed_size - desired_unconsumed,
+            butil::memory_order_relaxed);
+    }
+    _socket_unconsumed_size = desired_unconsumed;
+}
+
+void Stream::RecordSocketWrite(size_t data_length) {
+    if (FLAGS_socket_max_streams_unconsumed_bytes <= 0) {
+        return;
+    }
+    BAIDU_SCOPED_LOCK(_congestion_control_mutex);
+    if (!Failed()) {
+        _written_to_socket += data_length;
+        ReconcileSocketUnconsumedLocked(_remote_consumed);
+    }
+}
+
 int Stream::AppendIfNotFull(const butil::IOBuf &data,
                             const StreamWriteOptions* options) {
     if (Failed()) {
@@ -323,14 +358,7 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
             RollbackProduced(data_length);
             return -1;
         }
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-            if (!Failed()) {
-                _host_socket->_total_streams_unconsumed_size.fetch_add(
-                    data_length, butil::memory_order_relaxed);
-                _socket_unconsumed_size += data_length;
-            }
-        }
+        RecordSocketWrite(data_length);
         return 0;
     }
 
@@ -355,14 +383,7 @@ int Stream::AppendIfNotFull(const butil::IOBuf &data,
         RollbackProduced(data_length);
         return -1;
     }
-    if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-        BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-        if (!Failed()) {
-            _host_socket->_total_streams_unconsumed_size.fetch_add(
-                data_length, butil::memory_order_relaxed);
-            _socket_unconsumed_size += data_length;
-        }
-    }
+    RecordSocketWrite(data_length);
     return 0;
 }
 
@@ -401,15 +422,7 @@ int Stream::SetRemoteConsumed(size_t new_remote_consumed) {
 
         if (FLAGS_socket_max_streams_unconsumed_bytes > 0 &&
             _host_socket != nullptr) {
-            const size_t consumed_delta =
-                new_remote_consumed - _remote_consumed;
-            const size_t accounted_delta =
-                std::min(consumed_delta, _socket_unconsumed_size);
-            if (accounted_delta != 0) {
-                _host_socket->_total_streams_unconsumed_size.fetch_sub(
-                    accounted_delta, butil::memory_order_relaxed);
-                _socket_unconsumed_size -= accounted_delta;
-            }
+            ReconcileSocketUnconsumedLocked(new_remote_consumed);
             const int64_t total_unconsumed =
                 _host_socket->_total_streams_unconsumed_size.load(
                     butil::memory_order_relaxed);
@@ -575,15 +588,7 @@ void Stream::FlushPendingWrites(const std::vector<PendingWrite>& pending) {
                 error_code, "Failed to flush pending writes during connection");
             return;
         }
-        if (FLAGS_socket_max_streams_unconsumed_bytes > 0) {
-            BAIDU_SCOPED_LOCK(_congestion_control_mutex);
-            if (!Failed()) {
-                const size_t len = pending[i].data.length();
-                _host_socket->_total_streams_unconsumed_size.fetch_add(
-                    len, butil::memory_order_relaxed);
-                _socket_unconsumed_size += len;
-            }
-        }
+        RecordSocketWrite(pending[i].data.length());
     }
 }
 

@@ -145,6 +145,8 @@ friend class VersionedRefWithId<Stream>;
     void FlushPendingWrites(const std::vector<PendingWrite>& pending);
     void RollbackPendingWrites(const std::vector<PendingWrite>& pending,
                                size_t first);
+    void RecordSocketWrite(size_t data_length);
+    void ReconcileSocketUnconsumedLocked(size_t remote_consumed);
 
     Socket* _host_socket; // Every stream within a Socket holds a reference.
     StreamOptions _options;
@@ -167,6 +169,9 @@ friend class VersionedRefWithId<Stream>;
     bthread_mutex_t _congestion_control_mutex;
     size_t _produced;
     size_t _remote_consumed;
+    // Cumulative bytes successfully passed to WritePacked() while socket
+    // unconsumed accounting is active. Protected by _congestion_control_mutex.
+    size_t _written_to_socket;
     // Bytes of this Stream currently included in the host Socket's aggregate
     // unconsumed counter. Protected by _congestion_control_mutex.
     size_t _socket_unconsumed_size;
