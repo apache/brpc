@@ -44,6 +44,11 @@ constexpr uint32_t kDefaultMetaSize = 64;
 // IOBuf slices need not start at an aligned address. The allocator corrects it.
 constexpr size_t kBufferAlignment = 64;
 
+constexpr bool IsValidBufferAlignment(size_t alignment) {
+    return alignment != 0 && alignment <= kBufferAlignment &&
+           (alignment & (alignment - 1)) == 0;
+}
+
 class Message;
 class MessageBuilder;
 
@@ -134,6 +139,10 @@ public:
     // verify the schema; call Verify<T>() before reading the root.
     bool parse_msg_from_iobuf(const butil::IOBuf& buf, size_t msg_size,
                               size_t meta_size);
+    // Use the maximum alignment required by the entire schema. The overload
+    // above assumes kBufferAlignment when the schema is unknown.
+    bool parse_msg_from_iobuf(const butil::IOBuf& buf, size_t msg_size,
+                              size_t meta_size, size_t alignment);
     bool append_msg_to_iobuf(butil::IOBuf& buf) const;
 
 private:
@@ -180,6 +189,8 @@ private:
 
 bool ParseFbFromIOBUF(Message* msg, size_t msg_size, const butil::IOBuf& buf,
                       size_t meta_size = 0);
+bool ParseFbFromIOBUF(Message* msg, size_t msg_size, const butil::IOBuf& buf,
+                      size_t meta_size, size_t alignment);
 bool SerializeFbToIOBUF(const Message* msg, butil::IOBuf& buf);
 
 }  // namespace flatbuffers

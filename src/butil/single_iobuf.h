@@ -42,6 +42,9 @@ public:
     // Allocates a contiguous memory region of the specified size.
     // Returns a pointer to the start of allocated space within the block.
     void* allocate(uint32_t size);
+    // Allocate exactly size bytes, then leave the next write address aligned
+    // or exhaust the block. The alignment must be a power of two.
+    void* allocate_with_aligned_tail(uint32_t size, size_t alignment);
     // Deallocates the block if the given pointer matches its starting address.
     void deallocate(void* p);
 

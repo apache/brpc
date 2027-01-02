@@ -39,4 +39,29 @@ rpc_service Other {
     Repeat(Request):Response (id: 41);
 }
 
+table Numbers { count:long; ratio:double; }
+table Samples { values:[long]; }
+union Choice { Request, Numbers }
+table Variant { value:Choice; }
+
+struct Block16 (force_align: 16) { bytes:[ubyte:16]; }
+table Node { next:Node; block:Block16; }
+// Use vector force_align for widths beyond the struct limit in older flatc.
+table Batch { blocks:[Block16] (force_align: 32); }
+union Mixed { Block16, Label:string }
+table Items { values:[Mixed]; }
+table Embedded { data:[ubyte] (nested_flatbuffer: "Node"); }
+table Flex { data:[ubyte] (flexbuffer); }
+table Bulk { bytes:[ubyte] (force_align: 64); }
+
+rpc_service Alignment {
+    Measure(Numbers):Numbers (id: 19);
+    Read(Request):Samples (id: 3);
+    Select(Variant):Node (id: 11);
+    Pack(Batch):Bulk (id: 23);
+    List(Items):Numbers (id: 27);
+    Unwrap(Embedded):Flex (id: 31);
+    Upload(Bulk):Response (id: 37);
+}
+
 root_type Request;

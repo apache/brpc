@@ -2019,27 +2019,20 @@ void IOBufAsZeroCopyOutputStream::BackUp(int count) {
                 return;
             }
         } else {
-            // An extended BackUp which is undefined in regular 
-            // ZeroCopyOutputStream. The `count' given by user is larger than 
-            // size of last _cur_block (already released in last iteration).
-            if (r.block->ref_count() == 1) {
-                // A special case: the block is only referenced by last
-                // BlockRef of _buf. Safe to allocate more on the block.
-                if (r.offset + r.length != r.block->size) {
-                    LOG(FATAL) << "r.offset(" << r.offset << ") + r.length("
-                               << r.length << ") != r.block->size("
-                               << r.block->size << ")";
-                    return;
-                }
-            } else if (r.offset + r.length != r.block->size) {
-                // Last BlockRef does not match end of the block (which is
-                // used by other IOBuf already). Unsafe to re-reference
-                // the block and allocate more, just pop the bytes.
+            // Extended BackUp can reach a block whose tail was used by
+            // another allocation, even if that allocation has been released.
+            const uint64_t end = static_cast<uint64_t>(r.offset) + r.length;
+            const uint32_t block_size = r.block->size;
+            if (end > block_size) {
+                LOG(FATAL) << "r.offset(" << r.offset << ") + r.length("
+                           << r.length << ") > r.block->size(" << block_size << ")";
+                return;
+            }
+            if (end < block_size) {
+                // Trim the slice without moving the block's write cursor.
                 _byte_count -= _buf->pop_back(count);
                 return;
-            } // else Last BlockRef matches end of the block. Even if the
-            // block is shared by other IOBuf, it's safe to allocate bytes
-            // after block->size.
+            }
             _cur_block = r.block;
             _cur_block->inc_ref();
         }

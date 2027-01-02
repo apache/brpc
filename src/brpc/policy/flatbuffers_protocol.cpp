@@ -116,28 +116,41 @@ private:
     std::unique_ptr<uint64_t[]> _large;
 };
 
+// Align the payload to 64 bytes relative to the frame start. Readers use
+// meta_size to skip the table, including any trailing zero padding.
+constexpr size_t kFrameAlignment = flatbuffers::kBufferAlignment;
+
+size_t PaddedMetaSize(size_t meta_size) {
+    constexpr size_t mask = kFrameAlignment - 1;
+    return ((kHeaderSize + meta_size + mask) & ~mask) - kHeaderSize;
+}
+
 bool ValidSizes(size_t message_size, size_t attachment_size, size_t meta_size) {
     const size_t limit = static_cast<size_t>(std::numeric_limits<int32_t>::max());
-    return message_size <= limit && attachment_size <= limit &&
-           meta_size <= limit && message_size <= limit - meta_size &&
-           attachment_size <= limit - meta_size - message_size &&
-           meta_size + message_size + attachment_size <=
-               static_cast<size_t>(FLAGS_max_body_size);
+    if (message_size > limit || attachment_size > limit || meta_size > limit) {
+        return false;
+    }
+    const uint64_t body_size = static_cast<uint64_t>(message_size) +
+                               attachment_size + PaddedMetaSize(meta_size);
+    return body_size <= limit && body_size <= FLAGS_max_body_size;
 }
 
 // Appends the FRPC header and the metadata table in `meta' to `out'.
 int AppendHeaderAndMeta(const MetaBuilder& meta, size_t payload_size,
                         butil::IOBuf* out) {
-    const size_t meta_size = meta.fbb.GetSize();
+    const size_t raw_size = meta.fbb.GetSize();
+    const size_t meta_size = PaddedMetaSize(raw_size);
     alignas(4) char header[kHeaderSize];
     memcpy(header, "FRPC", 4);
     butil::RawPacker(header + 4)
         .pack32(static_cast<uint32_t>(meta_size + payload_size))
         .pack32(static_cast<uint32_t>(meta_size));
-    if (out->append(header, sizeof(header)) != 0) {
+    if (out->append(header, sizeof(header)) != 0 ||
+        out->append(meta.fbb.GetBufferPointer(), raw_size) != 0) {
         return -1;
     }
-    return out->append(meta.fbb.GetBufferPointer(), meta_size);
+    static const char zeros[kFrameAlignment - 1] = {};
+    return out->append(zeros, meta_size - raw_size);
 }
 
 void BuildResponseMeta(MetaBuilder* meta, int error_code, size_t message_size,
@@ -391,7 +404,8 @@ void ProcessFlatBuffersRequest(InputMessageBase* message_base) {
         }
         butil::IOBuf payload;
         message->payload.cutn(&payload, message_size);
-        if (!call->request.parse_msg_from_iobuf(payload, message_size, 0)) {
+        if (!call->request.parse_msg_from_iobuf(
+                payload, message_size, 0, call->method->request_alignment())) {
             cntl->SetFailed(EREQUEST, "Fail to parse FlatBuffers request");
             break;
         }
@@ -468,7 +482,11 @@ void ProcessFlatBuffersResponse(InputMessageBase* message_base) {
                 break;
             }
             flatbuffers::Message response;
-            if (!response.parse_msg_from_iobuf(payload, message_size, 0)) {
+            const auto* method = cntl->flatbuffers_method();
+            const size_t alignment = method ? method->response_alignment()
+                                            : flatbuffers::kBufferAlignment;
+            if (!response.parse_msg_from_iobuf(
+                    payload, message_size, 0, alignment)) {
                 cntl->SetFailed(ERESPONSE, "Fail to parse FlatBuffers response");
                 break;
             }

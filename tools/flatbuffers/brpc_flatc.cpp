@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdint>
@@ -69,6 +70,8 @@ const char kArguments[] =
 struct Service {
     const flatbuffers::ServiceDef* definition;
     std::vector<int32_t> ids;
+    std::vector<size_t> request_alignments;
+    std::vector<size_t> response_alignments;
 };
 
 std::string JoinNamespace(const flatbuffers::Definition& definition,
@@ -178,6 +181,83 @@ bool ParseId(const flatbuffers::Value& value, int32_t* id) {
     return true;
 }
 
+// Each root has its own reachable types, including recursive tables. The
+// root offset is always present, even in a table containing only bytes.
+struct AlignmentWalk {
+    std::set<const flatbuffers::StructDef*> visited;
+    size_t alignment = sizeof(flatbuffers::uoffset_t);
+
+    bool Visit(const flatbuffers::StructDef& def, std::string* error) {
+        if (!visited.insert(&def).second) {
+            return true;
+        }
+        alignment = std::max(alignment, def.minalign);
+        for (const auto* field : def.fields.vec) {
+            if (field->deprecated) {
+                continue;
+            }
+            const auto& type = field->value.type;
+            // Older FlatBuffers releases don't expose FieldDef::offset64.
+            if (field->attributes.Lookup("offset64") ||
+                field->attributes.Lookup("vector64")) {
+                alignment = std::max(alignment, sizeof(uint64_t));
+            }
+            if (field->flexbuffer) {
+                alignment = std::max(alignment, sizeof(flatbuffers::largest_scalar_t));
+            }
+            // Only a struct's force_align is folded into minalign by flatc.
+            if (flatbuffers::IsVector(type)) {
+                if (const auto* force = field->attributes.Lookup("force_align")) {
+                    uint32_t value;
+                    if (!flatbuffers::StringToNumber(force->constant.c_str(), &value) ||
+                        value == 0 || (value & (value - 1)) != 0) {
+                        *error = "invalid force_align on " + Qualified(def) + "." +
+                                 field->name + ": " + force->constant;
+                        return false;
+                    }
+                    alignment = std::max<size_t>(alignment, value);
+                }
+            }
+            const auto element = flatbuffers::IsSeries(type) ? type.VectorType() : type;
+            alignment = std::max(alignment, flatbuffers::InlineAlignment(element));
+            const auto* nested = field->nested_flatbuffer
+                ? field->nested_flatbuffer : element.struct_def;
+            if (nested && !Visit(*nested, error)) {
+                return false;
+            }
+            if (element.base_type == flatbuffers::BASE_TYPE_UNION) {
+                const auto& tag = *element.enum_def;
+                alignment = std::max(alignment,
+                                     flatbuffers::InlineAlignment(tag.underlying_type));
+                for (const auto* member : tag.Vals()) {
+                    const auto* target = member->union_type.struct_def;
+                    if (target && !Visit(*target, error)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+bool CollectAlignment(const flatbuffers::StructDef& root,
+                      std::vector<size_t>* alignments, std::string* error) {
+    AlignmentWalk walk;
+    if (!walk.Visit(root, error)) {
+        return false;
+    }
+    // The standalone generator cannot depend on brpc's message.h.
+    constexpr size_t kBufferAlignment = 64;
+    if (walk.alignment > kBufferAlignment) {
+        *error = Qualified(root) + " alignment " + std::to_string(walk.alignment) +
+                 " exceeds the supported maximum of " + std::to_string(kBufferAlignment);
+        return false;
+    }
+    alignments->push_back(walk.alignment);
+    return true;
+}
+
 bool CollectServices(const flatbuffers::Parser& parser,
                      std::vector<Service>* services, std::string* error) {
     std::set<std::string> generated_class_names = {
@@ -233,7 +313,7 @@ bool CollectServices(const flatbuffers::Parser& parser,
             *error = "generated service class name collides: " + stub_name;
             return false;
         }
-        Service service = {definition, {}};
+        Service service = {definition, {}, {}, {}};
         std::set<int32_t> ids;
         if (definition->calls.vec.empty()) {
             *error = "rpc_service must contain at least one method: " +
@@ -270,6 +350,10 @@ bool CollectServices(const flatbuffers::Parser& parser,
             }
             if (call->attributes.Lookup("streaming")) {
                 *error = "streaming RPC is not supported: " + call->name;
+                return false;
+            }
+            if (!CollectAlignment(*call->request, &service.request_alignments, error) ||
+                !CollectAlignment(*call->response, &service.response_alignments, error)) {
                 return false;
             }
             service.ids.push_back(id);
@@ -372,6 +456,15 @@ void GenerateFailureHandler(std::ostream& out) {
         << "    };\n";
 }
 
+template <typename T>
+void GenerateList(const std::vector<T>& values, std::ostream& out) {
+    out << "{";
+    for (size_t i = 0; i < values.size(); ++i) {
+        out << (i == 0 ? "" : ", ") << values[i];
+    }
+    out << "}";
+}
+
 void GenerateSource(const Service& service, std::ostream& out) {
     const auto& definition = *service.definition;
     const std::string& name = definition.name;
@@ -388,11 +481,13 @@ void GenerateSource(const Service& service, std::ostream& out) {
     for (size_t i = 0; i < definition.calls.vec.size(); ++i) {
         out << (i == 0 ? "" : " ") << definition.calls.vec[i]->name;
     }
-    out << "\", {";
-    for (size_t i = 0; i < service.ids.size(); ++i) {
-        out << (i == 0 ? "" : ", ") << service.ids[i];
-    }
-    out << "}\n            };\n"
+    out << "\", ";
+    GenerateList(service.ids, out);
+    out << ",\n                ";
+    GenerateList(service.request_alignments, out);
+    out << ", ";
+    GenerateList(service.response_alignments, out);
+    out << "\n            };\n"
         << "            if (value.init(table) != 0) {\n"
         << "                throw ::std::runtime_error(\n"
         << "                    \"invalid generated service descriptor\");\n"
@@ -758,7 +853,10 @@ int Run(int argc, char** argv) {
         std::cerr << "brpc_flatc: invalid schema input\n";
         return 1;
     }
-    flatbuffers::Parser parser;
+    // Match flatc --cpp, including support for vectors of unions.
+    flatbuffers::IDLOptions options;
+    options.lang_to_generate = flatbuffers::IDLOptions::kCpp;
+    flatbuffers::Parser parser(options);
     if (!parser.Parse(schema.c_str(), include_paths.data(), input.c_str())) {
         std::cerr << parser.error_ << '\n';
         return 1;

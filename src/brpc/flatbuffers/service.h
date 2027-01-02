@@ -25,6 +25,7 @@
 #if __cplusplus < 201703L
 #error "bRPC FlatBuffers support requires C++17 or later"
 #endif
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -53,6 +54,10 @@ struct BrpcDescriptorTable {
     // Stable wire IDs, NOT array positions. Empty retains legacy ordinal IDs.
     // New schemas should specify every ID; IDs must be nonnegative and unique.
     std::vector<int> method_ids;
+    // Maximum schema alignments in declaration order. Either vector may be
+    // omitted to use kBufferAlignment for that direction.
+    std::vector<uint8_t> request_alignments = {};
+    std::vector<uint8_t> response_alignments = {};
 };
 
 class MethodDescriptor {
@@ -63,12 +68,21 @@ public:
     const std::string& full_name() const { return _full_name; }
     int index() const { return _index; }
     const ServiceDescriptor* service() const { return _service; }
+    size_t request_alignment() const { return _request_alignment; }
+    size_t response_alignment() const { return _response_alignment; }
 
 private:
+    friend class ServiceDescriptor;
+    MethodDescriptor(const std::string& name, const ServiceDescriptor* service,
+                     int index, uint8_t request_alignment,
+                     uint8_t response_alignment);
+
     std::string _name;
     std::string _full_name;
     const ServiceDescriptor* _service;
     int _index;
+    uint8_t _request_alignment;
+    uint8_t _response_alignment;
 };
 
 // Immutable after successful initialization. Owns all method descriptors.

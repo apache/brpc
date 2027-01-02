@@ -18,11 +18,13 @@
 #include "brpc/flatbuffers/service.h"
 
 #if BRPC_WITH_FLATBUFFERS
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <set>
 #include <sstream>
 #include "butil/third_party/murmurhash3/murmurhash3.h"
+#include "brpc/flatbuffers/message.h"
 
 namespace brpc {
 namespace flatbuffers {
@@ -61,6 +63,13 @@ bool IsNamespace(const std::string& name) {
     return false;
 }
 
+bool ValidAlignments(const std::vector<uint8_t>& alignments, size_t count) {
+    return alignments.empty() ||
+           (alignments.size() == count &&
+            std::all_of(alignments.begin(), alignments.end(),
+                        IsValidBufferAlignment));
+}
+
 }  // namespace
 
 int ServiceDescriptor::init(const BrpcDescriptorTable& table) {
@@ -91,9 +100,13 @@ int ServiceDescriptor::init(const BrpcDescriptorTable& table) {
         }
         names.push_back(name);
     }
+    const auto& request_alignments = table.request_alignments;
+    const auto& response_alignments = table.response_alignments;
     if (names.empty() || names.size() > static_cast<size_t>(
             std::numeric_limits<int>::max()) ||
-        (!table.method_ids.empty() && table.method_ids.size() != names.size())) {
+        (!table.method_ids.empty() && table.method_ids.size() != names.size()) ||
+        !ValidAlignments(request_alignments, names.size()) ||
+        !ValidAlignments(response_alignments, names.size())) {
         errno = EINVAL;
         return -1;
     }
@@ -111,7 +124,12 @@ int ServiceDescriptor::init(const BrpcDescriptorTable& table) {
     for (size_t i = 0; i < names.size(); ++i) {
         const int id = table.method_ids.empty() ? static_cast<int>(i)
                                                 : table.method_ids[i];
-        _methods.emplace_back(new MethodDescriptor(names[i], this, id));
+        _methods.emplace_back(new MethodDescriptor(
+            names[i], this, id,
+            request_alignments.empty() ? kBufferAlignment
+                                       : request_alignments[i],
+            response_alignments.empty() ? kBufferAlignment
+                                        : response_alignments[i]));
     }
     return 0;
 }
@@ -136,8 +154,15 @@ const MethodDescriptor* ServiceDescriptor::FindMethodByIndex(int id) const {
 
 MethodDescriptor::MethodDescriptor(const std::string& name,
                                    const ServiceDescriptor* service, int index)
+    : MethodDescriptor(name, service, index, kBufferAlignment, kBufferAlignment) {}
+
+MethodDescriptor::MethodDescriptor(const std::string& name,
+                                   const ServiceDescriptor* service, int index,
+                                   uint8_t request_alignment,
+                                   uint8_t response_alignment)
     : _name(name), _full_name(service->full_name() + "." + name),
-      _service(service), _index(index) {}
+      _service(service), _index(index), _request_alignment(request_alignment),
+      _response_alignment(response_alignment) {}
 
 int parse_service_descriptors(const BrpcDescriptorTable& table,
                               ServiceDescriptor** out) {
